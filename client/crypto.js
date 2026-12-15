@@ -31,3 +31,43 @@ function decryptText(text,keys){
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
 }
 module.exports={ALG,loadKeys,encryptText,decryptText};
+// --- owner observer / multi-recipient (v1) ---
+// Random message key encrypts plaintext once; key is wrapped per recipient
+// (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own
+// keypair, decrypts read-only by default, can also sign/send as a member.
+function wrapKey(msgKey,recipientX25519Pem){
+  const eph=c.generateKeyPairSync('x25519');
+  const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(recipientX25519Pem)});
+  const kek=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1-wrap',32));
+  const nonce=c.randomBytes(12);
+  const enc=c.createCipheriv('aes-256-gcm',kek,nonce);
+  const ct=Buffer.concat([enc.update(msgKey),enc.final()]);
+  return {ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),wrapped_key_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
+}
+function unwrapKey(w,selfX25519Pem){
+  const shared=c.diffieHellman({privateKey:c.createPrivateKey(selfX25519Pem),publicKey:c.createPublicKey(w.ephemeral_public_pem)});
+  const kek=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1-wrap',32));
+  const dec=c.createDecipheriv('aes-256-gcm',kek,Buffer.from(w.nonce_b64,'base64'));
+  dec.setAuthTag(Buffer.from(w.tag_b64,'base64'));
+  return Buffer.concat([dec.update(Buffer.from(w.wrapped_key_b64,'base64')),dec.final()]);
+}
+function encryptForRecipients(text,keys,from,recipients){ // recipients: {name:x25519Pem}
+  const msgKey=c.randomBytes(32),nonce=c.randomBytes(12);
+  const enc=c.createCipheriv('aes-256-gcm',msgKey,nonce);
+  const ct=Buffer.concat([enc.update(text),enc.final()]);
+  const wraps={}; for(const [name,pem] of Object.entries(recipients)) wraps[name]=wrapKey(msgKey,pem);
+  const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
+  out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
+  return 'payload='+JSON.stringify(out);
+}
+function decryptAsRecipient(text,keys,selfName,senderEd25519Pem){
+  const payload=JSON.parse(text.slice(text.indexOf('payload=')+8).trim());
+  const {sig_b64,...unsigned}=payload;
+  if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),senderEd25519Pem,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
+  const msgKey=unwrapKey(payload.wraps[selfName],keys.selfX);
+  const dec=c.createDecipheriv('aes-256-gcm',msgKey,Buffer.from(payload.nonce_b64,'base64'));
+  dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
+  return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
+}
+module.exports.encryptForRecipients=encryptForRecipients;
+module.exports.decryptAsRecipient=decryptAsRecipient;
