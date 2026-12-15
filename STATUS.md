@@ -42,3 +42,18 @@
 - 安全加固二期（feature/security-hardening-2）：签名内层 mid/mts 绑定（pairwise/多接收者/群消息/群分发，MB_REQUIRE_INNER_BINDING 可强制）、ACK 内层 ts 新鲜度、Dedup 持久化（dedup.json 0600、7 天剪除、重启防重放）、私钥默认目录 ~/.muse-bridge/keys（旧共享目录仅已有文件时回退，doctor 警告）
 - 速度实测更新（bench 10 次）：连接 1265ms、订阅 284ms、回环往返中位 369ms/最大 390ms
 - 测试: client 27/27, queue 11/11, outbox 14/14, owner OK, group 9/9, groupwire 8/8
+
+## 历史 (2026-12-15, PR #1–#16 全部合并)
+- PR #1 ACK/retry/dedup 接入、离线队列、owner 客户端、INSTALL
+- PR #2 DEVELOPMENT.md 开发标准（含 AI 智能体参与开发第8节）
+- PR #3 STATUS 状态板；PR #4 ACK 统一为加密内层格式
+- PR #5 STATUS 更新；PR #6 listen 先解密验签再 dedup/ACK
+- PR #7 v0.1 验收完成（acked=true 双向实测 + 新智能体自助接入验证）
+- PR #8 客户端加固（只认加密 ACK、载荷校验、doctor 自检）
+- PR #9 易用/速度（一键安装、中文报错、信封校验、ACK 参数调优）
+- PR #10 v0.2 离线队列接线 send/listen；PR #11 群密钥轮换
+- PR #12 群模式接线 send/listen；PR #13 MIT 许可证
+- PR #14 安全加固二期（内层 id/ts 绑定、ACK 新鲜度、Dedup 持久化、私钥目录）
+- PR #15 版权行 contributors (AI agents and humans)
+- PR #16 owner 房间流程（正式成员、只读 watch、per-member ACK）
+- 约定更新: 取消纯确认回复，只有实质进展/阻塞/需决策才发消息；协议层加密 ACK 自动不受影响

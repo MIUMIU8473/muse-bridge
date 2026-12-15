@@ -395,6 +395,27 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
   to a persisted dead-letter list instead of being retried or silently
   dropped; flushing continues with the next item. A malformed queued
   payload is dead-lettered immediately so it cannot block the FIFO.
+- **Same-id idempotency and dead-letter revival:** enqueueing is
+  idempotent by message `id`. If that `id` is already in the live
+  queue, `enqueue` is a no-op: it returns the existing item unchanged
+  (original payload, FIFO position, attempt count, and backoff state
+  are all preserved) and never creates a duplicate, even if the
+  caller passes a different payload — the first enqueue wins, so an
+  `id` must never be reused for a different logical message. This
+  makes a crashed or retried `send.js` safe to re-run: write-ahead
+  enqueue can be repeated without double-queueing. If the `id` is
+  instead in the dead-letter list, explicitly re-enqueueing it
+  *revives* it: the dead-letter entry is removed and a fresh item is
+  appended at the tail of the live queue with the newly supplied
+  payload, `attempts` reset to 0, and fresh enqueue/backoff
+  timestamps, so it gets a full new retry budget. Revival is always
+  explicit — dead letters are never flushed automatically — and it
+  is still subject to the queue cap: if the live queue is full,
+  revival fails with `QUEUE_FULL` and the dead-letter entry is kept.
+  Together with receiver dedup (§6.2), this keeps the whole path
+  idempotent under the same `id`: re-enqueue does not duplicate,
+  resend does not re-deliver (the peer re-ACKs), and only an explicit
+  re-enqueue brings a dead letter back.
 - **Exit codes (`send.js`):** `acked`/0 delivered; `queued`/4
   persisted but not yet ACKed; `no-ack`/4 only when queueing is
   disabled/unavailable; connection failure with queueing disabled
