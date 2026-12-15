@@ -63,5 +63,11 @@ try {
     assert.strictEqual(r.status, 'ok');
     assert.strictEqual(r.inner.body, 'hello owner room');
   });
+  check('missing key under MB_SELF-leaked name hints at MB_OWNER_NAME', () => {
+    assert.throws(() => owner.loadOwnerKeys(keysDir, 'taotao'),
+      /MB_SELF[\s\S]*MB_OWNER_NAME=owner/);
+    assert.throws(() => owner.loadOwnerKeys(keysDir, 'owner2'),
+      /Owner name is "owner2"/);
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

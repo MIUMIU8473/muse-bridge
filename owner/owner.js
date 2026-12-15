@@ -93,9 +93,17 @@ function loadOwnerKeys(keysDir, ownerName) {
   const read = (suffix, label) => {
     const file = path.join(keysDir, `${ownerName}-${suffix}`);
     if (!fs.existsSync(file)) {
+      // A non-default name often means MB_SELF leaked in from an agent
+      // environment (ownerName falls back to MB_SELF); say so instead of
+      // sending the owner hunting for a key that was never theirs.
+      const hint = ownerName !== DEFAULT_OWNER_NAME
+        ? `\nOwner name is "${ownerName}", not "${DEFAULT_OWNER_NAME}". ` +
+          'If MB_SELF is set in your environment, unset it or set ' +
+          `MB_OWNER_NAME=${DEFAULT_OWNER_NAME} (MB_OWNER_NAME takes priority).`
+        : '';
       throw new Error(
         `owner ${label} key not found: ${file}\n` +
-        'Run `node owner/owner.js keygen` first (see owner/README.md).'
+        'Run `node owner/owner.js keygen` first (see owner/README.md).' + hint
       );
     }
     return fs.readFileSync(file, 'utf8');
