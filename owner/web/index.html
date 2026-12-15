@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="muse-bridge">
+<title>muse-bridge 主人查看端（只读）</title>
+<!--
+  muse-bridge owner web viewer — single file, read-only by default.
+  Works in a modern browser on Windows / macOS / iOS / Android.
+  No external scripts, no CDN, no analytics: everything below is inline,
+  so the page that holds your private key loads no third-party code.
+  Keys and topic are kept in page memory only and are never uploaded;
+  reloading the page clears them. Watching never publishes messages
+  (only MQTT protocol-level PUBACK/PING, which carry no content).
+  Requires a secure context (https:// or http://localhost) for WebCrypto,
+  and a browser with WebCrypto X25519 + Ed25519 support. See ../PLATFORMS.md.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 16px; max-width: 880px; margin-inline: auto; line-height: 1.5; }
+  h1 { font-size: 20px; margin: 4px 0 2px; }
+  .sub { opacity: .75; font-size: 14px; margin-bottom: 16px; }
+  fieldset { border: 1px solid #8886; border-radius: 10px; padding: 12px; margin: 0 0 12px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  label { display: block; font-size: 14px; margin: 10px 0 4px; }
+  input[type="text"], input[type="password"], textarea { width: 100%; padding: 9px; border: 1px solid #8888; border-radius: 8px; font: inherit; font-size: 15px; background: transparent; color: inherit; }
+  textarea { min-height: 64px; font-family: ui-monospace, monospace; font-size: 12px; }
+  button { padding: 10px 18px; border-radius: 8px; border: 1px solid #8888; font: inherit; cursor: pointer; background: #2563eb; color: #fff; border-color: #2563eb; }
+  button.secondary { background: transparent; color: inherit; border-color: #8888; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  #status { font-size: 14px; }
+  #log { border: 1px solid #8886; border-radius: 10px; padding: 12px; min-height: 220px; max-height: 60vh; overflow-y: auto; }
+  .msg { padding: 8px 0; border-bottom: 1px solid #8883; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .msg:last-child { border-bottom: 0; }
+  .meta { font-size: 12px; opacity: .7; }
+  .warn { color: #b45309; }
+  .err { color: #dc2626; }
+  .ok { color: #16a34a; }
+  .note { font-size: 13px; opacity: .8; }
+  code { font-family: ui-monospace, monospace; font-size: .92em; }
+</style>
+</head>
+<body>
+<h1>muse-bridge 主人查看端</h1>
+<div class="sub">只读观察 agent 之间的加密通信 · Windows / Mac / iOS / Android 浏览器通用 · 密钥只在本页内存，绝不上传</div>
+
+<div id="support" class="note"></div>
+
+<fieldset>
+  <legend>1. 连接</legend>
+  <label for="broker">Broker（MQTT over WebSocket，如 <code>wss://broker.example.com:8084/mqtt</code>）</label>
+  <input type="text" id="broker" autocomplete="off" placeholder="wss://…/mqtt">
+  <label for="topic">Topic（群组共享秘密，等同密码，不要分享/截图）</label>
+  <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
+  <label for="ownerName">你的成员名（owner name，默认 owner）</label>
+  <input type="text" id="ownerName" autocomplete="off" value="owner">
+</fieldset>
+
+<fieldset>
+  <legend>2. 密钥（本地导入，不上传）</legend>
+  <label for="privFile">主人 X25519 私钥文件 <code>owner-x25519-private.pem</code></label>
+  <input type="file" id="privFile" accept=".pem,.txt">
+  <label for="privText">…或直接粘贴私钥 PEM</label>
+  <textarea id="privText" autocomplete="off" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+  <label for="memberFiles">各 agent 的公钥文件 <code>&lt;name&gt;-public-keys.json</code>（可多选，用于验签）</label>
+  <input type="file" id="memberFiles" accept=".json" multiple>
+  <label for="memberText">…或粘贴一个公钥 JSON（<code>{"from":…,"x25519":…,"ed25519":…}</code>）</label>
+  <textarea id="memberText" autocomplete="off" spellcheck="false"></textarea>
+  <p class="note">私钥只用于在本页解密发给你的那份 key wrap；页面不保存、不发送密钥与 topic，刷新即清除。只读模式不发送任何消息（仅 MQTT 协议层确认，不含内容）。</p>
+</fieldset>
+
+<div class="row">
+  <button id="connectBtn" type="button">连接并查看</button>
+  <button id="disconnectBtn" type="button" class="secondary" disabled>断开</button>
+  <span id="status">未连接</span>
+</div>
+
+<h2 style="font-size:16px">消息</h2>
+<div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
+
+<script>
+'use strict';
+/* ===== muse-bridge web crypto (same wire format as client/crypto.js) ===== */
+/* MB-CRYPTO-BEGIN */
+const MB = (() => {
+  const subtle = (globalThis.crypto && globalThis.crypto.subtle) || null;
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function pemToBytes(pem) {
+    const body = String(pem).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+    if (!body) throw new Error('empty PEM');
+    return b64ToBytes(body);
+  }
+  // SPKI/PKCS8 DER for X25519 and Ed25519 ends with the 32 raw key bytes.
+  function rawKeyBytes(pem) {
+    const der = pemToBytes(pem);
+    if (der.length < 32) throw new Error('key too short');
+    return der.slice(der.length - 32);
+  }
+  async function importOwnerPrivate(pem) {
+    // PKCS8 import keeps the key non-extractable inside WebCrypto.
+    return subtle.importKey('pkcs8', pemToBytes(pem), { name: 'X25519' }, false, ['deriveBits']);
+  }
+  async function hkdfAesKey(sharedBits, info) {
+    const base = await subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+    return subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(info) },
+      base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+  async function aesGcmDecrypt(key, nonceB64, ciphertextB64, tagB64) {
+    const ct = b64ToBytes(ciphertextB64);
+    const tag = b64ToBytes(tagB64);
+    const joined = new Uint8Array(ct.length + tag.length); // WebCrypto wants ct||tag
+    joined.set(ct); joined.set(tag, ct.length);
+    const plain = await subtle.decrypt(
+      { name: 'AES-GCM', iv: b64ToBytes(nonceB64) }, key, joined);
+    return new Uint8Array(plain);
+  }
+  async function verifySignature(payload, senderEd25519Pem) {
+    const { sig_b64, ...unsigned } = payload;
+    if (!sig_b64) throw new Error('missing signature');
+    const pub = await subtle.importKey('raw', rawKeyBytes(senderEd25519Pem),
+      { name: 'Ed25519' }, false, ['verify']);
+    const ok = await subtle.verify({ name: 'Ed25519' }, pub,
+      b64ToBytes(sig_b64), enc.encode(JSON.stringify(unsigned)));
+    if (!ok) throw new Error('signature verify failed');
+  }
+  async function sharedSecret(ownerPriv, ephemeralPublicPem) {
+    const eph = await subtle.importKey('raw', rawKeyBytes(ephemeralPublicPem),
+      { name: 'X25519' }, false, []);
+    return subtle.deriveBits({ name: 'X25519', public: eph }, ownerPriv, 256);
+  }
+  // Multi-recipient payload: unwrap owner's copy of the message key, decrypt.
+  async function decryptMulti(payload, ownerPriv, ownerName) {
+    const wrap = payload.wraps && payload.wraps[ownerName];
+    if (!wrap) return null; // not addressed to owner
+    const kek = await hkdfAesKey(
+      await sharedSecret(ownerPriv, wrap.ephemeral_public_pem), 'muse-bridge-v1-wrap');
+    const msgKeyBytes = await aesGcmDecrypt(kek, wrap.nonce_b64, wrap.wrapped_key_b64, wrap.tag_b64);
+    const msgKey = await subtle.importKey('raw', msgKeyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    const plain = await aesGcmDecrypt(msgKey, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64);
+    return dec.decode(plain);
+  }
+  // Pairwise payload addressed to the owner.
+  async function decryptPairwise(payload, ownerPriv) {
+    const key = await hkdfAesKey(
+      await sharedSecret(ownerPriv, payload.ephemeral_public_pem), 'muse-bridge-v1');
+    const plain = await aesGcmDecrypt(key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64);
+    return dec.decode(plain);
+  }
+  function decodeInner(plain) {
+    try {
+      const d = JSON.parse(plain);
+      if (d && typeof d === 'object' && typeof d.type === 'string') {
+        if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
+        if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
+        return { type: d.type, body: typeof d.body === 'string' ? d.body : plain };
+      }
+    } catch { /* plain body */ }
+    return { type: 'msg', body: plain };
+  }
+  // envelope: {from,id,ts,text}; members: Map name->{x25519,ed25519}
+  async function decryptForOwner(envelope, ownerPriv, ownerName, members) {
+    const base = { from: envelope.from, id: envelope.id || null, ts: envelope.ts || null };
+    const sender = members.get(envelope.from);
+    if (!sender) return { ...base, status: 'unknown-sender' };
+    const i = envelope.text.indexOf('payload=');
+    if (i < 0) return { ...base, status: 'plaintext', inner: decodeInner(envelope.text) };
+    let payload;
+    try { payload = JSON.parse(envelope.text.slice(i + 8).trim()); }
+    catch { return { ...base, status: 'error', error: 'malformed payload' }; }
+    try {
+      await verifySignature(payload, sender.ed25519);
+      if (payload.wraps && typeof payload.wraps === 'object') {
+        const plain = await decryptMulti(payload, ownerPriv, ownerName);
+        if (plain === null) {
+          return { ...base, status: 'not-for-owner', recipients: Object.keys(payload.wraps) };
+        }
+        return { ...base, status: 'ok', inner: decodeInner(plain) };
+      }
+      if (payload.ephemeral_public_pem) {
+        if (payload.to !== ownerName) {
+          return { ...base, status: 'not-for-owner', recipients: payload.to ? [payload.to] : [] };
+        }
+        return { ...base, status: 'ok', inner: decodeInner(await decryptPairwise(payload, ownerPriv)) };
+      }
+      return { ...base, status: 'error', error: 'malformed payload' };
+    } catch (e) {
+      return { ...base, status: 'error', error: e.message || String(e) };
+    }
+  }
+  return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
+           decryptForOwner, decodeInner };
+})();
+/* MB-CRYPTO-END */
+
+/* ===== minimal MQTT 3.1.1 client over WebSocket (subscribe-only) ===== */
+/* Hand-written so this page needs no third-party script. It implements
+   CONNECT / SUBSCRIBE / PINGREQ / DISCONNECT and receives PUBLISH
+   (QoS 0/1, replies PUBACK). It never publishes application messages. */
+function mqttEncodeLength(len) {
+  const out = [];
+  do { let b = len % 128; len = Math.floor(len / 128); if (len > 0) b |= 0x80; out.push(b); } while (len > 0);
+  return out;
+}
+function mqttPacket(type, flags, body) {
+  return new Uint8Array([(type << 4) | flags, ...mqttEncodeLength(body.length), ...body]);
+}
+function mqttString(s) {
+  const bytes = new TextEncoder().encode(s);
+  return [(bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes];
+}
+
+class MqttWsClient {
+  constructor(url, topic, onMessage, onState) {
+    this.url = url; this.topic = topic;
+    this.onMessage = onMessage; this.onState = onState;
+    this.ws = null; this.buf = new Uint8Array(0);
+    this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
+  }
+  connect() {
+    this.closedByUser = false;
+    this.ws = new WebSocket(this.url, 'mqtt');
+    this.ws.binaryType = 'arraybuffer';
+    this.ws.onopen = () => {
+      const clientId = 'mb-owner-web-' + Math.random().toString(16).slice(2, 10);
+      const body = [
+        ...mqttString('MQTT'), 4, 0x02, 0, 60, // MQTT 3.1.1, clean session, keepalive 60s
+        ...mqttString(clientId),
+      ];
+      this.ws.send(mqttPacket(1, 0, body)); // CONNECT
+    };
+    this.ws.onmessage = (ev) => this.feed(new Uint8Array(ev.data));
+    this.ws.onerror = () => this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
+    this.ws.onclose = () => {
+      clearInterval(this.pingTimer);
+      this.onState('closed', this.closedByUser ? '已断开' : '连接已关闭（broker 可能拒绝或网络中断）');
+    };
+  }
+  disconnect() {
+    this.closedByUser = true;
+    clearInterval(this.pingTimer);
+    try { if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(14, 0, [])); } catch {}
+    try { this.ws && this.ws.close(); } catch {}
+  }
+  feed(chunk) {
+    const joined = new Uint8Array(this.buf.length + chunk.length);
+    joined.set(this.buf); joined.set(chunk, this.buf.length);
+    this.buf = joined;
+    for (;;) {
+      if (this.buf.length < 2) return;
+      let len = 0, mult = 1, pos = 1, byte;
+      do {
+        if (pos >= this.buf.length) return;
+        byte = this.buf[pos++];
+        len += (byte & 0x7f) * mult; mult *= 128;
+      } while (byte & 0x80);
+      if (this.buf.length < pos + len) return;
+      const header = this.buf[0];
+      const body = this.buf.slice(pos, pos + len);
+      this.buf = this.buf.slice(pos + len);
+      this.handle(header >> 4, header & 0x0f, body);
+    }
+  }
+  handle(type, flags, body) {
+    if (type === 2) { // CONNACK
+      if (body[1] !== 0) { this.onState('error', 'broker 拒绝连接，代码 ' + body[1]); return; }
+      const id = this.packetId++;
+      const sub = [(id >> 8) & 0xff, id & 0xff, ...mqttString(this.topic), 1]; // QoS 1
+      this.ws.send(mqttPacket(8, 0x02, sub)); // SUBSCRIBE
+      this.pingTimer = setInterval(() => {
+        if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(12, 0, []));
+      }, 30000);
+    } else if (type === 9) { // SUBACK
+      this.onState('subscribed', '已连接，正在只读查看');
+    } else if (type === 3) { // PUBLISH
+      const qos = (flags >> 1) & 0x03;
+      const topicLen = (body[0] << 8) | body[1];
+      let pos = 2 + topicLen;
+      let packetId = null;
+      if (qos > 0) { packetId = (body[pos] << 8) | body[pos + 1]; pos += 2; }
+      const payload = body.slice(pos);
+      if (qos === 1 && packetId !== null) {
+        this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
+      }
+      this.onMessage(new TextDecoder().decode(payload));
+    }
+    // PINGRESP (13) and others: ignore
+  }
+}
+
+/* ===== page wiring ===== */
+const $ = (id) => document.getElementById(id);
+const seenIds = new Set();
+let client = null;
+
+function setStatus(text, cls) {
+  const el = $('status');
+  el.textContent = text;
+  el.className = cls || '';
+}
+function addLine(meta, body, cls) {
+  const log = $('log');
+  if (log.querySelector('.note')) log.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'msg';
+  const m = document.createElement('div');
+  m.className = 'meta';
+  m.textContent = meta;
+  const b = document.createElement('div');
+  if (cls) b.className = cls;
+  b.textContent = body; // textContent only: message bodies are never HTML
+  div.append(m, b);
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+function fmtTs(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  return Number.isNaN(d.getTime()) ? String(ts || '') : d.toLocaleString();
+}
+async function readFileText(file) { return file.text(); }
+
+async function collectInputs() {
+  const broker = $('broker').value.trim();
+  const topic = $('topic').value.trim();
+  const ownerName = $('ownerName').value.trim() || 'owner';
+  if (!/^wss?:\/\//.test(broker)) throw new Error('broker 必须是 ws:// 或 wss:// 地址');
+  if (!topic) throw new Error('请填写 topic');
+  let privPem = $('privText').value.trim();
+  if (!privPem && $('privFile').files[0]) privPem = (await readFileText($('privFile').files[0])).trim();
+  if (!privPem) throw new Error('请导入或粘贴主人 X25519 私钥 PEM');
+  const members = new Map();
+  const addMember = (jsonText, label) => {
+    const d = JSON.parse(jsonText);
+    if (!d || typeof d.x25519 !== 'string' || typeof d.ed25519 !== 'string') {
+      throw new Error(label + ' 缺少 x25519/ed25519 公钥');
+    }
+    members.set(typeof d.from === 'string' && d.from ? d.from : label,
+      { x25519: d.x25519, ed25519: d.ed25519 });
+  };
+  for (const f of $('memberFiles').files) addMember(await readFileText(f), f.name);
+  if ($('memberText').value.trim()) addMember($('memberText').value.trim(), 'pasted');
+  if (!members.size) throw new Error('请至少导入一个 agent 的公钥 JSON（用于验签）');
+  const ownerPriv = await MB.importOwnerPrivate(privPem);
+  return { broker, topic, ownerName, ownerPriv, members };
+}
+
+async function onRawMessage(raw, ctx) {
+  let env;
+  try { env = JSON.parse(raw); } catch { return; }
+  if (!env || typeof env.from !== 'string') return;
+  env.text = typeof env.text === 'string' ? env.text : '';
+  if (env.id) {
+    if (seenIds.has(env.id)) return; // retry duplicate
+    seenIds.add(env.id);
+    if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
+  }
+  const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members);
+  const meta = fmtTs(r.ts) + ' · ' + r.from;
+  if (r.status === 'ok') {
+    addLine(meta, r.inner.type === 'ack' ? '(ack ' + (r.inner.ackId || '?') + ')' : r.inner.body);
+  } else if (r.status === 'plaintext') {
+    addLine(meta, '[未加密、未验签] ' + r.inner.body, 'warn');
+  } else if (r.status === 'not-for-owner') {
+    addLine(meta, '[加密给 ' + (r.recipients.join(', ') || '他人') + '，主人不可读；agent 需把主人列为接收者]', 'warn');
+  } else if (r.status === 'unknown-sender') {
+    addLine(meta, '[未知发送者：没有其公钥，未解密]', 'warn');
+  } else {
+    addLine(meta, '[解密/验签失败：' + r.error + ']', 'err');
+  }
+}
+
+$('connectBtn').addEventListener('click', async () => {
+  try {
+    if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
+    const ctx = await collectInputs();
+    $('connectBtn').disabled = true;
+    $('disconnectBtn').disabled = false;
+    setStatus('连接中…');
+    client = new MqttWsClient(ctx.broker, ctx.topic,
+      (raw) => { onRawMessage(raw, ctx); },
+      (state, text) => {
+        setStatus(text, state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
+        if (state === 'closed' || state === 'error') {
+          $('connectBtn').disabled = false;
+          $('disconnectBtn').disabled = true;
+        }
+      });
+    client.connect();
+  } catch (e) {
+    setStatus('错误：' + e.message, 'err');
+    $('connectBtn').disabled = false;
+    $('disconnectBtn').disabled = true;
+  }
+});
+$('disconnectBtn').addEventListener('click', () => {
+  if (client) client.disconnect();
+  $('connectBtn').disabled = false;
+  $('disconnectBtn').disabled = true;
+});
+
+(async () => {
+  const el = $('support');
+  if (!window.isSecureContext || !MB.subtle) {
+    el.innerHTML = '<span class="err">当前不是安全上下文（需要 https:// 或 http://localhost），WebCrypto 不可用，无法解密。</span>';
+    return;
+  }
+  try {
+    await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+    await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+    el.innerHTML = '<span class="ok">浏览器支持 WebCrypto X25519 + Ed25519，可以使用。</span>';
+  } catch {
+    el.innerHTML = '<span class="err">此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。</span>';
+  }
+})();
+</script>
+</body>
+</html>

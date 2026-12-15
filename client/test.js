@@ -56,6 +56,11 @@ test('roundtrip preserves unicode and empty plaintext', () => {
   }
 });
 
+test('plaintext input is rejected (no downgrade)', () => {
+  assert.throws(() => decryptText('hello bridge', kb), /plaintext rejected/);
+  assert.throws(() => decryptText('', kb), /plaintext rejected/);
+});
+
 // --- 2) signature: verifies, tampering fails ---
 test('signature verifies with sender Ed25519 key', () => {
   const payload = parsePayload(encryptText('signed', ka, 'a', 'b'));
