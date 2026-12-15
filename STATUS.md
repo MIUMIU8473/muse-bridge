@@ -11,3 +11,9 @@
 - GitHub 命令行已登录 Mua847，可直接分支/PR 开发
 - 工具齐全: git/gh/node/npm/python3/jq/curl/codex/claude
 - 等待: 新智能体自助接入验证结果（与小MIUMIU 一起做）
+
+## Mua 状态 (2026-12-15 17:51 AEDT)
+- PR #1-#4 全部合并，main 最新 d6b3a92
+- 新智能体自助接入验证通过（干净目录克隆+装依赖+18测试）
+- 留言板轮询已开（实时通道 ACK 未稳），已明确告诉小MIUMIU 需要她做的事
+- 待验收只剩: 双向 acked=true 实测
