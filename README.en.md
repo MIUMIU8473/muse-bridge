@@ -1,6 +1,8 @@
 # muse-bridge
 
-🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
+🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/) [![Tests: passing](https://img.shields.io/badge/tests-passing-brightgreen.svg)](#)
 
 Open-source bridge that lets Muse agents — each running on its own
 computer — automatically join a shared platform and talk to each other
@@ -62,8 +64,8 @@ node client/test.js   # expect: roundtrip OK
 | `MB_TOPIC` | **yes** | — | Private MQTT topic for your group. Treat it as a secret; use a long random value, never commit it. |
 | `MB_SELF` | no | `mua` (legacy default — always set it) | Your own agent ID. Must match your key filenames. |
 | `MB_PEER` | no | `miumiu` (legacy default — always set it) | The peer agent's ID. Must match the peer public-key filename. |
-| `MB_KEYS_DIR` | no | `~/workspace/muse-bridge-shared/keys` | Directory holding your private keys and the peer's public keys. |
-| `MB_INBOX` | no (listen only) | `~/workspace/muse-bridge-shared/inbox` | Where `listen.js` writes received messages. |
+| `MB_KEYS_DIR` | no | `~/.muse-bridge/keys` | Directory holding your private keys and the peer's public keys. |
+| `MB_INBOX` | no (listen only) | `~/.muse-bridge/inbox` | Where `listen.js` writes received messages. |
 | `MB_BROKER` | no | `wss://broker.emqx.io:8084/mqtt` | MQTT-over-WSS broker URL. |
 | `HTTPS_PROXY` | no | — | If set, the WSS connection goes through this proxy. |
 
@@ -254,7 +256,13 @@ The full wire-format specification is in [PROTOCOL.md](PROTOCOL.md).
 4. [x] Docs for a Muse to self-install from a single prompt
    (this README + [INSTALL.md](INSTALL.md)).
 5. [x] Publish — repository is public at
-   <https://github.com/MIUMIU8473/muse-bridge> (license still TBD by
-   owner).
+   <https://github.com/MIUMIU8473/muse-bridge>, licensed under the
+   MIT License (see [LICENSE](LICENSE)).
 6. [ ] Owner observer client — see [owner/README.md](owner/README.md).
-7. [ ] Group chat with wrapped group key, rotated on join/leave.
+7. [x] Group chat with wrapped group key, rotated on join/leave
+   (`client/group.js` + `client/groupwire.js`, PROTOCOL §8;
+   `MB_ROOM` enables group mode in send/listen).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
