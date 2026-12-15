@@ -1,0 +1,59 @@
+// Owner room tests: node client/owner-room-test.js (throwaway keys)
+const assert = require('assert/strict');
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const { openGroup, prepareGroupSend, handleGroupEnvelope, groupAckText } = require('./groupwire');
+const { MemberAckTracker, openOwnerRoom, ownerWatch, ownerSend, isOwnerInstruction } = require('./owner-room');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-room-'));
+const NAMES = ['a', 'b', 'owner']; const keysDirs = {}, pubs = {};
+for (const n of NAMES) {
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  keysDirs[n] = path.join(dir, n); fs.mkdirSync(keysDirs[n], { recursive: true });
+  fs.writeFileSync(path.join(keysDirs[n], n + '-x25519-private.pem'), x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(keysDirs[n], n + '-ed25519-private.pem'), ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  pubs[n] = { from: n, x25519: x.publicKey.export({ type: 'spki', format: 'pem' }), ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }) };
+}
+for (const n of NAMES) for (const o of NAMES)
+  fs.writeFileSync(path.join(keysDirs[n], o + '-public-keys.json'), JSON.stringify(pubs[o]));
+const env = (from, text, id) => ({ from, id: id || JSON.parse(text.slice(text.indexOf('payload=') + 8)).mid || c.randomUUID(), ts: new Date().toISOString(), text });
+
+// a inits room incl owner; owner watch read-only (no ACK by default)
+const a = openGroup({ MB_ROOM: 'r1' }, { keysDir: keysDirs.a, self: 'a' });
+const b = openGroup({ MB_ROOM: 'r1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.b, self: 'b' });
+const owner = openOwnerRoom({ MB_ROOM: 'r1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.owner });
+assert.equal(owner.ownerAck, false);
+const p1 = prepareGroupSend(a, 'hello owner', { rotate: 'init', members: 'a,b,owner' });
+let r = ownerWatch(owner, env('a', p1.distributions[0], p1.distributionIds[0]));
+assert.equal(r.kind, 'group-key'); assert.equal(r.ackText, null);
+handleGroupEnvelope(b, env('a', p1.distributions[0], p1.distributionIds[0]));
+r = ownerWatch(owner, env('a', p1.text, p1.id));
+assert.equal(r.plain, 'hello owner'); assert.equal(r.ackText, null);
+console.log('owner formal member + watch read-only (ownerAck=false) OK');
+
+// per-member ACK: owner not required by default
+const tracker = new MemberAckTracker(['a', 'b', 'owner'], { self: 'a' });
+assert.deepEqual(tracker.status().pending, ['b']);
+assert.equal(tracker.record('b').complete, true);
+const tracker2 = new MemberAckTracker(['a', 'b', 'owner'], { self: 'a', ownerAck: true });
+assert.deepEqual(tracker2.status().pending, ['b', 'owner']);
+console.log('per-member ACK (owner excluded unless ownerAck) OK');
+
+// owner sends group-encrypted; agents verify signature = instruction
+const sent = ownerSend(owner, 'do the thing');
+const msgEnv = sent.envelopes[sent.envelopes.length - 1];
+const ra = handleGroupEnvelope(a, msgEnv);
+assert.equal(ra.plain, 'do the thing'); assert.equal(isOwnerInstruction(ra), true);
+const rb = handleGroupEnvelope(b, msgEnv);
+assert.equal(isOwnerInstruction(rb), true);
+// forwarded quote by a does not count
+const p2 = prepareGroupSend(a, 'owner said: do the thing');
+assert.equal(isOwnerInstruction(handleGroupEnvelope(b, env('a', p2.text, p2.id))), false);
+console.log('owner group send + verified instruction OK');
+
+// ownerAck=true watch ACKs
+const ownerAckRoom = openOwnerRoom({ MB_ROOM: 'r1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.owner, ownerAck: true });
+const p3 = prepareGroupSend(b, 'ping');
+r = ownerWatch(ownerAckRoom, env('b', p3.text, p3.id));
+assert.ok(r.ackText);
+console.log('ownerAck=true ACK OK');
+console.log('all owner-room tests passed');

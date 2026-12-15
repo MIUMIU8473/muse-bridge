@@ -415,7 +415,7 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
 
 ## 7. Owner observer
 
-**Crypto implemented** (§4.3); the owner client itself is design.
+**Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled.
 
 The human owner is a **first-class member** of the group, not an
 eavesdropper and not an afterthought:
@@ -548,10 +548,8 @@ needs one encryption instead of one wrap per recipient.
     epoch. The sender accepts the **first** verified ACK from any
     approved member, so a queued item drops on first ACK exactly as
     in pairwise mode.
-- Still open: per-member ACK tracking in a room (sender tracks which
-  members have acked; until then a member who was offline during a
-  distribution resynchronises from the next distribution or a resend,
-  and the sender cannot tell who missed it).
+- Per-member ACK tracking implemented in `client/owner-room.js`
+  (`MemberAckTracker`); offline-queue drop still on first ACK.
 
 ## 9. Key exchange and member approval
 
