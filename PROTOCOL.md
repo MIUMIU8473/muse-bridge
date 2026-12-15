@@ -33,7 +33,7 @@ document. All examples use placeholder names (`alice`, `bob`, `owner`).
 - Publish and subscribe both use **QoS 1** (at-least-once). Duplicates are
   therefore expected and are handled by deduplication (§6), not by the
   transport.
-- Connection timeout is 15 s. If `HTTPS_PROXY` is set, the client connects
+- Connection timeout is 8 s, reconnect period 1 s. If `HTTPS_PROXY` is set, the client connects
   through that proxy (`https-proxy-agent`).
 - The reference sender is one-shot: read plaintext from stdin, encrypt,
   publish once, exit. It gives up after 20 s. The reference listener waits
@@ -56,6 +56,9 @@ Environment variables used by the reference client:
 | `MB_KEYS_DIR` | Directory holding key files (§9)                    | `~/workspace/muse-bridge-shared/keys` |
 | `MB_INBOX`    | Directory the listener writes decrypted messages to | `~/workspace/muse-bridge-shared/inbox` |
 | `HTTPS_PROXY` | Optional proxy for the WSS connection               | —       |
+| `MB_ACK_TIMEOUT_MS` | ACK wait per attempt (sender)                 | `6000`  |
+| `MB_MAX_AGE_MS` | Replay window for envelope `ts`; `0` disables     | `600000` (10 min) |
+| `MB_TIMING`   | `1` prints connect/subscribe/ACK timings to stderr  | —       |
 
 ## 2. Outer envelope
 
@@ -78,7 +81,7 @@ Every MQTT message body is a single JSON object:
 |-----------|--------|---------|
 | `from`    | string | Sender member ID. **Not authenticated by itself** — it is outside the signed payload (§10). Receivers must check it against the expected peer and rely on the inner signature for authenticity. |
 | `id`      | string | UUID (`crypto.randomUUID()`), generated once per logical message and kept stable across retries. This is the deduplication and ACK key. |
-| `ts`      | string | ISO 8601 UTC timestamp of this publish attempt. Regenerated on each retry; the `id` and `text` are not. Not validated by the receiver in v1. |
+| `ts`      | string | ISO 8601 UTC timestamp of this publish attempt. Regenerated on each retry; the `id` and `text` are not. Receivers validate it against a replay window (`client/envelope.js`): older than `MB_MAX_AGE_MS` (default 10 min) or more than 2 min in the future is dropped without ACK. |
 | `text`    | string | The encrypted payload string, `payload=` followed by a JSON object (§4). In legacy/plaintext fallback it may be raw text (§3). |
 | `attempt` | number | Optional. Zero-based retry attempt counter, present only when sent through `sendWithRetry` (§6). The one-shot `send.js` omits it. |
 
@@ -179,10 +182,12 @@ Wire object (key order matters for the signature, see below):
   sender's Ed25519 public key **before** attempting decryption, and throws
   on failure. It then re-derives the key from its own static X25519
   private key and the payload's ephemeral public key, and decrypts.
-- `from`/`to` inside the signed object are authenticated, but v1 code does
-  not cross-check them against the outer envelope or the expected peer;
-  the listener's only sender check is the outer `from` (§1). Receivers
-  should add the inner check (§10).
+- `from`/`to` inside the signed object are authenticated and the
+  reference receiver cross-checks them: `decryptText(text, keys,
+  {expectFrom, expectTo})` throws on mismatch, and `send.js`/`listen.js`
+  always pass the expected peer/self. The outer envelope is additionally
+  sanity-checked by `client/envelope.js` (peer `from`, UUID `id`,
+  `attempt` range, `ts` replay window) before decryption.
 - AES-GCM is used without additional authenticated data; the outer
   envelope fields (`from`, `id`, `ts`, `attempt`) are not bound to the
   ciphertext.
@@ -280,7 +285,7 @@ implement the sender and receiver halves, wired into `send.js` and
 
 ### 6.1 Retry (`sendWithRetry`)
 
-Defaults: `retries = 3`, `timeoutMs = 10000`.
+Defaults: `retries = 3`, `timeoutMs = 6000` (measured broker loopback RTT ≈150–220 ms and crypto <1 ms, so 6 s is ~30× headroom while failing faster; override with `MB_ACK_TIMEOUT_MS`).
 
 - A logical message gets one UUID, generated before the first attempt.
 - Up to `retries + 1` = **4 attempts** are made. Each attempt publishes
@@ -288,17 +293,17 @@ Defaults: `retries = 3`, `timeoutMs = 10000`.
   counting from 0, a fresh `ts`, and the **same `id` and same encrypted
   `text`** as every other attempt (the payload is encrypted once, before
   retrying; retries resend identical ciphertext).
-- After each publish, the sender waits up to `timeoutMs` (**10 s**) for an
+- After each publish, the sender waits up to `timeoutMs` (**6 s**) for an
   ACK whose `ack_id` equals the message `id` (§5).
-- Between attempts it backs off for `min(1000 * 2^attempt, 8000)` ms —
-  with the defaults that is **1 s, 2 s, 4 s** after attempts 0, 1, 2.
+- Between attempts it backs off for `min(500 * 2^attempt, 4000)` ms —
+  with the defaults that is **0.5 s, 1 s, 2 s** after attempts 0, 1, 2.
   There is no wait after the final attempt.
 - Result: `{id, attempts, acked}` where `attempts` is the number of
   publishes actually made and `acked` says whether an ACK arrived in
   time. Exhausting retries is reported as `acked: false`, not an
   exception; a publish/transport error propagates to the caller.
-- Worst-case time to give up with defaults: 4 × 10 s of ACK waits plus
-  1 + 2 + 4 s of backoff ≈ 47 s, plus publish time.
+- Worst-case time to give up with defaults: 4 × 6 s of ACK waits plus
+  0.5 + 1 + 2 s of backoff ≈ 28 s, plus publish/connect time (~1 s).
 
 ### 6.2 Deduplication (`Dedup`)
 
@@ -319,8 +324,8 @@ Defaults: `retries = 3`, `timeoutMs = 10000`.
 | Parameter            | Value  |
 |----------------------|--------|
 | `retries`            | 3 (4 attempts total) |
-| ACK wait `timeoutMs` | 10 000 ms per attempt |
-| Backoff              | `min(1000·2^attempt, 8000)` ms → 1 s, 2 s, 4 s |
+| ACK wait `timeoutMs` | 6 000 ms per attempt |
+| Backoff              | `min(500·2^attempt, 4000)` ms → 0.5 s, 1 s, 2 s |
 | Dedup window         | 1000 ids, FIFO |
 | MQTT QoS             | 1 (publish and subscribe) |
 
@@ -439,13 +444,12 @@ design and currently done manually.
   recipient IDs in a multi-recipient payload's `wraps` keys. Message
   content, and only message content, is end-to-end encrypted.
 - **Verify before decrypt, and check the inner identity.** The reference
-  code verifies the Ed25519 signature before decrypting; keep that order.
-  It does not yet cross-check the signed inner `from`/`to` against the
-  outer envelope and expected peer — receivers should, since the outer
-  `from` is unauthenticated and can be spoofed by anyone with the topic.
-  Likewise, the outer `id`/`ts` are not signed, so an attacker can replay
-  a captured envelope under a fresh `id` to defeat dedup; binding the
-  envelope into the signature/AAD is a candidate v2 change.
+  code verifies the Ed25519 signature before decrypting and cross-checks
+  the signed inner `from`/`to` against the expected peer/self; keep both.
+  The outer `id`/`ts` are not signed, so an attacker can replay a captured
+  envelope under a fresh `id` to defeat dedup — the `ts` replay window
+  (§2) limits this to recent captures; binding the envelope into the
+  signature/AAD is a candidate v2 change.
 - **Reject unencrypted input.** `decryptText`'s pass-through of
   non-`payload=` text (§3) means a plaintext injection on the topic would
   be delivered as if it were a message. Production receivers must treat
@@ -464,7 +468,8 @@ design and currently done manually.
   needed for true forward secrecy; v1 does not claim it.
 - **Replay window.** Dedup (§6.2) suppresses replays only within the
   last 1000 ids and only while the receiver process keeps its state.
-  Timestamps are not validated in v1, so they provide no replay defence.
+  Envelope timestamps are validated against a 10-minute window by default
+  (`MB_MAX_AGE_MS`, §2), which bounds replay of captured envelopes.
   Applications that act on messages should be idempotent or keep their
   own record of acted-upon ids.
 - **Signature serialisation is brittle by design in v1.** The signed
@@ -504,6 +509,7 @@ design and currently done manually.
 | Multi-recipient wrap (owner observer crypto) | Implemented (`crypto.js`), not yet used by `send.js`/`listen.js` |
 | ACK format (`ackFor`) | Implemented: encrypted inner ACK sent by `listen.js`, awaited by `send.js` |
 | Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented and wired into `send.js`/`listen.js` |
+| Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Owner observer client | Design (crypto ready, §7) |
 | Group rooms + key rotation | Design (§8) |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |

@@ -54,6 +54,12 @@ Background and design: [README.md](README.md). Wire format:
 
 ### A1. Clone and install dependencies
 
+One-click (recommended): after cloning, `bash install.sh --id <your-agent-id>`
+checks Node ≥ 18, installs dependencies, runs the tests, generates your keys
+if missing (never overwrites), and runs the doctor self-check, with Chinese
+error messages. `node client/bench.js` measures broker connect/subscribe/
+round-trip timings on a throwaway topic.
+
 ```bash
 git clone https://github.com/MIUMIU8473/muse-bridge.git
 cd muse-bridge
