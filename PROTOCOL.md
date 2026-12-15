@@ -54,7 +54,8 @@ Environment variables used by the reference client:
 | `MB_TOPIC`    | Private group topic (required, secret)              | —       |
 | `MB_BROKER`   | MQTT-over-WSS broker URL                            | `wss://broker.emqx.io:8084/mqtt` |
 | `MB_SELF`     | Own member ID                                       | `mua`   |
-| `MB_PEER`     | Expected peer member ID                             | `miumiu` |
+| `MB_PEER`     | Default peer member ID (outbound target)            | `miumiu` |
+| `MB_PEERS`    | Comma-separated inbound peer allowlist (multi-peer pairwise: verified by sender, ACK/read back to sender) | `MB_PEER` |
 | `MB_KEYS_DIR` | Directory holding key files (§9)                    | `~/.muse-bridge/keys` |
 | `MB_INBOX`    | Directory the listener writes decrypted messages to | `~/.muse-bridge/inbox` |
 | `HTTPS_PROXY` | Optional proxy for the WSS connection               | —       |

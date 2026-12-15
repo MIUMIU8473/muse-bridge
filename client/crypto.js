@@ -10,6 +10,42 @@ function loadKeys(dir,self,peer){
     peer:JSON.parse(fs.readFileSync(path.join(dir,peer+'-public-keys.json'),'utf8')),
   };
 }
+// Multi-peer pairwise: MB_PEERS is a comma-separated allowlist of peer
+// ids (falls back to MB_PEER). Inbound messages are verified with the
+// public keys of the peer named by the signed payload `from`, and
+// ACK/read receipts are encrypted back to that sender. MB_PEER stays
+// the default outbound target.
+function peersFromEnv(env=process.env){
+  const raw=env.MB_PEERS||env.MB_PEER||'miumiu';
+  const peers=[...new Set(String(raw).split(',').map(s=>s.trim()).filter(Boolean))];
+  if(!peers.length)throw new Error('MB_PEERS/MB_PEER is empty');
+  peers.forEach(checkName);
+  return peers;
+}
+function loadKeysMulti(dir,self,peers){
+  checkName(self);
+  const map={};
+  for(const peer of peers){
+    checkName(peer);
+    const pub=JSON.parse(fs.readFileSync(path.join(dir,peer+'-public-keys.json'),'utf8'));
+    if(!pub||typeof pub.x25519!=='string'||typeof pub.ed25519!=='string')
+      throw new Error(peer+'-public-keys.json missing x25519/ed25519');
+    if(pub.from&&pub.from!==peer)
+      throw new Error(peer+'-public-keys.json from mismatch: '+pub.from);
+    map[peer]=pub;
+  }
+  return {
+    selfX:fs.readFileSync(path.join(dir,self+'-x25519-private.pem'),'utf8'),
+    selfEd:fs.readFileSync(path.join(dir,self+'-ed25519-private.pem'),'utf8'),
+    peer:map[peers[0]],
+    peers:map,
+  };
+}
+// Keys view bound to one peer, for encryptText/decryptText/read receipts.
+function keysForPeer(keys,peer){
+  if(keys&&keys.peers&&keys.peers[peer])return {...keys,peer:keys.peers[peer]};
+  return keys;
+}
 // meta {id,ts}: signed inner binding to the outer envelope id and the
 // message creation time. Retries keep id+text (fresh envelope ts), so
 // receivers check mid===envelope id and mts freshness, not ts equality:
@@ -66,7 +102,7 @@ function decryptText(text,keys,opts={}){
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
 }
-module.exports={ALG,loadKeys,encryptText,decryptText};
+module.exports={ALG,loadKeys,loadKeysMulti,peersFromEnv,keysForPeer,encryptText,decryptText};
 // --- owner observer / multi-recipient (v1) ---
 // Random message key encrypts plaintext once; key is wrapped per recipient
 // (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own

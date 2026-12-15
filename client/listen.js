@@ -14,7 +14,8 @@
 // MB_READ_RECEIPTS=0. Inbound receipts are consumed and logged
 // (group: 已读人数 via ReadTracker), never ACKed. Distributions,
 // ACKs and receipts themselves get no receipt.
-// Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_KEYS_DIR,
+// Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_PEERS
+// (comma-separated inbound allowlist, default MB_PEER), MB_KEYS_DIR,
 // MB_INBOX, MB_BROKER, MB_ACK_TIMEOUT_MS, MB_QUEUE, MB_QUEUE_FILE,
 // MB_QUEUE_MAX, MB_QUEUE_MAX_RETRIES, MB_QUEUE_FLUSH_MS, MB_QUEUE_POLL_MS,
 // MB_READ_RECEIPTS, MB_ROOM, MB_MEMBERS, MB_GROUP_FILE (group mode)
@@ -23,7 +24,7 @@
 // Exiting waits for an in-flight queue flush round to settle (bounded
 // by the ACK timeout) so a just-ACKed item is removed, not resent.
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
-const {loadKeys,decryptText,encryptText}=require('./crypto');
+const {loadKeysMulti,peersFromEnv,keysForPeer,decryptText,encryptText}=require('./crypto');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
 const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
@@ -33,6 +34,10 @@ const groupwire=require('./groupwire');
 const crypto=require('crypto');
 const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>=0?n:d};
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+// Multi-peer pairwise: MB_PEERS allowlist (verify by sender,
+// ACK/read back to sender); MB_PEER is the default peer.
+let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
+if(!peers.includes(peer))peers.unshift(peer);
 const keysDir=keysDirFromEnv();
 const inbox=inboxFromEnv();
 const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000)||6000;
@@ -44,7 +49,7 @@ try{group=groupwire.openGroup(process.env,{keysDir,self})}
 catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.message);process.exit(1)}
 let keys;
 if(group)keys={selfX:group.selfX,selfEd:group.selfEd,peer:{}};
-else try{keys=loadKeys(keysDir,self,peer)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
+else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
 let queue=null;
 try{
   queue=openQueue(process.env,keysDir);
@@ -52,13 +57,13 @@ try{
 }catch(e){console.error('警告：离线队列不可用（'+e.message+'），本次监听不重发队列消息');queue=null}
 function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
-  return JSON.stringify({from:self,id,ts,text:encryptText(inner,keys,self,peer,{id,ts})})}
+  return JSON.stringify({from:self,id,ts,text:encryptText(inner,keysForPeer(keys,d.from),self,d.from,{id,ts})})}
 function groupAckPayload(d){const id=crypto.randomUUID();
   return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupAckText(group,d,id)})}
 const readEnabled=readReceiptsEnabled(process.env);
 function readPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   return JSON.stringify({from:self,id,ts,
-    text:pairwiseReadText({keys,self,peer,readId:d.id,id,ts})})}
+    text:pairwiseReadText({keys:keysForPeer(keys,d.from),self,peer:d.from,readId:d.id,id,ts})})}
 function groupReadPayload(d){const id=crypto.randomUUID();
   return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupReadText(group,d,id)})}
 // Group read count for receipts seen while listening (per message id).
@@ -79,7 +84,7 @@ const secs=parseInt(process.argv[2]||'240');
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
-const tracker=new AckTracker({keys,self,peer,onRead:onReadReceipt,
+const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onRead:onReadReceipt,
   extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);
 let connected=false,stopping=false,flushing=null,flushAgain=false,flushTimer=null,exited=false;
@@ -140,11 +145,11 @@ client.on('message',(t,m)=>{
   // consume the id or be ACKed, so a valid retry is still delivered.
   // Group mode accepts any approved member, pairwise only MB_PEER
   // (groupwire additionally checks the approved-member list).
-  const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peer,maxAgeMs:maxAgeFromEnv()});
+  const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
   if(bad){console.error('丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
   if(group)return handleGroup(d);
-  let plain; try{plain=decryptText(d.text,keys,{expectFrom:peer,expectTo:self,
+  let plain; try{plain=decryptText(d.text,keysForPeer(keys,d.from),{expectFrom:d.from,expectTo:self,
     expectId:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()})}
   catch(e){console.error('解密/验签失败，不回 ACK：'+e.message);return}
   try{const inner=JSON.parse(plain);
@@ -154,7 +159,7 @@ client.on('message',(t,m)=>{
     if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
     return;
   }
-  deliver(peer,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null);
+  deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null);
 });
 function deliver(from,plain,makeAck,makeRead){
   stopping=true; // flush finishes its current round, starts no new item

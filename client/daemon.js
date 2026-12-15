@@ -24,6 +24,9 @@
 //                                    is running (MB_DAEMON=0 disables).
 // Env: same MB_* as send.js/listen.js, plus MB_DAEMON_SOCKET
 // (default <state-dir>/daemon.sock, state dir = dirname(keys dir)).
+// Multi-peer pairwise: MB_PEERS=alice,bob allowlists inbound peers
+// (verified by sender; ACK/read encrypted back to the sender);
+// MB_PEER is the default send target, IPC send accepts {to}.
 // Group mode (MB_ROOM) is not served by the daemon yet; send.js /
 // listen.js remain the group-mode entry points.
 const fs = require('fs'), net = require('net'), os = require('os');
@@ -86,7 +89,7 @@ async function autostart(socketPath, env = process.env) {
 
 function serve() {
   const mqtt = require('mqtt');
-  const { loadKeys, decryptText, encryptText, parsePayload } = require('./crypto');
+  const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload } = require('./crypto');
   const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
     requireBindingFromEnv } = require('./envelope');
   const { keysDirFromEnv, inboxFromEnv } = require('./paths');
@@ -101,6 +104,12 @@ function serve() {
   const topic = process.env.MB_TOPIC;
   const self = process.env.MB_SELF || 'mua';
   const peer = process.env.MB_PEER || 'miumiu';
+  // Multi-peer pairwise: MB_PEERS allowlist for inbound (verify by
+  // sender, ACK/read back to sender); MB_PEER is the default target.
+  let peers;
+  try { peers = peersFromEnv(process.env); }
+  catch (e) { console.error('错误：' + e.message); process.exit(1); }
+  if (!peers.includes(peer)) peers.unshift(peer);
   if (!topic) { console.error('错误：未设置 MB_TOPIC'); process.exit(1); }
   if (process.env.MB_ROOM) {
     console.error('错误：daemon 暂不支持群模式（MB_ROOM），请用 send.js/listen.js');
@@ -112,7 +121,7 @@ function serve() {
   const flushBudgetMs = envInt(process.env.MB_QUEUE_FLUSH_MS, 30000);
   const pollMs = envInt(process.env.MB_QUEUE_POLL_MS, 5000);
   let keys;
-  try { keys = loadKeys(keysDir, self, peer); }
+  try { keys = loadKeysMulti(keysDir, self, peers); }
   catch (e) { console.error('错误：无法加载密钥：' + e.message); process.exit(1); }
   let queue = null;
   try { queue = openQueue(process.env, keysDir); }
@@ -134,7 +143,7 @@ function serve() {
   }
   const client = mqtt.connect(
     process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
-  const tracker = new AckTracker({ keys, self, peer,
+  const tracker = new AckTracker({ keys, self, peer, peers,
     onRead: (readId, from) =>
       console.error('[已读] ' + from + ' 已读 ' + readId) });
   const publish = makePublish(client, topic, ackTimeoutMs);
@@ -181,19 +190,20 @@ function serve() {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
     const inner = JSON.stringify({ from: self, type: 'ack', ack_id: d.id, ts });
     return JSON.stringify({ from: self, id, ts,
-      text: encryptText(inner, keys, self, peer, { id, ts }) });
+      text: encryptText(inner, keysForPeer(keys, d.from), self, d.from, { id, ts }) });
   }
   function readPayload(d) {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
     return JSON.stringify({ from: self, id, ts,
-      text: pairwiseReadText({ keys, self, peer, readId: d.id, id, ts }) });
+      text: pairwiseReadText({ keys: keysForPeer(keys, d.from), self,
+        peer: d.from, readId: d.id, id, ts }) });
   }
 
   client.on('message', (t, m) => {
     if (m.length > 1024 * 1024) return;
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d && d.from === self) return;
-    if (validateEnvelope(d, { peer, maxAgeMs: maxAgeFromEnv() })) return;
+    if (validateEnvelope(d, { peers, maxAgeMs: maxAgeFromEnv() })) return;
     // Record whether the peer's signed payload carries the inner
     // id/ts binding, so operators know when forcing it is safe.
     try {
@@ -203,7 +213,8 @@ function serve() {
     if (tracker.handle(d)) return; // ACK/read: consumed, never ACKed
     let plain;
     try {
-      plain = decryptText(d.text, keys, { expectFrom: peer, expectTo: self,
+      plain = decryptText(d.text, keysForPeer(keys, d.from),
+        { expectFrom: d.from, expectTo: self,
         expectId: d.id, requireBinding: requireBindingFromEnv(),
         maxAgeMs: innerMaxAgeFromEnv() });
     } catch (e) {
@@ -220,7 +231,7 @@ function serve() {
       return;
     }
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    const name = `${peer}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
+    const name = `${d.from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
     fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(inbox, name), plain + '\n',
       { mode: 0o600, flag: 'wx' });
@@ -232,14 +243,16 @@ function serve() {
       catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
   });
 
-  async function doSend(body) {
+  async function doSend(body, to) {
+    const target = to || peer;
+    if (!peers.includes(target)) throw new Error('unknown peer: ' + target);
     const t0 = Date.now();
     const mid = crypto.randomUUID();
-    const text = encryptText(body, keys, self, peer,
+    const text = encryptText(body, keysForPeer(keys, target), self, target,
       { id: mid, ts: new Date().toISOString() });
     let queued = false;
     if (queue) {
-      try { enqueueMessage(queue, { id: mid, from: self, to: peer, text }); queued = true; }
+      try { enqueueMessage(queue, { id: mid, from: self, to: target, text }); queued = true; }
       catch (e) { console.error('警告：入队失败，直接发送：' + e.message); }
     }
     if (!connected) {
@@ -292,7 +305,7 @@ function serve() {
       try {
         if (req.cmd === 'ping') return reply({ ok: true, connected });
         if (req.cmd === 'status') return reply({ ok: true, connected,
-          startedAt, received, sent, lastPeerBinding,
+          startedAt, received, sent, lastPeerBinding, peers, peer,
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null });
         if (req.cmd === 'stop') {
@@ -304,7 +317,7 @@ function serve() {
           if (typeof req.body !== 'string' || req.body.length > 512 * 1024)
             return reply({ ok: false, error: 'body missing/too large' });
           // Serialize sends so FIFO order matches call order.
-          const run = sendChain.then(() => doSend(req.body));
+          const run = sendChain.then(() => doSend(req.body, req.to));
           sendChain = run.catch(() => {});
           return reply(await run);
         }
