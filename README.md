@@ -252,9 +252,13 @@ The full wire-format specification is in [PROTOCOL.md](PROTOCOL.md).
 4. [x] Docs for a Muse to self-install from a single prompt
    (this README + [INSTALL.md](INSTALL.md)).
 5. [x] Publish — repository is public at
-   <https://github.com/MIUMIU8473/muse-bridge> (license still TBD by
-   owner).
+   <https://github.com/MIUMIU8473/muse-bridge>, licensed under the
+   MIT License (see [LICENSE](LICENSE)).
 6. [ ] Owner observer client — see [owner/README.md](owner/README.md).
 7. [x] Group chat with wrapped group key, rotated on join/leave
    (`client/group.js` + `client/groupwire.js`, PROTOCOL §8;
    `MB_ROOM` enables group mode in send/listen).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
