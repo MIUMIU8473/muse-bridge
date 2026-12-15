@@ -1,0 +1,183 @@
+// muse-bridge v0.2 offline outbox: wires queue.js into send.js/listen.js.
+//
+// Write-ahead pattern: send.js enqueues the *ciphertext* (never
+// plaintext, never key material) before it tries to publish, and the
+// item is removed only when the peer's encrypted ACK arrives. A crash,
+// a dead broker, or an offline peer therefore leaves the message queued
+// instead of lost. Both entry points flush the queue FIFO after
+// connecting+subscribing; listen.js additionally re-flushes when the
+// head item's backoff expires and on MQTT reconnect, so delivery resumes
+// by itself once the peer/broker is back.
+//
+// A queued item keeps its original message id across every flush round
+// (only the envelope ts/attempt are regenerated), so if the original
+// publish actually landed but its ACK was lost, the peer's dedup
+// suppresses the duplicate delivery and simply re-ACKs.
+//
+// Env: MB_QUEUE=0 disables queueing (pre-v0.2 one-shot behaviour),
+// MB_QUEUE_FILE overrides the queue path, MB_QUEUE_MAX caps queued
+// items, MB_QUEUE_MAX_RETRIES caps failed flush rounds before an item
+// is dead-lettered (kept on disk, see queue.js deadLetters()).
+const path = require('path');
+const { OfflineQueue } = require('./queue');
+const { sendWithRetry } = require('./reliability');
+const { decryptText } = require('./crypto');
+const { validateEnvelope, maxAgeFromEnv } = require('./envelope');
+
+// A peer can be offline for a long time; at the queue's 60 s backoff
+// cap, 100 failed rounds is roughly 100 minutes of outage before an
+// item is dead-lettered instead of retried.
+const DEFAULT_MAX_RETRIES = 100;
+
+function positiveInt(v, fallback) {
+  const n = parseInt(v || '', 10);
+  return Number.isInteger(n) && n >= 1 ? n : fallback;
+}
+
+function queueEnabled(env = process.env) { return env.MB_QUEUE !== '0'; }
+
+function queueFileFromEnv(env = process.env, keysDir) {
+  if (env.MB_QUEUE_FILE) return env.MB_QUEUE_FILE;
+  // Default next to the keys dir: ~/workspace/muse-bridge-shared/
+  // outbox-queue.json for the default keys dir. The queue holds
+  // ciphertext only, but keep it with the other private bridge state.
+  return path.join(path.dirname(keysDir), 'outbox-queue.json');
+}
+
+// Returns an OfflineQueue, or null when queueing is disabled.
+function openQueue(env = process.env, keysDir) {
+  if (!queueEnabled(env)) return null;
+  return new OfflineQueue(queueFileFromEnv(env, keysDir), {
+    max: positiveInt(env.MB_QUEUE_MAX, 1000),
+    maxRetries: positiveInt(env.MB_QUEUE_MAX_RETRIES, DEFAULT_MAX_RETRIES),
+  });
+}
+
+// Only ciphertext envelopes are queued: {from,to,text} where text is
+// the encryptText() output. Anything else is a poison item that can
+// never be delivered and is dead-lettered by flushQueue.
+function isQueuedMessage(p) {
+  return !!p && typeof p === 'object' &&
+    typeof p.from === 'string' && !!p.from &&
+    typeof p.to === 'string' && !!p.to &&
+    typeof p.text === 'string' && p.text.startsWith('payload=');
+}
+
+function enqueueMessage(queue, { id, from, to, text }) {
+  return queue.enqueue({ from, to, text }, { id });
+}
+
+// Tracks encrypted inner ACKs for in-flight sends. Only an ACK that
+// decrypts, verifies, and names the peer as its authenticated inner
+// `from` counts; a plaintext outer ACK is unauthenticated and ignored.
+class AckTracker {
+  constructor({ keys, self, peer, onAck } = {}) {
+    this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
+    this.waiters = new Map();
+    this.early = new Set(); // ACK arrived before waitAck registered
+  }
+  // Feed a parsed outer envelope. Returns true when it was an ACK for
+  // us (consumed; never delivered, never re-ACKed), false otherwise.
+  handle(d) {
+    if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
+    let ackId = null;
+    try {
+      const inner = JSON.parse(decryptText(d.text, this.keys,
+        { expectFrom: this.peer, expectTo: this.self }));
+      if (inner && inner.type === 'ack' && inner.from === this.peer) ackId = inner.ack_id;
+    } catch (e) { /* not an ACK we can verify: caller treats as message */ }
+    if (!ackId) return false;
+    if (this.onAck) this.onAck(ackId);
+    if (this.waiters.has(ackId)) { this.waiters.get(ackId)(true); this.waiters.delete(ackId); }
+    else this.early.add(ackId);
+    return true;
+  }
+  waitAck(id, ms) {
+    if (this.early.has(id)) { this.early.delete(id); return Promise.resolve(true); }
+    return new Promise((res) => {
+      const t = setTimeout(() => { this.waiters.delete(id); res(false); }, ms);
+      this.waiters.set(id, (v) => { clearTimeout(t); res(v); });
+    });
+  }
+}
+
+// Milliseconds until the head item is due for another flush round:
+// 0 when due now, null when the queue is empty.
+function nextFlushDelayMs(queue, now = Date.now()) {
+  const head = queue.peek();
+  if (!head) return null;
+  if (!head.nextRetryAt) return 0;
+  return Math.max(0, Date.parse(head.nextRetryAt) - now);
+}
+
+// Flush due items FIFO, one sendWithRetry round each. Stops at the
+// first non-dead-lettered failure (head-of-line: the peer/broker is
+// presumably still down, and later items must not overtake), at an
+// item whose backoff has not expired (unless force), when the time
+// budget is spent, or when shouldStop() says the caller is exiting.
+// publish(obj)/waitAck(id,ms) are injected so this is testable without
+// a broker. retriesForItem(item) picks the wire retries for a round
+// (send.js gives a brand-new message the full retry count; queued
+// items get one attempt per round and rely on scheduled re-flush).
+async function flushQueue(queue, {
+  publish, waitAck, timeoutMs = 6000, retriesForItem = () => 0,
+  backoffMs, budgetMs = 30000, force = false, shouldStop = () => false,
+  now = () => Date.now(),
+} = {}) {
+  const result = { sent: [], dropped: [], failed: null, deferred: null, remaining: queue.size };
+  const deadline = now() + budgetMs;
+  while (queue.size > 0) {
+    if (shouldStop()) break;
+    if (result.sent.length + result.dropped.length > 0 && now() >= deadline) break;
+    const head = queue.peek();
+    if (!isQueuedMessage(head.payload)) {
+      // Poison item (corrupt/foreign queue content): dead-letter it so
+      // it cannot block the FIFO forever, then keep flushing.
+      queue.drop(head.id);
+      result.dropped.push(head.id);
+      continue;
+    }
+    if (!force && head.nextRetryAt && Date.parse(head.nextRetryAt) > now()) {
+      result.deferred = head.id;
+      break;
+    }
+    const r = await sendWithRetry({
+      id: head.id, from: head.payload.from, text: head.payload.text,
+      publish, waitAck, timeoutMs, backoffMs,
+      retries: retriesForItem(head),
+    });
+    if (r.acked) {
+      queue.ack(head.id);
+      result.sent.push(head.id);
+      continue;
+    }
+    const rec = queue.recordFailure(head.id);
+    if (!rec) continue; // another process acked/removed it meanwhile
+    if (rec.dropped) { result.dropped.push(head.id); continue; }
+    result.failed = head.id;
+    break;
+  }
+  result.remaining = queue.size;
+  return result;
+}
+
+// MQTT QoS 1 publish with a deadline: if the broker connection drops
+// mid-publish the callback may not fire until reconnect, which would
+// hang a flush (and listen.js exit) indefinitely. Timing out counts as
+// a publish failure; the message may still land later, which peer
+// dedup + same-id resend already handle.
+function makePublish(client, topic, timeoutMs = 6000) {
+  return (obj) => new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('publish timeout')), timeoutMs);
+    client.publish(topic, JSON.stringify(obj), { qos: 1 }, (e) => {
+      clearTimeout(t);
+      if (e) rej(e); else res();
+    });
+  });
+}
+
+module.exports = {
+  AckTracker, flushQueue, enqueueMessage, isQueuedMessage, makePublish,
+  openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
+  DEFAULT_MAX_RETRIES,
+};

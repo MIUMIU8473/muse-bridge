@@ -34,5 +34,21 @@ try{
   ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
   fs.rmSync(dir,{recursive:true,force:true});
 }catch(e){ok('crypto roundtrip',false,e.message)}
+// Offline queue: opens cleanly, backlog/dead-letter counts, perms.
+// Contents are ciphertext and are never printed.
+try{
+  const {openQueue,queueFileFromEnv}=require('./outbox');
+  const q=openQueue(process.env,keysDir);
+  if(!q)ok('offline queue disabled (MB_QUEUE=0)',true);
+  else{
+    const file=queueFileFromEnv(process.env,keysDir);
+    ok('offline queue opens ('+q.size+' queued, '+q.deadLetters().length+' dead)',true);
+    if(fs.existsSync(file)){
+      const mode=fs.statSync(file).mode&0o777;
+      ok('queue file perms 0600',mode===0o600,'运行 chmod 600 '+file);
+    }
+    if(q.corruptBackup)ok('queue file not corrupt',false,'损坏文件已隔离到 '+q.corruptBackup+'，人工检查后处理');
+  }
+}catch(e){ok('offline queue opens',false,e.message+'（检查 MB_QUEUE_FILE 路径/权限）')}
 console.log(fail?`\n${fail} 项检查未通过，按上面的提示修复`:'\n全部检查通过');
 process.exit(fail?1:0);
