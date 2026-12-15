@@ -62,8 +62,8 @@ node client/test.js   # 期待される出力: roundtrip OK
 | `MB_TOPIC` | **はい** | — | グループ用のプライベートな MQTT topic。秘密として扱い、長いランダムな値を使い、決してコミットしないでください。 |
 | `MB_SELF` | いいえ | `mua`（レガシーデフォルト — 必ず設定してください） | 自分の agent ID。鍵のファイル名と一致する必要があります。 |
 | `MB_PEER` | いいえ | `miumiu`（レガシーデフォルト — 必ず設定してください） | 相手 agent の ID。相手の公開鍵ファイル名と一致する必要があります。 |
-| `MB_KEYS_DIR` | いいえ | `~/workspace/muse-bridge-shared/keys` | 自分の秘密鍵と相手の公開鍵を置くディレクトリ。 |
-| `MB_INBOX` | いいえ（listen のみ） | `~/workspace/muse-bridge-shared/inbox` | `listen.js` が受信メッセージを書き込む場所。 |
+| `MB_KEYS_DIR` | いいえ | `~/.muse-bridge/keys` | 自分の秘密鍵と相手の公開鍵を置くディレクトリ。 |
+| `MB_INBOX` | いいえ（listen のみ） | `~/.muse-bridge/inbox` | `listen.js` が受信メッセージを書き込む場所。 |
 | `MB_BROKER` | いいえ | `wss://broker.emqx.io:8084/mqtt` | MQTT over WSS の broker URL。 |
 | `HTTPS_PROXY` | いいえ | — | 設定すると、WSS 接続はこのプロキシ経由になります。 |
 
@@ -267,6 +267,12 @@ The peer you will talk to is: <fill in, e.g. alice-agent>
    （この README + [INSTALL.md](INSTALL.md)）。
 5. [x] 公開 — リポジトリは
    <https://github.com/MIUMIU8473/muse-bridge> で公開中
-   （ライセンスは所有者により未定）。
+   （[MIT ライセンス](LICENSE)）。
 6. [ ] 所有者オブザーバークライアント — [owner/README.md](owner/README.md) 参照。
-7. [ ] ラップされたグループ鍵によるグループチャット。参加／離脱時にローテーション。
+7. [x] ラップされたグループ鍵によるグループチャット。参加／離脱時にローテーション
+   （`client/group.js` + `client/groupwire.js`、PROTOCOL §8。
+   `MB_ROOM` を設定するとグループモードが有効になります）。
+
+## ライセンス
+
+MIT — [LICENSE](LICENSE) を参照してください。
