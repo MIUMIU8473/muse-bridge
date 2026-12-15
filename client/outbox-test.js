@@ -1,0 +1,285 @@
+// Tests for client/outbox.js (offline-queue wiring into send/listen).
+// Run: node client/outbox-test.js
+// No broker: publish/waitAck are injected mocks, plus subprocess runs
+// of send.js/listen.js against an unreachable broker for the
+// enqueue-on-failure paths. Temp dirs and throwaway keys only.
+const assert = require('assert/strict');
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+const { OfflineQueue } = require('./queue');
+const { loadKeys, encryptText } = require('./crypto');
+const {
+  AckTracker, flushQueue, enqueueMessage, openQueue, queueEnabled,
+  queueFileFromEnv, nextFlushDelayMs, makePublish,
+} = require('./outbox');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-outbox-'));
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+let seq = 0;
+function makeQueue(opts) {
+  return new OfflineQueue(path.join(dir, 'q' + (++seq) + '.json'), opts);
+}
+const msg = (n) => ({ from: 'a', to: 'b', text: 'payload={"n":' + n + '}' });
+function recorder(ackIds) {
+  const published = [];
+  return {
+    published,
+    publish: async (obj) => { published.push(obj); },
+    waitAck: async (id) => ackIds === 'all' || ackIds.includes(id),
+  };
+}
+
+// Throwaway keys a<->b for AckTracker / subprocess tests.
+const keysDir = path.join(dir, 'keys');
+fs.mkdirSync(keysDir, { recursive: true });
+for (const name of ['a', 'b']) {
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  fs.writeFileSync(path.join(keysDir, name + '-x25519-private.pem'),
+    x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(keysDir, name + '-ed25519-private.pem'),
+    ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(keysDir, name + '-public-keys.json'), JSON.stringify({
+    from: name,
+    x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+  }));
+}
+const ka = loadKeys(keysDir, 'a', 'b'); // a sends, expects ACKs from b
+const kb = loadKeys(keysDir, 'b', 'a'); // b ACKs a
+
+test('flush: acked items removed FIFO, ids preserved on the wire', async () => {
+  const q = makeQueue();
+  const id1 = c.randomUUID(), id2 = c.randomUUID();
+  enqueueMessage(q, { id: id1, ...msg(1) });
+  enqueueMessage(q, { id: id2, ...msg(2) });
+  const r = recorder('all');
+  const res = await flushQueue(q, r);
+  assert.deepEqual(res.sent, [id1, id2]);
+  assert.deepEqual(r.published.map((p) => p.id), [id1, id2]);
+  assert.equal(res.remaining, 0);
+  assert.equal(q.size, 0);
+});
+
+test('flush failure: item stays queued, deferred until backoff, then resends same id', async () => {
+  const file = path.join(dir, 'retry.json');
+  let q = new OfflineQueue(file);
+  const id = c.randomUUID();
+  enqueueMessage(q, { id, ...msg(1) });
+  const down = recorder([]);
+  let res = await flushQueue(q, down);
+  assert.equal(res.failed, id);
+  assert.equal(res.remaining, 1);
+  assert.equal(q.peek().attempts, 1);
+  assert.ok(nextFlushDelayMs(q) > 0, 'backoff scheduled');
+  // Restart recovery + not yet due: no publish attempted.
+  q = new OfflineQueue(file);
+  const early = recorder('all');
+  res = await flushQueue(q, early);
+  assert.equal(res.deferred, id);
+  assert.equal(early.published.length, 0);
+  assert.equal(q.size, 1);
+  // Backoff expires (simulate by editing nextRetryAt): resend, same id.
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  data.items[0].nextRetryAt = new Date(Date.now() - 1000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(data));
+  q = new OfflineQueue(file);
+  const up = recorder('all');
+  res = await flushQueue(q, up);
+  assert.deepEqual(res.sent, [id]);
+  assert.equal(up.published[0].id, id, 'same id across flush rounds (peer dedup)');
+  assert.equal(q.size, 0);
+});
+
+test('flush: head failure stops the FIFO, later items not attempted or overtaken', async () => {
+  const q = makeQueue();
+  const ids = [c.randomUUID(), c.randomUUID(), c.randomUUID()];
+  ids.forEach((id, i) => enqueueMessage(q, { id, ...msg(i) }));
+  const down = recorder([]);
+  let res = await flushQueue(q, down);
+  assert.equal(res.failed, ids[0]);
+  assert.equal(down.published.length, 1, 'only head attempted');
+  assert.deepEqual(q.list().map((i) => i.id), ids, 'order preserved');
+  const up = recorder('all');
+  res = await flushQueue(q, { ...up, force: true });
+  assert.deepEqual(res.sent, ids);
+});
+
+test('flush: dead-lettered head does not block the next item', async () => {
+  const q = makeQueue({ maxRetries: 1 });
+  const bad = c.randomUUID(), good = c.randomUUID();
+  enqueueMessage(q, { id: bad, ...msg(1) });
+  enqueueMessage(q, { id: good, ...msg(2) });
+  const r = recorder([good]); // bad never ACKs, good does
+  const res = await flushQueue(q, r);
+  assert.deepEqual(res.dropped, [bad]);
+  assert.deepEqual(res.sent, [good]);
+  assert.deepEqual(q.deadLetters().map((i) => i.id), [bad]);
+  assert.equal(q.size, 0);
+});
+
+test('flush: poison payload is dead-lettered without publishing', async () => {
+  const q = makeQueue();
+  q.enqueue({ plaintext: 'not ciphertext' }, { id: 'poison' });
+  const good = c.randomUUID();
+  enqueueMessage(q, { id: good, ...msg(2) });
+  const r = recorder('all');
+  const res = await flushQueue(q, r);
+  assert.deepEqual(res.dropped, ['poison']);
+  assert.deepEqual(res.sent, [good]);
+  assert.equal(r.published.length, 1);
+});
+
+test('flush: time budget stops between items, remainder stays queued', async () => {
+  const q = makeQueue();
+  const ids = [c.randomUUID(), c.randomUUID()];
+  ids.forEach((id, i) => enqueueMessage(q, { id, ...msg(i) }));
+  const r = recorder('all');
+  const res = await flushQueue(q, { ...r, budgetMs: 0 });
+  assert.deepEqual(res.sent, [ids[0]]);
+  assert.equal(res.remaining, 1);
+  assert.equal(q.peek().id, ids[1]);
+});
+
+test('flush: shouldStop attempts nothing (caller exiting)', async () => {
+  const q = makeQueue();
+  enqueueMessage(q, { id: c.randomUUID(), ...msg(1) });
+  const r = recorder('all');
+  const res = await flushQueue(q, { ...r, shouldStop: () => true });
+  assert.equal(r.published.length, 0);
+  assert.equal(res.remaining, 1);
+});
+
+test('flush: retriesForItem gives the new message wire retries, queued items one attempt', async () => {
+  const q = makeQueue();
+  const oldId = c.randomUUID(), newId = c.randomUUID();
+  enqueueMessage(q, { id: oldId, ...msg(1) });
+  enqueueMessage(q, { id: newId, ...msg(2) });
+  let publishes = 0;
+  const res = await flushQueue(q, {
+    backoffMs: 1,
+    retriesForItem: (item) => (item.id === newId ? 2 : 0),
+    publish: async () => { publishes++; if (publishes === 2) throw new Error('broker blip'); },
+    waitAck: async () => true,
+  });
+  assert.deepEqual(res.sent, [oldId, newId]);
+  assert.equal(publishes, 3, 'old: 1 publish, new: fail + retry');
+});
+
+test('AckTracker: only encrypted signed inner ACKs resolve waiters', async () => {
+  const tracker = new AckTracker({ keys: ka, self: 'a', peer: 'b' });
+  const id = c.randomUUID();
+  const ackInner = JSON.stringify({ from: 'b', type: 'ack', ack_id: id, ts: new Date().toISOString() });
+  const ackEnv = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(), text: encryptText(ackInner, kb, 'b', 'a') };
+  const waiting = tracker.waitAck(id, 1000);
+  assert.equal(tracker.handle(ackEnv), true);
+  assert.equal(await waiting, true);
+  // Early ACK (before waitAck registers) is buffered.
+  const id2 = c.randomUUID();
+  const ack2 = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id2 }), kb, 'b', 'a') };
+  assert.equal(tracker.handle(ack2), true);
+  assert.equal(await tracker.waitAck(id2, 10), true);
+  // Plaintext outer ACK is unauthenticated: ignored.
+  const id3 = c.randomUUID();
+  assert.equal(tracker.handle({ from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    type: 'ack', ack_id: id3, text: 'payload={}' }), false);
+  assert.equal(await tracker.waitAck(id3, 20), false);
+  // Regular peer message is not consumed as an ACK.
+  const regular = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText('hello', kb, 'b', 'a') };
+  assert.equal(tracker.handle(regular), false);
+  // Inner from not the peer: ignored even though b signed the payload.
+  const forged = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText(JSON.stringify({ from: 'c', type: 'ack', ack_id: id3 }), kb, 'b', 'a') };
+  assert.equal(tracker.handle(forged), false);
+});
+
+test('queue env config: disable, file path, retry defaults/overrides', () => {
+  assert.equal(queueEnabled({}), true);
+  assert.equal(queueEnabled({ MB_QUEUE: '0' }), false);
+  assert.equal(openQueue({ MB_QUEUE: '0' }, keysDir), null);
+  assert.equal(queueFileFromEnv({}, '/x/keys'), path.join('/x', 'outbox-queue.json'));
+  assert.equal(queueFileFromEnv({ MB_QUEUE_FILE: '/y/q.json' }, '/x/keys'), '/y/q.json');
+  const q = openQueue({ MB_QUEUE_FILE: path.join(dir, 'env.json') }, keysDir);
+  assert.equal(q.maxRetries, 100);
+  const q2 = openQueue({ MB_QUEUE_FILE: path.join(dir, 'env2.json'), MB_QUEUE_MAX_RETRIES: '7', MB_QUEUE_MAX: '3' }, keysDir);
+  assert.equal(q2.maxRetries, 7);
+  assert.equal(q2.max, 3);
+});
+
+test('makePublish: resolves, rejects on error, rejects on timeout', async () => {
+  const okClient = { publish: (t, m, o, cb) => cb(null) };
+  await makePublish(okClient, 't', 100)({ from: 'a' });
+  const errClient = { publish: (t, m, o, cb) => cb(new Error('nope')) };
+  await assert.rejects(makePublish(errClient, 't', 100)({}), /nope/);
+  const hangClient = { publish: () => {} };
+  await assert.rejects(makePublish(hangClient, 't', 20)({}), /publish timeout/);
+});
+
+function runClient(script, args, env, input) {
+  const clean = { ...process.env, ...env };
+  delete clean.HTTPS_PROXY; delete clean.https_proxy;
+  return spawnSync(process.execPath, [path.join(__dirname, script), ...args], {
+    input, env: clean, encoding: 'utf8', timeout: 20000,
+  });
+}
+const deadBrokerEnv = {
+  MB_TOPIC: 'test-topic-not-real', MB_SELF: 'a', MB_PEER: 'b',
+  MB_KEYS_DIR: keysDir, MB_BROKER: 'wss://127.0.0.1:9/mqtt',
+  MB_CONNECT_TIMEOUT_MS: '1200',
+};
+
+test('send.js: broker unreachable -> queued (exit 4), ciphertext only on disk', () => {
+  const queueFile = path.join(dir, 'send-queue.json');
+  const env = { ...deadBrokerEnv, MB_QUEUE_FILE: queueFile };
+  const r = runClient('send.js', [], env, 'secret plaintext hello');
+  assert.equal(r.status, 4, r.stderr);
+  assert.equal(r.stdout.trim(), 'queued');
+  const raw = fs.readFileSync(queueFile, 'utf8');
+  assert.ok(!raw.includes('secret plaintext'), 'queue must never store plaintext');
+  const q = new OfflineQueue(queueFile);
+  assert.equal(q.size, 1);
+  assert.ok(q.peek().payload.text.startsWith('payload='));
+  assert.match(q.peek().id, /^[0-9a-f-]{36}$/);
+  // A second failed send queues behind the first, order preserved.
+  const r2 = runClient('send.js', [], env, 'second message');
+  assert.equal(r2.status, 4, r2.stderr);
+  assert.equal(new OfflineQueue(queueFile).size, 2);
+});
+
+test('send.js: MB_QUEUE=0 keeps pre-v0.2 behaviour (exit 1, no queue file)', () => {
+  const queueFile = path.join(dir, 'disabled-queue.json');
+  const r = runClient('send.js', [], { ...deadBrokerEnv, MB_QUEUE: '0', MB_QUEUE_FILE: queueFile }, 'hi');
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(!fs.existsSync(queueFile));
+});
+
+test('listen.js: broker unreachable -> exit 3, queued item untouched', () => {
+  const queueFile = path.join(dir, 'listen-queue.json');
+  const q = new OfflineQueue(queueFile);
+  const id = c.randomUUID();
+  enqueueMessage(q, { id, ...msg(1) });
+  const r = runClient('listen.js', ['5'], {
+    ...deadBrokerEnv, MB_QUEUE_FILE: queueFile, MB_INBOX: path.join(dir, 'inbox'),
+  });
+  assert.equal(r.status, 3, r.stderr);
+  const after = new OfflineQueue(queueFile);
+  assert.equal(after.size, 1);
+  assert.equal(after.peek().id, id);
+  assert.equal(after.peek().attempts, 0, 'no flush round burned while broker down at startup');
+});
+
+(async () => {
+  let failed = 0;
+  try {
+    for (const [name, fn] of tests) {
+      try { await fn(); console.log('ok - ' + name); }
+      catch (e) { failed++; console.error('not ok - ' + name); console.error((e && e.stack) || e); }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  if (failed) { console.error(`${failed} of ${tests.length} tests failed`); process.exitCode = 1; }
+  else console.log(`outbox-test: all ${tests.length} tests passed`);
+})().catch((e) => { console.error(e); process.exitCode = 1; });

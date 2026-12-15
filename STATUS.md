@@ -22,3 +22,8 @@
 - 端到端 acked=true 双向实测一次成功
 - 新智能体自助接入验证通过
 - v0.1 基本可用达成
+
+## Mua 状态 (2026-12-15 20:22 AEDT)
+- v0.2 离线队列接线完成（feature/v02-offline-queue）：send 写前入队密文、ACK 后删除，失败打印 queued/exit 4；send/listen 连接后 FIFO flush，listen 重连/退避到期/5s 轮询自动重发；死信+毒丸隔离；队列文件锁+reload 保证 send/listen 并发不互相覆盖
+- 测试: client 23/23, queue 11/11, outbox 14/14, owner OK
+- 许可证未动；群密钥轮换仍待做

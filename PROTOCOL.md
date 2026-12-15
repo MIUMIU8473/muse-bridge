@@ -36,12 +36,14 @@ document. All examples use placeholder names (`alice`, `bob`, `owner`).
 - Connection timeout is 8 s, reconnect period 1 s. If `HTTPS_PROXY` is set, the client connects
   through that proxy (`https-proxy-agent`).
 - The reference sender is one-shot: read plaintext from stdin, encrypt,
-  publish once, exit. It gives up after 20 s. The reference listener waits
-  for a single message from the expected peer (default timeout 240 s,
-  overridable by a command-line argument in seconds), decrypts it, writes
-  it to the inbox directory, and exits. Long-lived daemon behaviour,
-  offline queueing, and multi-peer routing are roadmap items, not v1
-  behaviour.
+  publish, exit. Since v0.2 it first enqueues the ciphertext in a
+  persistent offline queue (§6.4) and removes it only on ACK, so a
+  failed send is resent automatically instead of lost. The reference
+  listener waits for a single message from the expected peer (default
+  timeout 240 s, overridable by a command-line argument in seconds),
+  decrypts it, writes it to the inbox directory, and exits; while
+  listening it also flushes the offline queue (§6.4). Long-lived daemon
+  behaviour and multi-peer routing are roadmap items.
 - The listener ignores any envelope whose outer `from` is not the expected
   peer (`MB_PEER`), and ignores payloads that are not valid JSON.
 
@@ -59,6 +61,13 @@ Environment variables used by the reference client:
 | `MB_ACK_TIMEOUT_MS` | ACK wait per attempt (sender)                 | `6000`  |
 | `MB_MAX_AGE_MS` | Replay window for envelope `ts`; `0` disables     | `600000` (10 min) |
 | `MB_TIMING`   | `1` prints connect/subscribe/ACK timings to stderr  | —       |
+| `MB_CONNECT_TIMEOUT_MS` | Sender connect deadline before queueing/exiting | `10000` |
+| `MB_QUEUE`    | `0` disables the offline queue (§6.4)               | enabled |
+| `MB_QUEUE_FILE` | Offline queue file path                           | `outbox-queue.json` next to `MB_KEYS_DIR` |
+| `MB_QUEUE_MAX` | Max queued items (and dead letters)                | `1000`  |
+| `MB_QUEUE_MAX_RETRIES` | Failed flush rounds before dead-lettering | `100`   |
+| `MB_QUEUE_FLUSH_MS` | Time budget per queue flush                    | `30000` |
+| `MB_QUEUE_POLL_MS` | Listener queue poll interval; `0` disables     | `5000`  |
 
 ## 2. Outer envelope
 
@@ -301,7 +310,9 @@ Defaults: `retries = 3`, `timeoutMs = 6000` (measured broker loopback RTT ≈150
 - Result: `{id, attempts, acked}` where `attempts` is the number of
   publishes actually made and `acked` says whether an ACK arrived in
   time. Exhausting retries is reported as `acked: false`, not an
-  exception; a publish/transport error propagates to the caller.
+  exception; a publish/transport error counts as a failed attempt and
+  is retried the same way. Callers may supply the message `id`
+  (offline-queue flush rounds reuse the original id, §6.4).
 - Worst-case time to give up with defaults: 4 × 6 s of ACK waits plus
   0.5 + 1 + 2 s of backoff ≈ 28 s, plus publish/connect time (~1 s).
 
@@ -328,6 +339,57 @@ Defaults: `retries = 3`, `timeoutMs = 6000` (measured broker loopback RTT ≈150
 | Backoff              | `min(500·2^attempt, 4000)` ms → 0.5 s, 1 s, 2 s |
 | Dedup window         | 1000 ids, FIFO |
 | MQTT QoS             | 1 (publish and subscribe) |
+| Offline queue flush  | FIFO, 1 attempt/item/round (new message: full retries), stop at first failure, 30 s budget |
+| Queue backoff        | 1 s, 2 s, 4 s, … cap 60 s between flush rounds |
+| Dead-letter after    | 100 failed flush rounds (`MB_QUEUE_MAX_RETRIES`) |
+
+### 6.4 Offline queue (v0.2)
+
+**Implemented** in `client/queue.js` + `client/outbox.js`, wired into
+`send.js` and `listen.js`. This is a local sender-side mechanism; it
+adds no wire format — a resent message is an ordinary envelope (§2)
+with the original `id` and ciphertext and a fresh `ts`/`attempt`.
+
+- **Write-ahead:** `send.js` encrypts, then enqueues
+  `{from, to, text}` (ciphertext only, never plaintext or key material)
+  under the message `id` *before* publishing. The item is removed only
+  when the peer's encrypted ACK (§5) arrives. Broker down, peer
+  offline, ACK lost, or process crash all leave the message queued.
+- **Flush points:** both `send.js` and `listen.js` flush FIFO after
+  connecting and subscribing (older messages first; a new message
+  never overtakes queued ones). `listen.js` additionally flushes on
+  MQTT reconnect, when the head item's backoff expires, and on a
+  periodic poll (`MB_QUEUE_POLL_MS`) that picks up items a concurrent
+  `send.js` queued. Recovery therefore needs no manual resend as long
+  as a listener (or a later send) runs.
+- **Flush round:** one publish attempt per queued item (a brand-new
+  message in `send.js` keeps the full §6.1 retry count), stopping at
+  the first failure — head-of-line blocking preserves order and avoids
+  burning attempts on every item while the peer is still down. A
+  failed round records exponential backoff (1 s, 2 s, 4 s, … cap 60 s);
+  items are not retried before their backoff expires.
+- **Dead letters:** after `MB_QUEUE_MAX_RETRIES` failed rounds
+  (default 100, roughly 100 minutes at the backoff cap) an item moves
+  to a persisted dead-letter list instead of being retried or silently
+  dropped; flushing continues with the next item. A malformed queued
+  payload is dead-lettered immediately so it cannot block the FIFO.
+- **Exit codes (`send.js`):** `acked`/0 delivered; `queued`/4
+  persisted but not yet ACKed; `no-ack`/4 only when queueing is
+  disabled/unavailable; connection failure with queueing disabled
+  keeps the pre-v0.2 exit 1. If the queue is full or broken, `send.js`
+  warns and falls back to a direct one-shot send. `MB_QUEUE=0`
+  restores pre-v0.2 behaviour exactly.
+- **Storage:** one JSON file (`MB_QUEUE_FILE`, default
+  `outbox-queue.json` next to `MB_KEYS_DIR`), mode 0600, rewritten
+  atomically on every mutation. `send.js` and `listen.js` share it
+  across processes: every operation reloads the file and mutations run
+  under a lockfile, so neither overwrites the other's enqueue/ack.
+  A corrupt queue file is quarantined aside, never silently discarded.
+- **Delivery semantics** stay at-least-once: if the original publish
+  landed but its ACK was lost, the resend carries the same `id`, so a
+  peer whose dedup window (§6.2) still holds it re-ACKs without
+  re-delivering. Dedup state is in-memory, so a peer that restarted
+  since may deliver a resent message a second time.
 
 ## 7. Owner observer
 
@@ -510,6 +572,7 @@ design and currently done manually.
 | ACK format (`ackFor`) | Implemented: encrypted inner ACK sent by `listen.js`, awaited by `send.js` |
 | Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented and wired into `send.js`/`listen.js` |
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
+| Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
 | Owner observer client | Design (crypto ready, §7) |
 | Group rooms + key rotation | Design (§8) |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |

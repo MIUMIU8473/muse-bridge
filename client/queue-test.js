@@ -96,6 +96,46 @@ try{
   assert.throws(()=>cq.enqueue(()=>{}),TypeError);
   ok('non-JSON-serializable payload rejected');
 
+  // drop() dead-letters immediately without burning retries.
+  const dropFile=path.join(dir,'drop.json');
+  const dq=new OfflineQueue(dropFile);
+  dq.enqueue({text:'cipher-f'},{id:'f1'});
+  dq.enqueue({text:'cipher-g'},{id:'g1'});
+  assert.strictEqual(dq.drop('f1').id,'f1');
+  assert.strictEqual(dq.drop('missing'),null);
+  assert.deepStrictEqual(dq.list().map(i=>i.id),['g1']);
+  assert.deepStrictEqual(new OfflineQueue(dropFile).deadLetters().map(i=>i.id),['f1']);
+  ok('drop moves item to dead letters immediately');
+
+  // Two instances (send + listen processes) sharing one file see each
+  // other's updates and never resurrect acked items by overwriting.
+  const sharedFile=path.join(dir,'shared.json');
+  const q1=new OfflineQueue(sharedFile), q2=new OfflineQueue(sharedFile);
+  q1.enqueue({text:'cipher-h'},{id:'h1'});
+  assert.strictEqual(q2.peek().id,'h1');
+  assert.strictEqual(q2.ack('h1').id,'h1');
+  assert.strictEqual(q1.size,0);
+  q1.enqueue({text:'cipher-i'},{id:'i1'});
+  assert.deepStrictEqual(q2.list().map(i=>i.id),['i1']);
+  q2.recordFailure('i1');
+  assert.strictEqual(q1.peek().attempts,1);
+  ok('shared file: instances see updates, no resurrection');
+
+  // A stale lock from a killed process is broken; a fresh lock times out.
+  const lockFile=path.join(dir,'locked.json');
+  fs.writeFileSync(lockFile+'.lock','999999');
+  const old=new Date(Date.now()-60000);
+  fs.utimesSync(lockFile+'.lock',old,old);
+  const lq=new OfflineQueue(lockFile);
+  lq.enqueue({text:'cipher-j'},{id:'j1'});
+  assert.strictEqual(lq.size,1);
+  fs.writeFileSync(lockFile+'.lock','999999');
+  assert.throws(()=>new OfflineQueue(lockFile,{lockTimeoutMs:100}),
+    e=>e.code==='QUEUE_LOCK_TIMEOUT');
+  fs.unlinkSync(lockFile+'.lock');
+  assert.strictEqual(new OfflineQueue(lockFile).size,1);
+  ok('stale lock broken, fresh lock times out');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
