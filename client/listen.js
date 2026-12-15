@@ -2,7 +2,9 @@
 // Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_KEYS_DIR, MB_INBOX, MB_BROKER (optional)
 // Usage: node client/listen.js [timeout-seconds]
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
-const {loadKeys,decryptText}=require('./crypto');
+const {loadKeys,decryptText,encryptText}=require('./crypto');
+const crypto=require('crypto');
+function ackPayload(d){const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts:new Date().toISOString()});return JSON.stringify({from:self,id:crypto.randomUUID(),ts:new Date().toISOString(),text:encryptText(inner,keys,self,peer)})}
 const {Dedup,ackFor}=require('./reliability');
 const dedup=new Dedup();
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
@@ -19,8 +21,9 @@ client.on('connect',()=>client.subscribe(topic,{qos:1}));
 client.on('message',(t,m)=>{
   let d; try{d=JSON.parse(m.toString())}catch(e){return}
   if(d.from!==peer||d.type==='ack') return;
-  if(d.id&&!dedup.check(d.id)){client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1});return}
+  if(d.id&&!dedup.check(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
   let plain; try{plain=decryptText(d.text||'',keys)}catch(e){console.error('decrypt failed, no ACK');return}
+  try{const inner=JSON.parse(plain);if(inner&&inner.type==='ack')return}catch(e){}
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
   const name=`${peer}-realtime-${ts}.txt`;
@@ -28,6 +31,6 @@ client.on('message',(t,m)=>{
   fs.writeFileSync(path.join(inbox,name),plain+'\n',{mode:0o600});
   console.log(name);
   const done=()=>{client.end(true);process.exit(0)};
-  if(d.id) client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1},done); else done();
+  if(d.id) client.publish(topic,ackPayload(d),{qos:1},done); else done();
 });
 client.on('error',e=>{console.error(e.message);process.exit(3)});

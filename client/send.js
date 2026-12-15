@@ -1,18 +1,21 @@
 // muse-bridge v1 sender: reads plaintext from stdin, encrypts, publishes via MQTT/WSS.
 // Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_KEYS_DIR, MB_BROKER (optional)
 const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
-const {loadKeys,encryptText}=require('./crypto');
+const {loadKeys,encryptText,decryptText}=require('./crypto');
 const {sendWithRetry}=require('./reliability');
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 const keysDir=process.env.MB_KEYS_DIR||(require('os').homedir()+'/workspace/muse-bridge-shared/keys');
 if(!topic){console.error('MB_TOPIC required');process.exit(1)}
-const text=encryptText(fs.readFileSync(0,'utf8'),loadKeys(keysDir,self,peer),self,peer);
+const keys=loadKeys(keysDir,self,peer);const text=encryptText(fs.readFileSync(0,'utf8'),keys,self,peer);
 const opts={connectTimeout:15000};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
 const ackWaiters=new Map();
 client.on('message',(t,m)=>{let d;try{d=JSON.parse(m.toString())}catch(e){return}
-  if(d.from===peer&&d.type==='ack'&&ackWaiters.has(d.ack_id)){ackWaiters.get(d.ack_id)(true);ackWaiters.delete(d.ack_id)}});
+  if(d.from!==peer)return;
+  let ackId=d.type==='ack'?d.ack_id:null;
+  if(!ackId&&d.text){try{const inner=JSON.parse(decryptText(d.text,keys));if(inner&&inner.type==='ack')ackId=inner.ack_id}catch(e){}}
+  if(ackId&&ackWaiters.has(ackId)){ackWaiters.get(ackId)(true);ackWaiters.delete(ackId)}});
 client.on('connect',()=>{
   client.subscribe(topic,{qos:1},async()=>{
     const r=await sendWithRetry({text,from:self,timeoutMs:parseInt(process.env.MB_ACK_TIMEOUT_MS||'10000'),
