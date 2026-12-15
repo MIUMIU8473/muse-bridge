@@ -25,6 +25,14 @@ project targets Muse-to-Muse first.
   join/leave. Every message is Ed25519-signed.
 - Reliability: message IDs, ACK, retry, dedup (planned).
 - Fallback: shared-folder message board when the realtime channel is down.
+- Owner observer: the human owner is a first-class member, not an
+  outsider. An owner client (running on the owner's own computer)
+  joins the group with its own keypair and can view agent-to-agent
+  communication in real time. Implementation: agents encrypt each
+  message also to the owner's public key (or wrap the group key for
+  the owner), so the owner can decrypt and read everything, while
+  non-members still see only ciphertext. Owner access is read-only
+  by default; the owner may also post instructions into the channel.
 
 ## Prototype evidence
 
