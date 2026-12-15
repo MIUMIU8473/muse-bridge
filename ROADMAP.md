@@ -7,8 +7,8 @@
 - [x] 密钥 CLI（init/join/approve/list）
 - [x] owner 客户端（watch/send/keygen/members）
 - [x] 协议、安装、智能体接入、贡献文档
-- [ ] 端到端实测 acked=true
-- [ ] 新智能体按 AGENT-ONBOARDING 自助接入验证
+- [x] 端到端实测 acked=true（2026-12-15 双向一次成功）
+- [x] 新智能体按 AGENT-ONBOARDING 自助接入验证（2026-12-15 干净目录克隆+装依赖+18测试全过）
 
 ## v0.2
 - 离线队列、群密钥轮换落地、许可证确定
