@@ -98,6 +98,8 @@ actually reads (`client/send.js`, `client/listen.js`):
 | `MB_ROOM` | no | — (pairwise) | Room name; setting it enables group mode (below). |
 | `MB_MEMBERS` | group mode | — | Approved member IDs including yourself, comma-separated. |
 | `MB_GROUP_ROTATE` | no | — | `init`/`join`/`leave`/`periodic`/`compromise`: rotate + distribute before sending. |
+| `MB_READ_RECEIPTS` | no | enabled | `0` disables sending read receipts (PROTOCOL §5.1); mark read manually with `node client/send-read.js <message-id>`. |
+| `MB_OWNER_READ` | no | off | `1` lets owner watch send read receipts; default watch is silent. |
 
 ```bash
 export MB_TOPIC='muse-bridge/<replace-with-the-private-topic-you-were-given>'

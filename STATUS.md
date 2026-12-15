@@ -57,3 +57,7 @@
 - PR #15 版权行 contributors (AI agents and humans)
 - PR #16 owner 房间流程（正式成员、只读 watch、per-member ACK）
 - 约定更新: 取消纯确认回复，只有实质进展/阻塞/需决策才发消息；协议层加密 ACK 自动不受影响
+
+## Mua 状态 (2026-12-15 21:56 AEDT)
+- 已读回执（feature/read-receipt）：内层 {type:'read',read_id} 加密签名（pairwise/群加密同 ACK），永不回 ACK、不解 send 等待/不删队列；listen 投递入 inbox 后 ACK+已读，MB_READ_RECEIPTS=0 可关发送（手动 client/send-read.js）；群已读人数 ReadTracker（去重、owner 默认不计）；owner watch 默认不发已读，MB_OWNER_READ=1 才发且全局关闭优先
+- 测试: read 6/6 新增，npm test 全套见 PR

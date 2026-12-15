@@ -7,9 +7,14 @@
 // leave rotates, so owner cannot read before joining / after leaving.
 // Per-member ACK: sender tracks which members acked each message;
 // owner excluded from required set unless ownerAck:true.
+// Read receipts (§5.1): owner watch sends none by default (watching
+// stays silent); MB_OWNER_READ=1 / opts.ownerRead enables, and the
+// global MB_READ_RECEIPTS=0 still overrides. Group read count via
+// ReadTracker (read.js), owner excluded unless includeOwner.
 const c = require('crypto');
-const { openGroup, prepareGroupSend, handleGroupEnvelope, groupAckText } = require('./groupwire');
+const { openGroup, prepareGroupSend, handleGroupEnvelope, groupAckText, groupReadText } = require('./groupwire');
 const { joinOwner } = require('./owner');
+const { ReadTracker, readReceiptsEnabled } = require('./read');
 
 class MemberAckTracker {
   constructor(members, { self, owner = 'owner', ownerAck = false } = {}) {
@@ -33,17 +38,27 @@ function openOwnerRoom(env = process.env, opts = {}) {
   if (!roomEnv.MB_ROOM) throw new Error('MB_ROOM required for owner room');
   if (opts.members) roomEnv.MB_MEMBERS = Array.isArray(opts.members) ? opts.members.join(',') : opts.members;
   const ctx = openGroup(roomEnv, { keysDir, self: name });
-  return { name, keysDir, identity, ctx, ownerAck: opts.ownerAck === true || env.MB_OWNER_ACK === '1' };
+  const readReceipts = readReceiptsEnabled(env);
+  return {
+    name, keysDir, identity, ctx,
+    ownerAck: opts.ownerAck === true || env.MB_OWNER_ACK === '1',
+    readReceipts,
+    ownerRead: readReceipts && (opts.ownerRead === true || env.MB_OWNER_READ === '1'),
+  };
 }
 
 // Watch: handle inbound, return decrypted msg/distribution; ACK only
-// if ownerAck enabled. Default read-only: ackText null.
+// if ownerAck enabled, read receipt only if ownerRead enabled (room
+// messages only). Default read-only: ackText and readText null. An
+// inbound ACK/read receipt never gets either in return.
 function ownerWatch(room, envelope) {
   const r = handleGroupEnvelope(room.ctx, envelope);
-  let ackText = null;
+  let ackText = null, readText = null;
   if (room.ownerAck && (r.kind === 'msg' || r.kind === 'group-key' || r.kind === 'group-key-stale'))
     ackText = groupAckText(room.ctx, envelope);
-  return { ...r, ackText, isOwnerInstruction: false };
+  if (room.ownerRead && r.kind === 'msg')
+    readText = groupReadText(room.ctx, envelope);
+  return { ...r, ackText, readText, isOwnerInstruction: false };
 }
 
 // Send group-encrypted instruction. Explicit call = owner's choice;
@@ -54,11 +69,12 @@ function ownerSend(room, text, opts = {}) {
     : (room.ctx.configuredMembers || []);
   const tracker = new MemberAckTracker(members,
     { self: room.name, owner: room.name, ownerAck: true });
+  const readTracker = new ReadTracker(members, { self: room.name });
   const envelopes = prepared.distributions.map((t, i) =>
     ({ from: room.name, id: prepared.distributionIds[i], ts: new Date().toISOString(), text: t }));
   if (prepared.text) envelopes.push(
     { from: room.name, id: prepared.id, ts: new Date().toISOString(), text: prepared.text });
-  return { ...prepared, envelopes, tracker };
+  return { ...prepared, envelopes, tracker, readTracker };
 }
 
 // Agent side: is this a verified owner instruction? handleGroupEnvelope
@@ -68,4 +84,4 @@ function isOwnerInstruction(result, owner = 'owner') {
   return !!result && result.kind === 'msg' && result.from === owner;
 }
 
-module.exports = { MemberAckTracker, openOwnerRoom, ownerWatch, ownerSend, isOwnerInstruction };
+module.exports = { MemberAckTracker, ReadTracker, openOwnerRoom, ownerWatch, ownerSend, isOwnerInstruction };

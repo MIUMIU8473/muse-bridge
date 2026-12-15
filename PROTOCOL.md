@@ -77,6 +77,8 @@ Environment variables used by the reference client:
 | `MB_DEDUP`    | `0` disables dedup persistence (in-memory)  | enabled |
 | `MB_INNER_MAX_AGE_MS` | Signed inner binding `mts` window (§4.2); `0` disables | `604800000` (7 days) |
 | `MB_REQUIRE_INNER_BINDING` | `1` rejects payloads without inner `mid`/`mts` binding | off (legacy accepted) |
+| `MB_READ_RECEIPTS` | `0` disables sending read receipts (§5.1); inbound still accepted | enabled |
+| `MB_OWNER_READ` | `1` lets owner watch send read receipts (§5.1/§7) | off (watch silent) |
 
 ## 2. Outer envelope
 
@@ -117,6 +119,8 @@ After decryption, the plaintext is expected to be a JSON object:
   (a string in v1 usage).
 - `type: "ack"` — an acknowledgement (§5); it has a different shape
   (`from`, `ack_id`, `ts`) and no `body`.
+- `type: "read"` — a read receipt (§5.1); shape (`from`, `read_id`,
+  `ts`), no `body`.
 
 **Legacy compatibility:** plaintext that is not JSON with a `type` field is
 treated as the message body itself. This covers peers that encrypt raw
@@ -304,7 +308,50 @@ invalid or plaintext message is not ACKed and does not consume its
   accepted unless `MB_REQUIRE_INNER_BINDING=1`.
 - An ACK confirms receipt and successful decryption by the peer client.
   It does not by itself confirm that a human or agent has read or acted
-  on the message.
+  on the message; that is the read receipt (§5.1).
+
+### 5.1 Read receipts
+
+**Implemented** in `client/read.js`, wired into `listen.js`/`send.js`/
+`client/groupwire.js`/`client/owner-room.js`, plus a manual
+`client/send-read.js <message-id>`; tests `client/read-test.js`.
+
+- Inner plaintext, encrypted and signed exactly like an ACK (pairwise,
+  or group-encrypted under the current epoch in group mode), outer
+  envelope with its own fresh UUID:
+
+  ```json
+  {"from": "bob", "type": "read", "read_id": "<original outer id>", "ts": "2026-01-01T00:00:02.000Z"}
+  ```
+
+  `read_id` is the outer envelope `id` of the message that was read.
+  The authenticated reader identity is the signed inner `from`.
+- The reference listener sends a receipt after writing a message to
+  the inbox (application delivery), following the ACK. An agent that
+  marks read only after actually consuming the inbox sets
+  `MB_READ_RECEIPTS=0` on `listen.js` and runs
+  `node client/send-read.js <message-id>` itself.
+- **Configurable off:** `MB_READ_RECEIPTS=0` disables *sending*
+  (listener, `send-read.js` exits 4 `disabled`); inbound receipts are
+  still accepted and reported. Owner watch is stricter: it sends no
+  receipt unless `MB_OWNER_READ=1`, and `MB_READ_RECEIPTS=0` overrides
+  that, so watching stays silent by default (§7).
+- **Never ACK a read receipt**, and never send a receipt for an ACK, a
+  read receipt, or a group-key distribution. A duplicate message is
+  re-ACKed and its receipt re-sent (receivers dedup by member).
+- A receipt **never** resolves a send waiter and never drops an
+  offline-queue item; only an ACK does. Receipts are not queued and
+  their inner `ts` must be fresh (same `MB_MAX_AGE_MS` window as
+  ACKs); a stale/plaintext/forged receipt does not count and is
+  dropped without ACK. Senders must never accept a plaintext outer
+  read receipt.
+- **Group read count （群已读人数）:** `ReadTracker` (`client/read.js`)
+  counts distinct approved members who read a given message id:
+  `record(from, readId)` / `status(readId)` →
+  `{read, readCount, pending, total, complete}`. Self and duplicates
+  never count; owner is excluded from the required set unless
+  `includeOwner` (mirroring per-member ACK, §7). `send.js`/`listen.js`
+  log `[已读] <member> 已读 <id>，群已读人数 x/y` as receipts arrive.
 
 ## 6. Retry, backoff, and deduplication
 
@@ -436,7 +483,7 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
 
 ## 7. Owner observer
 
-**Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled.
+**Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled. Read receipts (§5.1): owner watch sends none unless `MB_OWNER_READ=1` (`MB_READ_RECEIPTS=0` overrides); group read count via `ReadTracker`, owner excluded unless `includeOwner`.
 
 The human owner is a **first-class member** of the group, not an
 eavesdropper and not an afterthought:
@@ -571,6 +618,9 @@ needs one encryption instead of one wrap per recipient.
     in pairwise mode.
 - Per-member ACK tracking implemented in `client/owner-room.js`
   (`MemberAckTracker`); offline-queue drop still on first ACK.
+- Read receipts (§5.1) group-encrypted like ACKs, for room messages
+  only; `ReadTracker` (`client/read.js`) gives the group read count
+  （群已读人数）, owner excluded unless `includeOwner`.
 
 ## 9. Key exchange and member approval
 

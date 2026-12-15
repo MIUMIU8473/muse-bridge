@@ -9,10 +9,15 @@
 // (client/groupwire.js). An applied distribution is persisted, ACKed
 // (group-encrypted), and listening continues for a room message;
 // a room message is decrypted to the inbox and ACKed like pairwise.
+// Read receipts (§5.1): after a message is written to the inbox a
+// {type:'read',read_id} receipt follows the ACK, unless
+// MB_READ_RECEIPTS=0. Inbound receipts are consumed and logged
+// (group: 已读人数 via ReadTracker), never ACKed. Distributions,
+// ACKs and receipts themselves get no receipt.
 // Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_KEYS_DIR,
 // MB_INBOX, MB_BROKER, MB_ACK_TIMEOUT_MS, MB_QUEUE, MB_QUEUE_FILE,
 // MB_QUEUE_MAX, MB_QUEUE_MAX_RETRIES, MB_QUEUE_FLUSH_MS, MB_QUEUE_POLL_MS,
-// MB_ROOM, MB_MEMBERS, MB_GROUP_FILE (group mode)
+// MB_READ_RECEIPTS, MB_ROOM, MB_MEMBERS, MB_GROUP_FILE (group mode)
 // Usage: node client/listen.js [timeout-seconds]
 // Exit: 0 received, 2 timed out, 3 connection error before first connect.
 // Exiting waits for an in-flight queue flush round to settle (bounded
@@ -23,6 +28,7 @@ const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=
 const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs}=require('./outbox');
+const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
 const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>=0?n:d};
@@ -49,6 +55,22 @@ function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   return JSON.stringify({from:self,id,ts,text:encryptText(inner,keys,self,peer,{id,ts})})}
 function groupAckPayload(d){const id=crypto.randomUUID();
   return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupAckText(group,d,id)})}
+const readEnabled=readReceiptsEnabled(process.env);
+function readPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
+  return JSON.stringify({from:self,id,ts,
+    text:pairwiseReadText({keys,self,peer,readId:d.id,id,ts})})}
+function groupReadPayload(d){const id=crypto.randomUUID();
+  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupReadText(group,d,id)})}
+// Group read count for receipts seen while listening (per message id).
+let readTracker=null;
+function onReadReceipt(readId,from){
+  if(group){
+    if(!readTracker)readTracker=new ReadTracker(
+      groupwire.approvedMembers(group)||[],{self});
+    const s=readTracker.record(from,readId);
+    console.error('[已读] '+from+' 已读 '+readId+'，群已读人数 '+s.readCount+'/'+s.total);
+  }else console.error('[已读] '+from+' 已读 '+readId);
+}
 // Persisted dedup (MB_DEDUP_FILE, MB_DEDUP=0 disables): a restarted
 // listener must still suppress replays of already-delivered ids.
 const dedup=new Dedup(1000,process.env.MB_DEDUP==='0'?{}:
@@ -57,8 +79,8 @@ const secs=parseInt(process.argv[2]||'240');
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
-const tracker=new AckTracker({keys,self,peer,
-  extraAck:group?(d=>groupwire.groupAckId(group,d)):null});
+const tracker=new AckTracker({keys,self,peer,onRead:onReadReceipt,
+  extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);
 let connected=false,stopping=false,flushing=null,flushAgain=false,flushTimer=null,exited=false;
 function exitOnce(code){
@@ -120,16 +142,21 @@ client.on('message',(t,m)=>{
   // (groupwire additionally checks the approved-member list).
   const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peer,maxAgeMs:maxAgeFromEnv()});
   if(bad){console.error('丢弃不合法信封：'+bad);return}
-  if(tracker.handle(d))return; // encrypted ACK for our queued/sent item
+  if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
   if(group)return handleGroup(d);
   let plain; try{plain=decryptText(d.text,keys,{expectFrom:peer,expectTo:self,
     expectId:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()})}
   catch(e){console.error('解密/验签失败，不回 ACK：'+e.message);return}
-  try{const inner=JSON.parse(plain);if(inner&&inner.type==='ack')return}catch(e){}
-  if(!dedup.check(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
-  deliver(peer,plain,()=>ackPayload(d));
+  try{const inner=JSON.parse(plain);
+    if(inner&&(inner.type==='ack'||inner.type==='read'))return}catch(e){}
+  if(!dedup.check(d.id)){
+    client.publish(topic,ackPayload(d),{qos:1});
+    if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
+    return;
+  }
+  deliver(peer,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null);
 });
-function deliver(from,plain,makeAck){
+function deliver(from,plain,makeAck,makeRead){
   stopping=true; // flush finishes its current round, starts no new item
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
@@ -138,20 +165,40 @@ function deliver(from,plain,makeAck){
   fs.mkdirSync(inbox,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(inbox,name),plain+'\n',{mode:0o600,flag:'wx'});
   console.log(name);
-  let ackDone=false;
-  const proceed=()=>{if(!ackDone){ackDone=true;exitOnce(0)}};
-  setTimeout(proceed,5000); // ACK publish must not hang exit
+  // ACK first, then the read receipt (§5.1) when enabled; exit after
+  // both publish callbacks (bounded by the 5 s safety timer).
+  let pending=makeRead?2:1,settled=false;
+  const proceed=()=>{if(--pending<=0&&!settled){settled=true;exitOnce(0)}};
+  setTimeout(()=>{if(!settled){settled=true;exitOnce(0)}},5000);
   client.publish(topic,makeAck(),{qos:1},proceed);
+  if(makeRead){
+    // A receipt failure must not fail an already-delivered message.
+    try{client.publish(topic,makeRead(),{qos:1},proceed)}
+    catch(e){console.error('警告：发送已读回执失败：'+e.message);proceed()}
+  }
 }
 function handleGroup(d){
   // Duplicate envelope (retry after a lost ACK): re-ACK, never
   // re-deliver or re-apply. Checked before handling because a
   // duplicate distribution would otherwise fail as stale.
-  if(dedup.has(d.id)){client.publish(topic,groupAckPayload(d),{qos:1});return}
+  if(dedup.has(d.id)){
+    client.publish(topic,groupAckPayload(d),{qos:1});
+    // Re-send the read receipt too (it may have been the lost one);
+    // receivers dedup by member. A duplicate distribution gets no
+    // receipt: peek the kind first.
+    const peek=groupwire.peekGroupPayload(d.text);
+    if(readEnabled&&peek&&peek.kind==='group-msg')
+      try{client.publish(topic,groupReadPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
+    return;
+  }
   let r;
   try{r=groupwire.handleGroupEnvelope(group,d)}
   catch(e){console.error('群消息处理失败，不回 ACK：'+e.message);return}
-  if(r.kind==='ack')return; // tracker normally consumes these first
+  if(r.kind==='ack'||r.kind==='read'){
+    // tracker normally consumes these first; never ACK either.
+    if(r.kind==='read')onReadReceipt(r.read_id,r.from);
+    return;
+  }
   dedup.check(d.id);
   if(r.kind==='group-key'||r.kind==='group-key-stale'){
     // Distribution applied+persisted (or already held): ACK so the
@@ -162,7 +209,8 @@ function handleGroup(d){
     client.publish(topic,groupAckPayload(d),{qos:1});
     return;
   }
-  deliver(r.from,r.plain,()=>groupAckPayload(d));
+  deliver(r.from,r.plain,()=>groupAckPayload(d),
+    readEnabled?()=>groupReadPayload(d):null);
 }
 client.on('error',e=>{
   if(!connected){console.error('错误：连接 broker 失败：'+e.message+'（检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
