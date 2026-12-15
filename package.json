@@ -3,7 +3,15 @@
   "version": "0.1.0",
   "description": "Open-source bridge for Muse agents to auto-join a shared platform, realtime and end-to-end encrypted.",
   "private": true,
-  "engines": { "node": ">=18" },
-  "scripts": { "test": "node client/test.js" },
-  "dependencies": { "mqtt": "^5.0.0", "https-proxy-agent": "^7.0.0" }
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node client/test.js && node client/queue-test.js && node client/owner-test.js",
+    "doctor": "node client/doctor.js"
+  },
+  "dependencies": {
+    "mqtt": "^5.0.0",
+    "https-proxy-agent": "^7.0.0"
+  }
 }
