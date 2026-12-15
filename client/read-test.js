@@ -1,0 +1,246 @@
+// Tests for read receipts (PROTOCOL §5.1): client/read.js wiring in
+// outbox AckTracker, groupwire, owner-room. Run: node client/read-test.js
+// No broker: envelopes passed in-process, throwaway keys only.
+const assert = require('assert/strict');
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+const {
+  readReceiptsEnabled, readFor, parseReadInner, pairwiseReadText, ReadTracker,
+} = require('./read');
+const { AckTracker } = require('./outbox');
+const {
+  openGroup, prepareGroupSend, handleGroupEnvelope,
+  groupAckText, groupAckId, groupReadText, groupReadId, groupControl,
+} = require('./groupwire');
+const { openOwnerRoom, ownerWatch, ownerSend } = require('./owner-room');
+const { encryptText, loadKeys } = require('./crypto');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-read-'));
+const NAMES = ['a', 'b', 'owner', 'd'];
+const keysDirs = {}, pubs = {};
+for (const name of NAMES) {
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  keysDirs[name] = path.join(dir, name + '-keys');
+  fs.mkdirSync(keysDirs[name], { recursive: true });
+  fs.writeFileSync(path.join(keysDirs[name], name + '-x25519-private.pem'),
+    x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(keysDirs[name], name + '-ed25519-private.pem'),
+    ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  pubs[name] = {
+    from: name,
+    x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+  };
+}
+for (const name of NAMES)
+  for (const other of NAMES)
+    fs.writeFileSync(path.join(keysDirs[name], other + '-public-keys.json'),
+      JSON.stringify(pubs[other]));
+const envelope = (from, text) => {
+  let id = c.randomUUID();
+  try { id = JSON.parse(text.slice(text.indexOf('payload=') + 8)).mid || id; } catch (e) {}
+  return { from, id, ts: new Date().toISOString(), text };
+};
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+test('config: enabled by default, MB_READ_RECEIPTS=0 disables', () => {
+  assert.equal(readReceiptsEnabled({}), true);
+  assert.equal(readReceiptsEnabled({ MB_READ_RECEIPTS: '1' }), true);
+  assert.equal(readReceiptsEnabled({ MB_READ_RECEIPTS: '0' }), false);
+  assert.deepEqual(readFor({ id: 'x' }, 'b').type, 'read');
+  assert.equal(readFor('y', 'b').read_id, 'y');
+  assert.throws(() => readFor({}, 'b'), /original message id/);
+  // send-read CLI refuses while disabled, before any broker contact.
+  const r = spawnSync(process.execPath,
+    [path.join(__dirname, 'send-read.js'), c.randomUUID()],
+    { env: { ...process.env, MB_TOPIC: 't', MB_READ_RECEIPTS: '0' }, encoding: 'utf8' });
+  assert.equal(r.status, 4);
+  assert.match(r.stdout, /disabled/);
+});
+
+test('pairwise: encrypted+signed receipt consumed, never resolves waiter', async () => {
+  const keysA = loadKeys(keysDirs.a, 'a', 'b');
+  const keysB = loadKeys(keysDirs.b, 'b', 'a');
+  const msgId = c.randomUUID();
+  const envId = c.randomUUID(), ts = new Date().toISOString();
+  const text = pairwiseReadText({ keys: keysB, self: 'b', peer: 'a', readId: msgId, id: envId, ts });
+  assert.ok(!text.includes(msgId), 'read_id is inside the ciphertext');
+  const receipt = { from: 'b', id: envId, ts, text };
+  const seen = [];
+  const tracker = new AckTracker({
+    keys: keysA, self: 'a', peer: 'b',
+    onRead: (id, from) => seen.push([id, from]),
+    onAck: () => { throw new Error('read receipt must not fire onAck'); },
+  });
+  assert.equal(tracker.handle(receipt), true);
+  assert.deepEqual(seen, [[msgId, 'b']]);
+  // Not an ACK: a waiter for msgId still times out, nothing early.
+  assert.equal(await tracker.waitAck(msgId, 30), false);
+  // Duplicate receipt: consumed again (sender-side dedup by member),
+  // still no ACK semantics.
+  assert.equal(tracker.handle(receipt), true);
+  assert.equal(seen.length, 2);
+});
+
+test('pairwise: plaintext outer / stale / wrong-from receipts rejected', () => {
+  const keysA = loadKeys(keysDirs.a, 'a', 'b');
+  const keysB = loadKeys(keysDirs.b, 'b', 'a');
+  const msgId = c.randomUUID();
+  const seen = [];
+  const tracker = new AckTracker({
+    keys: keysA, self: 'a', peer: 'b', onRead: (id) => seen.push(id),
+  });
+  // Plaintext outer read (unauthenticated) does not count.
+  assert.equal(tracker.handle({
+    from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: JSON.stringify({ from: 'b', type: 'read', read_id: msgId, ts: new Date().toISOString() }),
+  }), false);
+  // Stale inner ts: replay does not count.
+  const staleTs = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const staleId = c.randomUUID();
+  assert.equal(tracker.handle({
+    from: 'b', id: staleId, ts: new Date().toISOString(),
+    text: pairwiseReadText({ keys: keysB, self: 'b', peer: 'a', readId: msgId, id: staleId, ts: staleTs }),
+  }), false);
+  // Receipt signed by d but claiming to be b: signature/from mismatch.
+  const keysD = loadKeys(keysDirs.d, 'd', 'a');
+  const forgedId = c.randomUUID(), now = new Date().toISOString();
+  assert.equal(tracker.handle({
+    from: 'b', id: forgedId, ts: now,
+    text: encryptText(JSON.stringify(readFor(msgId, 'b', now)),
+      { ...keysD, peer: pubs.a }, 'b', 'a', { id: forgedId, ts: now }),
+  }), false);
+  assert.deepEqual(seen, []);
+  // parseReadInner unit checks.
+  assert.equal(parseReadInner({ type: 'read', from: 'b', read_id: 'x', ts: now }, { from: 'b' }), 'x');
+  assert.equal(parseReadInner({ type: 'read', from: 'd', read_id: 'x', ts: now }, { from: 'b' }), null);
+  assert.equal(parseReadInner({ type: 'ack', from: 'b', ack_id: 'x', ts: now }, { from: 'b' }), null);
+});
+
+test('group: read receipts + 已读人数 (distinct members, owner excluded by default)', () => {
+  const a = openGroup({ MB_ROOM: 'rr1' }, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ MB_ROOM: 'rr1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.b, self: 'b' });
+  const owner = openGroup({ MB_ROOM: 'rr1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.owner, self: 'owner' });
+  const p = prepareGroupSend(a, 'hello room', { rotate: 'init', members: 'a,b,owner' });
+  handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  handleGroupEnvelope(owner, envelope('a', p.distributions[0]));
+  const msg = envelope('a', p.text);
+  assert.equal(handleGroupEnvelope(b, msg).plain, 'hello room');
+
+  const bRead = envelope('b', groupReadText(b, msg));
+  const ownerRead = envelope('owner', groupReadText(owner, msg));
+  // Recognised as read, not as ACK.
+  assert.equal(groupReadId(a, bRead), msg.id);
+  assert.equal(groupAckId(a, bRead), null);
+  assert.deepEqual(groupControl(a, bRead), { kind: 'read', id: msg.id, from: 'b' });
+  assert.deepEqual(handleGroupEnvelope(a, bRead), { kind: 'read', from: 'b', read_id: msg.id });
+  // ACK still recognised as ACK.
+  const bAck = envelope('b', groupAckText(b, msg));
+  assert.deepEqual(groupControl(a, bAck), { kind: 'ack', id: msg.id, from: 'b' });
+
+  // Default count: owner excluded from required.
+  const tracker = new ReadTracker(['a', 'b', 'owner'], { self: 'a' });
+  let s = tracker.record('b', msg.id);
+  assert.deepEqual([s.readCount, s.total, s.complete], [1, 1, true]);
+  s = tracker.record('b', msg.id); // duplicate: no double count
+  assert.equal(s.readCount, 1);
+  s = tracker.record('owner', msg.id); // excluded: not counted
+  assert.equal(s.readCount, 1);
+  // includeOwner: owner counts toward 已读人数.
+  const tracker2 = new ReadTracker(['a', 'b', 'owner'], { self: 'a', includeOwner: true });
+  tracker2.record('b', msg.id);
+  s = tracker2.status(msg.id);
+  assert.deepEqual([s.readCount, s.total, s.pending, s.complete], [1, 2, ['owner'], false]);
+  const ctl = groupControl(a, ownerRead);
+  s = tracker2.record(ctl.from, ctl.id);
+  assert.deepEqual([s.readCount, s.complete], [2, true]);
+  // Self / unknown message ids do not leak into counts.
+  assert.equal(tracker2.record('a', msg.id).readCount, 2);
+  assert.equal(tracker2.count(c.randomUUID()), 0);
+
+  // AckTracker extraControl: read consumed via onRead, waiter untouched.
+  const seen = [];
+  const at = new AckTracker({
+    keys: { selfX: a.selfX, selfEd: a.selfEd, peer: {} }, self: 'a', peer: 'b',
+    extraControl: (d) => groupControl(a, d),
+    onRead: (id, from) => seen.push([id, from]),
+  });
+  assert.equal(at.handle(bRead), true);
+  assert.deepEqual(seen, [[msg.id, 'b']]);
+  assert.equal(at.handle(bAck), true);
+});
+
+test('group: stale/invalid read control dropped, not delivered as msg', () => {
+  const a = openGroup({ MB_ROOM: 'rr1' }, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ MB_ROOM: 'rr1', MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.b, self: 'b' });
+  // Craft a group-encrypted read with a stale inner ts via group.js.
+  const { encryptGroupMessage } = require('./group');
+  const envId = c.randomUUID();
+  const stale = JSON.stringify({
+    from: 'b', type: 'read', read_id: c.randomUUID(),
+    ts: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+  });
+  const text = encryptGroupMessage(b.ring, stale,
+    { from: 'b', selfEd: b.selfEd, id: envId, ts: new Date().toISOString() });
+  const env = { from: 'b', id: envId, ts: new Date().toISOString(), text };
+  assert.equal(groupControl(a, env), null);
+  assert.throws(() => handleGroupEnvelope(a, env), /控制消息/);
+});
+
+test('owner: watch silent by default, MB_OWNER_READ=1 receipts, global off wins', () => {
+  const a = openGroup({ MB_ROOM: 'rr2' }, { keysDir: keysDirs.a, self: 'a' });
+  const p = prepareGroupSend(a, 'hi owner', { rotate: 'init', members: 'a,b,owner' });
+  const dist = envelope('a', p.distributions[0]);
+  const msg = envelope('a', p.text);
+
+  const quiet = openOwnerRoom({ MB_ROOM: 'rr2', MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.owner });
+  assert.equal(quiet.ownerRead, false);
+  let r = ownerWatch(quiet, dist);
+  assert.equal(r.readText, null);
+  r = ownerWatch(quiet, msg);
+  assert.equal(r.plain, 'hi owner');
+  assert.equal(r.ackText, null);
+  assert.equal(r.readText, null, 'owner watch sends no read receipt by default');
+
+  const loud = openOwnerRoom(
+    { MB_ROOM: 'rr2', MB_MEMBERS: 'a,b,owner', MB_OWNER_READ: '1' },
+    { keysDir: keysDirs.owner });
+  assert.equal(loud.ownerRead, true);
+  r = ownerWatch(loud, msg);
+  assert.ok(r.readText);
+  assert.equal(r.ackText, null, 'read receipt is not an ACK');
+  assert.deepEqual(groupControl(a, envelope('owner', r.readText)),
+    { kind: 'read', id: msg.id, from: 'owner' });
+  // Inbound read receipt: owner never ACKs/reads it back.
+  const b = openGroup({ MB_ROOM: 'rr2', MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.b, self: 'b' });
+  handleGroupEnvelope(b, dist);
+  r = ownerWatch(loud, envelope('b', groupReadText(b, msg)));
+  assert.equal(r.kind, 'read');
+  assert.equal(r.ackText, null);
+  assert.equal(r.readText, null);
+
+  const off = openOwnerRoom(
+    { MB_ROOM: 'rr2', MB_MEMBERS: 'a,b,owner', MB_OWNER_READ: '1', MB_READ_RECEIPTS: '0' },
+    { keysDir: keysDirs.owner });
+  assert.equal(off.ownerRead, false, 'MB_READ_RECEIPTS=0 overrides MB_OWNER_READ');
+  assert.equal(ownerWatch(off, msg).readText, null);
+
+  // ownerSend carries a read tracker for the room.
+  const sent = ownerSend(loud, 'instruction');
+  assert.ok(sent.readTracker);
+  assert.deepEqual(sent.readTracker.status(sent.id).pending, ['a', 'b']);
+});
+
+(async () => {
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    try { await fn(); console.log('ok - ' + name); }
+    catch (e) { failed++; console.error('FAIL - ' + name + '\n  ' + (e.stack || e)); }
+  }
+  if (failed) { console.error(failed + ' read-receipt test(s) failed'); process.exit(1); }
+  console.log('all read-receipt tests passed (' + tests.length + ')');
+})();

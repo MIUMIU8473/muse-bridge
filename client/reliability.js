@@ -44,6 +44,7 @@ class Dedup{
     return true; }
 }
 function ackFor(msg,self){return {from:self,type:'ack',ack_id:msg.id,ts:new Date().toISOString()}}
+const {readFor}=require('./read'); // §5.1 read receipt, next to ackFor
 // publish(payloadObj) -> Promise; waitAck(id,timeoutMs) -> Promise<boolean>
 // id: reuse a caller-supplied message id (offline-queue flush rounds
 // keep the original id so peer dedup suppresses duplicate delivery);
@@ -61,4 +62,4 @@ async function sendWithRetry({publish,waitAck,text,from,retries=3,timeoutMs=6000
   }
   return {id,attempts:retries+1,acked:false};
 }
-module.exports={Dedup,ackFor,sendWithRetry};
+module.exports={Dedup,ackFor,readFor,sendWithRetry};

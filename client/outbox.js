@@ -22,6 +22,7 @@ const path = require('path');
 const { OfflineQueue } = require('./queue');
 const { sendWithRetry } = require('./reliability');
 const { decryptText } = require('./crypto');
+const { parseReadInner } = require('./read');
 const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv } = require('./envelope');
 
@@ -74,22 +75,36 @@ function enqueueMessage(queue, { id, from, to, text }) {
 class AckTracker {
   // extraAck(d) -> ack_id|null optionally recognises ACKs the pairwise
   // path cannot (group-mode ACKs from any approved member, groupwire.js).
-  constructor({ keys, self, peer, onAck, extraAck, now } = {}) {
+  // extraControl(d) -> {kind:'ack'|'read',id,from}|null is the newer
+  // form that also recognises read receipts (§5.1); onRead(readId,from)
+  // fires for a verified receipt. A receipt is consumed (handle
+  // returns true, caller must not ACK/deliver it) but never resolves
+  // a waiter or drops a queue item — only an ACK does.
+  constructor({ keys, self, peer, onAck, onRead, extraAck, extraControl, now } = {}) {
     this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
+    this.onRead = onRead || null;
     this.now = now || (() => Date.now());
     this.extraAck = extraAck || null;
+    this.extraControl = extraControl || null;
     this.waiters = new Map();
     this.early = new Set(); // ACK arrived before waitAck registered
   }
-  // Feed a parsed outer envelope. Returns true when it was an ACK for
-  // us (consumed; never delivered, never re-ACKed), false otherwise.
+  // Feed a parsed outer envelope. Returns true when it was an ACK or
+  // read receipt for us (consumed; never delivered, never re-ACKed),
+  // false otherwise.
   handle(d) {
-    let ackId = null;
-    if (this.extraAck &&
+    let ackId = null, readId = null, readFrom = null;
+    if ((this.extraControl || this.extraAck) &&
         !validateEnvelope(d, { maxAgeMs: maxAgeFromEnv() })) {
-      try { ackId = this.extraAck(d); } catch (e) { ackId = null; }
+      try {
+        if (this.extraControl) {
+          const ctl = this.extraControl(d);
+          if (ctl && ctl.kind === 'ack') ackId = ctl.id;
+          else if (ctl && ctl.kind === 'read') { readId = ctl.id; readFrom = ctl.from; }
+        } else ackId = this.extraAck(d);
+      } catch (e) { ackId = null; readId = null; }
     }
-    if (!ackId) {
+    if (!ackId && !readId) {
       if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
       try {
         const inner = JSON.parse(decryptText(d.text, this.keys,
@@ -102,7 +117,16 @@ class AckTracker {
             typeof inner.ack_id === 'string' && inner.ack_id &&
             ackTsFresh(inner.ts, { now: this.now(), maxAgeMs: maxAgeFromEnv() }))
           ackId = inner.ack_id;
-      } catch (e) { /* not an ACK we can verify: caller treats as message */ }
+        else {
+          readId = parseReadInner(inner,
+            { from: this.peer, now: this.now(), maxAgeMs: maxAgeFromEnv() });
+          if (readId) readFrom = this.peer;
+        }
+      } catch (e) { /* not an ACK/read we can verify: caller treats as message */ }
+    }
+    if (readId) {
+      if (this.onRead) this.onRead(readId, readFrom);
+      return true; // consumed; never ACK a read receipt
     }
     if (!ackId) return false;
     if (this.onAck) this.onAck(ackId);

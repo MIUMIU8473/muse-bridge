@@ -30,12 +30,18 @@
 // or an applied distribution with an inner {type:'ack',ack_id}
 // encrypted under the current epoch key. The sender accepts the first
 // verified ACK from any approved member (per-member ACK tracking is
-// still open, PROTOCOL §8); the offline queue therefore drops an item
+// in owner-room.js); the offline queue therefore drops an item
 // on first ACK, exactly as in pairwise mode.
+// Read receipts (§5.1): inner {type:'read',read_id}, same group
+// encryption, sent for room messages only (never for a distribution,
+// an ACK, or another read receipt) and never ACKed themselves.
+// MB_READ_RECEIPTS=0 disables sending; ReadTracker (read.js) counts
+// distinct members who read a message (群已读人数).
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
   requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
+const { parseReadInner } = require('./read');
 const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   encryptGroupMessage, decryptGroupMessage,
@@ -233,21 +239,29 @@ function peekGroupPayload(text) {
   return p;
 }
 
-// Group ACK payload for envelope d, encrypted under the current epoch.
-function groupAckText(ctx, d, ackEnvId) {
+// Group control payload (ACK §5 / read receipt §5.1) for envelope d,
+// encrypted under the current epoch. kind: 'ack' | 'read'.
+function groupControlText(ctx, kind, d, envId) {
   const ts = new Date().toISOString();
-  const inner = JSON.stringify({
-    from: ctx.self, type: 'ack', ack_id: d.id, ts,
-  });
+  const inner = JSON.stringify(kind === 'read'
+    ? { from: ctx.self, type: 'read', read_id: d.id, ts }
+    : { from: ctx.self, type: 'ack', ack_id: d.id, ts });
   const text = encryptGroupMessage(ctx.ring, inner,
-    { from: ctx.self, selfEd: ctx.selfEd, id: ackEnvId || c.randomUUID(), ts });
+    { from: ctx.self, selfEd: ctx.selfEd, id: envId || c.randomUUID(), ts });
   save(ctx); // persist the rotation message counter
   return text;
 }
+function groupAckText(ctx, d, ackEnvId) {
+  return groupControlText(ctx, 'ack', d, ackEnvId);
+}
+function groupReadText(ctx, d, readEnvId) {
+  return groupControlText(ctx, 'read', d, readEnvId);
+}
 
-// If envelope d is a verified group ACK for us, return its ack_id,
-// else null. Used by the offline-queue AckTracker (outbox.js).
-function groupAckId(ctx, d) {
+// If envelope d is a verified group ACK or read receipt for us,
+// return {kind:'ack'|'read', id, from}, else null. Used by the
+// offline-queue AckTracker (outbox.js extraControl).
+function groupControl(ctx, d) {
   try {
     refresh(ctx);
     if (!d || d.from === ctx.self || !isApproved(ctx, d.from)) return null;
@@ -262,15 +276,31 @@ function groupAckId(ctx, d) {
     const inner = JSON.parse(plain);
     if (inner && inner.type === 'ack' && inner.from === d.from &&
         typeof inner.ack_id === 'string' && inner.ack_id &&
-        ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() })) return inner.ack_id;
-  } catch (e) { /* not a verifiable group ACK */ }
+        ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
+      return { kind: 'ack', id: inner.ack_id, from: d.from };
+    const readId = parseReadInner(inner,
+      { from: d.from, maxAgeMs: maxAgeFromEnv() });
+    if (readId) return { kind: 'read', id: readId, from: d.from };
+  } catch (e) { /* not a verifiable group ACK/read */ }
   return null;
+}
+
+// If envelope d is a verified group ACK for us, return its ack_id,
+// else null. (A read receipt is not an ACK and returns null here.)
+function groupAckId(ctx, d) {
+  const ctl = groupControl(ctx, d);
+  return ctl && ctl.kind === 'ack' ? ctl.id : null;
+}
+function groupReadId(ctx, d) {
+  const ctl = groupControl(ctx, d);
+  return ctl && ctl.kind === 'read' ? ctl.id : null;
 }
 
 // Handle one inbound envelope in group mode. Envelope sanity/replay
 // (envelope.js) and dedup stay with the caller, as in pairwise mode.
 // Returns one of:
 //   {kind:'ack', from, ack_id}        verified group ACK (never re-ACK)
+//   {kind:'read', from, read_id}      verified read receipt (never ACK)
 //   {kind:'group-key', from, epoch, reason, members, applied:true}
 //   {kind:'group-key-stale', from, epoch}  already hold this/older epoch:
 //                                     caller may ACK so retries stop
@@ -322,12 +352,21 @@ function handleGroupEnvelope(ctx, d) {
   const plain = decryptGroupMessage(ctx.ring, d.text, { senderEd, expectFrom: d.from,
     expectId: d.id, requireBinding: requireBindingFromEnv(),
     maxAgeMs: innerMaxAgeFromEnv() });
-  try {
-    const inner = JSON.parse(plain);
-    if (inner && inner.type === 'ack' && inner.from === d.from &&
+  let inner = null;
+  try { inner = JSON.parse(plain); } catch (e) { /* legacy/plain room message body */ }
+  if (inner && (inner.type === 'ack' || inner.type === 'read')) {
+    // Control plaintext: valid ones are consumed, invalid/stale ones
+    // are dropped (throw -> caller does not ACK or deliver them as
+    // a room message).
+    if (inner.type === 'ack' && inner.from === d.from &&
+        typeof inner.ack_id === 'string' && inner.ack_id &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
       return { kind: 'ack', from: d.from, ack_id: inner.ack_id };
-  } catch (e) { /* legacy/plain room message body */ }
+    const readId = parseReadInner(inner,
+      { from: d.from, maxAgeMs: maxAgeFromEnv() });
+    if (readId) return { kind: 'read', from: d.from, read_id: readId };
+    throw new Error('不合法或已过期的群 ' + inner.type + ' 控制消息，不回 ACK');
+  }
   return { kind: 'msg', from: d.from, plain };
 }
 
@@ -335,5 +374,6 @@ module.exports = {
   parseMembers, loadSelfKeys, loadPublicKeys, groupFileFromEnv,
   openGroup, approvedMembers, isApproved, refresh, save,
   prepareGroupSend, peekGroupPayload, groupAckText, groupAckId,
+  groupReadText, groupReadId, groupControl, groupControlText,
   handleGroupEnvelope,
 };

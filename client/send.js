@@ -14,6 +14,8 @@
 // Env: MB_TOPIC (required, private), MB_SELF, MB_PEER, MB_KEYS_DIR,
 // MB_BROKER, MB_ACK_TIMEOUT_MS, MB_CONNECT_TIMEOUT_MS, MB_QUEUE,
 // MB_QUEUE_FILE, MB_QUEUE_MAX, MB_QUEUE_MAX_RETRIES, MB_QUEUE_FLUSH_MS,
+// MB_READ_RECEIPTS (listen/send-read; receipts seen here are logged,
+// group 已读人数 counted, never ACKed),
 // MB_ROOM, MB_MEMBERS, MB_GROUP_FILE, MB_GROUP_ROTATE,
 // MB_GROUP_AUTO_ROTATE (group mode, see client/groupwire.js)
 const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
@@ -21,6 +23,7 @@ const {loadKeys,encryptText}=require('./crypto');
 const {sendWithRetry}=require('./reliability');
 const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
+const {ReadTracker}=require('./read');
 const {keysDirFromEnv}=require('./paths');
 const t0=Date.now(),timing=process.env.MB_TIMING==='1';
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
@@ -79,8 +82,17 @@ if(group){try{groupwire.save(group)}catch(e){console.error('警告：保存群�
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
+let readTracker=null;
 const tracker=new AckTracker({keys,self,peer,onAck:()=>logT('收到 ACK'),
-  extraAck:group?(d=>groupwire.groupAckId(group,d)):null});
+  onRead:(readId,from)=>{
+    if(group){
+      if(!readTracker)readTracker=new ReadTracker(
+        groupwire.approvedMembers(group)||[],{self});
+      const s=readTracker.record(from,readId);
+      console.error('[已读] '+from+' 已读 '+readId+'，群已读人数 '+s.readCount+'/'+s.total);
+    }else console.error('[已读] '+from+' 已读 '+readId);
+  },
+  extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);
 const waitAck=(ackId,ms)=>tracker.waitAck(ackId,ms);
 let finished=false,lastError=null;
@@ -113,7 +125,8 @@ safety.unref&&safety.unref();
 client.on('message',(t,m)=>{
   if(m.length>1024*1024)return;
   let d;try{d=JSON.parse(m.toString())}catch(e){return}
-  tracker.handle(d); // only encrypted signed inner ACKs count
+  tracker.handle(d); // only encrypted signed inner ACKs count;
+  // read receipts are logged/counted, never ACKed, never resolve a send
 });
 client.on('error',e=>{lastError=e}); // reconnectPeriod retries; connect deadline decides
 const connectTimer=setTimeout(()=>finish(false,'连接 broker 超时'+(lastError?'：'+lastError.message:''),true),connectTimeoutMs);

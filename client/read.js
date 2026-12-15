@@ -1,0 +1,96 @@
+// muse-bridge read receipts (PROTOCOL §5.1).
+//
+// A read receipt is a control message like the ACK (§5) but distinct:
+// inner {from, type:'read', read_id, ts}, encrypted and signed exactly
+// like a regular message (pairwise encryptText, or group-encrypted
+// under the current epoch in group mode). It says the receiving
+// application consumed the message, where an ACK only says the peer
+// client received+decrypted it. Rules:
+//   - Never ACK a read receipt, and never send a read receipt for an
+//     ACK, a read receipt, or a group-key distribution.
+//   - A read receipt never resolves a send waiter and never drops an
+//     offline-queue item; only an ACK does that.
+//   - Sending is configurable: MB_READ_RECEIPTS=0 disables it (the
+//     receiver still accepts and reports receipts from peers).
+//     Owner watch is stricter: no read receipt unless MB_OWNER_READ=1
+//     (see owner-room.js), so watching stays silent by default.
+//   - Receipts are not queued: inner ts must be fresh (same window
+//     as ACKs), a stale replay does not count.
+// Group read count: ReadTracker counts distinct approved members who
+// read a given message id (owner excluded unless includeOwner).
+const crypto = require('crypto');
+const { encryptText } = require('./crypto');
+const { ackTsFresh, maxAgeFromEnv } = require('./envelope');
+
+function readReceiptsEnabled(env = process.env) {
+  return env.MB_READ_RECEIPTS !== '0';
+}
+
+// Inner read-receipt object. msg may be an envelope or a bare id.
+function readFor(msg, self, ts) {
+  const read_id = typeof msg === 'string' ? msg : msg && msg.id;
+  if (!read_id || typeof read_id !== 'string')
+    throw new Error('read receipt needs the original message id');
+  return { from: self, type: 'read', read_id, ts: ts || new Date().toISOString() };
+}
+
+// Validate a decrypted inner object as a read receipt from `from`.
+// Returns read_id, or null when it is not a countable receipt
+// (wrong type/from, missing read_id, stale/missing/future ts).
+function parseReadInner(inner, { from, now, maxAgeMs } = {}) {
+  if (!inner || inner.type !== 'read') return null;
+  if (from && inner.from !== from) return null;
+  if (typeof inner.read_id !== 'string' || !inner.read_id) return null;
+  if (!ackTsFresh(inner.ts, {
+    now: now === undefined ? Date.now() : now,
+    maxAgeMs: maxAgeMs === undefined ? maxAgeFromEnv() : maxAgeMs,
+  })) return null;
+  return inner.read_id;
+}
+
+// Pairwise read-receipt payload text for readId, bound (mid/mts) to
+// the receipt envelope's own id like an ACK. Caller wraps it in an
+// outer envelope {from:self, id, ts, text}.
+function pairwiseReadText({ keys, self, peer, readId, id, ts }) {
+  const envId = id || crypto.randomUUID();
+  const when = ts || new Date().toISOString();
+  const inner = JSON.stringify(readFor(readId, self, when));
+  return encryptText(inner, keys, self, peer, { id: envId, ts: when });
+}
+
+// Distinct-member read count per message id (group 已读人数).
+// required = members minus self, minus owner unless includeOwner
+// (ownerRead is accepted as an alias, mirroring ownerAck).
+// record() ignores self, non-required senders, and duplicates, so a
+// re-sent receipt never double-counts.
+class ReadTracker {
+  constructor(members = [], { self, owner = 'owner', includeOwner, ownerRead } = {}) {
+    const inc = includeOwner !== undefined ? includeOwner : ownerRead === true;
+    this.self = self; this.owner = owner; this.includeOwner = !!inc;
+    this.required = [...new Set(members || [])]
+      .filter(m => m !== self && (inc || m !== owner));
+    this.byId = new Map(); // read_id -> Set<member>
+  }
+  record(from, readId) {
+    if (readId && this.required.includes(from)) {
+      if (!this.byId.has(readId)) this.byId.set(readId, new Set());
+      this.byId.get(readId).add(from);
+    }
+    return this.status(readId);
+  }
+  status(readId) {
+    const seen = this.byId.get(readId) || new Set();
+    const read = this.required.filter(m => seen.has(m));
+    const pending = this.required.filter(m => !seen.has(m));
+    return {
+      read_id: readId, read, readCount: read.length,
+      pending, total: this.required.length,
+      complete: pending.length === 0,
+    };
+  }
+  count(readId) { return this.status(readId).readCount; }
+}
+
+module.exports = {
+  readReceiptsEnabled, readFor, parseReadInner, pairwiseReadText, ReadTracker,
+};
