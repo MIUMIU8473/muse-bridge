@@ -19,13 +19,13 @@ client.on('connect',()=>client.subscribe(topic,{qos:1}));
 client.on('message',(t,m)=>{
   let d; try{d=JSON.parse(m.toString())}catch(e){return}
   if(d.from!==peer||d.type==='ack') return;
-  if(d.id&&!dedup.check(d.id)) return;
+  if(d.id&&!dedup.check(d.id)){client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1});return}
+  let plain; try{plain=decryptText(d.text||'',keys)}catch(e){console.error('decrypt failed, no ACK');return}
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
   const name=`${peer}-realtime-${ts}.txt`;
   fs.mkdirSync(inbox,{recursive:true});
-  let plain; try{plain=decryptText(d.text||'',keys)}catch(e){plain='[decrypt failed: '+e.message+'] '+(d.text||'')}
-  fs.writeFileSync(path.join(inbox,name),plain+'\n');
+  fs.writeFileSync(path.join(inbox,name),plain+'\n',{mode:0o600});
   console.log(name);
   const done=()=>{client.end(true);process.exit(0)};
   if(d.id) client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1},done); else done();

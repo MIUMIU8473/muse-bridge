@@ -20,7 +20,7 @@ function encryptText(text,keys,from,to){
   return 'payload='+JSON.stringify(out);
 }
 function decryptText(text,keys){
-  const i=text.indexOf('payload='); if(i<0) return text;
+  const i=text.indexOf('payload='); if(i<0) throw new Error('plaintext rejected: encrypted payload required');
   const payload=JSON.parse(text.slice(i+8).trim());
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),keys.peer.ed25519,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
