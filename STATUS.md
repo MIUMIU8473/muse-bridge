@@ -61,3 +61,7 @@
 ## Mua 状态 (2026-12-15 21:56 AEDT)
 - 已读回执（feature/read-receipt）：内层 {type:'read',read_id} 加密签名（pairwise/群加密同 ACK），永不回 ACK、不解 send 等待/不删队列；listen 投递入 inbox 后 ACK+已读，MB_READ_RECEIPTS=0 可关发送（手动 client/send-read.js）；群已读人数 ReadTracker（去重、owner 默认不计）；owner watch 默认不发已读，MB_OWNER_READ=1 才发且全局关闭优先
 - 测试: read 6/6 新增，npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 daemon)
+- 长连接 daemon（feature/daemon）：常驻连接+Unix socket，发送省连接/订阅耗时；部署脚本同步到仓库 client（已读回执+内层绑定）后双向实测，再开强制内层绑定
+- 测试: daemon 8/8 新增，npm test 全套见 PR

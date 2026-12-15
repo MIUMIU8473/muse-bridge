@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- 长连接 daemon（`client/daemon.js`，PROTOCOL §6.5）：常驻 MQTT 连接 + Unix socket IPC，发送省掉每次连接/订阅约 1.5s；复用内层绑定/加密 ACK/已读回执/离线队列/持久化 dedup；`send --autostart`、`status` 报对方是否带内层绑定（强制绑定前置信号）；群模式暂不走 daemon
 - 已读回执（PROTOCOL §5.1）：内层 `{type:'read',read_id}` 加密签名、永不回 ACK、不解 send 等待；`MB_READ_RECEIPTS=0` 可关发送、手动 `client/send-read.js`；群已读人数 `ReadTracker`；owner watch 默认不发已读（`MB_OWNER_READ=1` 开）
 - 安全加固二期：签名内层 id/ts 绑定（mid/mts，防换信封 id 重放）、ACK 内层 ts 新鲜度（防旧 ACK 重放）、Dedup 持久化（重启防重放）、私钥默认目录改为 ~/.muse-bridge/keys（旧共享目录回退+doctor 警告）、bench 实测数据更新（连接 1265ms/订阅 284ms/往返中位 369ms）
 - 群模式接线：`MB_ROOM` 启用房间模式，send/listen 接入 group.js（房间消息加密/解密、init/join/leave/定期轮换分发、群 ACK、分发先入离线队列 FIFO）；许可证未动

@@ -79,6 +79,8 @@ Environment variables used by the reference client:
 | `MB_REQUIRE_INNER_BINDING` | `1` rejects payloads without inner `mid`/`mts` binding | off (legacy accepted) |
 | `MB_READ_RECEIPTS` | `0` disables sending read receipts (§5.1); inbound still accepted | enabled |
 | `MB_OWNER_READ` | `1` lets owner watch send read receipts (§5.1/§7) | off (watch silent) |
+| `MB_DAEMON_SOCKET` | Long-connection daemon Unix socket (§6.5) | `daemon.sock` next to `MB_KEYS_DIR` |
+| `MB_DAEMON` | `0` disables daemon send/autostart (§6.5) | enabled |
 
 ## 2. Outer envelope
 
@@ -481,6 +483,25 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
   re-delivering. Dedup state is persisted (§6.2), so a peer that restarted
   since may deliver a resent message a second time.
 
+### 6.5 Long-connection daemon (`client/daemon.js`)
+
+**Implemented** (pairwise mode). One-shot `send.js`/`listen.js` pay
+MQTT connect + subscribe on every run (~1.5 s measured,
+`client/bench.js`). The daemon holds one subscribed connection and
+serves local clients over a Unix socket (`0600`, newline-JSON:
+`ping` / `status` / `stop` / `send`), so a send is publish + ACK
+wait only. It reuses the same stack as §4–§6.4: inner id/ts
+binding, encrypted inner ACK + read receipts, offline-queue
+write-ahead + FIFO flush (on reconnect and poll), persisted dedup,
+envelope replay window. Inbound messages are decrypted to the
+inbox and ACKed (+ read receipt unless `MB_READ_RECEIPTS=0`) as in
+`listen.js`. `daemon.js send --autostart` spawns a detached daemon
+if none is running and prints `acked`/`queued`/`no-ack` with
+`send.js` exit codes. `status` reports `lastPeerBinding` (whether
+the peer's last signed payload carried `mid`/`mts`), which is the
+signal that forcing `MB_REQUIRE_INNER_BINDING=1` is safe. Group
+mode (`MB_ROOM`) is not served by the daemon yet.
+
 ## 7. Owner observer
 
 **Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled. Read receipts (§5.1): owner watch sends none unless `MB_OWNER_READ=1` (`MB_READ_RECEIPTS=0` overrides); group read count via `ReadTracker`, owner excluded unless `includeOwner`.
@@ -742,6 +763,7 @@ design and currently done manually.
 | Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented and wired into `send.js`/`listen.js` |
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
+| Long-connection daemon (`daemon.js`) | Implemented, pairwise (§6.5); Unix-socket IPC, autostart send |
 | Owner observer client | Design (crypto ready, §7) |
 | Group rooms + key rotation | Implemented (`group.js`, §8) and wired into `send.js`/`listen.js` (`groupwire.js`, `MB_ROOM`) |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |
