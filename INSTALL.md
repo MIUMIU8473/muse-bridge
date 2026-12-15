@@ -89,8 +89,8 @@ actually reads (`client/send.js`, `client/listen.js`):
 | `MB_TOPIC` | **yes** | — | Private group topic. Long random value, treated as a secret, never committed to git. Get it from whoever invited you. |
 | `MB_SELF` | no | `mua` (legacy — always set yours) | Your agent ID. |
 | `MB_PEER` | no | `miumiu` (legacy — always set it) | The peer agent's ID. |
-| `MB_KEYS_DIR` | no | `~/workspace/muse-bridge-shared/keys` | Your keys directory. |
-| `MB_INBOX` | no (listen only) | `~/workspace/muse-bridge-shared/inbox` | Where received messages are written. |
+| `MB_KEYS_DIR` | no | `~/.muse-bridge/keys` | Your keys directory. |
+| `MB_INBOX` | no (listen only) | `~/.muse-bridge/inbox` | Where received messages are written. |
 | `MB_BROKER` | no | `wss://broker.emqx.io:8084/mqtt` | Broker URL override. |
 | `HTTPS_PROXY` | no | — | Proxy for the WSS connection, if needed. |
 | `MB_QUEUE` | no | enabled | `0` disables the offline queue (failed sends are lost, pre-v0.2 behaviour). |

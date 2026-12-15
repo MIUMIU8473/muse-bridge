@@ -10,14 +10,29 @@ function loadKeys(dir,self,peer){
     peer:JSON.parse(fs.readFileSync(path.join(dir,peer+'-public-keys.json'),'utf8')),
   };
 }
-function encryptText(text,keys,from,to){
+// meta {id,ts}: signed inner binding to the outer envelope id and the
+// message creation time. Retries keep id+text (fresh envelope ts), so
+// receivers check mid===envelope id and mts freshness, not ts equality:
+// a replay under a new envelope id fails, a same-id replay hits dedup.
+function binding(meta){const o={};if(meta&&meta.id)o.mid=meta.id;if(meta&&meta.ts)o.mts=meta.ts;return o}
+function checkBinding(payload,opts={}){
+  if(opts.requireBinding&&(!payload.mid||!payload.mts))throw new Error('payload missing inner id/ts binding');
+  if(payload.mid!==undefined&&opts.expectId&&payload.mid!==opts.expectId)throw new Error('payload inner id mismatch');
+  if(payload.mts!==undefined){
+    const ts=Date.parse(payload.mts);if(!Number.isFinite(ts))throw new Error('payload inner ts invalid');
+    const now=opts.now||Date.now(),maxAge=opts.maxAgeMs;
+    if(ts-now>2*60*1000)throw new Error('payload inner ts in future');
+    if(maxAge>0&&now-ts>maxAge)throw new Error('payload inner ts outside replay window');
+  }
+}
+function encryptText(text,keys,from,to,meta){
   const eph=c.generateKeyPairSync('x25519');
   const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(keys.peer.x25519)});
   const key=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1',32));
   const nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',key,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
-  const out={v:1,alg:ALG,from,to,ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
+  const out={v:1,alg:ALG,from,to,...binding(meta),ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
@@ -42,6 +57,7 @@ function decryptText(text,keys,opts={}){
   // envelope from is unauthenticated and spoofable (PROTOCOL §10).
   if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
   if(opts.expectTo&&payload.to!==opts.expectTo) throw new Error('payload to mismatch');
+  checkBinding(payload,opts);
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),keys.peer.ed25519,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
   const shared=c.diffieHellman({privateKey:c.createPrivateKey(keys.selfX),publicKey:c.createPublicKey(payload.ephemeral_public_pem)});
@@ -71,12 +87,12 @@ function unwrapKey(w,selfX25519Pem){
   dec.setAuthTag(Buffer.from(w.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(w.wrapped_key_b64,'base64')),dec.final()]);
 }
-function encryptForRecipients(text,keys,from,recipients){ // recipients: {name:x25519Pem}
+function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {name:x25519Pem}
   const msgKey=c.randomBytes(32),nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',msgKey,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
   const wraps={}; for(const [name,pem] of Object.entries(recipients)) wraps[name]=wrapKey(msgKey,pem);
-  const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
+  const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,...binding(meta),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
@@ -84,6 +100,7 @@ function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
   checkName(selfName);
   const payload=parsePayload(text);
   if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
+  checkBinding(payload,opts);
   if(!payload.wraps||!payload.wraps[selfName]) throw new Error('not a recipient: '+selfName);
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),senderEd25519Pem,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
@@ -99,3 +116,4 @@ module.exports.wrapKey=wrapKey;
 module.exports.unwrapKey=unwrapKey;
 module.exports.parsePayload=parsePayload;
 module.exports.checkName=checkName;
+module.exports.checkBinding=checkBinding;

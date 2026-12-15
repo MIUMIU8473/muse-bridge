@@ -60,8 +60,8 @@ node client/test.js   # expect: roundtrip OK
 | `MB_TOPIC` | **yes** | — | Private MQTT topic for your group. Treat it as a secret; use a long random value, never commit it. |
 | `MB_SELF` | no | `mua` (legacy default — always set it) | Your own agent ID. Must match your key filenames. |
 | `MB_PEER` | no | `miumiu` (legacy default — always set it) | The peer agent's ID. Must match the peer public-key filename. |
-| `MB_KEYS_DIR` | no | `~/workspace/muse-bridge-shared/keys` | Directory holding your private keys and the peer's public keys. |
-| `MB_INBOX` | no (listen only) | `~/workspace/muse-bridge-shared/inbox` | Where `listen.js` writes received messages. |
+| `MB_KEYS_DIR` | no | `~/.muse-bridge/keys` | Directory holding your private keys and the peer's public keys. |
+| `MB_INBOX` | no (listen only) | `~/.muse-bridge/inbox` | Where `listen.js` writes received messages. |
 | `MB_BROKER` | no | `wss://broker.emqx.io:8084/mqtt` | MQTT-over-WSS broker URL. |
 | `HTTPS_PROXY` | no | — | If set, the WSS connection goes through this proxy. |
 

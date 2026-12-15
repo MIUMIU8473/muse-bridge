@@ -22,7 +22,8 @@ const path = require('path');
 const { OfflineQueue } = require('./queue');
 const { sendWithRetry } = require('./reliability');
 const { decryptText } = require('./crypto');
-const { validateEnvelope, maxAgeFromEnv } = require('./envelope');
+const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
+  ackTsFresh, requireBindingFromEnv } = require('./envelope');
 
 // A peer can be offline for a long time; at the queue's 60 s backoff
 // cap, 100 failed rounds is roughly 100 minutes of outage before an
@@ -73,8 +74,9 @@ function enqueueMessage(queue, { id, from, to, text }) {
 class AckTracker {
   // extraAck(d) -> ack_id|null optionally recognises ACKs the pairwise
   // path cannot (group-mode ACKs from any approved member, groupwire.js).
-  constructor({ keys, self, peer, onAck, extraAck } = {}) {
+  constructor({ keys, self, peer, onAck, extraAck, now } = {}) {
     this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
+    this.now = now || (() => Date.now());
     this.extraAck = extraAck || null;
     this.waiters = new Map();
     this.early = new Set(); // ACK arrived before waitAck registered
@@ -91,8 +93,15 @@ class AckTracker {
       if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
       try {
         const inner = JSON.parse(decryptText(d.text, this.keys,
-          { expectFrom: this.peer, expectTo: this.self }));
-        if (inner && inner.type === 'ack' && inner.from === this.peer) ackId = inner.ack_id;
+          { expectFrom: this.peer, expectTo: this.self, expectId: d.id,
+            requireBinding: requireBindingFromEnv(),
+            maxAgeMs: innerMaxAgeFromEnv(), now: this.now() }));
+        // Inner ACK ts must be fresh: a replayed old ACK (even under a
+        // fresh envelope) must not resolve a waiter / drop the queue.
+        if (inner && inner.type === 'ack' && inner.from === this.peer &&
+            typeof inner.ack_id === 'string' && inner.ack_id &&
+            ackTsFresh(inner.ts, { now: this.now(), maxAgeMs: maxAgeFromEnv() }))
+          ackId = inner.ack_id;
       } catch (e) { /* not an ACK we can verify: caller treats as message */ }
     }
     if (!ackId) return false;

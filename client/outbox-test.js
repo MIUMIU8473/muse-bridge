@@ -177,7 +177,7 @@ test('AckTracker: only encrypted signed inner ACKs resolve waiters', async () =>
   // Early ACK (before waitAck registers) is buffered.
   const id2 = c.randomUUID();
   const ack2 = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
-    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id2 }), kb, 'b', 'a') };
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id2, ts: new Date().toISOString() }), kb, 'b', 'a') };
   assert.equal(tracker.handle(ack2), true);
   assert.equal(await tracker.waitAck(id2, 10), true);
   // Plaintext outer ACK is unauthenticated: ignored.
@@ -191,8 +191,25 @@ test('AckTracker: only encrypted signed inner ACKs resolve waiters', async () =>
   assert.equal(tracker.handle(regular), false);
   // Inner from not the peer: ignored even though b signed the payload.
   const forged = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
-    text: encryptText(JSON.stringify({ from: 'c', type: 'ack', ack_id: id3 }), kb, 'b', 'a') };
+    text: encryptText(JSON.stringify({ from: 'c', type: 'ack', ack_id: id3, ts: new Date().toISOString() }), kb, 'b', 'a') };
   assert.equal(tracker.handle(forged), false);
+  // Stale / missing inner ACK ts: replayed ACK must not resolve.
+  const stale = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id3,
+      ts: new Date(Date.now() - 11 * 60 * 1000).toISOString() }), kb, 'b', 'a') };
+  assert.equal(tracker.handle(stale), false, 'stale ACK ts rejected');
+  const noTs = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id3 }), kb, 'b', 'a') };
+  assert.equal(tracker.handle(noTs), false, 'ACK without ts rejected');
+  // Inner binding: ACK payload bound to a different envelope id rejected.
+  const boundId = c.randomUUID();
+  const bound = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id3,
+      ts: new Date().toISOString() }), kb, 'b', 'a',
+      { id: boundId, ts: new Date().toISOString() }) };
+  assert.equal(tracker.handle(bound), false, 'inner id != envelope id rejected');
+  bound.id = boundId;
+  assert.equal(tracker.handle(bound), true, 'matching inner binding accepted');
 });
 
 test('queue env config: disable, file path, retry defaults/overrides', () => {

@@ -4,7 +4,8 @@ const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
-const { validateEnvelope } = require('./envelope');
+const { validateEnvelope, ackTsFresh } = require('./envelope');
+const { keysDirFromEnv, inboxFromEnv, isLegacyDir } = require('./paths');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-'));
 const pub = {}; // name -> {x25519, ed25519} public PEMs
@@ -271,6 +272,71 @@ test('validateEnvelope: peer, UUID id, attempt, replay window', () => {
   assert.match(validateEnvelope(null, { peer: 'b', now }), /信封/);
 });
 
+
+test('inner id/ts binding: mismatch, stale, requireBinding', () => {
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  const wire = encryptText('bound', ka, 'a', 'b', { id, ts });
+  assert.equal(parsePayload(wire).mid, id);
+  assert.equal(decryptText(wire, kb, { expectId: id, requireBinding: true }), 'bound');
+  assert.throws(() => decryptText(wire, kb, { expectId: c.randomUUID() }), /inner id mismatch/);
+  const old = encryptText('old', ka, 'a', 'b',
+    { id, ts: new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString() });
+  assert.throws(() => decryptText(old, kb, { expectId: id, maxAgeMs: 7 * 24 * 3600 * 1000 }),
+    /replay window/);
+  const unbound = encryptText('legacy', ka, 'a', 'b');
+  assert.equal(decryptText(unbound, kb, { expectId: id }), 'legacy', 'legacy unbound still accepted');
+  assert.throws(() => decryptText(unbound, kb, { requireBinding: true }), /missing inner/);
+});
+
+test('ackTsFresh: fresh ok, stale/missing/future rejected', () => {
+  const now = Date.now();
+  assert.equal(ackTsFresh(new Date(now).toISOString(), { now }), true);
+  assert.equal(ackTsFresh(new Date(now - 11 * 60 * 1000).toISOString(), { now }), false);
+  assert.equal(ackTsFresh(undefined, { now }), false);
+  assert.equal(ackTsFresh(new Date(now + 3 * 60 * 1000).toISOString(), { now }), false);
+  assert.equal(ackTsFresh(new Date(now - 99999999).toISOString(), { now, maxAgeMs: 0 }), true);
+});
+
+test('Dedup persistence: restart still suppresses, perms, prune, corrupt', () => {
+  const file = path.join(dir, 'dedup.json');
+  const d1 = new Dedup(1000, { file });
+  assert.equal(d1.check('x1'), true);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const d2 = new Dedup(1000, { file }); // simulated restart
+  assert.equal(d2.check('x1'), false, 'remembered across restart');
+  assert.equal(d2.has('x1'), true);
+  // Concurrent instance ids merge on check.
+  const d3 = new Dedup(1000, { file });
+  d3.check('x2');
+  assert.equal(d2.check('x2'), false, 'merged from disk');
+  // Age pruning: entry older than maxAgeMs is forgotten.
+  let t = Date.now();
+  const file2 = path.join(dir, 'dedup2.json');
+  const d4 = new Dedup(1000, { file: file2, maxAgeMs: 1000, now: () => t });
+  d4.check('old'); t += 2000;
+  assert.equal(d4.check('old'), true, 'pruned after maxAgeMs');
+  // Corrupt file: start empty, do not throw.
+  fs.writeFileSync(file2, 'not json');
+  assert.equal(new Dedup(1000, { file: file2 }).check('y'), true);
+});
+
+test('paths: default ~/.muse-bridge, legacy fallback only if it exists', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-home-'));
+  assert.equal(keysDirFromEnv({}, home), path.join(home, '.muse-bridge', 'keys'));
+  assert.equal(inboxFromEnv({}, home), path.join(home, '.muse-bridge', 'inbox'));
+  fs.mkdirSync(path.join(home, 'workspace', 'muse-bridge-shared', 'keys'), { recursive: true });
+  const legacy = keysDirFromEnv({}, home);
+  assert.equal(legacy, path.join(home, 'workspace', 'muse-bridge-shared', 'keys'));
+  assert.equal(isLegacyDir(legacy, home), true);
+  fs.mkdirSync(path.join(home, '.muse-bridge', 'keys'), { recursive: true });
+  assert.equal(keysDirFromEnv({}, home), legacy,
+    'empty new dir does not shadow legacy keys');
+  fs.writeFileSync(path.join(home, '.muse-bridge', 'keys', 'a-x25519-private.pem'), 'x');
+  assert.equal(keysDirFromEnv({}, home), path.join(home, '.muse-bridge', 'keys'),
+    'new location wins once it holds keys');
+  assert.equal(keysDirFromEnv({ MB_KEYS_DIR: '/x/y' }, home), '/x/y', 'env overrides');
+  fs.rmSync(home, { recursive: true, force: true });
+});
 
 (async () => {
   let failed = 0;

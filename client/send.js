@@ -21,11 +21,12 @@ const {loadKeys,encryptText}=require('./crypto');
 const {sendWithRetry}=require('./reliability');
 const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
+const {keysDirFromEnv}=require('./paths');
 const t0=Date.now(),timing=process.env.MB_TIMING==='1';
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
 const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>0?n:d};
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
-const keysDir=process.env.MB_KEYS_DIR||(require('os').homedir()+'/workspace/muse-bridge-shared/keys');
+const keysDir=keysDirFromEnv();
 const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000);
 const connectTimeoutMs=envInt(process.env.MB_CONNECT_TIMEOUT_MS,10000);
 const flushBudgetMs=envInt(process.env.MB_QUEUE_FLUSH_MS,30000);
@@ -44,13 +45,15 @@ let items;
 try{
   if(group){
     const prepared=groupwire.prepareGroupSend(group,input,{save:false});
-    items=prepared.distributions.map(text=>({id:crypto.randomUUID(),from:self,to:'room:'+group.room,text}));
+    items=prepared.distributions.map((text,i)=>({id:prepared.distributionIds[i],from:self,to:'room:'+group.room,text}));
     if(prepared.text!==null)
-      items.push({id:crypto.randomUUID(),from:self,to:'room:'+group.room,text:prepared.text});
+      items.push({id:prepared.id,from:self,to:'room:'+group.room,text:prepared.text});
     if(prepared.distributions.length)
       console.error('[群模式] 房间 '+group.room+' 轮换到 epoch '+prepared.epoch+'，先分发新群密钥');
   }else{
-    items=[{id:crypto.randomUUID(),from:self,to:peer,text:encryptText(input,keys,self,peer)}];
+    const mid=crypto.randomUUID();
+    items=[{id:mid,from:self,to:peer,
+      text:encryptText(input,keys,self,peer,{id:mid,ts:new Date().toISOString()})}];
   }
 }catch(e){console.error('错误：加密/轮换失败：'+e.message);process.exit(1)}
 const mainId=items[items.length-1].id;

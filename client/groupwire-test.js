@@ -41,9 +41,13 @@ for (const name of NAMES)
 
 const ctx = (name, env = {}) => openGroup(
   { MB_ROOM: 'room1', ...env }, { keysDir: keysDirs[name], self: name });
-const envelope = (from, text) => ({
-  from, id: c.randomUUID(), ts: new Date().toISOString(), text,
-});
+// Envelope id must equal the signed inner binding id (mid) when the
+// payload carries one, exactly as send.js publishes it.
+const envelope = (from, text) => {
+  let id = c.randomUUID();
+  try { id = JSON.parse(text.slice(text.indexOf('payload=') + 8)).mid || id; } catch (e) {}
+  return { from, id, ts: new Date().toISOString(), text };
+};
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);

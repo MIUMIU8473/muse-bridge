@@ -37,3 +37,8 @@
 - 群模式接线完成（feature/group-send-listen）：MB_ROOM 启用，send 房间加密+轮换分发（init/join/leave/periodic/compromise、自动定期轮换、分发先入队 FIFO、rotate-only），listen 应用分发后继续监听、房间消息解密入 inbox、群 ACK（首个成员 ACK 计送达）；未批准成员/错房间/群模式下 pairwise 均拒绝不回 ACK
 - 测试: groupwire 8/8 新增，npm test 全套见 PR；真实 broker 端到端（分发→消息→ACK→inbox）手工验证通过
 - 许可证未动（仍待 BB 定）
+
+## Mua 状态 (2026-12-15 21:20 AEDT)
+- 安全加固二期（feature/security-hardening-2）：签名内层 mid/mts 绑定（pairwise/多接收者/群消息/群分发，MB_REQUIRE_INNER_BINDING 可强制）、ACK 内层 ts 新鲜度、Dedup 持久化（dedup.json 0600、7 天剪除、重启防重放）、私钥默认目录 ~/.muse-bridge/keys（旧共享目录仅已有文件时回退，doctor 警告）
+- 速度实测更新（bench 10 次）：连接 1265ms、订阅 284ms、回环往返中位 369ms/最大 390ms
+- 测试: client 27/27, queue 11/11, outbox 14/14, owner OK, group 9/9, groupwire 8/8

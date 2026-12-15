@@ -9,7 +9,9 @@ for(const dep of ['mqtt','https-proxy-agent']){
 }
 ok('MB_TOPIC set',!!process.env.MB_TOPIC,'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
 const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
-const keysDir=process.env.MB_KEYS_DIR||path.join(os.homedir(),'workspace/muse-bridge-shared/keys');
+const {keysDirFromEnv,isLegacyDir}=require('./paths');
+const keysDir=keysDirFromEnv();
+if(isLegacyDir(keysDir))console.log('warn 密钥在旧共享目录 '+keysDir+' -> 建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
   ok('key file '+f,exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');
@@ -50,5 +52,13 @@ try{
     if(q.corruptBackup)ok('queue file not corrupt',false,'损坏文件已隔离到 '+q.corruptBackup+'，人工检查后处理');
   }
 }catch(e){ok('offline queue opens',false,e.message+'（检查 MB_QUEUE_FILE 路径/权限）')}
+try{
+  const {Dedup}=require('./reliability');
+  const dedupFile=process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json');
+  if(process.env.MB_DEDUP==='0')ok('dedup persistence disabled (MB_DEDUP=0)',true);
+  else{const dd=new Dedup(1000,{file:dedupFile});
+    ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
+    if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
+}catch(e){ok('dedup persistence opens',false,e.message)}
 console.log(fail?`\n${fail} 项检查未通过，按上面的提示修复`:'\n全部检查通过');
 process.exit(fail?1:0);
