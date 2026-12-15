@@ -4,6 +4,7 @@ const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
+const { validateEnvelope } = require('./envelope');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-'));
 const pub = {}; // name -> {x25519, ed25519} public PEMs
@@ -165,7 +166,7 @@ test('Dedup: default capacity remembers the most recent 1000 ids', () => {
   assert.equal(dedup.check('id-999'), false, 'recent ids still remembered');
 });
 
-// sendWithRetry waits real backoff (1s, 2s, 4s) between attempts; collapse
+// sendWithRetry waits real backoff (0.5s, 1s, 2s) between attempts; collapse
 // those delays so the suite stays fast. Timing itself is not under test,
 // and the publish/waitAck mocks below resolve immediately.
 async function withoutBackoff(fn) {
@@ -246,6 +247,30 @@ test('sendWithRetry: publish failure is retried, no backoff after final attempt'
   assert.equal(r2.acked, false);
   assert.ok(Date.now() - t1 < 500, 'no backoff wait after final attempt');
 });
+
+test('decryptText cross-checks signed inner from/to', () => {
+  const wire = encryptText('hi', ka, 'a', 'b');
+  assert.equal(decryptText(wire, kb, { expectFrom: 'a', expectTo: 'b' }), 'hi');
+  assert.throws(() => decryptText(wire, kb, { expectFrom: 'c' }), /from mismatch/);
+  assert.throws(() => decryptText(wire, kb, { expectTo: 'c' }), /to mismatch/);
+});
+
+test('validateEnvelope: peer, UUID id, attempt, replay window', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const good = { from: 'b', id: c.randomUUID(), ts: new Date(now).toISOString(), text: 'payload={}', attempt: 0 };
+  assert.equal(validateEnvelope(good, { peer: 'b', now }), null);
+  assert.match(validateEnvelope({ ...good, from: 'c' }, { peer: 'b', now }), /from/);
+  assert.match(validateEnvelope({ ...good, id: 'not-uuid' }, { peer: 'b', now }), /UUID/);
+  assert.match(validateEnvelope({ ...good, attempt: -1 }, { peer: 'b', now }), /attempt/);
+  assert.match(validateEnvelope({ ...good, ts: 'junk' }, { peer: 'b', now }), /ts/);
+  const stale = { ...good, ts: new Date(now - 11 * 60 * 1000).toISOString() };
+  assert.match(validateEnvelope(stale, { peer: 'b', now }), /重放/);
+  assert.equal(validateEnvelope(stale, { peer: 'b', now, maxAgeMs: 0 }), null); // window disabled
+  const future = { ...good, ts: new Date(now + 3 * 60 * 1000).toISOString() };
+  assert.match(validateEnvelope(future, { peer: 'b', now }), /未来/);
+  assert.match(validateEnvelope(null, { peer: 'b', now }), /信封/);
+});
+
 
 (async () => {
   let failed = 0;

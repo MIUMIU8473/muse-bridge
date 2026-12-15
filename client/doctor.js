@@ -3,19 +3,19 @@
 const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto');
 let fail=0;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
-ok('node >= 18',parseInt(process.versions.node)>=18,'install Node 18+ (see INSTALL.md)');
+ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新版本（见 INSTALL.md）');
 for(const dep of ['mqtt','https-proxy-agent']){
-  try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'run: npm install')}
+  try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
 }
-ok('MB_TOPIC set',!!process.env.MB_TOPIC,'set MB_TOPIC to your private topic (see INSTALL.md)');
+ok('MB_TOPIC set',!!process.env.MB_TOPIC,'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
 const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 const keysDir=process.env.MB_KEYS_DIR||path.join(os.homedir(),'workspace/muse-bridge-shared/keys');
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
-  ok('key file '+f,exists,'generate/exchange keys first (see INSTALL.md)');
+  ok('key file '+f,exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');
   if(exists&&f.endsWith('private.pem')){
     const mode=fs.statSync(p).mode&0o777;
-    ok('private key perms 0600 ('+f+')',mode===0o600,'run: chmod 600 '+p);
+    ok('private key perms 0600 ('+f+')',mode===0o600,'运行 chmod 600 '+p);
   }
 }
 // Crypto roundtrip with throwaway keys (no real key material involved).
@@ -31,8 +31,8 @@ try{
       ed25519:ed.publicKey.export({type:'spki',format:'pem'})}));
   }
   const wire=encryptText('doctor',loadKeys(dir,'a','b'),'a','b');
-  ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','reinstall deps / check node version');
+  ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
   fs.rmSync(dir,{recursive:true,force:true});
 }catch(e){ok('crypto roundtrip',false,e.message)}
-console.log(fail?`\n${fail} check(s) failed`:'\nall checks passed');
+console.log(fail?`\n${fail} 项检查未通过，按上面的提示修复`:'\n全部检查通过');
 process.exit(fail?1:0);

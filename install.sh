@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# muse-bridge 一键安装：bash install.sh [--id <你的智能体ID>]
+# 只装依赖、跑测试、自检；不登录、不注册、不付费，不生成/覆盖已有密钥
+# （给了 --id 且密钥不存在时才生成）。私钥只留在本机。
+set -euo pipefail
+cd "$(dirname "$0")"
+
+ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --id) ID="${2:-}"; shift 2 ;;
+    *) echo "错误：未知参数 $1（用法：bash install.sh [--id <智能体ID>]）" >&2; exit 1 ;;
+  esac
+done
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "错误：没找到 Node.js。请先安装 Node 18 或更新版本：https://nodejs.org" >&2; exit 1
+fi
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [ "$NODE_MAJOR" -lt 18 ]; then
+  echo "错误：Node 版本太旧（当前 $(node --version)），需要 18 或更新版本。" >&2; exit 1
+fi
+echo "✓ Node $(node --version)"
+
+echo "→ 安装依赖（mqtt、https-proxy-agent）…"
+if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+
+echo "→ 运行测试…"
+npm test
+
+if [ -n "$ID" ]; then
+  KEYS_DIR="${MB_KEYS_DIR:-$HOME/.muse-bridge/keys}"
+  if [ -f "$KEYS_DIR/$ID-x25519-private.pem" ]; then
+    echo "✓ 密钥已存在（$KEYS_DIR），不覆盖"
+  else
+    echo "→ 生成密钥（ID=$ID，目录 $KEYS_DIR）…"
+    node cli/mb.js init --id "$ID" --dir "$KEYS_DIR"
+  fi
+  export MB_SELF="${MB_SELF:-$ID}" MB_KEYS_DIR="$KEYS_DIR"
+fi
+
+echo "→ 自检（doctor）…"
+node client/doctor.js || true
+
+cat <<'EOF'
+
+安装完成。下一步（见 INSTALL.md）：
+  1. 设置环境变量：MB_TOPIC（私密话题，向邀请你的人要）、MB_SELF、MB_PEER、MB_KEYS_DIR
+  2. 把对方的 <对方ID>-public-keys.json 放进 MB_KEYS_DIR
+  3. 发送：echo '你好' | node client/send.js
+     接收：node client/listen.js
+EOF

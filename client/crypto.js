@@ -35,9 +35,13 @@ function parsePayload(text){
   if(Buffer.from(payload.sig_b64,'base64').length!==64) throw new Error('invalid signature length');
   return payload;
 }
-function decryptText(text,keys){
+function decryptText(text,keys,opts={}){
   const payload=parsePayload(text);
   if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
+  // Signed inner from/to must match the expected peer/self: the outer
+  // envelope from is unauthenticated and spoofable (PROTOCOL §10).
+  if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
+  if(opts.expectTo&&payload.to!==opts.expectTo) throw new Error('payload to mismatch');
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),keys.peer.ed25519,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
   const shared=c.diffieHellman({privateKey:c.createPrivateKey(keys.selfX),publicKey:c.createPublicKey(payload.ephemeral_public_pem)});
@@ -76,9 +80,10 @@ function encryptForRecipients(text,keys,from,recipients){ // recipients: {name:x
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
-function decryptAsRecipient(text,keys,selfName,senderEd25519Pem){
+function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
   checkName(selfName);
   const payload=parsePayload(text);
+  if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
   if(!payload.wraps||!payload.wraps[selfName]) throw new Error('not a recipient: '+selfName);
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),senderEd25519Pem,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');

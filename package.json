@@ -8,7 +8,9 @@
   },
   "scripts": {
     "test": "node client/test.js && node client/queue-test.js && node client/owner-test.js",
-    "doctor": "node client/doctor.js"
+    "doctor": "node client/doctor.js",
+    "setup": "bash install.sh",
+    "bench": "node client/bench.js"
   },
   "dependencies": {
     "mqtt": "^5.0.0",
