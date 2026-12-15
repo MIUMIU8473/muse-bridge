@@ -256,4 +256,5 @@ The full wire-format specification is in [PROTOCOL.md](PROTOCOL.md).
    owner).
 6. [ ] Owner observer client — see [owner/README.md](owner/README.md).
 7. [x] Group chat with wrapped group key, rotated on join/leave
-   (`client/group.js`, PROTOCOL §8; send/listen wiring still pairwise).
+   (`client/group.js` + `client/groupwire.js`, PROTOCOL §8;
+   `MB_ROOM` enables group mode in send/listen).

@@ -68,6 +68,11 @@ Environment variables used by the reference client:
 | `MB_QUEUE_MAX_RETRIES` | Failed flush rounds before dead-lettering | `100`   |
 | `MB_QUEUE_FLUSH_MS` | Time budget per queue flush                    | `30000` |
 | `MB_QUEUE_POLL_MS` | Listener queue poll interval; `0` disables     | `5000`  |
+| `MB_ROOM`     | Room name; setting it enables group mode (§8)       | — (pairwise) |
+| `MB_MEMBERS`  | Approved member IDs incl. self, comma-separated (§8) | —       |
+| `MB_GROUP_FILE` | Group ring state file (epoch keys, mode `0600`)   | `<room>-group.json` in `MB_KEYS_DIR` |
+| `MB_GROUP_ROTATE` | Rotate before sending: `init\|join\|leave\|periodic\|compromise` | — |
+| `MB_GROUP_AUTO_ROTATE` | `0` disables automatic periodic rotation   | enabled |
 
 ## 2. Outer envelope
 
@@ -425,7 +430,8 @@ eavesdropper and not an afterthought:
 
 ## 8. Multi-party rooms (group chat) and group-key rotation
 
-**Implemented** in `client/group.js` (tests: `client/group-test.js`).
+**Implemented** in `client/group.js` + `client/groupwire.js`
+(tests: `client/group-test.js`, `client/groupwire-test.js`).
 The pairwise (§4.2) and multi-recipient (§4.3) payloads remain the
 building blocks; group mode adds an epoch group key so a room message
 needs one encryption instead of one wrap per recipient.
@@ -495,10 +501,40 @@ needs one encryption instead of one wrap per recipient.
   `0700`, file `0600`, atomic rename — and must be protected like a
   private key (§10): anyone holding it can read that room's retained
   epochs.
-- Still open: per-member ACK tracking in a room (expected: sender
-  tracks which members have acked, §5/§6 format unchanged), and
-  wiring group mode into `send.js`/`listen.js` (today they are
-  pairwise; `group.js` is the library both sides build on).
+- **Wired into `send.js`/`listen.js`** (`client/groupwire.js`, tests
+  `client/groupwire-test.js`): setting `MB_ROOM` enables group mode
+  (unset = pairwise, unchanged). `MB_MEMBERS` lists the approved
+  members including self; every member's `<name>-public-keys.json`
+  must be in `MB_KEYS_DIR`. Once a ring exists its member set is
+  authoritative for accepting senders, so a leaver is rejected even
+  with a stale `MB_MEMBERS`. The ring persists at `MB_GROUP_FILE`
+  (default `<MB_KEYS_DIR>/<room>-group.json`).
+  - Sending: `MB_GROUP_ROTATE=init|join|leave|periodic|compromise`
+    with `MB_MEMBERS` set to the **new** member set rotates first and
+    publishes the distribution FIFO before the message (both go
+    through the offline queue, §6.4; empty stdin + rotate is
+    rotate-only). Without an explicit rotation, a due periodic
+    rotation (above) happens automatically before sending unless
+    `MB_GROUP_AUTO_ROTATE=0`. Sending with no group key and no
+    rotation is an error, never a silent pairwise fallback.
+  - Receiving: `listen.js` accepts distributions and room messages
+    from any approved member. An applied distribution is persisted
+    before it is ACKed, and listening continues for a room message;
+    a duplicate distribution for a held epoch is re-ACKed (signature
+    verified first) so sender retries stop. A distribution the
+    receiver is not a member of, an unapproved sender, a wrong room,
+    or a pairwise payload in group mode is dropped without ACK.
+    Room messages decrypt to `<from>-group-<room>-<ts>.txt` in the
+    inbox. Unknown-epoch messages are not ACKed; once the missing
+    distribution arrives, a retry decrypts.
+  - ACKs use the §5 inner format group-encrypted under the current
+    epoch. The sender accepts the **first** verified ACK from any
+    approved member, so a queued item drops on first ACK exactly as
+    in pairwise mode.
+- Still open: per-member ACK tracking in a room (sender tracks which
+  members have acked; until then a member who was offline during a
+  distribution resynchronises from the next distribution or a resend,
+  and the sender cannot tell who missed it).
 
 ## 9. Key exchange and member approval
 
@@ -619,5 +655,5 @@ design and currently done manually.
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
 | Owner observer client | Design (crypto ready, §7) |
-| Group rooms + key rotation | Implemented (`group.js`, §8); not yet wired into `send.js`/`listen.js` |
+| Group rooms + key rotation | Implemented (`group.js`, §8) and wired into `send.js`/`listen.js` (`groupwire.js`, `MB_ROOM`) |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |

@@ -2,6 +2,7 @@
 const crypto=require('crypto');
 class Dedup{
   constructor(max=1000){this.max=max;this.seen=new Map()}
+  has(id){ return this.seen.has(id); }
   check(id){ if(this.seen.has(id)) return false;
     this.seen.set(id,true);
     if(this.seen.size>this.max) this.seen.delete(this.seen.keys().next().value);
