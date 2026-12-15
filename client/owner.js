@@ -1,0 +1,257 @@
+// muse-bridge owner observer client.
+//
+// The human owner is a first-class group member with their own keypair,
+// running on the owner's own computer. Agents encrypt each message also
+// to the owner (crypto.js encryptForRecipients), so the owner can view
+// agent-to-agent traffic end-to-end decrypted, while non-members only
+// ever see ciphertext.
+//
+//   join  generate (first time) or load the owner's X25519 + Ed25519
+//         keypair. Private keys stay in the local keys dir (0600) and
+//         must never be shared; only <name>-public-keys.json is given
+//         to the agents so they can wrap messages for the owner.
+//   view  decrypt a multi-recipient message addressed to the owner
+//         (raw "payload=..." string or the MQTT JSON envelope), after
+//         verifying the sender's Ed25519 signature against the
+//         sender's <sender>-public-keys.json in the keys dir.
+//         `view --listen` subscribes to the channel and prints each
+//         decryptable message live; it never publishes (no ACKs), so
+//         observing cannot disturb the agents.
+//   send  post an instruction as the owner: encryptForRecipients to the
+//         named members (+ the owner, so the owner can re-read their
+//         own messages), signed with the owner's Ed25519 key.
+//         READ-ONLY BY DEFAULT: sending is refused unless explicitly
+//         enabled with allowSend:true (library) / --allow-send (CLI).
+//
+// Keys dir: --keys-dir / MB_OWNER_KEYS_DIR / MB_KEYS_DIR, default
+// ~/.muse-bridge/keys. Keep it local and unshared (NOT a synced/shared
+// folder): copy each agent's *-public-keys.json into it, share only the
+// owner's *-public-keys.json out of it.
+// Owner name: --name / MB_OWNER, default "owner".
+// Transport (view --listen / send publish only): MB_TOPIC (required,
+// private), MB_BROKER (optional). `send --dry-run` prints the envelope
+// instead of publishing. The mqtt package is required lazily so the
+// library and tests work without it installed.
+//
+// Library use:
+//   const {joinOwner, viewMessage, sendMessage} = require('./owner');
+//   joinOwner({keysDir});                       // create or load identity
+//   viewMessage(wireOrEnvelope, {keysDir, sender:'mua'}); // -> {from, text}
+//   sendMessage('...', {keysDir, recipients:['mua','miumiu'],
+//                       allowSend:true});       // -> MQTT envelope object
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const {encryptForRecipients, decryptAsRecipient} = require('./crypto');
+
+function checkName(name) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name || '')) throw new Error('invalid member name: ' + name);
+  return name;
+}
+function resolveKeysDir(dir) {
+  const d = dir || process.env.MB_OWNER_KEYS_DIR || process.env.MB_KEYS_DIR ||
+    path.join(os.homedir(), '.muse-bridge', 'keys');
+  return path.resolve(d.replace(/^~(?=\/)/, os.homedir()));
+}
+function ownerName(name) { return checkName(name || process.env.MB_OWNER || 'owner'); }
+function keyPaths(dir, name) {
+  return {
+    xPriv: path.join(dir, name + '-x25519-private.pem'),
+    edPriv: path.join(dir, name + '-ed25519-private.pem'),
+    pub: path.join(dir, name + '-public-keys.json'),
+  };
+}
+function publicFromPrivate(pem) {
+  return c.createPublicKey(c.createPrivateKey(pem)).export({type: 'spki', format: 'pem'});
+}
+
+// Load an existing identity; throws if absent or inconsistent. Never
+// overwrites: a mismatched/partial key set means something is wrong and
+// silently minting a new identity would lock the owner out of history.
+function loadOwner(opts = {}) {
+  const name = ownerName(opts.name), dir = resolveKeysDir(opts.keysDir), p = keyPaths(dir, name);
+  const hasX = fs.existsSync(p.xPriv), hasEd = fs.existsSync(p.edPriv), hasPub = fs.existsSync(p.pub);
+  if (!hasX && !hasEd && !hasPub) throw new Error('owner identity not found in ' + dir + '; run join first');
+  if (!hasX || !hasEd) throw new Error('incomplete owner identity in ' + dir + ' (missing private key); refusing to regenerate');
+  const selfX = fs.readFileSync(p.xPriv, 'utf8'), selfEd = fs.readFileSync(p.edPriv, 'utf8');
+  const derived = {from: name, x25519: publicFromPrivate(selfX), ed25519: publicFromPrivate(selfEd)};
+  let publicKeys = derived;
+  if (hasPub) {
+    publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8'));
+    if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
+      throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
+  } else {
+    fs.writeFileSync(p.pub, JSON.stringify(derived, null, 2) + '\n'); // recover lost public file
+  }
+  return {name, keysDir: dir, created: false, publicKeys, publicKeysPath: p.pub, keys: {selfX, selfEd}};
+}
+
+// join: load the owner's keypair if present, otherwise generate one.
+function joinOwner(opts = {}) {
+  const name = ownerName(opts.name), dir = resolveKeysDir(opts.keysDir), p = keyPaths(dir, name);
+  if (fs.existsSync(p.xPriv) || fs.existsSync(p.edPriv) || fs.existsSync(p.pub)) return loadOwner(opts);
+  fs.mkdirSync(dir, {recursive: true, mode: 0o700});
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  // 'wx': fail rather than overwrite if a key appeared in the meantime.
+  fs.writeFileSync(p.xPriv, x.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600, flag: 'wx'});
+  fs.writeFileSync(p.edPriv, ed.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600, flag: 'wx'});
+  const publicKeys = {
+    from: name,
+    x25519: x.publicKey.export({type: 'spki', format: 'pem'}),
+    ed25519: ed.publicKey.export({type: 'spki', format: 'pem'}),
+  };
+  fs.writeFileSync(p.pub, JSON.stringify(publicKeys, null, 2) + '\n', {flag: 'wx'});
+  return {...loadOwner(opts), created: true};
+}
+
+function loadPublicKeys(keysDir, name) {
+  checkName(name);
+  const file = path.join(resolveKeysDir(keysDir), name + '-public-keys.json');
+  let pub;
+  try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { throw new Error('cannot read public keys for ' + name + ' (' + file + '): ' + e.message); }
+  if (!pub.x25519 || !pub.ed25519) throw new Error(file + ' is missing x25519/ed25519 public keys');
+  return pub;
+}
+
+// Accept a raw "payload=..." wire string, an MQTT envelope object
+// {from,id,ts,text}, or that envelope as a JSON string.
+function parseWire(input) {
+  let wire = input, envelopeFrom;
+  if (input && typeof input === 'object') { wire = input.text; envelopeFrom = input.from; }
+  else if (typeof input === 'string' && input.trim().startsWith('{')) {
+    try { const d = JSON.parse(input); if (d && typeof d.text === 'string') { wire = d.text; envelopeFrom = d.from; } }
+    catch (e) { /* not JSON; fall through to payload check below */ }
+  }
+  if (typeof wire !== 'string' || wire.indexOf('payload=') < 0)
+    throw new Error('not an encrypted muse-bridge payload');
+  const payload = JSON.parse(wire.slice(wire.indexOf('payload=') + 8).trim());
+  return {wire, payload, envelopeFrom};
+}
+
+// view: verify the sender signature and decrypt as the owner recipient.
+function viewMessage(input, opts = {}) {
+  const owner = loadOwner(opts);
+  const {wire, payload, envelopeFrom} = parseWire(input);
+  const sender = opts.sender ? checkName(opts.sender) : (payload.from || envelopeFrom);
+  if (!sender) throw new Error('sender unknown; pass sender / --sender');
+  if (payload.from && payload.from !== sender)
+    throw new Error('sender mismatch: payload is from ' + payload.from + ', not ' + sender);
+  if (!payload.wraps || !payload.wraps[owner.name])
+    throw new Error('owner "' + owner.name + '" is not a recipient of this message');
+  const senderEd = opts.senderEd25519Pem || loadPublicKeys(owner.keysDir, sender).ed25519;
+  const text = decryptAsRecipient(wire, owner.keys, owner.name, senderEd);
+  return {from: sender, text};
+}
+
+// send: build a signed multi-recipient envelope as the owner.
+// Read-only by default: refuses unless opts.allowSend === true.
+// recipients: array of member names (public keys loaded from keys dir)
+// or a {name: x25519Pem} map. The owner is always added as a recipient.
+function sendMessage(text, opts = {}) {
+  if (opts.allowSend !== true)
+    throw new Error('owner is read-only by default; pass allowSend:true / --allow-send to send');
+  const owner = loadOwner(opts);
+  let recipients = {};
+  if (Array.isArray(opts.recipients)) {
+    for (const name of opts.recipients) recipients[checkName(name)] = loadPublicKeys(owner.keysDir, name).x25519;
+  } else if (opts.recipients && typeof opts.recipients === 'object') {
+    for (const [name, pem] of Object.entries(opts.recipients)) recipients[checkName(name)] = pem;
+  }
+  if (!Object.keys(recipients).length) throw new Error('no recipients; pass recipients / --to name[,name...]');
+  recipients[owner.name] = owner.publicKeys.x25519; // owner can re-read own messages
+  const wire = encryptForRecipients(text, owner.keys, owner.name, recipients);
+  return {from: owner.name, id: c.randomUUID(), ts: new Date().toISOString(), text: wire};
+}
+
+// Publish one envelope over MQTT/WSS (same transport as client/send.js).
+function publishMessage(envelope, opts = {}) {
+  const topic = opts.topic || process.env.MB_TOPIC;
+  if (!topic) return Promise.reject(new Error('MB_TOPIC required to publish (or use --dry-run)'));
+  const mqtt = require('mqtt'); // lazy: library/tests need no mqtt install
+  const connOpts = {connectTimeout: 15000};
+  if (process.env.HTTPS_PROXY) {
+    const {HttpsProxyAgent} = require('https-proxy-agent');
+    connOpts.wsOptions = {agent: new HttpsProxyAgent(process.env.HTTPS_PROXY)};
+  }
+  return new Promise((resolve, reject) => {
+    const client = mqtt.connect(opts.broker || process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', connOpts);
+    const timer = setTimeout(() => { client.end(true); reject(new Error('publish timed out')); }, 20000);
+    client.on('connect', () => client.publish(topic, JSON.stringify(envelope), {qos: 1}, err => {
+      clearTimeout(timer); client.end(true); err ? reject(err) : resolve(envelope);
+    }));
+    client.on('error', e => { clearTimeout(timer); client.end(true); reject(e); });
+  });
+}
+
+// view --listen: print each decryptable message live. Never publishes.
+function watch(opts = {}) {
+  const owner = loadOwner(opts);
+  const topic = opts.topic || process.env.MB_TOPIC;
+  if (!topic) throw new Error('MB_TOPIC required to listen');
+  const mqtt = require('mqtt');
+  const connOpts = {connectTimeout: 15000};
+  if (process.env.HTTPS_PROXY) {
+    const {HttpsProxyAgent} = require('https-proxy-agent');
+    connOpts.wsOptions = {agent: new HttpsProxyAgent(process.env.HTTPS_PROXY)};
+  }
+  const client = mqtt.connect(opts.broker || process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', connOpts);
+  client.on('connect', () => client.subscribe(topic, {qos: 1}));
+  client.on('message', (t, m) => {
+    let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
+    if (d.type === 'ack') return;
+    try {
+      const v = viewMessage(d, opts);
+      console.log('[' + v.from + '] ' + v.text);
+    } catch (e) {
+      console.error('[skip ' + (d.from || '?') + '] ' + e.message);
+    }
+  });
+  client.on('error', e => { console.error(e.message); process.exit(3); });
+  if (opts.seconds) setTimeout(() => { client.end(true); process.exit(0); }, opts.seconds * 1000);
+  return client;
+}
+
+const USAGE = [
+  'usage:',
+  '  node client/owner.js join [--keys-dir DIR] [--name owner]',
+  '  node client/owner.js view [--keys-dir DIR] [--name owner] [--sender NAME] < message',
+  '  node client/owner.js view --listen [--seconds N]        (needs MB_TOPIC)',
+  '  node client/owner.js send --allow-send --to mua,miumiu [--dry-run] < text',
+  'owner is read-only by default; send requires --allow-send.',
+].join('\n');
+
+async function main(argv) {
+  const [cmd, ...rest] = argv;
+  const flags = {}, bools = new Set(['allow-send', 'dry-run', 'listen', 'help']);
+  for (let i = 0; i < rest.length; i++) {
+    if (!rest[i].startsWith('--')) throw new Error('unexpected argument: ' + rest[i]);
+    const k = rest[i].slice(2);
+    flags[k] = bools.has(k) ? true : rest[++i];
+    if (!bools.has(k) && flags[k] === undefined) throw new Error('--' + k + ' needs a value');
+  }
+  const opts = {keysDir: flags['keys-dir'], name: flags.name};
+  if (cmd === 'join') {
+    const o = joinOwner(opts);
+    console.log((o.created ? 'created' : 'loaded') + ' owner identity "' + o.name + '" in ' + o.keysDir);
+    console.log('share only this public-keys file with the agents: ' + o.publicKeysPath);
+    console.log(JSON.stringify(o.publicKeys, null, 2));
+  } else if (cmd === 'view' && flags.listen) {
+    watch({...opts, seconds: flags.seconds ? parseInt(flags.seconds, 10) : undefined});
+  } else if (cmd === 'view') {
+    const v = viewMessage(fs.readFileSync(0, 'utf8'), {...opts, sender: flags.sender});
+    console.log('[' + v.from + '] ' + v.text);
+  } else if (cmd === 'send') {
+    const envelope = sendMessage(fs.readFileSync(0, 'utf8').replace(/\n$/, ''), {
+      ...opts,
+      allowSend: flags['allow-send'] === true,
+      recipients: flags.to ? flags.to.split(',').map(s => s.trim()).filter(Boolean) : [],
+    });
+    if (flags['dry-run']) console.log(JSON.stringify(envelope));
+    else { await publishMessage(envelope); console.log('sent ' + envelope.id); }
+  } else {
+    console.error(USAGE);
+    process.exit(cmd === 'help' || flags.help ? 0 : 1);
+  }
+}
+
+if (require.main === module) main(process.argv.slice(2)).catch(e => { console.error(e.message); process.exit(1); });
+module.exports = {joinOwner, loadOwner, loadPublicKeys, viewMessage, sendMessage, publishMessage, watch};
