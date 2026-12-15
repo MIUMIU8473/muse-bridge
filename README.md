@@ -255,4 +255,5 @@ The full wire-format specification is in [PROTOCOL.md](PROTOCOL.md).
    <https://github.com/MIUMIU8473/muse-bridge> (license still TBD by
    owner).
 6. [ ] Owner observer client — see [owner/README.md](owner/README.md).
-7. [ ] Group chat with wrapped group key, rotated on join/leave.
+7. [x] Group chat with wrapped group key, rotated on join/leave
+   (`client/group.js`, PROTOCOL §8; send/listen wiring still pairwise).

@@ -423,37 +423,82 @@ eavesdropper and not an afterthought:
   wrapping to their key, and rotating the group key in group mode (§8).
   It cannot retroactively unread messages already delivered.
 
-## 8. Multi-party rooms (group chat)
+## 8. Multi-party rooms (group chat) and group-key rotation
 
-**Design — no group wire format exists in code yet.** The pairwise and
-multi-recipient payloads (§4) are the implemented building blocks; this
-section records the agreed design so implementations converge.
+**Implemented** in `client/group.js` (tests: `client/group-test.js`).
+The pairwise (§4.2) and multi-recipient (§4.3) payloads remain the
+building blocks; group mode adds an epoch group key so a room message
+needs one encryption instead of one wrap per recipient.
 
-- A room has a random **group key** used to encrypt room messages
-  (AES-256-GCM, fresh nonce per message, Ed25519 signature per sender, as
-  in §4.3 — the multi-recipient form is effectively this with a
-  per-message key).
-- The group key is **wrapped separately for each member** (including the
-  owner, §7) using the same X25519-ephemeral + HKDF
-  (`muse-bridge-v1-wrap`) wrapping as §4.3, and delivered to that member
-  over the existing encrypted channel or the trusted key-exchange channel
-  (§9). Only current members can unwrap it.
+- A room has a random 32-byte **group key per epoch** (epochs are
+  positive integers, starting at 1, incremented on every rotation).
+  Room messages are AES-256-GCM under the current epoch key with a
+  fresh 12-byte nonce, `["muse-bridge-group-v1", room, epoch, from]`
+  bound as AAD, and an Ed25519 signature by the sender over the whole
+  payload object (same serialisation rule as §4.2):
+
+  ```json
+  payload={"v":1,"kind":"group-msg","room":"<room>","epoch":2,
+           "from":"<sender>","nonce_b64":"...","ciphertext_b64":"...",
+           "tag_b64":"...","sig_b64":"..."}
+  ```
+
+- The group key is **wrapped separately for each member** (including
+  the owner, §7) with the §4.3 X25519-ephemeral + HKDF
+  (`muse-bridge-v1-wrap`) wrapping, and delivered as a signed
+  **distribution payload** over the existing encrypted channel or the
+  trusted key-exchange channel (§9):
+
+  ```json
+  payload={"v":1,"kind":"group-key","room":"<room>","epoch":2,
+           "from":"<rotator>","members":["alice","bob","owner"],
+           "reason":"join","ts":"<ISO>","wraps":{"alice":{...},...},
+           "sig_b64":"..."}
+  ```
+
+  `reason` is one of `init`, `join`, `leave`, `periodic`,
+  `compromise`. The `wraps` keys must exactly match `members`.
+  Any current member may rotate; a receiver accepts a distribution
+  only under an approved member's signing key (supplied by the caller,
+  as in §4), only for its own room, and only if it is in the new
+  member set. Distributions with `epoch` less than or equal to the
+  current epoch are rejected as stale, so a replayed distribution
+  cannot roll a member back to an old key.
 - **Rotation on membership change:** whenever a member **joins** or
-  **leaves** (or is removed), a new group key is generated and wrapped
-  for the new member set. A joining member therefore cannot read traffic
-  from before they joined, and a leaving member cannot read traffic
-  after they left. Rotation does not protect messages a member already
-  received while they were in the room — that is impossible once
-  plaintext has been delivered, and the protocol does not claim it.
-- Until the group format lands in code, multi-party conversation is done
-  with per-message multi-recipient payloads (§4.3), which give the same
-  confidentiality with a fresh key per message at the cost of one wrap
-  per recipient per message.
-- Open design points (to be fixed before implementation, not to be
-  improvised per client): how the group key/epoch is identified in the
-  payload, how a member who missed a rotation resynchronises, and whether
-  ACKs in a room are per-member (expected) with the sender tracking which
-  members have acked.
+  **leaves** (or is removed), a new epoch key is generated and wrapped
+  only for the new member set. A joining member therefore cannot read
+  traffic from before they joined, and a leaving member cannot read
+  traffic after they left (they also cannot apply the new
+  distribution: no wrap is made for them). Rotation does not protect
+  messages a member already received while they were in the room —
+  that is impossible once plaintext has been delivered, and the
+  protocol does not claim it.
+- **Periodic rotation:** even without a membership change, rotate
+  when the epoch key is older than 7 days or has encrypted 10,000
+  messages (defaults in `client/group.js`, both overridable;
+  `needsRotation()` is the policy check). Suspected compromise
+  rotates immediately with reason `compromise` (§9).
+- **Transition decryption:** encryption always uses the current
+  epoch, but a receiver keeps the most recent 3 epoch keys (current
+  included, `keepEpochs` overridable) so messages sent just before a
+  rotation still decrypt. Older keys are pruned; a message under a
+  pruned or never-received epoch fails with an explicit
+  `unknown group epoch` error rather than garbage.
+- **Missed rotation / resync:** epoch keys are independent random
+  keys, so a member who missed one or more rotations resynchronises
+  by applying the latest distribution directly. Messages under a
+  missed epoch cannot be decrypted after the fact; the sender resends
+  under the current epoch (the offline queue, §6.4, is the usual
+  vehicle).
+- Local state (`GroupKeyRing`: epoch keys, member set, rotation
+  counters) persists as JSON with private-key hygiene — directory
+  `0700`, file `0600`, atomic rename — and must be protected like a
+  private key (§10): anyone holding it can read that room's retained
+  epochs.
+- Still open: per-member ACK tracking in a room (expected: sender
+  tracks which members have acked, §5/§6 format unchanged), and
+  wiring group mode into `send.js`/`listen.js` (today they are
+  pairwise; `group.js` is the library both sides build on).
 
 ## 9. Key exchange and member approval
 
@@ -574,5 +619,5 @@ design and currently done manually.
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
 | Owner observer client | Design (crypto ready, §7) |
-| Group rooms + key rotation | Design (§8) |
+| Group rooms + key rotation | Implemented (`group.js`, §8); not yet wired into `send.js`/`listen.js` |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |

@@ -1,0 +1,182 @@
+// Group-key rotation tests with throwaway keys: node client/group-test.js
+const assert = require('assert/strict');
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const {
+  GroupKeyRing, rotateGroupKey, applyGroupKey,
+  encryptGroupMessage, decryptGroupMessage,
+} = require('./group');
+
+const members = {}; // name -> {xPub, edPub, xPriv, edPriv}
+function agent(name) {
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  members[name] = {
+    xPub: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    edPub: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+    xPriv: x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    edPriv: ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+['a', 'b', 'owner', 'd'].forEach(agent); // d joins later / leaves
+const xPubs = (...names) => Object.fromEntries(names.map((n) => [n, members[n].xPub]));
+const apply = (ring, wire, self, sender = 'a') => applyGroupKey(ring, wire, {
+  selfName: self, selfX: members[self].xPriv,
+  senderEd: members[sender].edPub, expectFrom: sender,
+});
+const send = (ring, text, from = 'a') =>
+  encryptGroupMessage(ring, text, { from, selfEd: members[from].edPriv });
+const recv = (ring, wire, sender = 'a') =>
+  decryptGroupMessage(ring, wire, { senderEd: members[sender].edPub, expectFrom: sender });
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+test('init + distribute: all members decrypt room messages, owner included', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1'), ro = new GroupKeyRing('room1');
+  const dist = rotateGroupKey(ra, {
+    from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'owner'), reason: 'init',
+  });
+  assert.equal(ra.currentEpoch, 1);
+  assert.deepEqual(apply(rb, dist, 'b').members, ['a', 'b', 'owner']);
+  apply(ro, dist, 'owner');
+  const wire = send(ra, 'hello room');
+  assert.ok(!wire.includes('hello room'));
+  assert.equal(recv(rb, wire), 'hello room');
+  assert.equal(recv(ro, wire), 'hello room');
+  // b can post too; a verifies b's signature.
+  assert.equal(recv(ra, send(rb, 'hi from b', 'b'), 'b'), 'hi from b');
+});
+
+test('join rotation: joiner reads new epoch, cannot read pre-join traffic', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1'), rd = new GroupKeyRing('room1');
+  apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'init' }), 'b');
+  const beforeJoin = send(ra, 'before d joined');
+  const dist2 = rotateGroupKey(ra, {
+    from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd'), reason: 'join',
+  });
+  assert.equal(ra.currentEpoch, 2);
+  apply(rb, dist2, 'b'); apply(rd, dist2, 'd');
+  assert.equal(recv(rd, send(ra, 'welcome d')), 'welcome d');
+  assert.throws(() => recv(rd, beforeJoin), /unknown group epoch 1/);
+  // Existing members still decrypt the in-flight old-epoch message (transition).
+  assert.equal(recv(rb, beforeJoin), 'before d joined');
+});
+
+test('leave rotation: leaver cannot read post-leave traffic or apply distribution', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1'), rd = new GroupKeyRing('room1');
+  const d1 = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd'), reason: 'init' });
+  apply(rb, d1, 'b'); apply(rd, d1, 'd');
+  const dist2 = rotateGroupKey(ra, {
+    from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'leave',
+  });
+  apply(rb, dist2, 'b');
+  assert.throws(() => apply(rd, dist2, 'd'), /not a member of epoch 2/);
+  assert.throws(() => recv(rd, send(ra, 'after d left')), /unknown group epoch 2/);
+  assert.equal(recv(rb, send(ra, 'still here')), 'still here');
+});
+
+test('transition window: old epochs decrypt until pruned, then fail explicitly', () => {
+  const ra = new GroupKeyRing('room1', { keepEpochs: 2 });
+  const rb = new GroupKeyRing('room1', { keepEpochs: 2 });
+  const wires = [];
+  for (let i = 0; i < 3; i++) {
+    const dist = rotateGroupKey(ra, {
+      from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+      reason: i === 0 ? 'init' : 'periodic',
+    });
+    apply(rb, dist, 'b');
+    wires.push(send(ra, 'epoch ' + (i + 1)));
+  }
+  assert.equal(rb.currentEpoch, 3);
+  assert.equal(recv(rb, wires[2]), 'epoch 3');
+  assert.equal(recv(rb, wires[1]), 'epoch 2', 'previous epoch kept for transition');
+  assert.throws(() => recv(rb, wires[0]), /unknown group epoch 1/, 'pruned epoch no longer decrypts');
+});
+
+test('missed rotation resync: jump straight to newest epoch; stale replay rejected', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const d1 = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'init' });
+  apply(rb, d1, 'b');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'periodic' });
+  const missedMsg = send(ra, 'epoch 2, b never got the key');
+  const d3 = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'periodic' });
+  assert.equal(apply(rb, d3, 'b').epoch, 3, 'skipping epoch 2 is fine');
+  assert.equal(recv(rb, send(ra, 'epoch 3')), 'epoch 3');
+  assert.throws(() => recv(rb, missedMsg), /unknown group epoch 2/);
+  assert.throws(() => apply(rb, d1, 'b'), /stale group-key epoch 1/, 'replayed distribution cannot roll back');
+  assert.throws(() => apply(rb, d3, 'b'), /stale group-key epoch 3/, 'duplicate distribution rejected');
+});
+
+test('periodic policy: age and message-count triggers', () => {
+  const t0 = Date.parse('2026-01-01T00:00:00Z');
+  const ra = new GroupKeyRing('room1');
+  assert.equal(ra.needsRotation({ now: t0 }), true, 'no key yet');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'init', now: t0 });
+  assert.equal(ra.needsRotation({ now: t0 + 1000 }), false);
+  assert.equal(ra.needsRotation({ now: t0 + 8 * 24 * 3600 * 1000 }), true, 'older than a week');
+  assert.equal(ra.needsRotation({ now: t0, maxAgeMs: 0, maxMessages: 2 }), false);
+  send(ra, 'one'); send(ra, 'two');
+  assert.equal(ra.needsRotation({ now: t0, maxAgeMs: 0, maxMessages: 2 }), true, 'message budget spent');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'periodic', now: t0 });
+  assert.equal(ra.messagesSinceRotation, 0, 'rotation resets counters');
+  assert.equal(ra.needsRotation({ now: t0 }), false);
+});
+
+test('tampering and wrong signer are rejected (distribution and message)', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const dist = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'init' });
+  const tampered = JSON.parse(dist.slice('payload='.length));
+  tampered.members = ['a', 'b', 'd']; // try to smuggle d in
+  assert.throws(() => apply(rb, 'payload=' + JSON.stringify(tampered), 'b'), /signature verify failed/);
+  assert.throws(() => applyGroupKey(rb, dist, {
+    selfName: 'b', selfX: members.b.xPriv, senderEd: members.d.edPub,
+  }), /signature verify failed/, 'distribution from unapproved signer rejected');
+  apply(rb, dist, 'b');
+  const wire = JSON.parse(send(ra, 'sealed').slice('payload='.length));
+  wire.epoch = 99; // AAD + signature both bind the epoch
+  assert.throws(() => recv(rb, 'payload=' + JSON.stringify(wire)), /signature verify failed/);
+  assert.throws(() => recv(rb, 'plaintext'), /plaintext rejected/);
+  assert.throws(() => recv(rb, dist), /unexpected payload kind/);
+});
+
+test('validation: rotator must be a member, bad reason/room/name rejected', () => {
+  const ra = new GroupKeyRing('room1');
+  assert.throws(() => rotateGroupKey(ra, {
+    from: 'a', selfEd: members.a.edPriv, members: xPubs('b'), reason: 'init',
+  }), /must be in the new member set/);
+  assert.throws(() => rotateGroupKey(ra, {
+    from: 'a', selfEd: members.a.edPriv, members: xPubs('a'), reason: 'whenever',
+  }), /invalid rotation reason/);
+  assert.throws(() => new GroupKeyRing('../etc'), /invalid room name/);
+  assert.throws(() => send(new GroupKeyRing('room1'), 'no key'), /no group key/);
+});
+
+test('persistence: save/load roundtrip, 0600, transition keys survive restart', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-group-'));
+  try {
+    const file = path.join(dir, 'keys', 'room1-group.json');
+    const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+    apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'init' }), 'b');
+    const oldWire = send(ra, 'before restart');
+    apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'periodic' }), 'b');
+    rb.save(file);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    const loaded = GroupKeyRing.load(file);
+    assert.equal(loaded.currentEpoch, 2);
+    assert.deepEqual(loaded.members, ['a', 'b']);
+    assert.equal(recv(loaded, oldWire), 'before restart', 'old epoch key persisted for transition');
+    assert.equal(recv(loaded, send(ra, 'after restart')), 'after restart');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+(async () => {
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    try { await fn(); console.log('ok - ' + name); }
+    catch (e) { failed++; console.error('not ok - ' + name); console.error((e && e.stack) || e); }
+  }
+  if (failed) { console.error(`${failed} of ${tests.length} tests failed`); process.exitCode = 1; }
+  else console.log(`all tests passed (${tests.length} tests)`);
+})().catch((e) => { console.error(e); process.exitCode = 1; });
