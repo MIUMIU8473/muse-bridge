@@ -21,7 +21,7 @@
 const path = require('path');
 const { OfflineQueue } = require('./queue');
 const { sendWithRetry } = require('./reliability');
-const { decryptText } = require('./crypto');
+const { decryptText, keysForPeer } = require('./crypto');
 const { parseReadInner } = require('./read');
 const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv } = require('./envelope');
@@ -80,8 +80,11 @@ class AckTracker {
   // fires for a verified receipt. A receipt is consumed (handle
   // returns true, caller must not ACK/deliver it) but never resolves
   // a waiter or drops a queue item — only an ACK does.
-  constructor({ keys, self, peer, onAck, onRead, extraAck, extraControl, now } = {}) {
+  // peers (optional): multi-peer allowlist; ACK/read from any listed
+  // peer is verified with that peer's keys. peer stays the default.
+  constructor({ keys, self, peer, peers, onAck, onRead, extraAck, extraControl, now } = {}) {
     this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
+    this.peers = Array.isArray(peers) && peers.length ? peers : null;
     this.onRead = onRead || null;
     this.now = now || (() => Date.now());
     this.extraAck = extraAck || null;
@@ -105,22 +108,26 @@ class AckTracker {
       } catch (e) { ackId = null; readId = null; }
     }
     if (!ackId && !readId) {
-      if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
+      const sender = this.peers
+        ? (d && this.peers.includes(d.from) ? d.from : null)
+        : this.peer;
+      if (!sender) return false;
+      if (validateEnvelope(d, { peer: sender, maxAgeMs: maxAgeFromEnv() })) return false;
       try {
-        const inner = JSON.parse(decryptText(d.text, this.keys,
-          { expectFrom: this.peer, expectTo: this.self, expectId: d.id,
+        const inner = JSON.parse(decryptText(d.text, keysForPeer(this.keys, sender),
+          { expectFrom: sender, expectTo: this.self, expectId: d.id,
             requireBinding: requireBindingFromEnv(),
             maxAgeMs: innerMaxAgeFromEnv(), now: this.now() }));
         // Inner ACK ts must be fresh: a replayed old ACK (even under a
         // fresh envelope) must not resolve a waiter / drop the queue.
-        if (inner && inner.type === 'ack' && inner.from === this.peer &&
+        if (inner && inner.type === 'ack' && inner.from === sender &&
             typeof inner.ack_id === 'string' && inner.ack_id &&
             ackTsFresh(inner.ts, { now: this.now(), maxAgeMs: maxAgeFromEnv() }))
           ackId = inner.ack_id;
         else {
           readId = parseReadInner(inner,
-            { from: this.peer, now: this.now(), maxAgeMs: maxAgeFromEnv() });
-          if (readId) readFrom = this.peer;
+            { from: sender, now: this.now(), maxAgeMs: maxAgeFromEnv() });
+          if (readId) readFrom = sender;
         }
       } catch (e) { /* not an ACK/read we can verify: caller treats as message */ }
     }

@@ -11,11 +11,13 @@ const DEFAULT_MAX_AGE_MS = 10 * 60 * 1000;
 const DEFAULT_FUTURE_SKEW_MS = 2 * 60 * 1000;
 
 function validateEnvelope(d, opts = {}) {
-  const { peer, now = Date.now(),
+  const { peer, peers, now = Date.now(),
     maxAgeMs = DEFAULT_MAX_AGE_MS,
     futureSkewMs = DEFAULT_FUTURE_SKEW_MS } = opts;
   if (!d || typeof d !== 'object' || Array.isArray(d)) return '信封不是 JSON 对象';
   if (typeof d.from !== 'string' || !d.from) return '信封缺少 from';
+  if (Array.isArray(peers) && peers.length && !peers.includes(d.from))
+    return '信封 from 不在预期对方列表';
   if (peer && d.from !== peer) return '信封 from 不是预期对方';
   if (typeof d.id !== 'string' || !UUID_RE.test(d.id)) return '信封 id 不是 UUID';
   if (typeof d.text !== 'string' || !d.text) return '信封缺少 text';

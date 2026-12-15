@@ -19,7 +19,7 @@
 // MB_ROOM, MB_MEMBERS, MB_GROUP_FILE, MB_GROUP_ROTATE,
 // MB_GROUP_AUTO_ROTATE (group mode, see client/groupwire.js)
 const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
-const {loadKeys,encryptText}=require('./crypto');
+const {loadKeysMulti,peersFromEnv,keysForPeer,encryptText}=require('./crypto');
 const {sendWithRetry}=require('./reliability');
 const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
@@ -29,6 +29,8 @@ const t0=Date.now(),timing=process.env.MB_TIMING==='1';
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
 const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>0?n:d};
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
+if(!peers.includes(peer))peers.unshift(peer);
 const keysDir=keysDirFromEnv();
 const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000);
 const connectTimeoutMs=envInt(process.env.MB_CONNECT_TIMEOUT_MS,10000);
@@ -39,7 +41,7 @@ try{group=groupwire.openGroup(process.env,{keysDir,self})}
 catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.message);process.exit(1)}
 let keys;
 if(group)keys={selfX:group.selfX,selfEd:group.selfEd,peer:{}};
-else try{keys=loadKeys(keysDir,self,peer)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
+else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
 const input=fs.readFileSync(0,'utf8');if(input.length>512*1024){console.error('错误：消息太大（上限 512KB）');process.exit(1)}
 // Outbound items in publish order. Pairwise: one message. Group: an
 // optional rotation distribution first, then the room message (or
@@ -56,7 +58,7 @@ try{
   }else{
     const mid=crypto.randomUUID();
     items=[{id:mid,from:self,to:peer,
-      text:encryptText(input,keys,self,peer,{id:mid,ts:new Date().toISOString()})}];
+      text:encryptText(input,keysForPeer(keys,peer),self,peer,{id:mid,ts:new Date().toISOString()})}];
   }
 }catch(e){console.error('错误：加密/轮换失败：'+e.message);process.exit(1)}
 const mainId=items[items.length-1].id;
@@ -83,7 +85,7 @@ const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
 let readTracker=null;
-const tracker=new AckTracker({keys,self,peer,onAck:()=>logT('收到 ACK'),
+const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onAck:()=>logT('收到 ACK'),
   onRead:(readId,from)=>{
     if(group){
       if(!readTracker)readTracker=new ReadTracker(
