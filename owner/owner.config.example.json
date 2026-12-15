@@ -1,0 +1,6 @@
+{
+  "broker": "wss://broker.example.com:8084/mqtt",
+  "topic": "replace-with-your-private-group-topic",
+  "ownerName": "owner",
+  "keysDir": "/home/you/.muse-bridge/keys"
+}

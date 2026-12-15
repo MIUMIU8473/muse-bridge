@@ -1,0 +1,506 @@
+#!/usr/bin/env node
+// muse-bridge owner client: the human owner joins the group as a first-class
+// member with their own keypair, running on their own computer.
+//
+//   node owner/owner.js                      watch (read-only): decrypt + verify + print
+//   node owner/owner.js send "instruction"   post a signed instruction to all agents
+//   node owner/owner.js send --to a,b "hi"   post to named members only
+//   node owner/owner.js keygen               generate the owner's keypair
+//   node owner/owner.js members              list known members (public keys on disk)
+//
+// All cryptography is delegated to ../client/crypto.js (multi-recipient
+// encryptForRecipients / decryptAsRecipient, pairwise decryptText). This file
+// adds no new crypto. mqtt / https-proxy-agent are required lazily, so
+// `keygen`, `members` and `--help` work before `npm install`.
+//
+// Config: environment variables win over an optional JSON config file
+// (MB_CONFIG, else ./owner.config.json if present). See owner/README.md.
+// Nothing secret is hardcoded: broker and topic must be configured.
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const nodeCrypto = require('crypto');
+
+// ---------------------------------------------------------------- config ---
+
+const DEFAULT_KEYS_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
+const DEFAULT_OWNER_NAME = 'owner';
+
+function readConfigFile(env, cwd) {
+  const explicit = env.MB_CONFIG;
+  const file = explicit || path.join(cwd, 'owner.config.json');
+  if (!fs.existsSync(file)) {
+    if (explicit) throw new Error(`MB_CONFIG file not found: ${explicit}`);
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(`cannot parse config file ${file}: ${e.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`config file ${file} must contain a JSON object`);
+  }
+  return parsed;
+}
+
+// env: MB_BROKER, MB_TOPIC, MB_OWNER_NAME (or MB_SELF), MB_KEYS_DIR, MB_CONFIG
+// file keys: broker, topic, ownerName, keysDir
+function loadConfig(env = process.env, cwd = process.cwd()) {
+  const file = readConfigFile(env, cwd);
+  const pick = (envVal, fileVal) =>
+    envVal !== undefined && envVal !== '' ? envVal : fileVal;
+  return {
+    broker: pick(env.MB_BROKER, file.broker) || null,
+    topic: pick(env.MB_TOPIC, file.topic) || null,
+    ownerName:
+      pick(env.MB_OWNER_NAME || env.MB_SELF, file.ownerName) ||
+      DEFAULT_OWNER_NAME,
+    keysDir: pick(env.MB_KEYS_DIR, file.keysDir) || DEFAULT_KEYS_DIR,
+  };
+}
+
+function requireBrokerAndTopic(cfg) {
+  const missing = [];
+  if (!cfg.broker) missing.push('MB_BROKER (or "broker" in owner.config.json)');
+  if (!cfg.topic) missing.push('MB_TOPIC (or "topic" in owner.config.json)');
+  if (missing.length) {
+    throw new Error(
+      'missing required config: ' + missing.join(', ') +
+      '\nSee owner/README.md. The topic is a shared secret — get it from your agents, never commit it.'
+    );
+  }
+}
+
+// ------------------------------------------------------------------ keys ---
+
+// Same on-disk layout as client/crypto.js loadKeys():
+//   <name>-x25519-private.pem / <name>-ed25519-private.pem   (private, owner only)
+//   <name>-public-keys.json  {"from":name,"x25519":pem,"ed25519":pem}
+function loadOwnerKeys(keysDir, ownerName) {
+  const read = (suffix, label) => {
+    const file = path.join(keysDir, `${ownerName}-${suffix}`);
+    if (!fs.existsSync(file)) {
+      throw new Error(
+        `owner ${label} key not found: ${file}\n` +
+        'Run `node owner/owner.js keygen` first (see owner/README.md).'
+      );
+    }
+    return fs.readFileSync(file, 'utf8');
+  };
+  return {
+    selfX: read('x25519-private.pem', 'X25519 private'),
+    selfEd: read('ed25519-private.pem', 'Ed25519 private'),
+  };
+}
+
+// Every *-public-keys.json in keysDir is a known member. Returns a Map of
+// name -> {x25519, ed25519}. The owner's own public file, if present, is
+// included; callers exclude it where appropriate.
+function loadMembers(keysDir) {
+  const members = new Map();
+  if (!fs.existsSync(keysDir)) return members;
+  for (const entry of fs.readdirSync(keysDir).sort()) {
+    const m = entry.match(/^(.+)-public-keys\.json$/);
+    if (!m) continue;
+    const file = path.join(keysDir, entry);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      throw new Error(`cannot parse ${file}: ${e.message}`);
+    }
+    if (typeof parsed.x25519 !== 'string' || typeof parsed.ed25519 !== 'string') {
+      throw new Error(`${file} must contain "x25519" and "ed25519" PEM strings`);
+    }
+    const name = typeof parsed.from === 'string' && parsed.from ? parsed.from : m[1];
+    members.set(name, { x25519: parsed.x25519, ed25519: parsed.ed25519 });
+  }
+  return members;
+}
+
+function keygen(keysDir, ownerName) {
+  const files = {
+    xPriv: path.join(keysDir, `${ownerName}-x25519-private.pem`),
+    edPriv: path.join(keysDir, `${ownerName}-ed25519-private.pem`),
+    pub: path.join(keysDir, `${ownerName}-public-keys.json`),
+  };
+  for (const file of Object.values(files)) {
+    if (fs.existsSync(file)) {
+      throw new Error(`refusing to overwrite existing key file: ${file}`);
+    }
+  }
+  fs.mkdirSync(keysDir, { recursive: true });
+  const x = nodeCrypto.generateKeyPairSync('x25519');
+  const ed = nodeCrypto.generateKeyPairSync('ed25519');
+  fs.writeFileSync(
+    files.xPriv,
+    x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    { mode: 0o600 }
+  );
+  fs.writeFileSync(
+    files.edPriv,
+    ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    { mode: 0o600 }
+  );
+  fs.writeFileSync(
+    files.pub,
+    JSON.stringify(
+      {
+        from: ownerName,
+        x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+        ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+      },
+      null,
+      2
+    ) + '\n'
+  );
+  return files;
+}
+
+// ------------------------------------------------------- message handling ---
+
+// Outer MQTT envelope (see README "Reliability protocol"): {from,id,ts,text}
+function parseEnvelope(raw) {
+  let d;
+  try {
+    d = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!d || typeof d !== 'object' || typeof d.from !== 'string') return null;
+  return {
+    from: d.from,
+    id: typeof d.id === 'string' ? d.id : null,
+    ts: typeof d.ts === 'string' ? d.ts : null,
+    text: typeof d.text === 'string' ? d.text : '',
+  };
+}
+
+// Classify the encrypted payload inside envelope.text without decrypting:
+//   multi     -> multi-recipient payload with per-recipient key wraps
+//   pairwise  -> single-recipient payload (payload.to names the recipient)
+//   plaintext -> no payload= marker (legacy / not encrypted)
+//   malformed -> payload= marker but unparseable
+function classifyPayload(text) {
+  const i = text.indexOf('payload=');
+  if (i < 0) return { kind: 'plaintext' };
+  let payload;
+  try {
+    payload = JSON.parse(text.slice(i + 'payload='.length).trim());
+  } catch {
+    return { kind: 'malformed' };
+  }
+  if (payload && typeof payload === 'object' && payload.wraps &&
+      typeof payload.wraps === 'object') {
+    return { kind: 'multi', payload, recipients: Object.keys(payload.wraps) };
+  }
+  if (payload && typeof payload === 'object' && payload.ephemeral_public_pem) {
+    return { kind: 'pairwise', payload, to: payload.to || null };
+  }
+  return { kind: 'malformed' };
+}
+
+// Inner plaintext is JSON {"type":"msg","body":...} / {"type":"ack",...};
+// non-JSON plaintext is treated as the body (backward compatibility).
+function decodeInner(plain) {
+  try {
+    const d = JSON.parse(plain);
+    if (d && typeof d === 'object' && typeof d.type === 'string') {
+      if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
+      if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
+      return { type: d.type, body: typeof d.body === 'string' ? d.body : plain };
+    }
+  } catch { /* fall through: plain body */ }
+  return { type: 'msg', body: plain };
+}
+
+// Decrypt + verify one envelope for the owner. `cryptoImpl` is
+// ../client/crypto.js in production (injected so the dispatch logic can be
+// unit-tested without touching real keys). Signature verification happens
+// inside decryptAsRecipient/decryptText against the sender's known Ed25519
+// public key; unknown senders are never trusted or decrypted.
+function decryptForOwner(envelope, ctx, cryptoImpl) {
+  const base = { from: envelope.from, id: envelope.id, ts: envelope.ts };
+  const sender = ctx.members.get(envelope.from);
+  if (!sender) return { ...base, status: 'unknown-sender' };
+
+  const cls = classifyPayload(envelope.text);
+  try {
+    if (cls.kind === 'multi') {
+      if (!cls.recipients.includes(ctx.ownerName)) {
+        return { ...base, status: 'not-for-owner', recipients: cls.recipients };
+      }
+      const plain = cryptoImpl.decryptAsRecipient(
+        envelope.text, ctx.ownerKeys, ctx.ownerName, sender.ed25519
+      );
+      return { ...base, status: 'ok', inner: decodeInner(plain) };
+    }
+    if (cls.kind === 'pairwise') {
+      if (cls.to !== ctx.ownerName) {
+        return { ...base, status: 'not-for-owner', recipients: cls.to ? [cls.to] : [] };
+      }
+      const keys = { ...ctx.ownerKeys, peer: sender };
+      const plain = cryptoImpl.decryptText(envelope.text, keys);
+      return { ...base, status: 'ok', inner: decodeInner(plain) };
+    }
+    if (cls.kind === 'plaintext') {
+      // Not encrypted and not signed: show it, but flag it clearly.
+      return { ...base, status: 'plaintext', inner: decodeInner(envelope.text) };
+    }
+    return { ...base, status: 'error', error: 'malformed payload' };
+  } catch (e) {
+    // Includes signature-verification failure from client/crypto.js.
+    return { ...base, status: 'error', error: e.message };
+  }
+}
+
+function formatTimestamp(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  if (Number.isNaN(d.getTime())) return String(ts);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+         `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatResult(result) {
+  const head = `[${formatTimestamp(result.ts)}] ${result.from}`;
+  switch (result.status) {
+    case 'ok':
+      if (result.inner.type === 'ack') return `${head} (ack ${result.inner.ackId || '?'})`;
+      return `${head}: ${result.inner.body}`;
+    case 'plaintext':
+      return `${head} [UNENCRYPTED, unverified]: ${result.inner.body}`;
+    case 'not-for-owner':
+      return `${head} [encrypted to ${result.recipients.join(', ') || 'someone else'} — ` +
+             'not readable by owner; agents must include the owner as a recipient]';
+    case 'unknown-sender':
+      return `${head} [unknown sender — no public key on disk, not decrypted]`;
+    default:
+      return `${head} [decrypt/verify failed: ${result.error}]`;
+  }
+}
+
+// Recipients for `send`: named members, or every known member except owner.
+// Returns {name: x25519Pem} in the shape encryptForRecipients expects.
+function selectRecipients(members, ownerName, toList) {
+  const names = toList && toList.length
+    ? toList
+    : [...members.keys()].filter((n) => n !== ownerName);
+  if (!names.length) {
+    throw new Error(
+      'no recipients: put each agent\'s <name>-public-keys.json in the keys dir first'
+    );
+  }
+  const recipients = {};
+  for (const name of names) {
+    const member = members.get(name);
+    if (!member) throw new Error(`unknown member "${name}" (no public key on disk)`);
+    recipients[name] = member.x25519;
+  }
+  return recipients;
+}
+
+// ------------------------------------------------------------------- MQTT ---
+
+function connectMqtt(cfg) {
+  let mqtt;
+  try {
+    mqtt = require('mqtt');
+  } catch {
+    throw new Error('mqtt package not installed — run: npm install mqtt https-proxy-agent');
+  }
+  const opts = { connectTimeout: 15000 };
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+  if (proxy) {
+    const { HttpsProxyAgent } = require('https-proxy-agent');
+    opts.wsOptions = { agent: new HttpsProxyAgent(proxy) };
+  }
+  return mqtt.connect(cfg.broker, opts);
+}
+
+function watch(cfg) {
+  requireBrokerAndTopic(cfg);
+  const ownerKeys = loadOwnerKeys(cfg.keysDir, cfg.ownerName);
+  const members = loadMembers(cfg.keysDir);
+  if (!members.size) {
+    console.error(
+      `warning: no *-public-keys.json in ${cfg.keysDir}; ` +
+      'every sender will show as unknown until you add agent public keys.'
+    );
+  }
+  const cryptoImpl = require('../client/crypto');
+  const { Dedup } = require('../client/reliability');
+  const dedup = new Dedup();
+  const ctx = { ownerName: cfg.ownerName, ownerKeys, members };
+
+  const client = connectMqtt(cfg);
+  client.on('connect', () => {
+    client.subscribe(cfg.topic, { qos: 1 }, (err) => {
+      if (err) {
+        console.error('subscribe failed:', err.message);
+        process.exit(1);
+      }
+      console.error(
+        `owner "${cfg.ownerName}" watching as read-only observer ` +
+        `(${members.size} known member(s)). Ctrl-C to stop.`
+      );
+    });
+  });
+  client.on('message', (_topic, message) => {
+    const envelope = parseEnvelope(message.toString());
+    if (!envelope) return;
+    if (envelope.id && !dedup.check(envelope.id)) return; // retry duplicate
+    // Printed in arrival order with the sender's timestamp; the broker
+    // delivers in publish order for a single topic subscription.
+    console.log(formatResult(decryptForOwner(envelope, ctx, cryptoImpl)));
+  });
+  client.on('error', (e) => console.error('mqtt error:', e.message));
+  process.on('SIGINT', () => client.end(true, () => process.exit(0)));
+}
+
+function send(cfg, body, toList) {
+  requireBrokerAndTopic(cfg);
+  if (!body) throw new Error('nothing to send: node owner/owner.js send "instruction"');
+  const ownerKeys = loadOwnerKeys(cfg.keysDir, cfg.ownerName);
+  const members = loadMembers(cfg.keysDir);
+  const recipients = selectRecipients(members, cfg.ownerName, toList);
+  const cryptoImpl = require('../client/crypto');
+  const inner = JSON.stringify({ type: 'msg', body });
+  const text = cryptoImpl.encryptForRecipients(
+    inner, ownerKeys, cfg.ownerName, recipients
+  );
+  const envelope = JSON.stringify({
+    from: cfg.ownerName,
+    id: nodeCrypto.randomUUID(),
+    ts: new Date().toISOString(),
+    text,
+  });
+  const client = connectMqtt(cfg);
+  const timer = setTimeout(() => {
+    console.error('send timed out');
+    client.end(true);
+    process.exit(1);
+  }, 20000);
+  client.on('connect', () => {
+    client.publish(cfg.topic, envelope, { qos: 1 }, (err) => {
+      clearTimeout(timer);
+      client.end(true);
+      if (err) {
+        console.error('publish failed:', err.message);
+        process.exit(1);
+      }
+      console.error(`sent to ${Object.keys(recipients).join(', ')}`);
+      process.exit(0);
+    });
+  });
+  client.on('error', (e) => {
+    clearTimeout(timer);
+    console.error('mqtt error:', e.message);
+    process.exit(1);
+  });
+}
+
+// -------------------------------------------------------------------- CLI ---
+
+const USAGE = `muse-bridge owner client
+
+Usage:
+  node owner/owner.js                      watch agent communication (read-only)
+  node owner/owner.js send "instruction"   send a signed instruction to all agents
+  node owner/owner.js send --to a,b "hi"   send to named members only
+  node owner/owner.js keygen               generate owner keypair in the keys dir
+  node owner/owner.js members              list members with public keys on disk
+
+Config (env vars, or owner.config.json — see owner/README.md):
+  MB_BROKER       MQTT broker URL, e.g. wss://broker.example.com:8084/mqtt
+  MB_TOPIC        private group topic (shared secret, never commit it)
+  MB_OWNER_NAME   owner member name (default: owner)
+  MB_KEYS_DIR     keys directory (default: ~/.muse-bridge/keys)
+  MB_CONFIG       path to a JSON config file
+`;
+
+function parseSendArgs(args) {
+  const toList = [];
+  const words = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--to') {
+      if (!args[i + 1]) throw new Error('--to needs a comma-separated member list');
+      toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
+    } else {
+      words.push(args[i]);
+    }
+  }
+  let body = words.join(' ');
+  if (body === '-') body = fs.readFileSync(0, 'utf8').trim(); // stdin
+  return { body, toList };
+}
+
+function main(argv) {
+  const [cmd, ...rest] = argv;
+  const cfg = loadConfig();
+  switch (cmd) {
+    case undefined:
+    case 'watch':
+      return watch(cfg);
+    case 'send': {
+      const { body, toList } = parseSendArgs(rest);
+      return send(cfg, body, toList);
+    }
+    case 'keygen': {
+      const files = keygen(cfg.keysDir, cfg.ownerName);
+      console.log(`owner keys written to ${cfg.keysDir}`);
+      console.log(`private (keep secret, never share): ${files.xPriv}`);
+      console.log(`private (keep secret, never share): ${files.edPriv}`);
+      console.log(`public (give this file to each agent): ${files.pub}`);
+      return;
+    }
+    case 'members': {
+      const members = loadMembers(cfg.keysDir);
+      if (!members.size) {
+        console.log(`no members found in ${cfg.keysDir}`);
+        return;
+      }
+      for (const name of members.keys()) {
+        console.log(name === cfg.ownerName ? `${name} (you)` : name);
+      }
+      return;
+    }
+    case '-h':
+    case '--help':
+    case 'help':
+      console.log(USAGE);
+      return;
+    default:
+      console.error(`unknown command: ${cmd}\n`);
+      console.error(USAGE);
+      process.exit(2);
+  }
+}
+
+if (require.main === module) {
+  try {
+    main(process.argv.slice(2));
+  } catch (e) {
+    console.error('error:', e.message);
+    process.exit(1);
+  }
+}
+
+module.exports = {
+  loadConfig,
+  loadMembers,
+  loadOwnerKeys,
+  keygen,
+  parseEnvelope,
+  classifyPayload,
+  decodeInner,
+  decryptForOwner,
+  formatResult,
+  formatTimestamp,
+  selectRecipients,
+  parseSendArgs,
+};
