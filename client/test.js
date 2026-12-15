@@ -215,6 +215,38 @@ test('sendWithRetry: immediate ACK needs a single attempt', async () => {
   assert.equal(publishes, 1);
 });
 
+test('malformed payloads are rejected with clear errors', () => {
+  assert.throws(() => decryptText('payload=not-json', kb), /invalid payload JSON/);
+  assert.throws(() => decryptText('payload={"v":2}', kb), /unsupported payload version/);
+  const payload = parsePayload(encryptText('x', ka, 'a', 'b'));
+  delete payload.sig_b64;
+  assert.throws(() => decryptText(rewire(payload), kb), /missing sig_b64/);
+});
+
+test('loadKeys rejects path-traversal member names', () => {
+  assert.throws(() => loadKeys(dir, '../a', 'b'), /invalid member name/);
+  assert.throws(() => loadKeys(dir, 'a', 'b/c'), /invalid member name/);
+});
+
+test('sendWithRetry: publish failure is retried, no backoff after final attempt', async () => {
+  let calls = 0;
+  const t0 = Date.now();
+  const r = await sendWithRetry({
+    from: 'a', text: 'payload=...', retries: 1, timeoutMs: 10,
+    publish: async () => { calls++; if (calls === 1) throw new Error('broker down'); },
+    waitAck: async () => true,
+  });
+  assert.equal(r.acked, true);
+  assert.equal(r.attempts, 2);
+  const t1 = Date.now();
+  const r2 = await sendWithRetry({
+    from: 'a', text: 'payload=...', retries: 0, timeoutMs: 10,
+    publish: async () => {}, waitAck: async () => false,
+  });
+  assert.equal(r2.acked, false);
+  assert.ok(Date.now() - t1 < 500, 'no backoff wait after final attempt');
+});
+
 (async () => {
   let failed = 0;
   try {

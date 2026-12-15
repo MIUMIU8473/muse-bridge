@@ -1,7 +1,9 @@
 // muse-bridge v1 crypto: X25519 ephemeral + HKDF-SHA256 + AES-256-GCM, Ed25519 signed.
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
+function checkName(n){if(!/^[A-Za-z0-9_-]+$/.test(n||''))throw new Error('invalid member name: '+n);return n}
 function loadKeys(dir,self,peer){
+  checkName(self);checkName(peer);
   return {
     selfX:fs.readFileSync(path.join(dir,self+'-x25519-private.pem'),'utf8'),
     selfEd:fs.readFileSync(path.join(dir,self+'-ed25519-private.pem'),'utf8'),
@@ -19,9 +21,23 @@ function encryptText(text,keys,from,to){
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
-function decryptText(text,keys){
+const MAX_WIRE=1024*1024;
+function parsePayload(text){
+  if(typeof text!=='string') throw new Error('payload must be a string');
+  if(text.length>MAX_WIRE) throw new Error('payload too large');
   const i=text.indexOf('payload='); if(i<0) throw new Error('plaintext rejected: encrypted payload required');
-  const payload=JSON.parse(text.slice(i+8).trim());
+  let payload; try{payload=JSON.parse(text.slice(i+8).trim())}catch(e){throw new Error('invalid payload JSON')}
+  if(!payload||payload.v!==1) throw new Error('unsupported payload version');
+  for(const f of ['from','nonce_b64','ciphertext_b64','tag_b64','sig_b64'])
+    if(typeof payload[f]!=='string'||(f!=='ciphertext_b64'&&!payload[f])) throw new Error('payload missing '+f);
+  if(Buffer.from(payload.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
+  if(Buffer.from(payload.tag_b64,'base64').length!==16) throw new Error('invalid tag length');
+  if(Buffer.from(payload.sig_b64,'base64').length!==64) throw new Error('invalid signature length');
+  return payload;
+}
+function decryptText(text,keys){
+  const payload=parsePayload(text);
+  if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),keys.peer.ed25519,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
   const shared=c.diffieHellman({privateKey:c.createPrivateKey(keys.selfX),publicKey:c.createPublicKey(payload.ephemeral_public_pem)});
@@ -61,7 +77,9 @@ function encryptForRecipients(text,keys,from,recipients){ // recipients: {name:x
   return 'payload='+JSON.stringify(out);
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem){
-  const payload=JSON.parse(text.slice(text.indexOf('payload=')+8).trim());
+  checkName(selfName);
+  const payload=parsePayload(text);
+  if(!payload.wraps||!payload.wraps[selfName]) throw new Error('not a recipient: '+selfName);
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),senderEd25519Pem,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
   const msgKey=unwrapKey(payload.wraps[selfName],keys.selfX);
