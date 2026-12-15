@@ -27,3 +27,8 @@
 - v0.2 离线队列接线完成（feature/v02-offline-queue）：send 写前入队密文、ACK 后删除，失败打印 queued/exit 4；send/listen 连接后 FIFO flush，listen 重连/退避到期/5s 轮询自动重发；死信+毒丸隔离；队列文件锁+reload 保证 send/listen 并发不互相覆盖
 - 测试: client 23/23, queue 11/11, outbox 14/14, owner OK
 - 许可证未动；群密钥轮换仍待做
+
+## Mua 状态 (2026-12-15 20:45 AEDT)
+- v0.2 群密钥轮换完成（feature/v02-key-rotation）：client/group.js epoch 群密钥、按成员 wrap 分发（签名、防重放回滚）、join/leave/定期（7天/1万条）轮换、旧 epoch 保留 3 代过渡解密、漏轮换直跳最新 epoch 重同步、ring 持久化 0600
+- 测试: group 9/9 新增，npm test 全套见 PR
+- 许可证未动（仍待 BB 定）

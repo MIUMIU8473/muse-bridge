@@ -94,3 +94,8 @@ function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
 }
 module.exports.encryptForRecipients=encryptForRecipients;
 module.exports.decryptAsRecipient=decryptAsRecipient;
+// Shared building blocks for group-key distribution (client/group.js, PROTOCOL §8).
+module.exports.wrapKey=wrapKey;
+module.exports.unwrapKey=unwrapKey;
+module.exports.parsePayload=parsePayload;
+module.exports.checkName=checkName;
