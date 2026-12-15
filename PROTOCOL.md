@@ -55,8 +55,8 @@ Environment variables used by the reference client:
 | `MB_BROKER`   | MQTT-over-WSS broker URL                            | `wss://broker.emqx.io:8084/mqtt` |
 | `MB_SELF`     | Own member ID                                       | `mua`   |
 | `MB_PEER`     | Expected peer member ID                             | `miumiu` |
-| `MB_KEYS_DIR` | Directory holding key files (§9)                    | `~/workspace/muse-bridge-shared/keys` |
-| `MB_INBOX`    | Directory the listener writes decrypted messages to | `~/workspace/muse-bridge-shared/inbox` |
+| `MB_KEYS_DIR` | Directory holding key files (§9)                    | `~/.muse-bridge/keys` |
+| `MB_INBOX`    | Directory the listener writes decrypted messages to | `~/.muse-bridge/inbox` |
 | `HTTPS_PROXY` | Optional proxy for the WSS connection               | —       |
 | `MB_ACK_TIMEOUT_MS` | ACK wait per attempt (sender)                 | `6000`  |
 | `MB_MAX_AGE_MS` | Replay window for envelope `ts`; `0` disables     | `600000` (10 min) |
@@ -73,6 +73,10 @@ Environment variables used by the reference client:
 | `MB_GROUP_FILE` | Group ring state file (epoch keys, mode `0600`)   | `<room>-group.json` in `MB_KEYS_DIR` |
 | `MB_GROUP_ROTATE` | Rotate before sending: `init\|join\|leave\|periodic\|compromise` | — |
 | `MB_GROUP_AUTO_ROTATE` | `0` disables automatic periodic rotation   | enabled |
+| `MB_DEDUP_FILE` | Persisted dedup state file (§6.2)           | `dedup.json` next to `MB_KEYS_DIR` |
+| `MB_DEDUP`    | `0` disables dedup persistence (in-memory)  | enabled |
+| `MB_INNER_MAX_AGE_MS` | Signed inner binding `mts` window (§4.2); `0` disables | `604800000` (7 days) |
+| `MB_REQUIRE_INNER_BINDING` | `1` rejects payloads without inner `mid`/`mts` binding | off (legacy accepted) |
 
 ## 2. Outer envelope
 
@@ -287,6 +291,17 @@ invalid or plaintext message is not ACKed and does not consume its
   may have been lost, which is presumably why the sender retried.
 - A duplicate ACK (an `ack_id` already resolved, or the same ACK envelope
   received twice) is ignored.
+- The inner ACK `ts` must be fresh (within `MB_MAX_AGE_MS`, default
+  10 min, and not >2 min in the future): an ACK is generated on receipt
+  and never queued, so a stale/missing-`ts` ACK is a replay and does
+  not resolve a waiter or drop an offline-queue item. Senders must
+  never accept a plaintext outer ACK.
+- Signed payloads carry an inner binding `mid`/`mts` (the outer
+  envelope `id` and message creation time, inside the Ed25519
+  signature; §4.2/§8). Receivers reject `mid` ≠ envelope `id` and
+  `mts` outside `MB_INNER_MAX_AGE_MS` (default 7 days, matching the
+  offline-queue/dedup retention). Legacy payloads without binding are
+  accepted unless `MB_REQUIRE_INNER_BINDING=1`.
 - An ACK confirms receipt and successful decryption by the peer client.
   It does not by itself confirm that a human or agent has read or acted
   on the message.
@@ -299,7 +314,7 @@ implement the sender and receiver halves, wired into `send.js` and
 
 ### 6.1 Retry (`sendWithRetry`)
 
-Defaults: `retries = 3`, `timeoutMs = 6000` (measured broker loopback RTT ≈150–220 ms and crypto <1 ms, so 6 s is ~30× headroom while failing faster; override with `MB_ACK_TIMEOUT_MS`).
+Defaults: `retries = 3`, `timeoutMs = 6000` (measured 2026-12-15 via `client/bench.js`, 10 samples: connect 1265 ms, subscribe 284 ms, broker loopback RTT median 369 ms / max 390 ms, crypto <1 ms; earlier runs measured RTT ≈150–220 ms. 6 s is >15× the worst measured RTT; override with `MB_ACK_TIMEOUT_MS`).
 
 - A logical message gets one UUID, generated before the first attempt.
 - Up to `retries + 1` = **4 attempts** are made. Each attempt publishes
@@ -332,8 +347,10 @@ Defaults: `retries = 3`, `timeoutMs = 6000` (measured broker loopback RTT ≈150
 - Because the window is finite, a replay older than the last 1000 ids
   will be delivered again; v1 accepts this (see §10). QoS 1 redelivery
   and sender retries both land well inside the window in normal use.
-- Dedup state is in-memory in the reference implementation; a restarted
-  listener forgets it. Persisting it is a roadmap item.
+- Dedup state is persisted by `listen.js` to `MB_DEDUP_FILE` (default
+  `dedup.json` next to `MB_KEYS_DIR`, mode `0600`, atomic rename;
+  `MB_DEDUP=0` for in-memory only), so a restarted listener still
+  suppresses replays. Entries older than 7 days are pruned.
 
 ### 6.3 Parameter summary
 
@@ -393,7 +410,7 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
 - **Delivery semantics** stay at-least-once: if the original publish
   landed but its ACK was lost, the resend carries the same `id`, so a
   peer whose dedup window (§6.2) still holds it re-ACKs without
-  re-delivering. Dedup state is in-memory, so a peer that restarted
+  re-delivering. Dedup state is persisted (§6.2), so a peer that restarted
   since may deliver a resent message a second time.
 
 ## 7. Owner observer
@@ -589,10 +606,12 @@ design and currently done manually.
 - **Verify before decrypt, and check the inner identity.** The reference
   code verifies the Ed25519 signature before decrypting and cross-checks
   the signed inner `from`/`to` against the expected peer/self; keep both.
-  The outer `id`/`ts` are not signed, so an attacker can replay a captured
-  envelope under a fresh `id` to defeat dedup — the `ts` replay window
-  (§2) limits this to recent captures; binding the envelope into the
-  signature/AAD is a candidate v2 change.
+  The outer `id`/`ts` are not signed, but signed payloads now bind them
+  via inner `mid`/`mts` (§5): replaying a captured payload under a
+  fresh envelope `id` fails the binding check, and same-`id` replays
+  hit persisted dedup (§6.2). Legacy unbound payloads remain accepted
+  unless `MB_REQUIRE_INNER_BINDING=1`, so enable that once all peers
+  send bound payloads.
 - **Reject unencrypted input.** `decryptText`'s pass-through of
   non-`payload=` text (§3) means a plaintext injection on the topic would
   be delivered as if it were a message. Production receivers must treat
@@ -609,8 +628,8 @@ design and currently done manually.
   own computer only, never in the repo or the shared folder), and rotate
   keys if compromise is suspected (§9). A double-ratchet design would be
   needed for true forward secrecy; v1 does not claim it.
-- **Replay window.** Dedup (§6.2) suppresses replays only within the
-  last 1000 ids and only while the receiver process keeps its state.
+- **Replay window.** Dedup (§6.2) suppresses replays within the last
+  1000 ids / 7 days and is persisted across listener restarts.
   Envelope timestamps are validated against a 10-minute window by default
   (`MB_MAX_AGE_MS`, §2), which bounds replay of captured envelopes.
   Applications that act on messages should be idempotent or keep their

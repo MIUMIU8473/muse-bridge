@@ -29,9 +29,34 @@ function validateEnvelope(d, opts = {}) {
   return null; // valid
 }
 
+// Inner signed binding ts (crypto.js mid/mts): the offline queue may
+// legitimately hold a message for days, so this window is far wider
+// than the envelope replay window; dedup persistence covers replays
+// inside it. MB_INNER_MAX_AGE_MS, 0 disables.
+const DEFAULT_INNER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+function innerMaxAgeFromEnv(env = process.env) {
+  const v = parseInt(env.MB_INNER_MAX_AGE_MS || '', 10);
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_INNER_MAX_AGE_MS;
+}
+// ACK inner ts freshness: an ACK is generated on receipt and never
+// queued, so it must be recent (same window as the envelope).
+// Missing/invalid/stale/future ts -> not a countable ACK.
+function ackTsFresh(ts, opts = {}) {
+  const { now = Date.now(), maxAgeMs = DEFAULT_MAX_AGE_MS,
+    futureSkewMs = DEFAULT_FUTURE_SKEW_MS } = opts;
+  const t = Date.parse(ts);
+  if (!Number.isFinite(t)) return false;
+  if (t - now > futureSkewMs) return false;
+  if (maxAgeMs > 0 && now - t > maxAgeMs) return false;
+  return true;
+}
+function requireBindingFromEnv(env = process.env) {
+  return env.MB_REQUIRE_INNER_BINDING === '1';
+}
 function maxAgeFromEnv(env = process.env) {
   const v = parseInt(env.MB_MAX_AGE_MS || '', 10);
   return Number.isFinite(v) && v >= 0 ? v : DEFAULT_MAX_AGE_MS;
 }
 
-module.exports = { validateEnvelope, maxAgeFromEnv, DEFAULT_MAX_AGE_MS };
+module.exports = { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
+  ackTsFresh, requireBindingFromEnv, DEFAULT_MAX_AGE_MS, DEFAULT_INNER_MAX_AGE_MS };

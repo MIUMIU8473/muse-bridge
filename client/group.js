@@ -22,7 +22,7 @@
 // cannot be decrypted (ask the sender to resend under the current epoch,
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
-const { wrapKey, unwrapKey, checkName } = require('./crypto');
+const { wrapKey, unwrapKey, checkName, checkBinding } = require('./crypto');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
@@ -145,7 +145,7 @@ class GroupKeyRing {
 // leaver). The rotator must itself be in the set. Any current member may
 // rotate; receivers accept a distribution only from an approved member's
 // signing key (the caller supplies that key, as elsewhere in §4).
-function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now = Date.now() }) {
+function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now = Date.now(), id }) {
   checkName(from);
   if (!REASONS.includes(reason)) throw new Error('invalid rotation reason: ' + reason);
   const names = Object.keys(members || {});
@@ -157,7 +157,7 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
   const wraps = {};
   for (const name of names) wraps[name] = wrapKey(key, members[name]);
   const payload = sign({
-    v: 1, kind: 'group-key', room: ring.room, epoch, from,
+    v: 1, kind: 'group-key', room: ring.room, epoch, from, ...(id ? { mid: id } : {}),
     members: [...names].sort(), reason, ts: new Date(now).toISOString(), wraps,
   }, selfEd);
   ring.install(epoch, key, [...names].sort(), now);
@@ -167,11 +167,13 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
 // Apply a distribution payload received from an approved member. Returns
 // {epoch, reason, members}. Stale/duplicate epochs are rejected so a
 // replayed old distribution cannot roll the ring back.
-function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now = Date.now() }) {
+function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now = Date.now(), expectId, requireBinding, maxAgeMs }) {
   checkName(selfName);
   const p = parseSigned(text, senderEd, 'group-key');
   if (p.room !== ring.room) throw new Error('group-key room mismatch: ' + p.room);
   if (expectFrom && p.from !== expectFrom) throw new Error('group-key from mismatch');
+  checkBinding(
+    { mid: p.mid, mts: p.ts }, { expectId, requireBinding, maxAgeMs, now });
   if (!REASONS.includes(p.reason)) throw new Error('invalid rotation reason: ' + p.reason);
   if (!Array.isArray(p.members) || !p.members.length) throw new Error('group-key missing members');
   p.members.forEach(checkName);
@@ -190,7 +192,7 @@ function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now 
   return { epoch: p.epoch, reason: p.reason, members: ring.members };
 }
 
-function encryptGroupMessage(ring, text, { from, selfEd }) {
+function encryptGroupMessage(ring, text, { from, selfEd, id, ts }) {
   checkName(from);
   const epoch = ring.currentEpoch;
   const key = ring.currentKey();
@@ -200,6 +202,7 @@ function encryptGroupMessage(ring, text, { from, selfEd }) {
   const ct = Buffer.concat([enc.update(text), enc.final()]);
   const payload = sign({
     v: 1, kind: 'group-msg', room: ring.room, epoch, from,
+    ...(id ? { mid: id, mts: ts || new Date().toISOString() } : {}),
     nonce_b64: nonce.toString('base64'), ciphertext_b64: ct.toString('base64'),
     tag_b64: enc.getAuthTag().toString('base64'),
   }, selfEd);
@@ -210,11 +213,12 @@ function encryptGroupMessage(ring, text, { from, selfEd }) {
 // Decrypts current-epoch and retained old-epoch (transition) messages.
 // Throws a distinct error for an epoch we do not hold so the caller can
 // resynchronise (apply the latest distribution / ask for a resend).
-function decryptGroupMessage(ring, text, { senderEd, expectFrom } = {}) {
+function decryptGroupMessage(ring, text, { senderEd, expectFrom, expectId, requireBinding, maxAgeMs, now } = {}) {
   const p = parseSigned(text, senderEd, 'group-msg');
   if (p.room !== ring.room) throw new Error('group-msg room mismatch: ' + p.room);
   checkName(p.from);
   if (expectFrom && p.from !== expectFrom) throw new Error('group-msg from mismatch');
+  checkBinding(p, { expectId, requireBinding, maxAgeMs, now });
   if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch: ' + p.epoch);
   const key = ring.keys.get(p.epoch);
   if (!key) throw new Error('unknown group epoch ' + p.epoch +

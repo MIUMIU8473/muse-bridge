@@ -33,6 +33,8 @@
 // still open, PROTOCOL §8); the offline queue therefore drops an item
 // on first ACK, exactly as in pairwise mode.
 const c = require('crypto'), fs = require('fs'), path = require('path');
+const { innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
+  requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
 const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
@@ -168,7 +170,7 @@ function memberXKeys(ctx, names) {
 // payload to publish. Caller persists (save) once the distribution is
 // safely queued/published, so a crash cannot advance the local ring
 // while losing the only copy of the distribution.
-function rotate(ctx, reason, names) {
+function rotate(ctx, reason, names, id) {
   const members = parseMembers(names);
   if (!members || !members.length)
     throw new Error('轮换需要成员名单：设置 MB_MEMBERS=自己,成员1,成员2（新成员集）');
@@ -176,7 +178,7 @@ function rotate(ctx, reason, names) {
     throw new Error('轮换成员名单必须包含自己（' + ctx.self + '）');
   return rotateGroupKey(ctx.ring, {
     from: ctx.self, selfEd: ctx.selfEd,
-    members: memberXKeys(ctx, members), reason,
+    members: memberXKeys(ctx, members), reason, id,
   });
 }
 
@@ -188,13 +190,14 @@ function rotate(ctx, reason, names) {
 // send.js passes save:false and saves after write-ahead enqueue.
 function prepareGroupSend(ctx, input, opts = {}) {
   refresh(ctx);
-  const distributions = [];
+  const distributions = [], distributionIds = [];
   const reason = opts.rotate !== undefined ? opts.rotate : ctx.rotate;
   const members = opts.members !== undefined ? parseMembers(opts.members)
     : (ctx.configuredMembers || (ctx.ring.currentEpoch ? ctx.ring.members : null));
   if (reason) {
     if (!REASONS.includes(reason)) throw new Error('轮换原因不合法：' + reason);
-    distributions.push(rotate(ctx, reason, members));
+    const did = c.randomUUID(); distributionIds.push(did);
+    distributions.push(rotate(ctx, reason, members, did));
   } else if (!ctx.ring.currentEpoch) {
     throw new Error('房间 ' + ctx.room + ' 还没有群密钥：先 listen 接收分发，' +
       '或用 MB_GROUP_ROTATE=init MB_MEMBERS=自己,成员... 创建房间');
@@ -203,17 +206,18 @@ function prepareGroupSend(ctx, input, opts = {}) {
     // Periodic policy due: rotate for the ring's current member set.
     // Membership changes go through an explicit MB_GROUP_ROTATE with
     // MB_MEMBERS, so a stale configured list cannot revert them here.
-    distributions.push(rotate(ctx, 'periodic', ctx.ring.members));
+    const did = c.randomUUID(); distributionIds.push(did);
+    distributions.push(rotate(ctx, 'periodic', ctx.ring.members, did));
   }
-  let text = null;
-  if (input) {
-    text = encryptGroupMessage(ctx.ring, input, { from: ctx.self, selfEd: ctx.selfEd });
-  } else if (!distributions.length) {
+  let text = null, id = null;
+  if (input || !distributions.length) {
     // Empty message, no rotation: send it like pairwise mode does.
-    text = encryptGroupMessage(ctx.ring, input, { from: ctx.self, selfEd: ctx.selfEd });
+    id = c.randomUUID();
+    text = encryptGroupMessage(ctx.ring, input,
+      { from: ctx.self, selfEd: ctx.selfEd, id, ts: new Date().toISOString() });
   }
   if (opts.save !== false) save(ctx);
-  return { text, distributions, epoch: ctx.ring.currentEpoch };
+  return { text, id, distributions, distributionIds, epoch: ctx.ring.currentEpoch };
 }
 
 // Peek at the signed payload kind/from without decrypting. The fields
@@ -230,11 +234,13 @@ function peekGroupPayload(text) {
 }
 
 // Group ACK payload for envelope d, encrypted under the current epoch.
-function groupAckText(ctx, d) {
+function groupAckText(ctx, d, ackEnvId) {
+  const ts = new Date().toISOString();
   const inner = JSON.stringify({
-    from: ctx.self, type: 'ack', ack_id: d.id, ts: new Date().toISOString(),
+    from: ctx.self, type: 'ack', ack_id: d.id, ts,
   });
-  const text = encryptGroupMessage(ctx.ring, inner, { from: ctx.self, selfEd: ctx.selfEd });
+  const text = encryptGroupMessage(ctx.ring, inner,
+    { from: ctx.self, selfEd: ctx.selfEd, id: ackEnvId || c.randomUUID(), ts });
   save(ctx); // persist the rotation message counter
   return text;
 }
@@ -250,10 +256,13 @@ function groupAckId(ctx, d) {
       return null;
     const plain = decryptGroupMessage(ctx.ring, d.text, {
       senderEd: loadPublicKeys(ctx, d.from).ed25519, expectFrom: d.from,
+      expectId: d.id, requireBinding: requireBindingFromEnv(),
+      maxAgeMs: innerMaxAgeFromEnv(),
     });
     const inner = JSON.parse(plain);
     if (inner && inner.type === 'ack' && inner.from === d.from &&
-        typeof inner.ack_id === 'string' && inner.ack_id) return inner.ack_id;
+        typeof inner.ack_id === 'string' && inner.ack_id &&
+        ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() })) return inner.ack_id;
   } catch (e) { /* not a verifiable group ACK */ }
   return null;
 }
@@ -292,6 +301,8 @@ function handleGroupEnvelope(ctx, d) {
       try {
         applyGroupKey(ctx.ring, d.text, {
           selfName: ctx.self, selfX: ctx.selfX, senderEd, expectFrom: d.from,
+          expectId: d.id, requireBinding: requireBindingFromEnv(),
+          maxAgeMs: innerMaxAgeFromEnv(),
         });
       } catch (e) {
         if (/stale group-key epoch/.test(e.message))
@@ -302,14 +313,19 @@ function handleGroupEnvelope(ctx, d) {
     }
     const applied = applyGroupKey(ctx.ring, d.text, {
       selfName: ctx.self, selfX: ctx.selfX, senderEd, expectFrom: d.from,
+          expectId: d.id, requireBinding: requireBindingFromEnv(),
+          maxAgeMs: innerMaxAgeFromEnv(),
     });
     save(ctx);
     return { kind: 'group-key', from: d.from, applied: true, ...applied };
   }
-  const plain = decryptGroupMessage(ctx.ring, d.text, { senderEd, expectFrom: d.from });
+  const plain = decryptGroupMessage(ctx.ring, d.text, { senderEd, expectFrom: d.from,
+    expectId: d.id, requireBinding: requireBindingFromEnv(),
+    maxAgeMs: innerMaxAgeFromEnv() });
   try {
     const inner = JSON.parse(plain);
-    if (inner && inner.type === 'ack' && inner.from === d.from)
+    if (inner && inner.type === 'ack' && inner.from === d.from &&
+        ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
       return { kind: 'ack', from: d.from, ack_id: inner.ack_id };
   } catch (e) { /* legacy/plain room message body */ }
   return { kind: 'msg', from: d.from, plain };

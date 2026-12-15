@@ -19,15 +19,16 @@
 // by the ACK timeout) so a just-ACKed item is removed, not resent.
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
 const {loadKeys,decryptText,encryptText}=require('./crypto');
-const {validateEnvelope,maxAgeFromEnv}=require('./envelope');
+const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
+const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs}=require('./outbox');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
 const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>=0?n:d};
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
-const keysDir=process.env.MB_KEYS_DIR||(os.homedir()+'/workspace/muse-bridge-shared/keys');
-const inbox=process.env.MB_INBOX||(os.homedir()+'/workspace/muse-bridge-shared/inbox');
+const keysDir=keysDirFromEnv();
+const inbox=inboxFromEnv();
 const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000)||6000;
 const flushBudgetMs=envInt(process.env.MB_QUEUE_FLUSH_MS,30000);
 const pollMs=envInt(process.env.MB_QUEUE_POLL_MS,5000);
@@ -43,9 +44,15 @@ try{
   queue=openQueue(process.env,keysDir);
   if(queue&&queue.corruptBackup)console.error('警告：离线队列文件损坏，已隔离到 '+queue.corruptBackup+'，从空队列继续');
 }catch(e){console.error('警告：离线队列不可用（'+e.message+'），本次监听不重发队列消息');queue=null}
-function ackPayload(d){const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts:new Date().toISOString()});return JSON.stringify({from:self,id:crypto.randomUUID(),ts:new Date().toISOString(),text:encryptText(inner,keys,self,peer)})}
-function groupAckPayload(d){return JSON.stringify({from:self,id:crypto.randomUUID(),ts:new Date().toISOString(),text:groupwire.groupAckText(group,d)})}
-const dedup=new Dedup();
+function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
+  const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
+  return JSON.stringify({from:self,id,ts,text:encryptText(inner,keys,self,peer,{id,ts})})}
+function groupAckPayload(d){const id=crypto.randomUUID();
+  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupAckText(group,d,id)})}
+// Persisted dedup (MB_DEDUP_FILE, MB_DEDUP=0 disables): a restarted
+// listener must still suppress replays of already-delivered ids.
+const dedup=new Dedup(1000,process.env.MB_DEDUP==='0'?{}:
+  {file:process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json')});
 const secs=parseInt(process.argv[2]||'240');
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
@@ -115,7 +122,8 @@ client.on('message',(t,m)=>{
   if(bad){console.error('丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK for our queued/sent item
   if(group)return handleGroup(d);
-  let plain; try{plain=decryptText(d.text,keys,{expectFrom:peer,expectTo:self})}
+  let plain; try{plain=decryptText(d.text,keys,{expectFrom:peer,expectTo:self,
+    expectId:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()})}
   catch(e){console.error('解密/验签失败，不回 ACK：'+e.message);return}
   try{const inner=JSON.parse(plain);if(inner&&inner.type==='ack')return}catch(e){}
   if(!dedup.check(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}

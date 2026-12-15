@@ -1,11 +1,46 @@
 // muse-bridge v1 reliability: message ids, ACK, retry with backoff, dedup.
-const crypto=require('crypto');
+const crypto=require('crypto'),fs=require('fs'),path=require('path');
+// Dedup window: most recent `max` ids (FIFO), optionally persisted to
+// `file` (JSON [[id,seenAtMs],...], mode 0600, atomic rename) so a
+// restarted listener still suppresses replays; entries older than
+// maxAgeMs (default 7 days, matching the inner-binding window) are
+// pruned on load/check. A corrupt file is ignored (start empty)
+// rather than blocking delivery. Reload-before-check merges ids a
+// concurrent listener recorded.
 class Dedup{
-  constructor(max=1000){this.max=max;this.seen=new Map()}
-  has(id){ return this.seen.has(id); }
-  check(id){ if(this.seen.has(id)) return false;
-    this.seen.set(id,true);
-    if(this.seen.size>this.max) this.seen.delete(this.seen.keys().next().value);
+  constructor(max=1000,opts={}){
+    this.max=max;this.file=opts.file||null;
+    this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000:opts.maxAgeMs;
+    this.now=opts.now||(()=>Date.now());
+    this.seen=new Map();this._load();
+  }
+  _prune(){
+    if(this.maxAgeMs>0){const cut=this.now()-this.maxAgeMs;
+      for(const [id,ts] of this.seen) if(ts<cut) this.seen.delete(id);}
+    while(this.seen.size>this.max) this.seen.delete(this.seen.keys().next().value);
+  }
+  _load(){
+    if(!this.file)return;
+    try{
+      const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
+      if(Array.isArray(rows)) for(const r of rows)
+        if(Array.isArray(r)&&typeof r[0]==='string'&&Number.isFinite(r[1]))
+          if(!this.seen.has(r[0])) this.seen.set(r[0],r[1]);
+    }catch(e){/* missing/corrupt: keep in-memory state */}
+    this._prune();
+  }
+  _save(){
+    if(!this.file)return;
+    try{
+      fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
+      const tmp=this.file+'.tmp-'+process.pid;
+      fs.writeFileSync(tmp,JSON.stringify([...this.seen]),{mode:0o600});
+      fs.renameSync(tmp,this.file);
+    }catch(e){/* persistence is best-effort; delivery must not block */}
+  }
+  has(id){ this._load(); return this.seen.has(id); }
+  check(id){ this._load(); if(this.seen.has(id)) return false;
+    this.seen.set(id,this.now()); this._prune(); this._save();
     return true; }
 }
 function ackFor(msg,self){return {from:self,type:'ack',ack_id:msg.id,ts:new Date().toISOString()}}
