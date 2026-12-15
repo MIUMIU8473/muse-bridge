@@ -13,6 +13,7 @@
 ## v0.2
 - [x] 离线队列接线到 send/listen（发送失败入队、恢复后自动重发，PROTOCOL §6.4）
 - [x] 群密钥轮换落地（epoch 群密钥、成员变更/定期轮换、旧 epoch 过渡解密，PROTOCOL §8）
+- [x] 群模式接线 send/listen（MB_ROOM 房间消息加密/解密、轮换分发处理、群 ACK，PROTOCOL §8）
 - [ ] 许可证确定
 
 ## v1.0

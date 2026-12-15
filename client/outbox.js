@@ -71,21 +71,30 @@ function enqueueMessage(queue, { id, from, to, text }) {
 // decrypts, verifies, and names the peer as its authenticated inner
 // `from` counts; a plaintext outer ACK is unauthenticated and ignored.
 class AckTracker {
-  constructor({ keys, self, peer, onAck } = {}) {
+  // extraAck(d) -> ack_id|null optionally recognises ACKs the pairwise
+  // path cannot (group-mode ACKs from any approved member, groupwire.js).
+  constructor({ keys, self, peer, onAck, extraAck } = {}) {
     this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
+    this.extraAck = extraAck || null;
     this.waiters = new Map();
     this.early = new Set(); // ACK arrived before waitAck registered
   }
   // Feed a parsed outer envelope. Returns true when it was an ACK for
   // us (consumed; never delivered, never re-ACKed), false otherwise.
   handle(d) {
-    if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
     let ackId = null;
-    try {
-      const inner = JSON.parse(decryptText(d.text, this.keys,
-        { expectFrom: this.peer, expectTo: this.self }));
-      if (inner && inner.type === 'ack' && inner.from === this.peer) ackId = inner.ack_id;
-    } catch (e) { /* not an ACK we can verify: caller treats as message */ }
+    if (this.extraAck &&
+        !validateEnvelope(d, { maxAgeMs: maxAgeFromEnv() })) {
+      try { ackId = this.extraAck(d); } catch (e) { ackId = null; }
+    }
+    if (!ackId) {
+      if (validateEnvelope(d, { peer: this.peer, maxAgeMs: maxAgeFromEnv() })) return false;
+      try {
+        const inner = JSON.parse(decryptText(d.text, this.keys,
+          { expectFrom: this.peer, expectTo: this.self }));
+        if (inner && inner.type === 'ack' && inner.from === this.peer) ackId = inner.ack_id;
+      } catch (e) { /* not an ACK we can verify: caller treats as message */ }
+    }
     if (!ackId) return false;
     if (this.onAck) this.onAck(ackId);
     if (this.waiters.has(ackId)) { this.waiters.get(ackId)(true); this.waiters.delete(ackId); }

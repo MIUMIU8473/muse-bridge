@@ -32,3 +32,8 @@
 - v0.2 群密钥轮换完成（feature/v02-key-rotation）：client/group.js epoch 群密钥、按成员 wrap 分发（签名、防重放回滚）、join/leave/定期（7天/1万条）轮换、旧 epoch 保留 3 代过渡解密、漏轮换直跳最新 epoch 重同步、ring 持久化 0600
 - 测试: group 9/9 新增，npm test 全套见 PR
 - 许可证未动（仍待 BB 定）
+
+## Mua 状态 (2026-12-15 20:51 AEDT)
+- 群模式接线完成（feature/group-send-listen）：MB_ROOM 启用，send 房间加密+轮换分发（init/join/leave/periodic/compromise、自动定期轮换、分发先入队 FIFO、rotate-only），listen 应用分发后继续监听、房间消息解密入 inbox、群 ACK（首个成员 ACK 计送达）；未批准成员/错房间/群模式下 pairwise 均拒绝不回 ACK
+- 测试: groupwire 8/8 新增，npm test 全套见 PR；真实 broker 端到端（分发→消息→ACK→inbox）手工验证通过
+- 许可证未动（仍待 BB 定）
