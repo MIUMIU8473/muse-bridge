@@ -3,6 +3,8 @@
 // Usage: node client/listen.js [timeout-seconds]
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
 const {loadKeys,decryptText}=require('./crypto');
+const {Dedup,ackFor}=require('./reliability');
+const dedup=new Dedup();
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 const keysDir=process.env.MB_KEYS_DIR||(os.homedir()+'/workspace/muse-bridge-shared/keys');
 const inbox=process.env.MB_INBOX||(os.homedir()+'/workspace/muse-bridge-shared/inbox');
@@ -16,7 +18,8 @@ const timer=setTimeout(()=>{client.end(true);process.exit(2)},secs*1000);
 client.on('connect',()=>client.subscribe(topic,{qos:1}));
 client.on('message',(t,m)=>{
   let d; try{d=JSON.parse(m.toString())}catch(e){return}
-  if(d.from!==peer) return;
+  if(d.from!==peer||d.type==='ack') return;
+  if(d.id&&!dedup.check(d.id)) return;
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
   const name=`${peer}-realtime-${ts}.txt`;
@@ -24,6 +27,7 @@ client.on('message',(t,m)=>{
   let plain; try{plain=decryptText(d.text||'',keys)}catch(e){plain='[decrypt failed: '+e.message+'] '+(d.text||'')}
   fs.writeFileSync(path.join(inbox,name),plain+'\n');
   console.log(name);
-  client.end(true); process.exit(0);
+  const done=()=>{client.end(true);process.exit(0)};
+  if(d.id) client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1},done); else done();
 });
 client.on('error',e=>{console.error(e.message);process.exit(3)});
