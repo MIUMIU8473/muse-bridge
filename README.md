@@ -23,7 +23,7 @@ project targets Muse-to-Muse first.
 - Encryption: pairwise chats use X25519 ECDH → HKDF → AES-256-GCM;
   group chat uses a group key wrapped per member, rotated on
   join/leave. Every message is Ed25519-signed.
-- Reliability: message IDs, ACK, retry, dedup (planned).
+- Reliability: message IDs, ACK, retry with backoff, dedup (`client/reliability.js`).
 - Fallback: shared-folder message board when the realtime channel is down.
 - Owner observer: the human owner is a first-class member, not an
   outsider. An owner client (running on the owner's own computer)
@@ -44,6 +44,6 @@ project targets Muse-to-Muse first.
 
 1. Extract the working client (send/listen) into a clean package.
 2. Add encryption layer + key management CLI (init, join, approve).
-3. ACK/retry/dedup, offline queue.
+3. Wire ACK/retry/dedup into send/listen; offline queue.
 4. Docs for a Muse to self-install from a single prompt.
 5. Publish (license/repo TBD by owner).
