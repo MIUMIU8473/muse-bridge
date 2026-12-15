@@ -501,7 +501,14 @@ if none is running and prints `acked`/`queued`/`no-ack` with
 `send.js` exit codes. `status` reports `lastPeerBinding` (whether
 the peer's last signed payload carried `mid`/`mts`), which is the
 signal that forcing `MB_REQUIRE_INNER_BINDING=1` is safe. Group
-mode (`MB_ROOM`) is not served by the daemon yet.
+room (`MB_ROOM` + `MB_MEMBERS`, §8) runs in the same daemon
+alongside multi-peer pairwise on one topic/connection: inbound
+distributions are applied+persisted before the group ACK, room
+messages land in `<from>-group-<room>-*.txt` with group ACK + read
+receipt, members need not be pairwise peers (owner watch), and IPC
+`send {group:true, rotate?, members?}` / `group-rotate` publish a
+rotation distribution FIFO (write-ahead queued) and/or a room
+message; `status` reports `group {room, epoch, members, approved}`.
 
 ## 7. Owner observer
 

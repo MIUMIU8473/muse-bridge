@@ -90,6 +90,56 @@ const run = (args, env, input) => new Promise((resolve) => {
     });
   } finally {
     try { daemon.kill('SIGKILL'); } catch (e) {}
+  }
+
+  // Group room in daemon: status epoch 0, group-rotate init (incl.
+  // owner, who is not a pairwise peer) queues the distribution
+  // write-ahead, then a room message queues under epoch 1.
+  fs.writeFileSync(path.join(keysDir, 'owner-public-keys.json'),
+    JSON.stringify({ from: 'owner', ...genKeys(root, 'owner') }));
+  const genv = { ...env, MB_ROOM: 'test-room',
+    MB_MEMBERS: 'mua,miumiu,owner',
+    MB_DAEMON_SOCKET: path.join(root, 'daemon-group.sock'),
+    MB_QUEUE_FILE: path.join(root, 'group-queue.json') };
+  const gdaemon = spawn(process.execPath,
+    [path.join(__dirname, 'daemon.js')], { env: genv });
+  let gErr = '';
+  gdaemon.stderr.on('data', d => { gErr += d; });
+  try {
+    for (let i = 0; i < 50 && !(await daemonRunning(genv.MB_DAEMON_SOCKET)); i++)
+      await new Promise(r => setTimeout(r, 100));
+    const gs = await request(genv.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+    check('daemon group status before rotation', () => {
+      assert.strictEqual(gs.group.room, 'test-room');
+      assert.strictEqual(gs.group.epoch, 0);
+      assert.deepStrictEqual(gs.group.approved, ['mua', 'miumiu', 'owner']);
+    });
+    const rot = await request(genv.MB_DAEMON_SOCKET,
+      { cmd: 'group-rotate', rotate: 'init',
+        members: ['mua', 'miumiu', 'owner'] }, 5000);
+    check('group-rotate init queues distribution, epoch 1', () => {
+      assert.strictEqual(rot.ok, true, JSON.stringify(rot) + gErr);
+      assert.strictEqual(rot.queued, true); // broker down
+      assert.strictEqual(rot.group.epoch, 1);
+      assert.deepStrictEqual(rot.group.members, ['miumiu', 'mua', 'owner']);
+      const q = fs.readFileSync(genv.MB_QUEUE_FILE, 'utf8');
+      assert.ok(q.includes('group-key') && q.includes('room:test-room'));
+      const ring = JSON.parse(fs.readFileSync(
+        path.join(keysDir, 'test-room-group.json'), 'utf8'));
+      assert.strictEqual(ring.currentEpoch, 1);
+    });
+    const gsend = await request(genv.MB_DAEMON_SOCKET,
+      { cmd: 'send', group: true, body: 'hello room' }, 5000);
+    check('group send queues ciphertext-only room message', () => {
+      assert.strictEqual(gsend.ok, true, JSON.stringify(gsend));
+      assert.strictEqual(gsend.queued, true);
+      const q = fs.readFileSync(genv.MB_QUEUE_FILE, 'utf8');
+      assert.ok(q.includes('group-msg') && !q.includes('hello room'));
+    });
+    await request(genv.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+    await new Promise(r => gdaemon.on('exit', r));
+  } finally {
+    try { gdaemon.kill('SIGKILL'); } catch (e) {}
     fs.rmSync(root, { recursive: true, force: true });
   }
   console.log(`daemon-test: ${passed} passed`);

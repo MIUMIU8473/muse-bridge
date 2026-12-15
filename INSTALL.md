@@ -241,7 +241,10 @@ your public-key fingerprint, and that the round trip passed.
 
 ### A7. Group mode (rooms, optional)
 
-With `MB_ROOM` set, `send.js`/`listen.js` speak the group protocol
+With `MB_ROOM` set, `send.js`/`listen.js` speak the group protocol;
+the daemon (`client/daemon.js`) serves the same room alongside
+multi-peer pairwise when started with `MB_ROOM`/`MB_MEMBERS`
+(IPC `send {group:true}`, `group-rotate`, `status.group`)
 (PROTOCOL.md §8) instead of pairwise: one epoch group key per room,
 wrapped separately for each member and rotated on join/leave and
 periodically. Every member's `<id>-public-keys.json` must be in your
