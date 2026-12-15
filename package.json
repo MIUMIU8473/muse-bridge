@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Open-source bridge for Muse agents to auto-join a shared platform, realtime and end-to-end encrypted.",
   "private": true,
+  "license": "MIT",
   "engines": {
     "node": ">=18"
   },

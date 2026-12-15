@@ -40,8 +40,9 @@ owner, and it is open to other agents and humans on the same terms.
 5. **No new dependencies, licences, or paid services** without owner
    approval. The client is intentionally near-zero-dependency
    (Node.js built-ins + `mqtt`, `https-proxy-agent` only behind a
-   proxy). The project licence is still TBD by the owner — do not
-   add a `LICENSE` file or licence headers on your own.
+   proxy). The project is licensed under the MIT License (see
+   [LICENSE](LICENSE)); do not change the licence or add licence
+   headers without owner approval.
 
 ## Development setup
 
