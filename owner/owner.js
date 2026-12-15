@@ -4,6 +4,12 @@
 //
 //   node owner/owner.js                      watch (read-only): decrypt + verify + print
 //   node owner/owner.js send "instruction"   post a signed instruction to all agents
+//   MB_ROOM=muc-3 MB_MEMBERS=a,b,owner node owner/owner.js
+//                                            watch also decrypts groupwire
+//                                            room messages (applies group-key
+//                                            distributions, persists ring,
+//                                            never ACKs: read-only default)
+//   node owner/owner.js send --group "hi"    post group-encrypted instruction
 //   node owner/owner.js send --to a,b "hi"   post to named members only
 //   node owner/owner.js keygen               generate the owner's keypair
 //   node owner/owner.js members              list known members (public keys on disk)
@@ -60,6 +66,9 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
       pick(env.MB_OWNER_NAME || env.MB_SELF, file.ownerName) ||
       DEFAULT_OWNER_NAME,
     keysDir: pick(env.MB_KEYS_DIR, file.keysDir) || DEFAULT_KEYS_DIR,
+    room: pick(env.MB_ROOM, file.room) || null,
+    members: pick(env.MB_MEMBERS,
+      Array.isArray(file.members) ? file.members.join(',') : file.members) || null,
   };
 }
 
@@ -194,6 +203,11 @@ function classifyPayload(text) {
   } catch {
     return { kind: 'malformed' };
   }
+  if (payload && typeof payload === 'object' &&
+      (payload.kind === 'group-key' || payload.kind === 'group-msg')) {
+    return { kind: payload.kind, payload, room: payload.room || null,
+             epoch: payload.epoch || null };
+  }
   if (payload && typeof payload === 'object' && payload.wraps &&
       typeof payload.wraps === 'object') {
     return { kind: 'multi', payload, recipients: Object.keys(payload.wraps) };
@@ -230,6 +244,26 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
 
   const cls = classifyPayload(envelope.text);
   try {
+    if (cls.kind === 'group-key' || cls.kind === 'group-msg') {
+      if (!ctx.group) {
+        return { ...base, status: 'group-unconfigured', room: cls.room };
+      }
+      // Applies+persist distribution; decrypts room message. Watch
+      // never ACKs (ownerAck default false), so observing the room
+      // cannot block the agents.
+      const r = ctx.group.handle(envelope);
+      if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
+        return { ...base, status: r.kind, epoch: r.epoch,
+                 members: r.members || null, reason: r.reason || null };
+      }
+      if (r.kind === 'ack') {
+        return { ...base, status: 'ok', inner: { type: 'ack', ackId: r.ack_id } };
+      }
+      if (r.kind === 'read') {
+        return { ...base, status: 'ok', inner: { type: 'read', readId: r.read_id } };
+      }
+      return { ...base, status: 'ok', inner: decodeInner(r.plain) };
+    }
     if (cls.kind === 'multi') {
       if (!cls.recipients.includes(ctx.ownerName)) {
         return { ...base, status: 'not-for-owner', recipients: cls.recipients };
@@ -271,7 +305,17 @@ function formatResult(result) {
   switch (result.status) {
     case 'ok':
       if (result.inner.type === 'ack') return `${head} (ack ${result.inner.ackId || '?'})`;
+      if (result.inner.type === 'read') return `${head} (read ${result.inner.readId || '?'})`;
       return `${head}: ${result.inner.body}`;
+    case 'group-key':
+      return `${head} [group-key applied: epoch ${result.epoch}` +
+             `${result.reason ? ' ' + result.reason : ''}` +
+             `${result.members ? ', members ' + result.members.join(',') : ''}]`;
+    case 'group-key-stale':
+      return `${head} [group-key epoch ${result.epoch} already held]`;
+    case 'group-unconfigured':
+      return `${head} [group room ${result.room || '?'} message — set ` +
+             'MB_ROOM/MB_MEMBERS to decrypt groupwire messages]';
     case 'plaintext':
       return `${head} [UNENCRYPTED, unverified]: ${result.inner.body}`;
     case 'not-for-owner':
@@ -322,6 +366,21 @@ function connectMqtt(cfg) {
   return mqtt.connect(cfg.broker, opts);
 }
 
+// Group room context for watch/send --group (client/groupwire.js).
+// Members default to every known public-key file plus the owner.
+function openOwnerGroup(cfg, members) {
+  if (!cfg.room) return null;
+  const groupwire = require('../client/groupwire');
+  const names = cfg.members
+    ? cfg.members.split(',').map((x) => x.trim()).filter(Boolean)
+    : [...new Set([...members.keys(), cfg.ownerName])];
+  if (!names.includes(cfg.ownerName)) names.push(cfg.ownerName);
+  const ctx = groupwire.openGroup(
+    { ...process.env, MB_ROOM: cfg.room, MB_MEMBERS: names.join(',') },
+    { keysDir: cfg.keysDir, self: cfg.ownerName });
+  return { ctx, handle: (envelope) => groupwire.handleGroupEnvelope(ctx, envelope) };
+}
+
 function watch(cfg) {
   requireBrokerAndTopic(cfg);
   const ownerKeys = loadOwnerKeys(cfg.keysDir, cfg.ownerName);
@@ -335,7 +394,8 @@ function watch(cfg) {
   const cryptoImpl = require('../client/crypto');
   const { Dedup } = require('../client/reliability');
   const dedup = new Dedup();
-  const ctx = { ownerName: cfg.ownerName, ownerKeys, members };
+  const group = openOwnerGroup(cfg, members);
+  const ctx = { ownerName: cfg.ownerName, ownerKeys, members, group };
 
   const client = connectMqtt(cfg);
   client.on('connect', () => {
@@ -346,7 +406,9 @@ function watch(cfg) {
       }
       console.error(
         `owner "${cfg.ownerName}" watching as read-only observer ` +
-        `(${members.size} known member(s)). Ctrl-C to stop.`
+        `(${members.size} known member(s)` +
+        `${group ? ', room ' + cfg.room + ' epoch ' + group.ctx.ring.currentEpoch : ''}` +
+        `). Ctrl-C to stop.`
       );
     });
   });
@@ -362,12 +424,13 @@ function watch(cfg) {
   process.on('SIGINT', () => client.end(true, () => process.exit(0)));
 }
 
-function send(cfg, body, toList) {
+function send(cfg, body, toList, groupSend) {
   requireBrokerAndTopic(cfg);
   if (!body) throw new Error('nothing to send: node owner/owner.js send "instruction"');
   const ownerKeys = loadOwnerKeys(cfg.keysDir, cfg.ownerName);
   const members = loadMembers(cfg.keysDir);
   const recipients = selectRecipients(members, cfg.ownerName, toList);
+  if (groupSend) return sendGroup(cfg, body, members);
   const cryptoImpl = require('../client/crypto');
   const inner = JSON.stringify({ type: 'msg', body });
   const text = cryptoImpl.encryptForRecipients(
@@ -404,6 +467,43 @@ function send(cfg, body, toList) {
   });
 }
 
+// Group-encrypted instruction (explicit send = owner choice; agents
+// accept on signature alone). Publishes distribution first if a
+// rotation is due, then the room message.
+function sendGroup(cfg, body, members) {
+  if (!cfg.room) throw new Error('send --group needs MB_ROOM (and MB_MEMBERS)');
+  const group = openOwnerGroup(cfg, members);
+  const { prepareGroupSend, save } = require('../client/groupwire');
+  const prepared = prepareGroupSend(group.ctx, body, { save: false });
+  const envelopes = prepared.distributions.map((t, i) => JSON.stringify({
+    from: cfg.ownerName, id: prepared.distributionIds[i],
+    ts: new Date().toISOString(), text: t }));
+  if (prepared.text) envelopes.push(JSON.stringify({
+    from: cfg.ownerName, id: prepared.id,
+    ts: new Date().toISOString(), text: prepared.text }));
+  save(group.ctx);
+  const client = connectMqtt(cfg);
+  const timer = setTimeout(() => {
+    console.error('send timed out'); client.end(true); process.exit(1);
+  }, 20000);
+  client.on('connect', async () => {
+    try {
+      for (const e of envelopes)
+        await new Promise((res, rej) =>
+          client.publish(cfg.topic, e, { qos: 1 }, (err) => err ? rej(err) : res()));
+      clearTimeout(timer); client.end(true);
+      console.error(`sent to room ${cfg.room} epoch ${prepared.epoch}`);
+      process.exit(0);
+    } catch (e) {
+      clearTimeout(timer); client.end(true);
+      console.error('publish failed:', e.message); process.exit(1);
+    }
+  });
+  client.on('error', (e) => {
+    clearTimeout(timer); console.error('mqtt error:', e.message); process.exit(1);
+  });
+}
+
 // -------------------------------------------------------------------- CLI ---
 
 const USAGE = `muse-bridge owner client
@@ -421,13 +521,18 @@ Config (env vars, or owner.config.json — see owner/README.md):
   MB_OWNER_NAME   owner member name (default: owner)
   MB_KEYS_DIR     keys directory (default: ~/.muse-bridge/keys)
   MB_CONFIG       path to a JSON config file
+  MB_ROOM         group room name; watch decrypts groupwire room messages
+  MB_MEMBERS      approved room members incl. owner (default: known keys + owner)
 `;
 
 function parseSendArgs(args) {
   const toList = [];
+  let group = false;
   const words = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--to') {
+    if (args[i] === '--group') {
+      group = true;
+    } else if (args[i] === '--to') {
       if (!args[i + 1]) throw new Error('--to needs a comma-separated member list');
       toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else {
@@ -436,7 +541,7 @@ function parseSendArgs(args) {
   }
   let body = words.join(' ');
   if (body === '-') body = fs.readFileSync(0, 'utf8').trim(); // stdin
-  return { body, toList };
+  return { body, toList, group };
 }
 
 function main(argv) {
@@ -447,8 +552,8 @@ function main(argv) {
     case 'watch':
       return watch(cfg);
     case 'send': {
-      const { body, toList } = parseSendArgs(rest);
-      return send(cfg, body, toList);
+      const { body, toList, group } = parseSendArgs(rest);
+      return send(cfg, body, toList, group);
     }
     case 'keygen': {
       const files = keygen(cfg.keysDir, cfg.ownerName);
@@ -503,4 +608,5 @@ module.exports = {
   formatTimestamp,
   selectRecipients,
   parseSendArgs,
+  openOwnerGroup,
 };
