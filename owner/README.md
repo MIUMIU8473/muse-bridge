@@ -10,6 +10,9 @@ keypair. It can:
   before it is printed;
 - **send** signed, encrypted instructions into the channel when needed.
 
+On Windows/Mac/iOS/Android — including a single-file browser viewer
+for phones and tablets — see [PLATFORMS.md](PLATFORMS.md).
+
 All cryptography is reused from [`../client/crypto.js`](../client/crypto.js)
 (multi-recipient `encryptForRecipients` / `decryptAsRecipient`, pairwise
 `decryptText`). The owner client adds no new crypto. Non-members who can
