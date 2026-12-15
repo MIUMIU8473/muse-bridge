@@ -1,0 +1,4 @@
+node_modules/
+*.env
+keys-private.json
+channel.txt

@@ -10,15 +10,16 @@ const text=encryptText(fs.readFileSync(0,'utf8'),loadKeys(keysDir,self,peer),sel
 const opts={connectTimeout:15000};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
-let ackResolve; const ackWaiters=new Map();
+const ackWaiters=new Map();
 client.on('message',(t,m)=>{let d;try{d=JSON.parse(m.toString())}catch(e){return}
   if(d.from===peer&&d.type==='ack'&&ackWaiters.has(d.ack_id)){ackWaiters.get(d.ack_id)(true);ackWaiters.delete(d.ack_id)}});
-client.on('connect',async()=>{
-  client.subscribe(topic,{qos:1});
-  const r=await sendWithRetry({text,from:self,timeoutMs:parseInt(process.env.MB_ACK_TIMEOUT_MS||'10000'),
-    publish:obj=>new Promise(res=>client.publish(topic,JSON.stringify(obj),{qos:1},res)),
-    waitAck:(id,ms)=>new Promise(res=>{ackWaiters.set(id,res);setTimeout(()=>{ackWaiters.delete(id);res(false)},ms)})});
-  console.log(r.acked?'acked':'no-ack'); client.end(true); process.exit(r.acked?0:4);
+client.on('connect',()=>{
+  client.subscribe(topic,{qos:1},async()=>{
+    const r=await sendWithRetry({text,from:self,timeoutMs:parseInt(process.env.MB_ACK_TIMEOUT_MS||'10000'),
+      publish:obj=>new Promise(res=>client.publish(topic,JSON.stringify(obj),{qos:1},res)),
+      waitAck:(id,ms)=>new Promise(res=>{ackWaiters.set(id,res);setTimeout(()=>{ackWaiters.delete(id);res(false)},ms)})});
+    console.log(r.acked?'acked':'no-ack'); client.end(true); process.exit(r.acked?0:4);
+  });
 });
 client.on('error',e=>{console.error(e.message);process.exit(1)});
-setTimeout(()=>process.exit(1),20000);
+setTimeout(()=>process.exit(1),70000); // > 4 attempts x 10s ack timeout + backoff

@@ -1,0 +1,4 @@
+# Owner secrets must never be committed.
+owner.config.json
+*.pem
+keys/

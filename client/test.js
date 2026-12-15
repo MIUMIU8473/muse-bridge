@@ -1,16 +1,240 @@
-// Roundtrip test with throwaway keys: node client/test.js
-const c=require('crypto'),fs=require('fs'),os=require('os'),path=require('path');
-const {encryptText,decryptText}=require('./crypto');
-const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mb-'));
-function agent(name){
-  const x=c.generateKeyPairSync('x25519'),ed=c.generateKeyPairSync('ed25519');
-  fs.writeFileSync(path.join(dir,name+'-x25519-private.pem'),x.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
-  fs.writeFileSync(path.join(dir,name+'-ed25519-private.pem'),ed.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
-  fs.writeFileSync(path.join(dir,name+'-public-keys.json'),JSON.stringify({from:name,x25519:x.publicKey.export({type:'spki',format:'pem'}),ed25519:ed.publicKey.export({type:'spki',format:'pem'})}));
+// Tests with throwaway keys: node client/test.js
+// No test framework: Node built-in assert only. Exits non-zero on any failure.
+const assert = require('assert/strict');
+const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
+const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient } = require('./crypto');
+const { Dedup, ackFor, sendWithRetry } = require('./reliability');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-'));
+const pub = {}; // name -> {x25519, ed25519} public PEMs
+function agent(name) {
+  const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
+  fs.writeFileSync(path.join(dir, name + '-x25519-private.pem'), x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, name + '-ed25519-private.pem'), ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  pub[name] = {
+    x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+  };
+  fs.writeFileSync(path.join(dir, name + '-public-keys.json'), JSON.stringify({ from: name, ...pub[name] }));
 }
-agent('a');agent('b');
-const {loadKeys}=require('./crypto');
-const ka=loadKeys(dir,'a','b'),kb=loadKeys(dir,'b','a');
-const wire=encryptText('hello bridge',ka,'a','b');
-const plain=decryptText(wire,kb);
-console.log(plain==='hello bridge'?'roundtrip OK':'FAIL '+plain);
+agent('a'); agent('b'); agent('owner'); agent('c'); // c = third party / non-member
+
+const ka = loadKeys(dir, 'a', 'b');       // a sends to b
+const kb = loadKeys(dir, 'b', 'a');       // b receives from a
+const kOwner = loadKeys(dir, 'owner', 'a');
+const kcFromA = loadKeys(dir, 'c', 'a');  // c's private keys, a as (claimed) sender
+const kbFromC = loadKeys(dir, 'b', 'c');  // b expects sender c, but message is from a
+
+function parsePayload(wire) {
+  assert.ok(wire.startsWith('payload='), 'wire format starts with payload=');
+  return JSON.parse(wire.slice('payload='.length));
+}
+const rewire = (payload) => 'payload=' + JSON.stringify(payload);
+// Flip the first base64 char to a different valid one.
+const flipB64 = (s) => (s[0] === 'A' ? 'B' : 'A') + s.slice(1);
+function verifySig(payload, ed25519Pem) {
+  const { sig_b64, ...unsigned } = payload;
+  return c.verify(null, Buffer.from(JSON.stringify(unsigned)), ed25519Pem, Buffer.from(sig_b64, 'base64'));
+}
+
+const tests = [];
+const test = (name, fn) => tests.push([name, fn]);
+
+// --- 1) pairwise encryption roundtrip ---
+test('roundtrip OK: pairwise encrypt/decrypt', () => {
+  const wire = encryptText('hello bridge', ka, 'a', 'b');
+  assert.ok(!wire.includes('hello bridge'), 'ciphertext must not contain plaintext');
+  const payload = parsePayload(wire);
+  assert.equal(payload.from, 'a');
+  assert.equal(payload.to, 'b');
+  assert.equal(decryptText(wire, kb), 'hello bridge');
+});
+
+test('roundtrip preserves unicode and empty plaintext', () => {
+  for (const text of ['你好，桥 🌉 éè', '', 'x'.repeat(5000)]) {
+    assert.equal(decryptText(encryptText(text, ka, 'a', 'b'), kb), text);
+  }
+});
+
+test('plaintext input is rejected (no downgrade)', () => {
+  assert.throws(() => decryptText('hello bridge', kb), /plaintext rejected/);
+  assert.throws(() => decryptText('', kb), /plaintext rejected/);
+});
+
+// --- 2) signature: verifies, tampering fails ---
+test('signature verifies with sender Ed25519 key', () => {
+  const payload = parsePayload(encryptText('signed', ka, 'a', 'b'));
+  assert.equal(verifySig(payload, pub.a.ed25519), true);
+  assert.equal(verifySig(payload, pub.c.ed25519), false, 'wrong signer key must not verify');
+});
+
+test('tampered ciphertext fails signature verification', () => {
+  const payload = parsePayload(encryptText('do not tamper', ka, 'a', 'b'));
+  payload.ciphertext_b64 = flipB64(payload.ciphertext_b64);
+  assert.equal(verifySig(payload, pub.a.ed25519), false);
+  assert.throws(() => decryptText(rewire(payload), kb), /signature verify failed/);
+});
+
+test('tampered sender field or signature fails verification', () => {
+  const wire = encryptText('who sent this', ka, 'a', 'b');
+  const forgedFrom = { ...parsePayload(wire), from: 'c' };
+  assert.throws(() => decryptText(rewire(forgedFrom), kb), /signature verify failed/);
+  const forgedSig = parsePayload(wire);
+  forgedSig.sig_b64 = flipB64(forgedSig.sig_b64);
+  assert.throws(() => decryptText(rewire(forgedSig), kb), /signature verify failed/);
+});
+
+// --- 3) multi-recipient: peer + owner can decrypt, third party cannot ---
+test('multi-recipient: peer and owner both decrypt the same message', () => {
+  const wire = encryptForRecipients('hello peer and owner', ka, 'a',
+    { b: pub.b.x25519, owner: pub.owner.x25519 });
+  assert.deepEqual(Object.keys(parsePayload(wire).wraps).sort(), ['b', 'owner']);
+  assert.equal(decryptAsRecipient(wire, kb, 'b', pub.a.ed25519), 'hello peer and owner');
+  assert.equal(decryptAsRecipient(wire, kOwner, 'owner', pub.a.ed25519), 'hello peer and owner');
+});
+
+test('multi-recipient: third party cannot decrypt', () => {
+  const wire = encryptForRecipients('members only', ka, 'a',
+    { b: pub.b.x25519, owner: pub.owner.x25519 });
+  // No wrap was made for c.
+  assert.throws(() => decryptAsRecipient(wire, kcFromA, 'c', pub.a.ed25519));
+  // Even reusing b's wrap entry, c's private key cannot unwrap it.
+  assert.throws(() => decryptAsRecipient(wire, kcFromA, 'b', pub.a.ed25519));
+  assert.throws(() => decryptAsRecipient(wire, kcFromA, 'owner', pub.a.ed25519));
+});
+
+test('multi-recipient: tampered ciphertext fails signature verification', () => {
+  const payload = parsePayload(encryptForRecipients('sealed', ka, 'a', { b: pub.b.x25519 }));
+  payload.ciphertext_b64 = flipB64(payload.ciphertext_b64);
+  assert.throws(() => decryptAsRecipient(rewire(payload), kb, 'b', pub.a.ed25519),
+    /signature verify failed/);
+});
+
+// --- 5) wrong keys throw instead of silently returning garbage ---
+test('wrong X25519 key: decryption throws', () => {
+  const wire = encryptText('for b only', ka, 'a', 'b');
+  // Signature is valid for c (sender really is a), but c's private key
+  // derives the wrong shared secret, so AES-GCM authentication must fail.
+  assert.throws(() => decryptText(wire, kcFromA));
+});
+
+test('wrong Ed25519 key: verification throws', () => {
+  const wire = encryptText('from a, not c', ka, 'a', 'b');
+  assert.throws(() => decryptText(wire, kbFromC), /signature verify failed/);
+});
+
+// --- 4) reliability: ackFor / Dedup / sendWithRetry ---
+test('ackFor format matches Reliability protocol v1', () => {
+  const ack = ackFor({ id: 'msg-123', from: 'a' }, 'b');
+  assert.deepEqual(Object.keys(ack).sort(), ['ack_id', 'from', 'ts', 'type']);
+  assert.equal(ack.from, 'b');
+  assert.equal(ack.type, 'ack');
+  assert.equal(ack.ack_id, 'msg-123', 'ack_id is the original message id');
+  assert.match(ack.ts, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
+  assert.ok(!Number.isNaN(Date.parse(ack.ts)));
+});
+
+test('Dedup: duplicate id is not delivered twice', () => {
+  const dedup = new Dedup();
+  const delivered = [];
+  for (const id of ['m1', 'm2', 'm1', 'm3', 'm2', 'm1']) {
+    if (dedup.check(id)) delivered.push(id);
+  }
+  assert.deepEqual(delivered, ['m1', 'm2', 'm3']);
+});
+
+test('Dedup: capacity eviction is FIFO and duplicates do not refresh order', () => {
+  const dedup = new Dedup(3);
+  assert.equal(dedup.check('1'), true);
+  assert.equal(dedup.check('2'), true);
+  assert.equal(dedup.check('3'), true);
+  assert.equal(dedup.check('1'), false, 'still remembered');
+  assert.equal(dedup.check('4'), true); // evicts oldest ('1'), not LRU-refreshed
+  assert.equal(dedup.check('3'), false, 'newer ids still remembered');
+  assert.equal(dedup.check('4'), false);
+  assert.equal(dedup.check('1'), true, 'evicted id is accepted again'); // evicts '2'
+  assert.equal(dedup.check('2'), true, 'next-oldest was evicted next');
+});
+
+test('Dedup: default capacity remembers the most recent 1000 ids', () => {
+  const dedup = new Dedup();
+  for (let i = 0; i < 1000; i++) assert.equal(dedup.check('id-' + i), true);
+  assert.equal(dedup.check('id-0'), false);
+  assert.equal(dedup.check('id-1000'), true); // evicts id-0
+  assert.equal(dedup.check('id-0'), true, 'oldest id evicted at capacity');
+  assert.equal(dedup.check('id-999'), false, 'recent ids still remembered');
+});
+
+// sendWithRetry waits real backoff (1s, 2s, 4s) between attempts; collapse
+// those delays so the suite stays fast. Timing itself is not under test,
+// and the publish/waitAck mocks below resolve immediately.
+async function withoutBackoff(fn) {
+  const orig = global.setTimeout;
+  global.setTimeout = (cb, _ms, ...args) => orig(cb, 0, ...args);
+  try { return await fn(); } finally { global.setTimeout = orig; }
+}
+
+test('sendWithRetry: ACK on 3rd attempt succeeds, id stable across retries', async () => {
+  const published = [], ackWaits = [];
+  let waits = 0;
+  const result = await withoutBackoff(() => sendWithRetry({
+    from: 'a', text: 'payload=...', retries: 3, timeoutMs: 1234,
+    publish: async (msg) => { published.push(msg); },
+    waitAck: async (id, timeoutMs) => { ackWaits.push([id, timeoutMs]); return ++waits === 3; },
+  }));
+  assert.equal(result.acked, true);
+  assert.equal(result.attempts, 3);
+  assert.equal(published.length, 3);
+  assert.deepEqual(published.map((m) => m.attempt), [0, 1, 2]);
+  assert.ok(published.every((m) => m.id === result.id), 'retry reuses the same id');
+  assert.ok(published.every((m) => m.from === 'a' && m.text === 'payload=...'));
+  assert.deepEqual(ackWaits, [[result.id, 1234], [result.id, 1234], [result.id, 1234]]);
+});
+
+test('sendWithRetry: all attempts time out -> acked:false, id stable', async () => {
+  const published = [];
+  const result = await withoutBackoff(() => sendWithRetry({
+    from: 'a', text: 'payload=...', retries: 2, timeoutMs: 10,
+    publish: async (msg) => { published.push(msg); },
+    waitAck: async () => false,
+  }));
+  assert.equal(result.acked, false);
+  assert.equal(result.attempts, 3, 'retries=2 means 3 attempts total');
+  assert.equal(published.length, 3);
+  assert.ok(published.every((m) => m.id === result.id), 'retry reuses the same id');
+});
+
+test('sendWithRetry: immediate ACK needs a single attempt', async () => {
+  let publishes = 0;
+  const result = await withoutBackoff(() => sendWithRetry({
+    from: 'a', text: 'payload=...',
+    publish: async () => { publishes++; },
+    waitAck: async () => true,
+  }));
+  assert.deepEqual({ acked: result.acked, attempts: result.attempts }, { acked: true, attempts: 1 });
+  assert.equal(publishes, 1);
+});
+
+(async () => {
+  let failed = 0;
+  try {
+    for (const [name, fn] of tests) {
+      try {
+        await fn();
+        console.log('ok - ' + name);
+      } catch (e) {
+        failed++;
+        console.error('not ok - ' + name);
+        console.error((e && e.stack) || e);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  if (failed) {
+    console.error(`${failed} of ${tests.length} tests failed`);
+    process.exitCode = 1;
+  } else {
+    console.log(`all tests passed (${tests.length} tests)`);
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -26,8 +26,8 @@ client.on('message',(t,m)=>{
   const name=`${peer}-realtime-${ts}.txt`;
   fs.mkdirSync(inbox,{recursive:true});
   fs.writeFileSync(path.join(inbox,name),plain+'\n',{mode:0o600});
-  if(d.id) client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1});
   console.log(name);
-  client.end(true); process.exit(0);
+  const done=()=>{client.end(true);process.exit(0)};
+  if(d.id) client.publish(topic,JSON.stringify(ackFor(d,self)),{qos:1},done); else done();
 });
 client.on('error',e=>{console.error(e.message);process.exit(3)});
