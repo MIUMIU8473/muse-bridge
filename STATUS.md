@@ -65,3 +65,7 @@
 ## Mua 状态 (2026-12-16 daemon)
 - 长连接 daemon（feature/daemon）：常驻连接+Unix socket，发送省连接/订阅耗时；部署脚本同步到仓库 client（已读回执+内层绑定）后双向实测，再开强制内层绑定
 - 测试: daemon 8/8 新增，npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 daemon 群房间)
+- daemon 支持 MB_ROOM 群房间与 multi-peer pairwise 并行（feature/daemon-group）：分发应用/群 ACK/已读/房间消息 inbox、IPC 群发送与轮换、status group epoch
+- 测试: daemon 11/11（新增群 status/rotate init 含 owner/群消息入队），npm test 全套见 PR

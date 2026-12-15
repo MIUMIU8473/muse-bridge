@@ -1,4 +1,4 @@
-// muse-bridge long-connection daemon (pairwise mode).
+// muse-bridge long-connection daemon (pairwise + group room).
 //
 // Why: every one-shot send.js/listen.js run pays MQTT connect +
 // subscribe (~1.5 s measured, client/bench.js) before any message
@@ -27,8 +27,13 @@
 // Multi-peer pairwise: MB_PEERS=alice,bob allowlists inbound peers
 // (verified by sender; ACK/read encrypted back to the sender);
 // MB_PEER is the default send target, IPC send accepts {to}.
-// Group mode (MB_ROOM) is not served by the daemon yet; send.js /
-// listen.js remain the group-mode entry points.
+// Group room (MB_ROOM + MB_MEMBERS, PROTOCOL §8) runs alongside
+// multi-peer pairwise on the same topic/connection: inbound group-key
+// distributions are applied+persisted and group-ACKed, room messages
+// are decrypted to the inbox with group ACK + read receipt, and IPC
+// send {group:true, rotate?, members?} / group-rotate publish a
+// rotation distribution (FIFO, write-ahead queued) and/or a room
+// message. Members need not be pairwise peers (e.g. owner watch).
 const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
@@ -96,7 +101,8 @@ function serve() {
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
     makePublish, nextFlushDelayMs } = require('./outbox');
-  const { readReceiptsEnabled, pairwiseReadText } = require('./read');
+  const { readReceiptsEnabled, pairwiseReadText, ReadTracker } = require('./read');
+  const groupwire = require('./groupwire');
   const envInt = (v, d) => {
     const n = parseInt(v || '', 10);
     return Number.isFinite(n) && n >= 0 ? n : d;
@@ -111,11 +117,10 @@ function serve() {
   catch (e) { console.error('错误：' + e.message); process.exit(1); }
   if (!peers.includes(peer)) peers.unshift(peer);
   if (!topic) { console.error('错误：未设置 MB_TOPIC'); process.exit(1); }
-  if (process.env.MB_ROOM) {
-    console.error('错误：daemon 暂不支持群模式（MB_ROOM），请用 send.js/listen.js');
-    process.exit(1);
-  }
   const keysDir = keysDirFromEnv();
+  let group = null;
+  try { group = groupwire.openGroup(process.env, { keysDir, self }); }
+  catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const inbox = inboxFromEnv();
   const ackTimeoutMs = envInt(process.env.MB_ACK_TIMEOUT_MS, 6000) || 6000;
   const flushBudgetMs = envInt(process.env.MB_QUEUE_FLUSH_MS, 30000);
@@ -143,9 +148,18 @@ function serve() {
   }
   const client = mqtt.connect(
     process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
+  let groupReadTracker = null;
   const tracker = new AckTracker({ keys, self, peer, peers,
-    onRead: (readId, from) =>
-      console.error('[已读] ' + from + ' 已读 ' + readId) });
+    extraControl: group ? (d => groupwire.groupControl(group, d)) : null,
+    onRead: (readId, from) => {
+      if (group && groupwire.isApproved(group, from)) {
+        if (!groupReadTracker) groupReadTracker = new ReadTracker(
+          groupwire.approvedMembers(group) || [], { self });
+        const st = groupReadTracker.record(from, readId);
+        console.error('[已读] ' + from + ' 已读 ' + readId +
+          '，群已读人数 ' + st.readCount + '/' + st.total);
+      } else console.error('[已读] ' + from + ' 已读 ' + readId);
+    } });
   const publish = makePublish(client, topic, ackTimeoutMs);
   const waitAck = (id, ms) => tracker.waitAck(id, ms);
 
@@ -199,11 +213,75 @@ function serve() {
         peer: d.from, readId: d.id, id, ts }) });
   }
 
+  function groupAckPayload(d) {
+    const id = crypto.randomUUID();
+    return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
+      text: groupwire.groupAckText(group, d, id) });
+  }
+  function groupReadPayload(d) {
+    const id = crypto.randomUUID();
+    return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
+      text: groupwire.groupReadText(group, d, id) });
+  }
+  function writeInbox(from, plain, groupRoom) {
+    const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const name = groupRoom
+      ? `${from}-group-${groupRoom}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
+      : `${from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
+    fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(inbox, name), plain + '\n',
+      { mode: 0o600, flag: 'wx' });
+    received++;
+    console.error('[daemon] 收到消息 ' + name);
+    return name;
+  }
+  // Inbound room envelope: distribution applied+persisted before ACK,
+  // room message to inbox then group ACK + read receipt. Duplicates
+  // re-ACK (and re-read for messages) without re-delivering.
+  function handleGroup(d) {
+    const peek = groupwire.peekGroupPayload(d.text);
+    if (dedup.has(d.id)) {
+      try { client.publish(topic, groupAckPayload(d), { qos: 1 }); } catch (e) {}
+      if (readEnabled && peek && peek.kind === 'group-msg')
+        try { client.publish(topic, groupReadPayload(d), { qos: 1 }); } catch (e) {}
+      return;
+    }
+    let r;
+    try { r = groupwire.handleGroupEnvelope(group, d); }
+    catch (e) { console.error('群消息处理失败，不回 ACK：' + e.message); return; }
+    if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
+    dedup.check(d.id);
+    if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
+      console.error('[群模式] 房间 ' + group.room + ' ' + (r.kind === 'group-key'
+        ? '已应用 epoch ' + r.epoch + ' 群密钥（' + r.reason +
+          '，成员 ' + r.members.join(',') + '）'
+        : '已持有 epoch ' + r.epoch + ' 群密钥，重复分发'));
+      if (r.kind === 'group-key')
+        writeInbox(r.from, '[group-key] room=' + group.room + ' epoch=' +
+          r.epoch + ' reason=' + r.reason + ' members=' +
+          r.members.join(','), group.room);
+      client.publish(topic, groupAckPayload(d), { qos: 1 });
+      return;
+    }
+    writeInbox(r.from, r.plain, group.room);
+    client.publish(topic, groupAckPayload(d), { qos: 1 });
+    if (readEnabled)
+      try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
+      catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
+  }
+
   client.on('message', (t, m) => {
     if (m.length > 1024 * 1024) return;
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d && d.from === self) return;
-    if (validateEnvelope(d, { peers, maxAgeMs: maxAgeFromEnv() })) return;
+    const peek = group ? groupwire.peekGroupPayload(d && d.text) : null;
+    const isGroup = !!(peek && peek.room === group.room);
+    // Group senders (e.g. owner) need not be pairwise peers; the
+    // signed payload + approved-member check in groupwire decide.
+    const allowed = isGroup
+      ? [...new Set([...peers, ...(groupwire.approvedMembers(group) || [])])]
+      : peers;
+    if (validateEnvelope(d, { peers: allowed, maxAgeMs: maxAgeFromEnv() })) return;
     // Record whether the peer's signed payload carries the inner
     // id/ts binding, so operators know when forcing it is safe.
     try {
@@ -211,6 +289,7 @@ function serve() {
       lastPeerBinding = !!(p.mid && p.mts);
     } catch (e) { /* tracker/decrypt below reports it */ }
     if (tracker.handle(d)) return; // ACK/read: consumed, never ACKed
+    if (isGroup) return handleGroup(d);
     let plain;
     try {
       plain = decryptText(d.text, keysForPeer(keys, d.from),
@@ -230,66 +309,101 @@ function serve() {
         try { client.publish(topic, readPayload(d), { qos: 1 }); } catch (e) {}
       return;
     }
-    const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    const name = `${d.from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
-    fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(inbox, name), plain + '\n',
-      { mode: 0o600, flag: 'wx' });
-    received++;
-    console.error('[daemon] 收到消息 ' + name);
+    writeInbox(d.from, plain, null);
     client.publish(topic, ackPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
   });
 
-  async function doSend(body, to) {
-    const target = to || peer;
-    if (!peers.includes(target)) throw new Error('unknown peer: ' + target);
+  // Publish write-ahead-queued items FIFO (pairwise: one item; group:
+  // optional rotation distribution first, then the room message).
+  // First verified ACK (pairwise peer, or any approved group member)
+  // counts as delivered and drops the queue item.
+  async function doSendItems(items) {
     const t0 = Date.now();
-    const mid = crypto.randomUUID();
-    const text = encryptText(body, keysForPeer(keys, target), self, target,
-      { id: mid, ts: new Date().toISOString() });
+    const mainId = items[items.length - 1].id;
+    const currentIds = new Set(items.map(i => i.id));
     let queued = false;
     if (queue) {
-      try { enqueueMessage(queue, { id: mid, from: self, to: target, text }); queued = true; }
-      catch (e) { console.error('警告：入队失败，直接发送：' + e.message); }
+      try {
+        for (const item of items) enqueueMessage(queue, item);
+        queued = true;
+      } catch (e) { console.error('警告：入队失败，直接发送：' + e.message); }
     }
     if (!connected) {
-      // Broker down: leave it queued; reconnect flush delivers it.
-      return { ok: true, acked: false, queued, id: mid, attempts: 0,
-        ms: Date.now() - t0 };
+      return { ok: true, acked: false, queued, id: mainId,
+        ids: items.map(i => i.id), attempts: 0, ms: Date.now() - t0 };
     }
-    // Older queued items first (FIFO), one attempt each, then ours
-    // with the full retry count -- same policy as send.js. If the
-    // head item is in backoff, wait for it instead of returning
-    // instantly with our item stuck behind it.
     if (queue && queued) {
       const deadline = Date.now() + flushBudgetMs + 4 * ackTimeoutMs;
       let r;
       for (;;) {
         r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
-          retriesForItem: (item) => item.id === mid ? 3 : 0 });
-        if (r.sent.includes(mid) || r.dropped.includes(mid)) break;
-        if (!queue.list().some(i => i.id === mid)) break; // acked elsewhere
+          retriesForItem: (item) => currentIds.has(item.id) ? 3 : 0 });
+        if (r.sent.includes(mainId) || r.dropped.includes(mainId)) break;
+        if (!queue.list().some(i => i.id === mainId)) break;
         const delay = nextFlushDelayMs(queue);
         if (delay === null || Date.now() + Math.min(delay, 5000) > deadline) break;
         await new Promise(res => setTimeout(res, Math.min(Math.max(delay, 250), 5000)));
         if (!connected) break;
       }
-      const acked = r.sent.includes(mid) ||
-        !queue.list().some(i => i.id === mid) &&
-        !queue.deadLetters().some(i => i.id === mid);
+      const acked = r.sent.includes(mainId) ||
+        !queue.list().some(i => i.id === mainId) &&
+        !queue.deadLetters().some(i => i.id === mainId);
       if (acked) sent++;
-      return { ok: true, acked, queued: !acked && !r.dropped.includes(mid),
-        id: mid, attempts: acked ? 1 : 4, ms: Date.now() - t0 };
+      return { ok: true, acked, queued: !acked && !r.dropped.includes(mainId),
+        id: mainId, ids: items.map(i => i.id),
+        attempts: acked ? 1 : 4, ms: Date.now() - t0 };
     }
-    const r = await sendWithRetry({ id: mid, text, from: self,
-      timeoutMs: ackTimeoutMs, publish, waitAck });
-    if (r.acked) sent++;
-    return { ok: true, acked: r.acked, queued: false, id: mid,
-      attempts: r.attempts, ms: Date.now() - t0 };
+    let acked = true, attempts = 0;
+    for (const item of items) {
+      const r = await sendWithRetry({ id: item.id, text: item.text,
+        from: self, timeoutMs: ackTimeoutMs, publish, waitAck });
+      attempts = r.attempts;
+      if (!r.acked) acked = false;
+    }
+    if (acked) sent++;
+    return { ok: true, acked, queued: false, id: mainId,
+      ids: items.map(i => i.id), attempts, ms: Date.now() - t0 };
+  }
+
+  async function doSend(body, to) {
+    const target = to || peer;
+    if (!peers.includes(target)) throw new Error('unknown peer: ' + target);
+    const mid = crypto.randomUUID();
+    const text = encryptText(body, keysForPeer(keys, target), self, target,
+      { id: mid, ts: new Date().toISOString() });
+    return doSendItems([{ id: mid, from: self, to: target, text }]);
+  }
+
+  // Room send; rotate = init|join|leave|periodic|compromise with
+  // members = NEW member set (empty body + rotate = rotate-only).
+  async function doGroupSend(body, opts = {}) {
+    if (!group) throw new Error('群模式未启用（未设置 MB_ROOM）');
+    groupwire.refresh(group);
+    const prepared = groupwire.prepareGroupSend(group, body, {
+      save: false,
+      rotate: opts.rotate || null,
+      members: opts.members || undefined,
+    });
+    const items = prepared.distributions.map((text, i) => ({
+      id: prepared.distributionIds[i], from: self,
+      to: 'room:' + group.room, text }));
+    if (prepared.text !== null)
+      items.push({ id: prepared.id, from: self,
+        to: 'room:' + group.room, text: prepared.text });
+    const run = doSendItems(items);
+    // Persist the (possibly rotated) ring after write-ahead enqueue
+    // inside doSendItems has run synchronously up to its first await;
+    // enqueue happens before any publish, so saving now cannot lose
+    // the only distribution copy.
+    try { groupwire.save(group); }
+    catch (e) { console.error('警告：保存群密钥状态失败：' + e.message); }
+    const r = await run;
+    return { ...r, group: { room: group.room, epoch: prepared.epoch,
+      members: group.ring.members } };
   }
 
   const server = net.createServer((sock) => {
@@ -307,17 +421,29 @@ function serve() {
         if (req.cmd === 'status') return reply({ ok: true, connected,
           startedAt, received, sent, lastPeerBinding, peers, peer,
           requireBinding: requireBindingFromEnv(),
-          queueRemaining: queue ? queue.size : null });
+          queueRemaining: queue ? queue.size : null,
+          group: group ? { room: group.room,
+            epoch: (groupwire.refresh(group), group.ring.currentEpoch),
+            members: group.ring.members,
+            approved: groupwire.approvedMembers(group) } : null });
         if (req.cmd === 'stop') {
           reply({ ok: true });
           setTimeout(() => shutdown(0), 50);
           return;
         }
-        if (req.cmd === 'send') {
-          if (typeof req.body !== 'string' || req.body.length > 512 * 1024)
+        if (req.cmd === 'send' || req.cmd === 'group-rotate') {
+          const body = req.body === undefined ? '' : req.body;
+          if (typeof body !== 'string' || body.length > 512 * 1024)
+            return reply({ ok: false, error: 'body missing/too large' });
+          const isGroup = req.cmd === 'group-rotate' || !!req.group;
+          if (req.cmd === 'group-rotate' && !req.rotate)
+            return reply({ ok: false, error: 'group-rotate needs rotate reason' });
+          if (!isGroup && !body)
             return reply({ ok: false, error: 'body missing/too large' });
           // Serialize sends so FIFO order matches call order.
-          const run = sendChain.then(() => doSend(req.body, req.to));
+          const run = sendChain.then(() => isGroup
+            ? doGroupSend(body, { rotate: req.rotate, members: req.members })
+            : doSend(body, req.to));
           sendChain = run.catch(() => {});
           return reply(await run);
         }
@@ -384,7 +510,7 @@ async function cli() {
     if (r.queued) { console.log('queued'); process.exit(4); }
     console.log('no-ack'); process.exit(4);
   }
-  console.error('用法: node client/daemon.js [ping|status|stop|send [--autostart]]');
+  console.error('用法: node client/daemon.js [ping|status|stop|send [--autostart] [--group] [--rotate init|join|leave|periodic|compromise]]');
   process.exit(1);
 }
 
