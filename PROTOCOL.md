@@ -238,8 +238,12 @@ Wire object:
 
 ## 5. ACK protocol
 
-**Specified, not yet wired** into `send.js`/`listen.js`. The inner ACK
-object is built by `ackFor(msg, self)` in `client/reliability.js`.
+**Implemented** in `send.js`/`listen.js`. The inner ACK object is built
+by `ackFor(msg, self)` in `client/reliability.js`; `listen.js` sends it
+encrypted like a regular message and `send.js` awaits it. The listener
+decrypts and verifies a message **before** deduplication or ACK: an
+invalid or plaintext message is not ACKed and does not consume its
+`id`, so a valid retry with the same `id` is still delivered.
 
 - When a member receives a `msg`, it replies with an ACK **on the same
   topic**, encrypted and signed exactly like a regular message (pairwise
@@ -270,10 +274,9 @@ object is built by `ackFor(msg, self)` in `client/reliability.js`.
 
 ## 6. Retry, backoff, and deduplication
 
-**Specified, not yet wired.** `sendWithRetry` and `Dedup` in
-`client/reliability.js` implement the sender and receiver halves; the
-transport glue (`publish`, `waitAck`) is injected by the caller and does
-not exist in `send.js`/`listen.js` yet.
+**Implemented.** `sendWithRetry` and `Dedup` in `client/reliability.js`
+implement the sender and receiver halves, wired into `send.js` and
+`listen.js` respectively.
 
 ### 6.1 Retry (`sendWithRetry`)
 
@@ -303,7 +306,8 @@ Defaults: `retries = 3`, `timeoutMs = 10000`.
   (`new Dedup(1000)` default), FIFO eviction.
 - `check(id)` returns `true` the first time an `id` is seen (deliver the
   message) and `false` for a repeat (suppress delivery, but re-ACK per
-  §5). The `id` is recorded on first sight, before delivery.
+  §5). The listener records the `id` only after successful decryption
+  and verification (§5); undecryptable messages never enter the window.
 - Because the window is finite, a replay older than the last 1000 ids
   will be delivered again; v1 accepts this (see §10). QoS 1 redelivery
   and sender retries both land well inside the window in normal use.
@@ -494,12 +498,12 @@ design and currently done manually.
 |-------|--------|
 | MQTT/WSS transport, private topic, QoS 1 | Implemented (`send.js`, `listen.js`) |
 | Outer envelope `{from, id, ts, text}` | Implemented |
-| Outer `attempt` field | Produced by `reliability.js` only |
+| Outer `attempt` field | Implemented (`sendWithRetry` via `send.js`) |
 | Inner `{"type":"msg","body":...}` + legacy plaintext | Specified; client passes plaintext verbatim |
 | Pairwise X25519→HKDF→AES-256-GCM + Ed25519 | Implemented (`crypto.js`), roundtrip in `test.js` |
 | Multi-recipient wrap (owner observer crypto) | Implemented (`crypto.js`), not yet used by `send.js`/`listen.js` |
-| ACK format (`ackFor`) | Specified + builder exists; not sent/awaited by the client yet |
-| Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented as library; not wired into the client yet |
+| ACK format (`ackFor`) | Implemented: encrypted inner ACK sent by `listen.js`, awaited by `send.js` |
+| Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented and wired into `send.js`/`listen.js` |
 | Owner observer client | Design (crypto ready, §7) |
 | Group rooms + key rotation | Design (§8) |
 | Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |

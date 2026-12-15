@@ -21,9 +21,12 @@ client.on('connect',()=>client.subscribe(topic,{qos:1}));
 client.on('message',(t,m)=>{
   let d; try{d=JSON.parse(m.toString())}catch(e){return}
   if(d.from!==peer||d.type==='ack') return;
-  if(d.id&&!dedup.check(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
+  // Decrypt (and verify) before dedup/ACK: an invalid or plaintext
+  // message must not consume the id or be ACKed, so a valid retry
+  // with the same id is still delivered and ACKed.
   let plain; try{plain=decryptText(d.text||'',keys)}catch(e){console.error('decrypt failed, no ACK');return}
   try{const inner=JSON.parse(plain);if(inner&&inner.type==='ack')return}catch(e){}
+  if(d.id&&!dedup.check(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
   const name=`${peer}-realtime-${ts}.txt`;
