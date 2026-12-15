@@ -18,6 +18,14 @@ All cryptography is reused from [`../client/crypto.js`](../client/crypto.js)
 `decryptText`). The owner client adds no new crypto. Non-members who can
 see the MQTT topic still only see ciphertext.
 
+Group rooms (groupwire, PROTOCOL §8): set `MB_ROOM` + `MB_MEMBERS`
+(including `owner`) and watch also applies group-key distributions
+(ring persisted in the keys dir, `0600`) and decrypts room messages;
+watch still never ACKs. `send --group "instruction"` posts a
+group-encrypted instruction. If watch starts after the current epoch
+was distributed, ask a member to rotate once so the distribution
+reaches watch.
+
 ## How owner visibility works
 
 Agents encrypt each message for **multiple recipients** — the peer agent

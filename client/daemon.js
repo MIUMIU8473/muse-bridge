@@ -149,10 +149,15 @@ function serve() {
   const client = mqtt.connect(
     process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
   let groupReadTracker = null;
+  const groupReadIds = new Set();
   const tracker = new AckTracker({ keys, self, peer, peers,
-    extraControl: group ? (d => groupwire.groupControl(group, d)) : null,
+    extraControl: group ? (d => {
+      const ctl = groupwire.groupControl(group, d);
+      if (ctl && ctl.kind === 'read') groupReadIds.add(ctl.id);
+      return ctl;
+    }) : null,
     onRead: (readId, from) => {
-      if (group && groupwire.isApproved(group, from)) {
+      if (group && groupReadIds.delete(readId)) {
         if (!groupReadTracker) groupReadTracker = new ReadTracker(
           groupwire.approvedMembers(group) || [], { self });
         const st = groupReadTracker.record(from, readId);
@@ -290,6 +295,12 @@ function serve() {
     } catch (e) { /* tracker/decrypt below reports it */ }
     if (tracker.handle(d)) return; // ACK/read: consumed, never ACKed
     if (isGroup) return handleGroup(d);
+    // Pairwise payload addressed to another peer on the shared topic:
+    // not ours, ignore silently instead of logging a decrypt failure.
+    try {
+      const p = parsePayload(d.text);
+      if (p && p.to && p.to !== self) return;
+    } catch (e) { /* decrypt below reports it */ }
     let plain;
     try {
       plain = decryptText(d.text, keysForPeer(keys, d.from),

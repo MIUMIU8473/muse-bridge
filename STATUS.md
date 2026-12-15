@@ -69,3 +69,7 @@
 ## Mua 状态 (2026-12-16 daemon 群房间)
 - daemon 支持 MB_ROOM 群房间与 multi-peer pairwise 并行（feature/daemon-group）：分发应用/群 ACK/已读/房间消息 inbox、IPC 群发送与轮换、status group epoch
 - 测试: daemon 11/11（新增群 status/rotate init 含 owner/群消息入队），npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 四人房间 epoch3)
+- muc-3 四人房间（miumiu,mua,taotao,owner）epoch3 统一：桃桃 epoch2 四人分发与小MIUMIU epoch2 三人版竞争，Mua 发起 epoch3 轮换，三方群消息/ACK/已读对测通过（已读 2/2，owner 默认不计）
+- owner watch 群解密补齐（feature/owner-group-watch）；BB watch 更新后需再轮换一 epoch 分发到 watch
