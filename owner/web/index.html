@@ -59,6 +59,9 @@
   .member[data-supervisor="gave-up"] { border-color: #dc2626; opacity: 1; }
   .member[data-supervisor-stale="1"] { border-style: dashed; }
   .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
+  /* peerBinding tri-state: unknown (null) is neutral, never red;
+     only a verified downgrade (false) alarms. */
+  .member[data-binding="degraded"] { border-color: #dc2626; background: #dc262622; opacity: 1; }
   .readby { font-size: 12px; opacity: .65; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
 </style>
@@ -339,6 +342,9 @@ const MB = (() => {
       throw new Error('invalid presence state');
     if (p.state === 'blocked' && !p.blockedReason)
       throw new Error('blocked presence requires blockedReason');
+    if (p.peerBinding !== undefined && p.peerBinding !== null &&
+        p.peerBinding !== true && p.peerBinding !== false)
+      throw new Error('invalid peerBinding');
     await verifySignature(p, senderEd25519Pem);
     return p;
   }
@@ -382,7 +388,8 @@ const MBView = (() => {
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
              presence: 'unknown', suspect: false, lastSeen: null, queuePending: null,
-             blockedReason: null, supervisor: null, supervisorStale: false };
+             blockedReason: null, supervisor: null, supervisorStale: false,
+             peerBinding: null };
   }
   function createViewModel(opts) {
     const o = opts || {};
@@ -515,6 +522,12 @@ const MBView = (() => {
     if (o.queuePending !== undefined) m.queuePending = o.queuePending;
     if (o.supervisor !== undefined) m.supervisor = o.supervisor;
     if (o.supervisorStale !== undefined) m.supervisorStale = !!o.supervisorStale;
+    if (o.peerBinding !== undefined) {
+      if (o.peerBinding !== null && o.peerBinding !== true &&
+          o.peerBinding !== false)
+        throw new Error('invalid peerBinding');
+      m.peerBinding = o.peerBinding;
+    }
     return m;
   }
   function snapshot(vm) {
@@ -544,6 +557,7 @@ const MBView = (() => {
           lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
           blockedReason: null, queuePending: null,
         supervisor: prev ? prev.supervisor || null : null,
+        peerBinding: prev ? (prev.peerBinding ?? null) : null,
         deadBoot: p.bootId });
         return true;
       }
@@ -556,7 +570,8 @@ const MBView = (() => {
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
         ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
         queuePending: p.queuePending ?? null,
-        supervisor: p.supervisor || null, deadBoot: null });
+        supervisor: p.supervisor || null,
+        peerBinding: p.peerBinding ?? null, deadBoot: null });
       return true;
     }
     function evaluate(member, now) {
@@ -564,7 +579,7 @@ const MBView = (() => {
       const r = records.get(member);
       if (!r) return { id: member, presence: 'unknown', suspect: false,
         lastSeen: null, queuePending: null, blockedReason: null,
-        supervisor: null, supervisorStale: false };
+        supervisor: null, supervisorStale: false, peerBinding: null };
       const age = now - r.lastSeen;
       let presence = r.state, suspect = false;
       if (r.state !== 'offline') {
@@ -587,7 +602,8 @@ const MBView = (() => {
         blockedReason: presence === 'blocked' ? r.blockedReason : null,
         supervisor: sup,
         supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
-          !(now - updated <= staleMs) };
+          !(now - updated <= staleMs),
+        peerBinding: r.peerBinding ?? null };
     }
     return { apply, evaluate };
   }
@@ -604,6 +620,14 @@ const MBView = (() => {
       text += '（' + member.blockedReason + '）';
     if (member.queuePending) text += ' · 队列 ' + member.queuePending;
     return text;
+  }
+  // Peer-binding tri-state text (daemon lastPeerBinding via signed
+  // presence): null = no verified peer payload yet this boot
+  // (unknown, not red), true = binding normal, false = downgrade.
+  function bindingLabel(member) {
+    const b = member ? member.peerBinding : null;
+    return b === true ? '绑定正常'
+      : b === false ? '绑定降级告警' : '绑定待首条消息';
   }
   function pendingJoins(vm) {
     return vm.joinRequests.filter((r) => r.status === 'pending');
@@ -637,7 +661,7 @@ const MBView = (() => {
   }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
            createPresenceTracker, visibilityLabel, pruneAudit,
-           supervisorLabel, presenceLabel, pendingJoins };
+           supervisorLabel, presenceLabel, bindingLabel, pendingJoins };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -774,7 +798,10 @@ function renderShell() {
     chip.className = 'member';
     chip.dataset.presence = m.presence;
     chip.dataset.suspect = m.suspect ? '1' : '0';
-    let text = m.id + ' · ' + MBView.presenceLabel(m);
+    chip.dataset.binding = m.peerBinding === false ? 'degraded'
+      : m.peerBinding === true ? 'ok' : 'unknown';
+    let text = m.id + ' · ' + MBView.presenceLabel(m) +
+      ' · ' + MBView.bindingLabel(m);
     const supLabel = MBView.supervisorLabel(m);
     if (supLabel) text += ' · ' + supLabel;
     chip.dataset.supervisor = !m.supervisor ? 'none'

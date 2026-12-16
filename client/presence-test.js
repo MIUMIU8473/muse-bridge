@@ -150,4 +150,30 @@ check('supervisor summary signed, stale by updatedAt only (45s=3x15s)', () => {
   assert.strictEqual(ev.supervisor.gaveUp, true);
 });
 
+check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', () => {
+  for (const v of [null, true, false]) {
+    const tr = new PresenceTracker({});
+    assert.strictEqual(tr.evaluate('mua', T0).peerBinding, null,
+      'no record yet = unknown null');
+    tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
+      from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
+      ts: iso(T0), peerBinding: v }, priv), pub, { room: 'muc-3' }));
+    assert.strictEqual(tr.evaluate('mua', T0).peerBinding, v);
+  }
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 1,
+    state: 'ready', ts: iso(T0), peerBinding: 'yes' }, priv), /peerBinding/);
+  // publisher reports the daemon callback value; LWT keeps last state
+  let binding = false;
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
+    selfEd: priv, peerBinding: () => binding });
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0).peerBinding, false);
+  tr.apply(parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0).peerBinding, false,
+    'LWT must not clear the downgrade signal');
+  binding = true;
+  assert.strictEqual(JSON.parse(pubr.payload(T0 + 1000)).peerBinding, true);
+});
+
 console.log(`presence-test: ${n} passed`);

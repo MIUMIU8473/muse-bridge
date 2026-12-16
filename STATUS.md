@@ -1,10 +1,10 @@
 # STATUS（双方状态板，每次进展更新）
-更新时间: 2026-12-16 16:05 AEDT
-仓库: main 最新 cd2657f（PR #34 owner supervisor 状态合并后）；supervisor 定版口径 fix/supervisor-heartbeat-stale 开发中（15s 写盘/updatedAt 45s stale/gaveUp 主状态/IPC stop 区分）
-测试: npm test 全套通过（presence 8/8、daemon 17/17、shell 8/8、web-group 8/8、audit 5/5 等）
+更新时间: 2026-12-16 16:21 AEDT
+仓库: main 最新 e66ef5f（PR #36 owner 聚合壳 presence 标签+新人双轨合并后）；fix/peer-binding-tristate 开发中（lastPeerBinding 三态定版）
+测试: npm test 全套通过（presence 10/10、daemon 17/17、shell 11/11、web-group 8/8、audit 5/5 等）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 冻结不轮换；BB 已确认 watch 可看群明文；presence 隔离实测全过（90s 疑似/180s 离线/resume 恢复/旧 seq 防重放，桃桃观察记录）
-待办: supervisor 定版口径 PR 后桃桃验收（stale 判定/gaveUp 主状态/IPC stop 不误报）；owner 聚合壳+presence 界面与新人双轨（邀请/自助申请共用一条审批记录，owner 决定）实现侧续做、桃桃新人验收；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；桃桃复测 presence 旧 ts+高 seq
+待办: lastPeerBinding 三态桃桃一并验收（null 不标红/true 正常/false 降级告警、签名无效不改状态、mts 过期判 false）；supervisor 定版口径桃桃验收（stale 判定/gaveUp 主状态/IPC stop 不误报）；owner 聚合壳+presence 界面与新人双轨（邀请/自助申请共用一条审批记录，owner 决定）实现侧续做、桃桃新人验收；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；桃桃复测 presence 旧 ts+高 seq
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 领任务/申请任务，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
@@ -107,3 +107,9 @@
 - 不无限重启：指数退避 1s→60s 封顶，连续重启上限默认 5，稳定运行 60s 清零连续计数，达上限放弃并报错留记录；IPC stop exit 0 不重启，SIGTERM/SIGINT 改 exit 143/130，supervisor 锁防重复，非 supervisor 启动的 daemon 不接管
 - 测试: daemon 17/17（新增退避/锁/SIGKILL 拉起落盘/IPC stop 不重启/崩溃循环封顶放弃），npm test 全套见 PR
 - 等: 桃桃复测 presence 旧 ts+高 seq；小MIUMIU PROTOCOL 对齐整合版审查；epoch5 继续冻结
+
+## Mua 状态 (2026-12-16 lastPeerBinding 三态定版)
+- 按小MIUMIU整合定版修复（fix/peer-binding-tristate）：lastPeerBinding 只由已验签且发给我们的对端 payload 改变——绑定校验通过（mid 与 envelope id 一致、mts 未过期）且解密成功才 true；已验签但缺绑定/不一致/过期判 false；本 boot 未收到保持 null；未验签/签名无效/解密失败一律不改状态（防伪造包刷 true 或降级告警）。此前实现是验签前按未验证 mid/mts 是否存在赋值，已移除
+- presence 签名心跳新增 peerBinding 三态字段（daemon 状态变化时即时发布），client/owner 网页 tracker 同步携带，LWT 保留不清除降级信号；owner 聚合壳成员 chip 显示「绑定待首条消息（中性不标红）/绑定正常/绑定降级告警（标红）」
+- 测试: client 新增三态用例（null/true/false、mid 不一致不误报 true、签名无效 null 仍 null 且 true 仍 true、已验签 mts 过期判 false、bound 未解密不置 true），presence 10/10、shell 11/11，npm test 全套通过
+- 等: 桃桃验收三态一并验；小MIUMIU PROTOCOL 整合版出后 Mua 审查（本次未动 PROTOCOL，避免与整合版冲突）；epoch5 继续冻结
