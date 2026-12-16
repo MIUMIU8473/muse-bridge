@@ -4,7 +4,7 @@
 测试: npm test 全套通过（presence 8/8、daemon 17/17、shell 8/8、web-group 8/8、audit 5/5 等）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 冻结不轮换；BB 已确认 watch 可看群明文；presence 隔离实测全过（90s 疑似/180s 离线/resume 恢复/旧 seq 防重放，桃桃观察记录）
-待办: supervisor 定版口径 PR 后桃桃验收（stale 判定/gaveUp 主状态/IPC stop 不误报）；owner 聚合壳+presence 界面续做；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；桃桃复测 presence 旧 ts+高 seq
+待办: supervisor 定版口径 PR 后桃桃验收（stale 判定/gaveUp 主状态/IPC stop 不误报）；owner 聚合壳+presence 界面与新人双轨（邀请/自助申请共用一条审批记录，owner 决定）实现侧续做、桃桃新人验收；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；桃桃复测 presence 旧 ts+高 seq
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 领任务/申请任务，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)

@@ -158,4 +158,27 @@ check('supervisor status in member chip: gaveUp, counts, stale', () => {
   assert.strictEqual(tr.evaluate('mua', now + 45001).supervisorStale, true);
 });
 
+check('dual-track join mirrors one record; presence label one glance', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  const req = { id: 'join-1', candidateId: 'newmuse', room: 'muc-3',
+    fingerprint: 'a'.repeat(64), tracks: ['apply', 'invite'],
+    invitedBy: 'miumiu', status: 'pending' };
+  MBView.ingest(v, { from: 'newmuse', id: 'j1', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: req } });
+  assert.strictEqual(MBView.pendingJoins(v).length, 1);
+  assert.match(v.messages[0].body, /待审批/);
+  MBView.ingest(v, { from: 'owner', id: 'j2', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+             request: { id: 'join-1' } } });
+  assert.strictEqual(MBView.pendingJoins(v).length, 0);
+  assert.strictEqual(MBView.snapshot(v).joinRequests[0].status, 'approved');
+  assert.strictEqual(MBView.snapshot(v).pendingJoinCount, 0);
+  MBView.setPresence(v, 'mua', 'blocked',
+    { blockedReason: '等审批', queuePending: 3 });
+  assert.strictEqual(MBView.presenceLabel(v.members[0]),
+    '阻塞（等审批） · 队列 3');
+  MBView.setPresence(v, 'mua', 'ready', { suspect: true });
+  assert.strictEqual(MBView.presenceLabel(v.members[0]), '疑似离线 · 队列 3');
+});
+
 console.log(`shell-test: ${passed} passed`);
