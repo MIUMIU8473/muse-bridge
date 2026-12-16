@@ -140,4 +140,76 @@ check('fingerprint mismatch is recorded and blocks approval', () => {
     fingerprintCheck: { result: 'mismatch' } }), /contradicts/);
 });
 
+check('mismatch approval needs recorded owner override', () => {
+  const s = createJoinStore();
+  const { record } = s.submit({ track: 'apply', candidateId: 'n12',
+    room: 'muc-3', fingerprint: '4'.repeat(64),
+    expectedFingerprint: '5'.repeat(64) });
+  assert.throws(() => s.decide(record.id, 'approved',
+    { override: { by: 'owner' } }), /override/);
+  assert.throws(() => s.decide(record.id, 'approved',
+    { override: { by: 'mua', reason: 'trust me' } }), /override/);
+  assert.strictEqual(record.status, 'pending'); // nothing silently passed
+  const r = s.decide(record.id, 'approved',
+    { override: { by: 'owner', reason: 'confirmed out of band' } });
+  assert.strictEqual(r.changed, true);
+  assert.strictEqual(record.fingerprintCheckAtDecision, 'mismatch');
+  assert.strictEqual(record.fingerprintCheckOverride.by, 'owner');
+  assert.strictEqual(record.fingerprintCheckOverride.reason,
+    'confirmed out of band');
+  assert.ok(record.fingerprintCheckOverride.at);
+  const t = record.transitions[record.transitions.length - 1];
+  assert.strictEqual(t.fingerprintCheck, 'mismatch');
+  assert.deepStrictEqual(t.fingerprintCheckOverride,
+    record.fingerprintCheckOverride);
+  // Override on a non-mismatch approval is refused, not ignored.
+  const ok = s.submit({ track: 'apply', candidateId: 'n13',
+    room: 'muc-3', fingerprint: '6'.repeat(64) }).record;
+  assert.throws(() => s.decide(ok.id, 'approved',
+    { override: { by: 'owner', reason: 'n/a' } }), /only applies/);
+});
+
+check('unchecked approval snapshot survives later appended check', () => {
+  const s = createJoinStore();
+  const fp = '7'.repeat(64);
+  const { record } = s.submit({ track: 'apply', candidateId: 'n14',
+    room: 'muc-3', fingerprint: fp });
+  s.decide(record.id, 'approved'); // unchecked: visible, not blocking
+  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
+  const r = s.recordFingerprintCheck(record.id,
+    { expectedFingerprint: fp,
+      fingerprintCheck: { checkedBy: 'miumiu' } });
+  assert.strictEqual(r.changed, true);
+  assert.strictEqual(record.fingerprintCheck.result, 'match');
+  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
+  const approval = record.transitions.find((t) => t.to === 'approved');
+  assert.strictEqual(approval.fingerprintCheck, 'unchecked');
+  const appended = record.transitions[record.transitions.length - 1];
+  assert.deepStrictEqual([appended.from, appended.to],
+    ['approved', 'approved']);
+  assert.strictEqual(appended.reason, 'fingerprint-check');
+  assert.strictEqual(appended.previousFingerprintCheck, 'unchecked');
+  assert.strictEqual(appended.fingerprintCheck, 'match');
+  assert.strictEqual(appended.checkedBy, 'miumiu');
+  assert.ok(appended.checkedAt);
+  // Same result again: idempotent, no extra transition.
+  const n = record.transitions.length;
+  assert.strictEqual(s.recordFingerprintCheck(record.id,
+    { expectedFingerprint: fp }).changed, false);
+  assert.strictEqual(record.transitions.length, n);
+  assert.throws(() => s.recordFingerprintCheck(record.id, {}),
+    /real result/);
+  // A later mismatch via resubmit also appends; status is not
+  // silently flipped and the unchecked snapshot remains.
+  s.submit({ track: 'apply', candidateId: 'n14', room: 'muc-3',
+    fingerprint: fp, expectedFingerprint: '8'.repeat(64),
+    fingerprintCheck: { checkedBy: 'taotao' } });
+  assert.strictEqual(record.status, 'approved');
+  assert.strictEqual(record.fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
+  const last = record.transitions[record.transitions.length - 1];
+  assert.strictEqual(last.previousFingerprintCheck, 'match');
+  assert.strictEqual(last.checkedBy, 'taotao');
+});
+
 console.log(`join-test: ${passed} passed`);

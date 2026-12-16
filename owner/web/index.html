@@ -828,7 +828,8 @@ function renderShell() {
       (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
       String(r.fingerprint || '').slice(0, 12) + '…' +
       (check === 'match' ? '，指纹核对✓' :
-       check === 'mismatch' ? '，指纹核对✗不一致' :
+       check === 'mismatch' ? '，指纹核对✗不一致' +
+         (r.fingerprintCheckOverride ? '（owner已覆盖批准）' : '') :
        check === 'unchecked' ? '，指纹未核对' : '') + '）';
     joins.appendChild(line);
   }

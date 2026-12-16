@@ -1,7 +1,7 @@
 # STATUS（双方状态板，每次进展更新）
-更新时间: 2026-12-16 16:30 AEDT
-仓库: main 最新 ac3b6c9（PR #37 lastPeerBinding 三态合并后）；feature/join-audit-fields 开发中（双轨审批记录审计字段补齐：指纹核对结果/状态迁移/幂等键/被拒重申请关联/joined）
-测试: npm test 全套通过（presence 10/10、daemon 17/17、shell 11/11、web-group 8/8、audit 5/5、join 7/7 等）
+更新时间: 2026-12-16 16:35 AEDT
+仓库: main 最新 ac3b6c9（PR #37 lastPeerBinding 三态合并后）；feature/join-audit-fields 开发中（双轨审批记录审计字段补齐：指纹核对结果/状态迁移/幂等键/被拒重申请关联/joined/mismatch owner override 留痕/unchecked 批准快照+事后核对追加）
+测试: npm test 全套通过（presence 10/10、daemon 17/17、shell 11/11、web-group 8/8、audit 5/5、join 9/9 等）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 冻结不轮换；BB 已确认 watch 可看群明文；presence 隔离实测全过（90s 疑似/180s 离线/resume 恢复/旧 seq 防重放，桃桃观察记录）
 待办: lastPeerBinding 三态桃桃一并验收（null 不标红/true 正常/false 降级告警、签名无效不改状态、mts 过期判 false）；supervisor 定版口径桃桃验收（stale 判定/gaveUp 主状态/IPC stop 不误报）；owner 聚合壳+presence 界面与新人双轨（邀请/自助申请共用一条审批记录，owner 决定）实现侧续做、桃桃新人验收；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；桃桃复测 presence 旧 ts+高 seq

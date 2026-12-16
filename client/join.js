@@ -11,6 +11,10 @@
 // decision/time, full status-transition history
 // (pending/approved/rejected/joined) and idempotency keys, so a
 // replayed submission can never turn a rejection into an approval.
+// Mismatch blocks approval unless the owner records an explicit
+// override (by/at/reason); the check result at decision time is
+// snapshotted and later checks append to transitions, never
+// rewrite that snapshot.
 // Re-applying after a rejection creates a NEW record linked to the
 // previous one; history is never overwritten.
 const fs = require('fs');
@@ -104,13 +108,32 @@ function createJoinStore(opts) {
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, 0o600); } catch {}
   }
-  function transition(record, to, at, by, reason) {
+  function transition(record, to, at, by, reason, extra) {
     const from = record.status;
     record.status = to;
     record.updatedAt = at;
     if (!Array.isArray(record.transitions)) record.transitions = [];
     record.transitions.push({ from, to, at, by: by || null,
-                              reason: reason || null });
+                              reason: reason || null, ...(extra || {}) });
+  }
+  // A later fingerprint check never rewrites history: the current
+  // result updates, but the change is appended to transitions with
+  // checkedBy/checkedAt, so e.g. an approval granted while
+  // 'unchecked' stays visible as unchecked-at-decision forever.
+  // Repeating the same result is an idempotent no-op.
+  function applyFingerprintCheck(record, check, ts) {
+    if (!check || check.result === 'unchecked') return false;
+    const previous = (record.fingerprintCheck &&
+      record.fingerprintCheck.result) || 'unchecked';
+    if (previous === check.result) return false;
+    record.fingerprintCheck = check;
+    transition(record, record.status, check.checkedAt || ts,
+      check.checkedBy || null, 'fingerprint-check',
+      { fingerprintCheck: check.result,
+        previousFingerprintCheck: previous,
+        checkedBy: check.checkedBy || null,
+        checkedAt: check.checkedAt || ts });
+    return true;
   }
   function submit(input, now) {
     const ts = (now || new Date()).toISOString();
@@ -146,13 +169,11 @@ function createJoinStore(opts) {
       if (v.invitedBy && !existing.invitedBy) {
         existing.invitedBy = v.invitedBy; changed = true;
       }
-      // A real check result upgrades 'unchecked'; 'unchecked' never
-      // downgrades a recorded match/mismatch.
-      if (v.fingerprintCheck.result !== 'unchecked' &&
-          (!existing.fingerprintCheck ||
-           existing.fingerprintCheck.result === 'unchecked')) {
-        existing.fingerprintCheck = v.fingerprintCheck; changed = true;
-      }
+      // A real check result is appended to the audit history (see
+      // applyFingerprintCheck); 'unchecked' never downgrades a
+      // recorded match/mismatch.
+      if (applyFingerprintCheck(existing, v.fingerprintCheck, ts))
+        changed = true;
       if (v.idempotencyKey) {
         if (!Array.isArray(existing.idempotencyKeys))
           existing.idempotencyKeys = [];
@@ -185,7 +206,8 @@ function createJoinStore(opts) {
       invitedBy: v.invitedBy, note: v.note,
       status: 'pending', createdAt: ts, updatedAt: ts,
       expiresAt: v.expiresAt, decidedBy: null, decidedAt: null,
-      decisionNote: null,
+      decisionNote: null, fingerprintCheckAtDecision: null,
+      fingerprintCheckOverride: null,
       idempotencyKey, idempotencyKeys: [idempotencyKey],
       previousRecordId: prior ? prior.id : null,
       attempt: prior ? (prior.attempt || 1) + 1 : 1,
@@ -221,17 +243,34 @@ function createJoinStore(opts) {
         Date.parse(record.expiresAt) < Date.now() &&
         decision === 'approved')
       throw new Error('join request expired; candidate must re-apply');
-    // A recorded fingerprint mismatch blocks approval outright;
-    // 'unchecked' stays visible in the record and the owner's
-    // decision remains the final authority.
-    if (decision === 'approved' && record.fingerprintCheck &&
-        record.fingerprintCheck.result === 'mismatch')
-      throw new Error('fingerprint check mismatch; cannot approve');
     const ts = (d.now || new Date()).toISOString();
+    const checkAtDecision = (record.fingerprintCheck &&
+      record.fingerprintCheck.result) || 'unchecked';
+    // A recorded fingerprint mismatch blocks approval by default.
+    // The owner may explicitly override, but only with a recorded
+    // override (by/at/reason) — never a silent pass. 'unchecked'
+    // stays visible and does not block; the snapshot below keeps
+    // the at-decision result even if a check lands later.
+    let override = null;
+    if (decision === 'approved' && checkAtDecision === 'mismatch') {
+      const ov = d.override || {};
+      if (ov.by !== 'owner' || !String(ov.reason || '').trim())
+        throw new Error('fingerprint check mismatch; cannot approve ' +
+          'without owner override {by:"owner", reason}');
+      override = { by: 'owner', at: ts,
+                   reason: String(ov.reason).trim().slice(0, 200) };
+    } else if (d.override) {
+      throw new Error('fingerprint override only applies to approving ' +
+        'a mismatch');
+    }
     record.decidedBy = 'owner';
     record.decidedAt = ts;
     record.decisionNote = d.note ? String(d.note).slice(0, 200) : null;
-    transition(record, decision, ts, 'owner', record.decisionNote);
+    record.fingerprintCheckAtDecision = checkAtDecision;
+    record.fingerprintCheckOverride = override;
+    transition(record, decision, ts, 'owner', record.decisionNote,
+      { fingerprintCheck: checkAtDecision,
+        ...(override ? { fingerprintCheckOverride: override } : {}) });
     persist();
     return { record, changed: true };
   }
@@ -251,8 +290,24 @@ function createJoinStore(opts) {
     persist();
     return { record, changed: true };
   }
+  // Post-hoc fingerprint check (e.g. after an unchecked approval):
+  // appends to transitions, never rewrites the at-decision snapshot.
+  function recordFingerprintCheck(id, input, opts2) {
+    const d = opts2 || {};
+    const record = records.find((r) => r.id === id);
+    if (!record) throw new Error('unknown join request: ' + id);
+    const ts = (d.now || new Date()).toISOString();
+    const check = normalizeFingerprintCheck(input || {},
+      record.fingerprint, ts);
+    if (check.result === 'unchecked')
+      throw new Error('fingerprint check needs a real result ' +
+        '(expectedFingerprint or result match|mismatch)');
+    const changed = applyFingerprintCheck(record, check, ts);
+    if (changed) persist();
+    return { record, changed };
+  }
   return {
-    submit, decide, markJoined,
+    submit, decide, markJoined, recordFingerprintCheck,
     get: (id) => records.find((r) => r.id === id) || null,
     list: (status) => records.filter((r) => !status || r.status === status),
     pendingCount: () => records.filter((r) => r.status === 'pending').length,
