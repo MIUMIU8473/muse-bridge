@@ -63,6 +63,32 @@ try {
     assert.strictEqual(r.status, 'ok');
     assert.strictEqual(r.inner.body, 'hello owner room');
   });
+  check('readable format: time+sender+plaintext, important marked, Chinese verbatim', () => {
+    const ts = '2026-12-16T00:00:00.000Z';
+    const plain = owner.formatResult({ from: 'miumiu', ts, status: 'ok',
+      inner: { type: 'msg', body: '中文消息正常显示' } });
+    assert.ok(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] miumiu: 中文消息正常显示$/.test(plain), plain);
+    const imp = owner.formatResult({ from: 'mua', ts, status: 'ok',
+      inner: { type: 'msg', body: '【重要】需要 BB 确认' } });
+    assert.ok(imp.startsWith('★重要 '), imp);
+    assert.ok(owner.isImportant('阻塞：等决定') && !owner.isImportant('普通进度'));
+    const multi = owner.formatResult({ from: 'mua', ts, status: 'ok',
+      inner: { type: 'msg', body: '第一行\n第二行' } });
+    assert.ok(/\n +第二行$/.test(multi), multi);
+  });
+  check('readable format: ack/read/group-key are dim system lines', () => {
+    const ts = '2026-12-16T00:00:00.000Z';
+    for (const r of [
+      { from: 'mua', ts, status: 'ok', inner: { type: 'ack', ackId: 'x' } },
+      { from: 'mua', ts, status: 'ok', inner: { type: 'read', readId: 'x' } },
+      { from: 'mua', ts, status: 'group-key', epoch: 3, members: ['mua', 'owner'] },
+    ]) {
+      assert.ok(owner.isSystemResult(r));
+      assert.ok(owner.formatResult(r).startsWith('· '), owner.formatResult(r));
+      assert.ok(owner.formatResult(r, { color: true }).startsWith('\x1b[2m· '));
+    }
+    assert.ok(!owner.isSystemResult({ status: 'ok', inner: { type: 'msg', body: 'hi' } }));
+  });
   check('missing key under MB_SELF-leaked name hints at MB_OWNER_NAME', () => {
     assert.throws(() => owner.loadOwnerKeys(keysDir, 'taotao'),
       /MB_SELF[\s\S]*MB_OWNER_NAME=owner/);

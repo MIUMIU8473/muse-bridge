@@ -308,31 +308,55 @@ function formatTimestamp(ts) {
          `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function formatResult(result) {
+// Human-readable watch output (owner request): one entry per message as
+// "time sender: plaintext"; ack/read/group-key system events are dimmed
+// (grey when the terminal supports colour) so real messages stand out;
+// important messages are marked with ★. Bodies are shown verbatim —
+// Chinese and other UTF-8 text pass through unchanged — with continuation
+// lines indented under the head so each entry stays visually one block.
+const IMPORTANT_RE = /【|★|\bimportant\b|重要|阻塞|需要.{0,8}(确认|决定|拍板)|请.{0,8}(确认|决定)/i;
+
+function isImportant(body) {
+  return typeof body === 'string' && IMPORTANT_RE.test(body);
+}
+
+function isSystemResult(result) {
+  return result.status === 'group-key' || result.status === 'group-key-stale' ||
+    (result.status === 'ok' && result.inner &&
+     (result.inner.type === 'ack' || result.inner.type === 'read'));
+}
+
+function formatResult(result, opts = {}) {
   const head = `[${formatTimestamp(result.ts)}] ${result.from}`;
+  const indent = ' '.repeat(head.length + 2);
+  const block = (text) => String(text).replace(/\n/g, '\n' + indent);
+  const dim = (line) => (opts.color ? `\x1b[2m${line}\x1b[0m` : line);
   switch (result.status) {
-    case 'ok':
-      if (result.inner.type === 'ack') return `${head} (ack ${result.inner.ackId || '?'})`;
-      if (result.inner.type === 'read') return `${head} (read ${result.inner.readId || '?'})`;
-      return `${head}: ${result.inner.body}`;
+    case 'ok': {
+      if (result.inner.type === 'ack')
+        return dim(`· ${head} ack 已确认`);
+      if (result.inner.type === 'read')
+        return dim(`· ${head} read 已读`);
+      const mark = isImportant(result.inner.body) ? '★重要 ' : '';
+      return `${mark}${head}: ${block(result.inner.body)}`;
+    }
     case 'group-key':
-      return `${head} [group-key applied: epoch ${result.epoch}` +
+      return dim(`· ${head} 群密钥已应用 epoch ${result.epoch}` +
              `${result.reason ? ' ' + result.reason : ''}` +
-             `${result.members ? ', members ' + result.members.join(',') : ''}]`;
+             `${result.members ? '，成员 ' + result.members.join(',') : ''}`);
     case 'group-key-stale':
-      return `${head} [group-key epoch ${result.epoch} already held]`;
+      return dim(`· ${head} 群密钥 epoch ${result.epoch} 已持有`);
     case 'group-unconfigured':
-      return `${head} [group room ${result.room || '?'} message — set ` +
-             'MB_ROOM/MB_MEMBERS to decrypt groupwire messages]';
+      return `${head} [群 ${result.room || '?'} 消息未解密 — 设 ` +
+             'MB_ROOM/MB_MEMBERS 后可看群明文]';
     case 'plaintext':
-      return `${head} [UNENCRYPTED, unverified]: ${result.inner.body}`;
+      return `${head} [未加密、未验签]: ${block(result.inner.body)}`;
     case 'not-for-owner':
-      return `${head} [encrypted to ${result.recipients.join(', ') || 'someone else'} — ` +
-             'not readable by owner; agents must include the owner as a recipient]';
+      return dim(`· ${head} 加密给 ${result.recipients.join(', ') || '他人'}，主人不可读`);
     case 'unknown-sender':
-      return `${head} [unknown sender — no public key on disk, not decrypted]`;
+      return `${head} [未知发送者 — 本地无其公钥，未解密]`;
     default:
-      return `${head} [decrypt/verify failed: ${result.error}]`;
+      return `${head} [解密/验签失败: ${result.error}]`;
   }
 }
 
@@ -426,7 +450,8 @@ function watch(cfg) {
     if (envelope.id && !dedup.check(envelope.id)) return; // retry duplicate
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
-    console.log(formatResult(decryptForOwner(envelope, ctx, cryptoImpl)));
+    console.log(formatResult(decryptForOwner(envelope, ctx, cryptoImpl),
+      { color: !!process.stdout.isTTY && !process.env.NO_COLOR }));
   });
   client.on('error', (e) => console.error('mqtt error:', e.message));
   process.on('SIGINT', () => client.end(true, () => process.exit(0)));
@@ -614,6 +639,8 @@ module.exports = {
   decryptForOwner,
   formatResult,
   formatTimestamp,
+  isImportant,
+  isSystemResult,
   selectRecipients,
   parseSendArgs,
   openOwnerGroup,

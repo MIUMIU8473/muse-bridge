@@ -23,7 +23,7 @@
 <style>
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 16px; max-width: 880px; margin-inline: auto; line-height: 1.5; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif; margin: 0; padding: 16px; max-width: 880px; margin-inline: auto; line-height: 1.5; }
   h1 { font-size: 20px; margin: 4px 0 2px; }
   .sub { opacity: .75; font-size: 14px; margin-bottom: 16px; }
   fieldset { border: 1px solid #8886; border-radius: 10px; padding: 12px; margin: 0 0 12px; }
@@ -39,7 +39,12 @@
   #log { border: 1px solid #8886; border-radius: 10px; padding: 12px; min-height: 220px; max-height: 60vh; overflow-y: auto; }
   .msg { padding: 8px 0; border-bottom: 1px solid #8883; overflow-wrap: anywhere; white-space: pre-wrap; }
   .msg:last-child { border-bottom: 0; }
+  .msg.important { border-left: 3px solid #f59e0b; padding-left: 10px; }
+  .badge { display: inline-block; font-size: 11px; font-weight: 700; color: #92400e; background: #fde68a; border-radius: 4px; padding: 0 5px; margin-right: 6px; vertical-align: 1px; }
   .meta { font-size: 12px; opacity: .7; }
+  details.sys { font-size: 12px; opacity: .55; padding: 3px 0; border-bottom: 1px solid #8883; }
+  details.sys summary { cursor: pointer; }
+  details.sys .sysline { padding: 1px 0 1px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .warn { color: #b45309; }
   .err { color: #dc2626; }
   .ok { color: #16a34a; }
@@ -168,6 +173,7 @@ const MB = (() => {
       if (d && typeof d === 'object' && typeof d.type === 'string') {
         if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
         if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
+        if (d.type === 'read') return { type: 'read', readId: d.read_id || null };
         return { type: d.type, body: typeof d.body === 'string' ? d.body : plain };
       }
     } catch { /* plain body */ }
@@ -185,6 +191,12 @@ const MB = (() => {
     catch { return { ...base, status: 'error', error: 'malformed payload' }; }
     try {
       await verifySignature(payload, sender.ed25519);
+      if (payload.kind === 'group-key' || payload.kind === 'group-msg') {
+        // Groupwire decryption lives in the desktop owner client for now;
+        // surface these as folded system events, not decrypt errors.
+        return { ...base, status: payload.kind, room: payload.room || null,
+                 epoch: payload.epoch || null };
+      }
       if (payload.wraps && typeof payload.wraps === 'object') {
         const plain = await decryptMulti(payload, ownerPriv, ownerName);
         if (plain === null) {
@@ -313,19 +325,50 @@ function setStatus(text, cls) {
   el.textContent = text;
   el.className = cls || '';
 }
+const IMPORTANT_RE = /【|★|\bimportant\b|重要|阻塞|需要.{0,8}(确认|决定|拍板)|请.{0,8}(确认|决定)/i;
+let sysFold = null; // consecutive system events fold into one <details>
 function addLine(meta, body, cls) {
   const log = $('log');
   if (log.querySelector('.note')) log.innerHTML = '';
+  sysFold = null;
   const div = document.createElement('div');
-  div.className = 'msg';
+  const important = IMPORTANT_RE.test(body);
+  div.className = 'msg' + (important ? ' important' : '');
   const m = document.createElement('div');
   m.className = 'meta';
-  m.textContent = meta;
+  if (important) {
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = '★重要';
+    m.appendChild(badge);
+  }
+  m.appendChild(document.createTextNode(meta));
   const b = document.createElement('div');
   if (cls) b.className = cls;
   b.textContent = body; // textContent only: message bodies are never HTML
   div.append(m, b);
   log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+function addSystemLine(text) {
+  const log = $('log');
+  if (log.querySelector('.note')) log.innerHTML = '';
+  if (!sysFold || sysFold.parentNode !== log) {
+    sysFold = document.createElement('details');
+    sysFold.className = 'sys';
+    const summary = document.createElement('summary');
+    summary.textContent = '系统事件';
+    sysFold.appendChild(summary);
+    sysFold.dataset.count = '0';
+    log.appendChild(sysFold);
+  }
+  const n = Number(sysFold.dataset.count) + 1;
+  sysFold.dataset.count = String(n);
+  sysFold.querySelector('summary').textContent = '系统事件（' + n + '）';
+  const line = document.createElement('div');
+  line.className = 'sysline';
+  line.textContent = text;
+  sysFold.appendChild(line);
   log.scrollTop = log.scrollHeight;
 }
 function fmtTs(ts) {
@@ -371,12 +414,18 @@ async function onRawMessage(raw, ctx) {
   }
   const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members);
   const meta = fmtTs(r.ts) + ' · ' + r.from;
-  if (r.status === 'ok') {
-    addLine(meta, r.inner.type === 'ack' ? '(ack ' + (r.inner.ackId || '?') + ')' : r.inner.body);
+  if (r.status === 'ok' && (r.inner.type === 'ack' || r.inner.type === 'read')) {
+    addSystemLine(meta + ' ' + (r.inner.type === 'ack' ? 'ack 已确认' : 'read 已读'));
+  } else if (r.status === 'group-key') {
+    addSystemLine(meta + ' 群密钥分发 epoch ' + (r.epoch ?? '?'));
+  } else if (r.status === 'group-msg') {
+    addSystemLine(meta + ' 群消息（网页端暂不解群明文，请用桌面版 owner watch）');
+  } else if (r.status === 'ok') {
+    addLine(meta, r.inner.body);
   } else if (r.status === 'plaintext') {
     addLine(meta, '[未加密、未验签] ' + r.inner.body, 'warn');
   } else if (r.status === 'not-for-owner') {
-    addLine(meta, '[加密给 ' + (r.recipients.join(', ') || '他人') + '，主人不可读；agent 需把主人列为接收者]', 'warn');
+    addSystemLine(meta + ' 加密给 ' + (r.recipients.join(', ') || '他人') + '，主人不可读');
   } else if (r.status === 'unknown-sender') {
     addLine(meta, '[未知发送者：没有其公钥，未解密]', 'warn');
   } else {
