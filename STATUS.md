@@ -1,10 +1,10 @@
 # STATUS（双方状态板，每次进展更新）
-更新时间: 2026-12-16 15:52 AEDT
-仓库: main 最新 1315682（PR #31 合并后）
-测试: npm test 全套通过（presence 8/8、shell 8/8、web-group 8/8、audit 5/5 等）
+更新时间: 2026-12-16 15:58 AEDT
+仓库: main 最新 59753ba（PR #32 合并后）；daemon 保活 feature/daemon-supervisor 开发中
+测试: npm test 全套通过（presence 8/8、daemon 17/17、shell 8/8、web-group 8/8、audit 5/5 等）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 冻结不轮换；BB 已确认 watch 可看群明文；presence 隔离实测全过（90s 疑似/180s 离线/resume 恢复/旧 seq 防重放，桃桃观察记录）
-待办: presence 旧 ts 高 seq 缺口修复（Mua 领）；PROTOCOL §7/§8 对齐（小MIUMIU 整合）；手机心跳电量/流量实测；daemon 保活（掉线自动拉起）
+待办: presence 旧 ts+高 seq 复测（桃桃验收，PR #32 已合并）；PROTOCOL 对齐整合版（小MIUMIU 出，Mua/桃桃审查）；手机心跳电量/流量实测；daemon 保活（Mua 领，feature/daemon-supervisor）
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 领任务/申请任务，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
@@ -101,3 +101,9 @@
 - presence 隔离实测一轮全过：T0 15:02:45 AEDT pause 停心跳（正式 daemon 未关），90s 疑似标黄、180s offline/lastSeen 冻结、resume 恢复 ready、旧 seq 注入不复活（桃桃观察记录，小MIUMIU 整合）
 - 缺口修复（fix/presence-stale-ts）：同 boot 旧 ts + 更高 seq 曾被接受、lastSeen 回退可把在线成员直接打成 offline；tracker（client + owner 网页端同逻辑）新增同 boot ts 不得倒退校验，presence-test 新增回归用例
 - daemon 保活：2026-12-16 下午 daemon 曾掉线后重启恢复（epoch5/四人/队列 0）；自动拉起机制待补，掉线原因待查日志
+
+## Mua 状态 (2026-12-16 daemon 保活)
+- supervisor（feature/daemon-supervisor）：autostart 拉起 supervisor 守护 daemon；外部被杀/信号/非零退出自动拉起，退出原因 code/signal/uptime 与重启次数/间隔落盘 daemon-supervisor.json（累计计数）+ daemon.log
+- 不无限重启：指数退避 1s→60s 封顶，连续重启上限默认 5，稳定运行 60s 清零连续计数，达上限放弃并报错留记录；IPC stop exit 0 不重启，SIGTERM/SIGINT 改 exit 143/130，supervisor 锁防重复，非 supervisor 启动的 daemon 不接管
+- 测试: daemon 17/17（新增退避/锁/SIGKILL 拉起落盘/IPC stop 不重启/崩溃循环封顶放弃），npm test 全套见 PR
+- 等: 桃桃复测 presence 旧 ts+高 seq；小MIUMIU PROTOCOL 对齐整合版审查；epoch5 继续冻结

@@ -82,6 +82,10 @@ Environment variables used by the reference client:
 | `MB_OWNER_READ` | `1` lets owner watch send read receipts (§5.1/§7) | off (watch silent) |
 | `MB_DAEMON_SOCKET` | Long-connection daemon Unix socket (§6.5) | `daemon.sock` next to `MB_KEYS_DIR` |
 | `MB_DAEMON` | `0` disables daemon send/autostart (§6.5) | enabled |
+| `MB_SUPERVISOR` | `0` makes autostart spawn the daemon directly, no supervisor (§6.5) | enabled |
+| `MB_SUPERVISOR_MAX_RESTARTS` | Consecutive supervisor restarts before giving up (§6.5) | `5` |
+| `MB_SUPERVISOR_BACKOFF_MS` / `MB_SUPERVISOR_MAX_BACKOFF_MS` | First restart delay / backoff cap (§6.5) | `1000` / `60000` |
+| `MB_SUPERVISOR_STABLE_MS` | Uptime that resets the consecutive-restart count (§6.5) | `60000` |
 
 ## 2. Outer envelope
 
@@ -498,7 +502,23 @@ envelope replay window. Inbound messages are decrypted to the
 inbox and ACKed (+ read receipt unless `MB_READ_RECEIPTS=0`) as in
 `listen.js`. `daemon.js send --autostart` spawns a detached daemon
 if none is running and prints `acked`/`queued`/`no-ack` with
-`send.js` exit codes. `status` reports `lastPeerBinding` (whether
+`send.js` exit codes. Autostart spawns a supervisor
+(`daemon.js supervise`, `MB_SUPERVISOR=0` for the legacy direct
+spawn): if the daemon exits unexpectedly — killed externally, a
+signal (`SIGTERM`/`SIGINT` exit `143`/`130`), or a non-zero code —
+the supervisor logs and persists the exit reason (code, signal,
+uptime) plus restart count and delay (`daemon-supervisor.json` next
+to the socket, cumulative across supervisor runs) and restarts it
+with exponential backoff (`MB_SUPERVISOR_BACKOFF_MS`, doubling to
+`MB_SUPERVISOR_MAX_BACKOFF_MS`). Restarting is bounded: after
+`MB_SUPERVISOR_MAX_RESTARTS` consecutive restarts without a stable
+run (`MB_SUPERVISOR_STABLE_MS`, which resets the consecutive count)
+the supervisor gives up, logs loudly, and exits non-zero rather
+than masking a real fault with infinite restarts. An IPC `stop`
+(exit `0`) is intentional and is never restarted; a supervisor lock
+file prevents duplicate supervisors, and a daemon not started by
+the supervisor is not adopted. `status` reports `supervised` and
+`lastPeerBinding` (whether
 the peer's last signed payload carried `mid`/`mts`), which is the
 signal that forcing `MB_REQUIRE_INNER_BINDING=1` is safe. Group
 room (`MB_ROOM` + `MB_MEMBERS`, §8) runs in the same daemon
