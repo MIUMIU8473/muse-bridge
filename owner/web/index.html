@@ -488,6 +488,16 @@ const MBView = (() => {
           rec.trackExpiresAt = { ...(rec.trackExpiresAt || {}),
                                  ...jr.trackExpiresAt };
         if (jr.expiresAt !== undefined) rec.expiresAt = jr.expiresAt;
+        // Audit: owner override of a mismatch must never be a
+        // silent pass in the shell. Merge it from a later request
+        // snapshot or the decision payload itself; a snapshot
+        // without it (null/absent) never erases a recorded one.
+        const ov = jr.fingerprintCheckOverride ||
+          ev.inner.fingerprintCheckOverride || null;
+        if (ov && typeof ov === 'object' && ov.reason)
+          rec.fingerprintCheckOverride = { ...ov };
+        if (jr.fingerprintCheckAtDecision && !rec.fingerprintCheckAtDecision)
+          rec.fingerprintCheckAtDecision = jr.fingerprintCheckAtDecision;
         if (!rec.status && ev.inner.type === 'join-request')
           rec.status = 'pending';
       }
@@ -707,6 +717,22 @@ const MBView = (() => {
     return b === true ? '绑定正常'
       : b === false ? '绑定降级告警' : '绑定待首条消息';
   }
+  // One-glance join record text; mismatch override reason is
+  // always shown so an owner override is never a silent pass.
+  function joinLabel(r) {
+    const check = r.fingerprintCheck && r.fingerprintCheck.result;
+    const ov = r.fingerprintCheckOverride;
+    return (r.status === 'pending' ? '待审批' :
+      r.status === 'approved' ? '已批准' :
+      r.status === 'joined' ? '已加入' : '已拒绝') + ' · ' +
+      r.candidateId + '（' + (r.tracks || []).join('+') +
+      (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
+      String(r.fingerprint || '').slice(0, 12) + '…' +
+      (check === 'match' ? '，指纹核对✓' :
+       check === 'mismatch' ? '，指纹核对✗不一致' +
+         (ov ? '（owner已覆盖批准：' + String(ov.reason || '') + '）' : '') :
+       check === 'unchecked' ? '，指纹未核对' : '') + '）';
+  }
   function pendingJoins(vm) {
     return vm.joinRequests.filter((r) => r.status === 'pending');
   }
@@ -741,7 +767,7 @@ const MBView = (() => {
   }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
            createPresenceTracker, visibilityLabel, pruneAudit,
-           supervisorLabel, presenceLabel, bindingLabel, pendingJoins };
+           supervisorLabel, presenceLabel, bindingLabel, pendingJoins, joinLabel };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -900,17 +926,7 @@ function renderShell() {
   for (const r of viewModel.joinRequests) {
     const line = document.createElement('div');
     line.className = 'member';
-    const check = r.fingerprintCheck && r.fingerprintCheck.result;
-    line.textContent = (r.status === 'pending' ? '待审批' :
-      r.status === 'approved' ? '已批准' :
-      r.status === 'joined' ? '已加入' : '已拒绝') + ' · ' +
-      r.candidateId + '（' + (r.tracks || []).join('+') +
-      (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
-      String(r.fingerprint || '').slice(0, 12) + '…' +
-      (check === 'match' ? '，指纹核对✓' :
-       check === 'mismatch' ? '，指纹核对✗不一致' +
-         (r.fingerprintCheckOverride ? '（owner已覆盖批准）' : '') :
-       check === 'unchecked' ? '，指纹未核对' : '') + '）';
+    line.textContent = MBView.joinLabel(r);
     joins.appendChild(line);
   }
   if (pending.length)

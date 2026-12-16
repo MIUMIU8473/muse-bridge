@@ -260,4 +260,31 @@ check('peerBinding tri-state label: null neutral, true normal, false alarm', () 
   assert.strictEqual(tr.evaluate('mua', Date.parse(T('10'))).peerBinding, false);
 });
 
+check('shell mirror merges fingerprintCheckOverride; label shows reason', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  const base = { id: 'join-ov', candidateId: 'ovmuse', room: 'muc-3',
+    fingerprint: 'c'.repeat(64), tracks: ['apply'], status: 'pending',
+    fingerprintCheck: { result: 'mismatch', checkedBy: 'taotao' } };
+  MBView.ingest(v, { from: 'ovmuse', id: 'o1', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: base } });
+  // Owner decision snapshot carries the override (join.js record).
+  MBView.ingest(v, { from: 'owner', id: 'o2', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+      request: { ...base, status: 'approved',
+        fingerprintCheckAtDecision: 'mismatch',
+        fingerprintCheckOverride: { by: 'owner', at: T('02'),
+          reason: 'BB当面核对过' } } } });
+  let rec = MBView.snapshot(v).joinRequests[0];
+  assert.strictEqual(rec.status, 'approved');
+  assert.strictEqual(rec.fingerprintCheckOverride.reason, 'BB当面核对过');
+  assert.match(MBView.joinLabel(rec), /owner已覆盖批准：BB当面核对过/);
+  // Later snapshot without override never erases it.
+  MBView.ingest(v, { from: 'ovmuse', id: 'o3', ts: T('03'), status: 'ok',
+    inner: { type: 'join-request',
+      request: { ...base, fingerprintCheckOverride: null } } });
+  rec = MBView.snapshot(v).joinRequests[0];
+  assert.strictEqual(rec.fingerprintCheckOverride.reason, 'BB当面核对过');
+  assert.match(MBView.joinLabel(rec), /BB当面核对过/);
+});
+
 console.log(`shell-test: ${passed} passed`);
