@@ -18,6 +18,15 @@ All cryptography is reused from [`../client/crypto.js`](../client/crypto.js)
 `decryptText`). The owner client adds no new crypto. Non-members who can
 see the MQTT topic still only see ciphertext.
 
+Aggregate shell (web viewer): rendering consumes one view model
+`{room, epoch, members, messages}` — message body/sender/time at a
+glance, ack/read/system folded, ack/read aggregated back onto their
+message, undecryptable messages shown as explicit placeholders. The
+member bar reserves the presence interface (five states
+`offline/transport-only/ready/working/blocked`, `blocked` requires a
+reason; transport evidence only updates `lastSeen`, never impersonates
+the agent being ready) for the P1 presence source.
+
 Group rooms (groupwire, PROTOCOL §8): set `MB_ROOM` + `MB_MEMBERS`
 (including `owner`) and watch also applies group-key distributions
 (ring persisted in the keys dir, `0600`) and decrypts room messages;

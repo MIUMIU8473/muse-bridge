@@ -1,0 +1,104 @@
+// Owner aggregate shell MVP (P0) + presence interface reserved (P1):
+// extract the inline MBView block from owner/web/index.html and run
+// fixture events through the view-model contract 小MIUMIU定版:
+// {room, epoch, members:[{id,role,presence,lastSeen,queuePending,
+// blockedReason}], messages:[{mid,from,ts,kind,body,decrypt,ackFor,
+// ackBy,readBy}]}; presence five states, blocked requires a reason.
+const fs = require('fs'), path = require('path');
+const assert = require('assert'), vm = require('vm');
+
+const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const m = html.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
+assert.ok(m, 'MB-VIEWMODEL block not found in owner/web/index.html');
+const sandbox = { console };
+vm.createContext(sandbox);
+vm.runInContext(m[1] + '\n;globalThis.__MBView = MBView;', sandbox);
+const MBView = sandbox.__MBView;
+
+let passed = 0;
+const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
+const T = (s) => '2026-12-16T05:00:' + s + '.000Z';
+
+check('members placeholder carries presence fields from v1', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  const snap = MBView.snapshot(v);
+  assert.strictEqual(snap.room, 'muc-3');
+  assert.deepStrictEqual([...snap.members.map((x) => x.id)], ['miumiu', 'mua', 'taotao', 'owner']);
+  for (const member of snap.members) {
+    assert.strictEqual(member.presence, 'unknown');
+    assert.strictEqual(member.lastSeen, null);
+    assert.strictEqual(member.queuePending, null);
+    assert.strictEqual(member.blockedReason, null);
+  }
+  assert.strictEqual(snap.members[3].role, 'owner');
+});
+
+check('msg body/sender/time one glance; ack/read aggregate onto target', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'm1', ts: T('01'), status: 'ok', inner: { type: 'msg', body: '群明文' } });
+  MBView.ingest(v, { from: 'taotao', id: 'a1', ts: T('02'), status: 'ok', inner: { type: 'ack', ackId: 'm1' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r1', ts: T('03'), status: 'ok', inner: { type: 'read', readId: 'm1' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r2', ts: T('04'), status: 'ok', inner: { type: 'read', readId: 'm1' } });
+  const [msg, ack, read] = v.messages;
+  assert.strictEqual(msg.kind, 'msg');
+  assert.strictEqual(msg.body, '群明文');
+  assert.deepStrictEqual([...msg.ackBy], ['taotao']);
+  assert.deepStrictEqual([...msg.readBy], ['taotao']); // deduped
+  assert.strictEqual(ack.kind, 'ack'); // folded kinds, not body rows
+  assert.strictEqual(read.kind, 'read');
+  assert.strictEqual(read.ackFor, 'm1');
+});
+
+check('duplicate mid dropped; same-ts order stable by mid', () => {
+  const v = MBView.createViewModel({});
+  MBView.ingest(v, { from: 'mua', id: 'b', ts: T('01'), status: 'ok', inner: { type: 'msg', body: 'B' } });
+  MBView.ingest(v, { from: 'mua', id: 'a', ts: T('01'), status: 'ok', inner: { type: 'msg', body: 'A' } });
+  assert.strictEqual(MBView.ingest(v,
+    { from: 'mua', id: 'a', ts: T('01'), status: 'ok', inner: { type: 'msg', body: 'A2' } }), null);
+  assert.deepStrictEqual([...v.messages.map((x) => x.mid)], ['a', 'b']);
+});
+
+check('undecryptable message stays visible, never silently dropped', () => {
+  const v = MBView.createViewModel({});
+  MBView.ingest(v, { from: 'mua', id: 'x1', ts: T('01'), status: 'error', error: 'signature verify failed' });
+  MBView.ingest(v, { from: 'mua', id: 'x2', ts: T('02'), status: 'group-unknown-epoch', epoch: 4 });
+  MBView.ingest(v, { from: 'mua', id: 'x3', ts: T('03'), status: 'unknown-sender' });
+  assert.strictEqual(v.messages[0].decrypt, 'failed');
+  assert.match(v.messages[0].body, /解密\/验签失败/);
+  assert.strictEqual(v.messages[1].decrypt, 'pending');
+  assert.match(v.messages[1].body, /epoch 4/);
+  assert.strictEqual(v.messages[2].decrypt, 'failed');
+});
+
+check('group-key updates epoch/members as folded system event', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'g1', ts: T('01'), status: 'group-key', epoch: 4, members: ['mua', 'taotao', 'owner'] });
+  assert.strictEqual(v.epoch, 4);
+  assert.deepStrictEqual([...v.members.map((x) => x.id)], ['mua', 'owner', 'taotao']);
+  assert.strictEqual(v.messages[0].kind, 'system');
+});
+
+check('transport evidence updates lastSeen only, never presence', () => {
+  const v = MBView.createViewModel({ members: ['taotao'] });
+  MBView.ingest(v, { from: 'taotao', id: 'a1', ts: T('05'), status: 'ok', inner: { type: 'ack', ackId: 'm1' } });
+  const member = v.members[0];
+  assert.strictEqual(member.lastSeen, T('05'));
+  assert.strictEqual(member.presence, 'unknown'); // ACK != agent ready
+});
+
+check('presence five states; blocked without reason rejected', () => {
+  assert.deepStrictEqual([...MBView.PRESENCE_STATES],
+    ['offline', 'transport-only', 'ready', 'working', 'blocked']);
+  const v = MBView.createViewModel({ members: ['mua'] });
+  for (const state of ['offline', 'transport-only', 'ready', 'working'])
+    assert.strictEqual(MBView.setPresence(v, 'mua', state).presence, state);
+  assert.throws(() => MBView.setPresence(v, 'mua', 'blocked'), /blockedReason/);
+  const blocked = MBView.setPresence(v, 'mua', 'blocked',
+    { blockedReason: 'waiting-approval: 等 BB 确认', queuePending: 2, lastSeen: T('06') });
+  assert.strictEqual(blocked.blockedReason, 'waiting-approval: 等 BB 确认');
+  assert.strictEqual(blocked.queuePending, 2);
+  assert.strictEqual(MBView.setPresence(v, 'mua', 'ready').blockedReason, null);
+  assert.throws(() => MBView.setPresence(v, 'mua', 'online'), /invalid presence/);
+});
+
+console.log(`shell-test: ${passed} passed`);

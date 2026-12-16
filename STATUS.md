@@ -77,3 +77,7 @@
 ## Mua 状态 (2026-12-16 owner 网页端群解密)
 - 网页端（feature/owner-web-group）：填房间名/成员名单后内存应用 group-key 分发、解群明文，系统事件折叠；BB 定网页端也做群解密
 - 测试: web-group 8/8 新增，npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 owner 聚合外壳 MVP)
+- P0 owner 明文聚合外壳（feature/owner-shell-mvp）：view model 唯一契约渲染、ack/read/system 折叠、readBy 聚合、解不开显式占位、成员栏 presence 五态接口预留（blocked 必带原因）
+- 测试: shell 7/7 新增，npm test 全套见 PR
