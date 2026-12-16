@@ -101,6 +101,7 @@
   <span id="status">未连接</span>
 </div>
 
+<div id="visibility" class="note">群聊 · owner 默认可读 ｜ 项目私聊 · ownerVisible 已关闭（owner 不带内容）｜ 个人私聊 · 默认不带内容给 owner ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
 <h2 style="font-size:16px">成员</h2>
 <div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，180 秒离线）。</span></div>
 <h2 style="font-size:16px">消息</h2>
@@ -357,6 +358,23 @@ const MB = (() => {
 /* MB-VIEWMODEL-BEGIN */
 const MBView = (() => {
   const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
+  // Three-tier owner visibility (PROTOCOL §7.1); audit retention
+  // default 30 days configurable, expired pruned, metadata only.
+  function visibilityLabel(scope, ownerVisible) {
+    if (scope === 'group') return '群聊 · owner 默认可读';
+    if (scope === 'project-private') return ownerVisible
+      ? '项目私聊 · ownerVisible 已开启（双方可见此标识；开启期间 envelope 仍可被 owner 解密，只对开启后的新消息生效）'
+      : '项目私聊 · ownerVisible 已关闭（owner 不带内容）';
+    if (scope === 'personal-private') return '个人私聊 · 默认不带内容给 owner';
+    throw new Error('unknown visibility scope: ' + scope);
+  }
+  function pruneAudit(entries, retentionDays, now) {
+    const days = retentionDays === undefined ? 30 : Number(retentionDays);
+    if (!Number.isFinite(days) || days < 0)
+      throw new Error('audit retention days must be >= 0');
+    const cutoff = (now || Date.now()) - days * 86400000;
+    return entries.filter((e) => Date.parse(e.ts) >= cutoff);
+  }
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
              presence: 'unknown', suspect: false, lastSeen: null, queuePending: null,
@@ -365,7 +383,11 @@ const MBView = (() => {
   function createViewModel(opts) {
     const o = opts || {};
     const vm = { room: o.room || null, epoch: o.epoch || null,
-                 members: [], messages: [] };
+                 members: [], messages: [], audit: [],
+                 auditRetentionDays: o.auditRetentionDays === undefined
+                   ? 30 : o.auditRetentionDays,
+                 visibility: { group: true, projectPrivate: false,
+                               personalPrivate: false } };
     for (const m of o.members || []) {
       const id = typeof m === 'string' ? m : m.id;
       if (id && !vm.members.some((x) => x.id === id))
@@ -411,7 +433,24 @@ const MBView = (() => {
               body: '群密钥 epoch ' + (ev.epoch ?? '?') +
                 (ev.status === 'group-key' ? ' 已应用' : ' 已持有') +
                 (ev.members ? '，成员 ' + ev.members.join(',') : '') };
+    } else if (ev.status === 'ok' && ev.inner &&
+               ev.inner.type === 'visibility-change') {
+      if (ev.inner.scope === 'project-private')
+        vm.visibility.projectPrivate = !!ev.inner.ownerVisible;
+      vm.audit = pruneAudit([...vm.audit,
+        { ts: ev.ts || new Date().toISOString(), type: 'visibility-change',
+          actor: ev.from, scope: ev.inner.scope,
+          ownerVisible: !!ev.inner.ownerVisible }],
+        vm.auditRetentionDays);
+      msg = { ...base, kind: 'system',
+              body: '可见性变更: ' +
+                visibilityLabel(ev.inner.scope, ev.inner.ownerVisible) };
     } else if (ev.status === 'ok') {
+      if (ev.inner && ev.inner.type === 'msg')
+        vm.audit = pruneAudit([...vm.audit,
+          { ts: ev.ts || new Date().toISOString(), type: 'owner-view',
+            actor: 'owner', from: ev.from, mid }],
+          vm.auditRetentionDays);
       msg = { ...base, body: (ev.inner && ev.inner.body) || '' };
     } else if (ev.status === 'plaintext') {
       msg = { ...base, decrypt: 'failed',
@@ -452,7 +491,8 @@ const MBView = (() => {
   }
   function snapshot(vm) {
     return JSON.parse(JSON.stringify({
-      room: vm.room, epoch: vm.epoch,
+      room: vm.room, epoch: vm.epoch, visibility: vm.visibility,
+      auditRetentionDays: vm.auditRetentionDays, audit: vm.audit,
       members: vm.members, messages: vm.messages }));
   }
   // Presence tracker (P1 v2): signed records only (caller verifies);
@@ -507,7 +547,7 @@ const MBView = (() => {
     return { apply, evaluate };
   }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
-           createPresenceTracker };
+           createPresenceTracker, visibilityLabel, pruneAudit };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -629,6 +669,14 @@ const PRESENCE_LABEL = { unknown: '状态未知', offline: '离线',
   blocked: '阻塞' };
 let viewModel = MBView.createViewModel({});
 function renderShell() {
+  $('visibility').textContent =
+    MBView.visibilityLabel('group') + ' ｜ ' +
+    MBView.visibilityLabel('project-private',
+      viewModel.visibility.projectPrivate) + ' ｜ ' +
+    MBView.visibilityLabel('personal-private') +
+    ' ｜ 审计保留 ' + viewModel.auditRetentionDays +
+    ' 天（过期删除；owner 查看也记审计，只记元数据）· 本页审计 ' +
+    viewModel.audit.length + ' 条';
   const bar = $('members');
   bar.innerHTML = '';
   for (const m of viewModel.members) {

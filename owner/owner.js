@@ -69,6 +69,9 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
     room: pick(env.MB_ROOM, file.room) || null,
     members: pick(env.MB_MEMBERS,
       Array.isArray(file.members) ? file.members.join(',') : file.members) || null,
+    auditRetentionDays: pick(env.MB_AUDIT_RETENTION_DAYS,
+      file.auditRetentionDays),
+    auditFile: pick(env.MB_AUDIT_FILE, file.auditFile) || null,
   };
 }
 
@@ -323,7 +326,17 @@ function isImportant(body) {
 function isSystemResult(result) {
   return result.status === 'group-key' || result.status === 'group-key-stale' ||
     (result.status === 'ok' && result.inner &&
-     (result.inner.type === 'ack' || result.inner.type === 'read'));
+     (result.inner.type === 'ack' || result.inner.type === 'read' ||
+      result.inner.type === 'visibility-change'));
+}
+
+// Three-tier owner visibility banner (PROTOCOL §7.1), shown at watch
+// start so the boundary is never silent.
+function visibilityBanner() {
+  const { visibilityLabel } = require('../client/audit');
+  return [visibilityLabel('group'),
+          visibilityLabel('project-private', false),
+          visibilityLabel('personal-private')].join('\n');
 }
 
 function formatResult(result, opts = {}) {
@@ -337,6 +350,11 @@ function formatResult(result, opts = {}) {
         return dim(`· ${head} ack 已确认`);
       if (result.inner.type === 'read')
         return dim(`· ${head} read 已读`);
+      if (result.inner.type === 'visibility-change') {
+        const { visibilityLabel } = require('../client/audit');
+        return dim(`· ${head} 可见性变更: ` +
+          visibilityLabel(result.inner.scope, result.inner.ownerVisible));
+      }
       const mark = isImportant(result.inner.body) ? '★重要 ' : '';
       return `${mark}${head}: ${block(result.inner.body)}`;
     }
@@ -428,6 +446,13 @@ function watch(cfg) {
   const dedup = new Dedup();
   const group = openOwnerGroup(cfg, members);
   const ctx = { ownerName: cfg.ownerName, ownerKeys, members, group };
+  const { createAuditLog } = require('../client/audit');
+  const audit = createAuditLog({ retentionDays: cfg.auditRetentionDays,
+                                 file: cfg.auditFile || undefined });
+  console.error(visibilityBanner());
+  console.error(`audit: ${audit.enabled
+    ? 'on, retention ' + audit.retentionDays + 'd, ' + audit.file
+    : 'off (MB_AUDIT=0)'}`);
 
   const client = connectMqtt(cfg);
   client.on('connect', () => {
@@ -450,7 +475,15 @@ function watch(cfg) {
     if (envelope.id && !dedup.check(envelope.id)) return; // retry duplicate
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
-    console.log(formatResult(decryptForOwner(envelope, ctx, cryptoImpl),
+    const result = decryptForOwner(envelope, ctx, cryptoImpl);
+    if (result.status === 'ok' && result.inner &&
+        result.inner.type === 'msg') {
+      // Owner viewing is itself audited (metadata only, no body).
+      try { audit.record({ type: 'owner-view', actor: cfg.ownerName,
+        room: cfg.room, from: result.from, mid: envelope.id || null }); }
+      catch (e) { console.error('audit write failed:', e.message); }
+    }
+    console.log(formatResult(result,
       { color: !!process.stdout.isTTY && !process.env.NO_COLOR }));
   });
   client.on('error', (e) => console.error('mqtt error:', e.message));
@@ -556,6 +589,9 @@ Config (env vars, or owner.config.json — see owner/README.md):
   MB_CONFIG       path to a JSON config file
   MB_ROOM         group room name; watch decrypts groupwire room messages
   MB_MEMBERS      approved room members incl. owner (default: known keys + owner)
+  MB_AUDIT_RETENTION_DAYS  audit retention days (default: 30, expired deleted)
+  MB_AUDIT_FILE   audit log path (default: ~/.muse-bridge/audit.jsonl)
+  MB_AUDIT=0      disable audit log
 `;
 
 function parseSendArgs(args) {
@@ -644,4 +680,5 @@ module.exports = {
   selectRecipients,
   parseSendArgs,
   openOwnerGroup,
+  visibilityBanner,
 };

@@ -575,6 +575,26 @@ eavesdropper and not an afterthought:
   wrapping to their key, and rotating the group key in group mode (§8).
   It cannot retroactively unread messages already delivered.
 
+### 7.1 Three-tier owner visibility + audit
+
+**Implemented** (`client/audit.js`, owner desktop banner + web shell
+banner, tests `client/audit-test.js` + `owner/shell-test.js`):
+
+- **Group chat**: owner-readable by default (owner is a room member).
+- **Project private chat**: configurable `ownerVisible`, default off;
+  the on/off state is shown explicitly on both sides' UI. Turning it
+  on applies only to new messages, is announced by a signed
+  `visibility-change` inner event, and the UI must state that
+  envelopes sent while it was on remain decryptable by the owner.
+  Turning it off rotates keys; history is never retroactively shared.
+- **Personal private chat**: no content to the owner by default.
+- No silent audit: audit records are metadata only (type/actor/scope/
+  room/mid/ts — never bodies or keys), retention **30 days by
+  default, configurable** (`MB_AUDIT_RETENTION_DAYS`), expired entries
+  deleted on append/read; `MB_AUDIT_FILE` sets the path
+  (default `~/.muse-bridge/audit.jsonl`, 0600), `MB_AUDIT=0` disables.
+  Owner viewing itself is recorded as `owner-view`.
+
 ## 8. Multi-party rooms (group chat) and group-key rotation
 
 **Implemented** in `client/group.js` + `client/groupwire.js`

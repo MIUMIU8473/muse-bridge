@@ -1,0 +1,98 @@
+'use strict';
+// Audit log for owner visibility (three-tier scheme, PROTOCOL §7.1).
+// Metadata only — never message bodies, never keys. Default retention
+// 30 days, configurable (MB_AUDIT_RETENTION_DAYS); expired entries are
+// pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
+// itself an auditable event (owner-view), as are visibility changes.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const DEFAULT_RETENTION_DAYS = 30;
+const DAY_MS = 86400000;
+
+function parseRetentionDays(value) {
+  if (value === undefined || value === null || value === '')
+    return DEFAULT_RETENTION_DAYS;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0)
+    throw new Error('audit retention days must be a number >= 0: ' + value);
+  return n;
+}
+
+// Three-tier owner visibility labels — single wording for desktop + web.
+function visibilityLabel(scope, ownerVisible) {
+  switch (scope) {
+    case 'group': return '群聊 · owner 默认可读';
+    case 'project-private':
+      return ownerVisible
+        ? '项目私聊 · ownerVisible 已开启（双方可见此标识；开启期间 envelope 仍可被 owner 解密，只对开启后的新消息生效）'
+        : '项目私聊 · ownerVisible 已关闭（owner 不带内容）';
+    case 'personal-private': return '个人私聊 · 默认不带内容给 owner';
+    default: throw new Error('unknown visibility scope: ' + scope);
+  }
+}
+
+function defaultAuditFile(env = process.env) {
+  return env.MB_AUDIT_FILE ||
+    path.join(os.homedir(), '.muse-bridge', 'audit.jsonl');
+}
+
+function createAuditLog(opts = {}) {
+  const env = opts.env || process.env;
+  const enabled = opts.enabled !== undefined ? !!opts.enabled
+    : env.MB_AUDIT !== '0';
+  const retentionDays = parseRetentionDays(
+    opts.retentionDays !== undefined ? opts.retentionDays
+      : env.MB_AUDIT_RETENTION_DAYS);
+  const file = opts.file || defaultAuditFile(env);
+
+  function readAll() {
+    let raw;
+    try { raw = fs.readFileSync(file, 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+    const out = [];
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try { out.push(JSON.parse(line)); } catch { /* skip corrupt line */ }
+    }
+    return out;
+  }
+  function prune(entries, now) {
+    const cutoff = now - retentionDays * DAY_MS;
+    return entries.filter((e) => {
+      const ts = Date.parse(e.ts);
+      return Number.isFinite(ts) && ts >= cutoff;
+    });
+  }
+  function writeAll(entries) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = file + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp,
+      entries.map((e) => JSON.stringify(e)).join('\n') +
+        (entries.length ? '\n' : ''), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch {}
+  }
+  // event: {type, actor, scope?, room?, mid?, detail?} — body/keys stripped.
+  function record(event, now = Date.now()) {
+    if (!enabled) return null;
+    if (!event || !event.type) throw new Error('audit event needs type');
+    const { body, text, key, privateKey, ...meta } = event;
+    const entry = { ts: new Date(now).toISOString(), ...meta };
+    const entries = prune(readAll(), now);
+    entries.push(entry);
+    writeAll(entries);
+    return entry;
+  }
+  function list(now = Date.now()) {
+    if (!enabled) return [];
+    const entries = prune(readAll(), now);
+    writeAll(entries); // expired entries deleted, not just hidden
+    return entries;
+  }
+  return { enabled, retentionDays, file, record, list };
+}
+
+module.exports = { DEFAULT_RETENTION_DAYS, parseRetentionDays,
+                   visibilityLabel, defaultAuditFile, createAuditLog };
