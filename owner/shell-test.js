@@ -181,4 +181,22 @@ check('dual-track join mirrors one record; presence label one glance', () => {
   assert.strictEqual(MBView.presenceLabel(v.members[0]), '疑似离线 · 队列 3');
 });
 
+
+check('peerBinding tri-state label: null neutral, true normal, false alarm', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  assert.strictEqual(v.members[0].peerBinding, null);
+  assert.strictEqual(MBView.bindingLabel(v.members[0]), '绑定待首条消息');
+  MBView.setPresence(v, 'mua', 'ready', { peerBinding: true });
+  assert.strictEqual(MBView.bindingLabel(v.members[0]), '绑定正常');
+  MBView.setPresence(v, 'mua', 'ready', { peerBinding: false });
+  assert.strictEqual(MBView.bindingLabel(v.members[0]), '绑定降级告警');
+  assert.throws(() => MBView.setPresence(v, 'mua', 'ready',
+    { peerBinding: 'yes' }), /peerBinding/);
+  const tr = MBView.createPresenceTracker({});
+  assert.strictEqual(tr.evaluate('mua').peerBinding, null);
+  tr.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'ready',
+    ts: T('10'), epoch: 5, peerBinding: false });
+  assert.strictEqual(tr.evaluate('mua', Date.parse(T('10'))).peerBinding, false);
+});
+
 console.log(`shell-test: ${passed} passed`);

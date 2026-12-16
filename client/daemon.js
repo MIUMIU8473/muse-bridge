@@ -25,9 +25,11 @@
 //                                    makes --autostart spawn the
 //                                    daemon directly (legacy).
 //   node client/daemon.js ping       check a running daemon
-//   node client/daemon.js status     JSON status (incl. whether the
-//                                    peer's last payload carried the
-//                                    inner id/ts binding)
+//   node client/daemon.js status     JSON status (incl. lastPeerBinding
+//                                    tri-state: null = no verified peer
+//                                    payload yet this boot, true =
+//                                    bound+decrypted, false = verified
+//                                    but unbound/mismatched/expired)
 //   node client/daemon.js stop       ask the daemon to exit
 //   echo msg | node client/daemon.js send [--autostart]
 //                                    send via daemon; prints
@@ -358,7 +360,7 @@ async function autostart(socketPath, env = process.env) {
 
 function serve() {
   const mqtt = require('mqtt');
-  const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload } = require('./crypto');
+  const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload, peerBindingUpdate } = require('./crypto');
   const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
     requireBindingFromEnv } = require('./envelope');
   const { keysDirFromEnv, inboxFromEnv } = require('./paths');
@@ -415,7 +417,8 @@ function serve() {
     self, room: group ? group.room : null,
     epoch: group ? group.ring.currentEpoch : 0, selfEd: keys.selfEd,
     queuePending: () => queue ? queue.size : null,
-    supervisor: () => readSupervisorStatus(socketPath, process.env) });
+    supervisor: () => readSupervisorStatus(socketPath, process.env),
+    peerBinding: () => lastPeerBinding });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
@@ -562,6 +565,9 @@ function serve() {
     let r;
     try { r = groupwire.handleGroupEnvelope(group, d); }
     catch (e) { console.error('群消息处理失败，不回 ACK：' + e.message); return; }
+    // Stale distribution is signature-verified but not unwrapped, so
+    // it does not count as decrypted for the binding tri-state.
+    if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true);
     if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
     dedup.check(d.id);
     if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
@@ -588,6 +594,31 @@ function serve() {
       catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
   }
 
+  // lastPeerBinding tri-state (crypto.js peerBindingUpdate): only a
+  // signature-verified payload addressed to us (pairwise to=self, or
+  // our group room) may move it. Called with decrypted=false on
+  // arrival (verified downgrade evidence -> false; bound stays
+  // pending) and decrypted=true after a successful decrypt/consume
+  // (bound -> true). Bad signature / decrypt failure never moves it.
+  function notePeerBinding(d, isGroup, decrypted) {
+    try {
+      const p = parsePayload(d.text);
+      if (p.from !== d.from) return;
+      if (!isGroup && p.to !== self) return;
+      let senderEd = null;
+      try {
+        senderEd = isGroup
+          ? groupwire.loadPublicKeys(group, d.from).ed25519
+          : (keys.peers[d.from] && keys.peers[d.from].ed25519);
+      } catch (e) { return; }
+      const prev = lastPeerBinding;
+      lastPeerBinding = peerBindingUpdate(prev, p, d.id,
+        { senderEd, decrypted, maxAgeMs: innerMaxAgeFromEnv() });
+      if (lastPeerBinding !== prev && presenceCfg.enabled)
+        publishPresence(); // owner shell sees the tri-state promptly
+    } catch (e) { /* unverifiable payload: state untouched */ }
+  }
+
   client.on('message', (t, m) => {
     if (presenceTopics.has(t)) {
       const member = presenceTopics.get(t);
@@ -611,13 +642,11 @@ function serve() {
       ? [...new Set([...peers, ...(groupwire.approvedMembers(group) || [])])]
       : peers;
     if (validateEnvelope(d, { peers: allowed, maxAgeMs: maxAgeFromEnv() })) return;
-    // Record whether the peer's signed payload carries the inner
-    // id/ts binding, so operators know when forcing it is safe.
-    try {
-      const p = parsePayload(d.text);
-      lastPeerBinding = !!(p.mid && p.mts);
-    } catch (e) { /* tracker/decrypt below reports it */ }
-    if (tracker.handle(d)) return; // ACK/read: consumed, never ACKed
+    notePeerBinding(d, isGroup, false);
+    if (tracker.handle(d)) { // ACK/read: verified+decrypted, consumed
+      notePeerBinding(d, isGroup, true);
+      return;
+    }
     if (isGroup) return handleGroup(d);
     // Pairwise payload addressed to another peer on the shared topic:
     // not ours, ignore silently instead of logging a decrypt failure.
@@ -634,6 +663,7 @@ function serve() {
     } catch (e) {
       console.error('解密/验签失败，不回 ACK：' + e.message); return;
     }
+    notePeerBinding(d, false, true);
     try {
       const inner = JSON.parse(plain);
       if (inner && (inner.type === 'ack' || inner.type === 'read')) return;

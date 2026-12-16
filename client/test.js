@@ -2,7 +2,7 @@
 // No test framework: Node built-in assert only. Exits non-zero on any failure.
 const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient } = require('./crypto');
+const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
 const { validateEnvelope, ackTsFresh } = require('./envelope');
 const { keysDirFromEnv, inboxFromEnv, isLegacyDir } = require('./paths');
@@ -286,6 +286,39 @@ test('inner id/ts binding: mismatch, stale, requireBinding', () => {
   const unbound = encryptText('legacy', ka, 'a', 'b');
   assert.equal(decryptText(unbound, kb, { expectId: id }), 'legacy', 'legacy unbound still accepted');
   assert.throws(() => decryptText(unbound, kb, { requireBinding: true }), /missing inner/);
+});
+
+test('peerBinding tri-state: verified only, bound needs decrypt', () => {
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  const opts = { senderEd: pub.a.ed25519, maxAgeMs: 7 * 24 * 3600 * 1000 };
+  const bound = parsePayload(encryptText('bound', ka, 'a', 'b', { id, ts }));
+  // null = no verified payload yet; bound-but-not-decrypted stays pending
+  assert.equal(peerBindingUpdate(null, bound, id, opts), null);
+  assert.equal(peerBindingUpdate(null, bound, id, { ...opts, decrypted: true }), true);
+  // decrypt failure on a bound payload never moves the state
+  assert.equal(peerBindingUpdate(false, bound, id, opts), false);
+  // verified unbound / mid mismatch / expired mts = downgrade false
+  const unbound = parsePayload(encryptText('legacy', ka, 'a', 'b'));
+  assert.equal(peerBindingUpdate(null, unbound, id, opts), false);
+  assert.equal(peerBindingUpdate(true, unbound, id, opts), false);
+  assert.equal(peerBindingUpdate(null, bound, c.randomUUID(), opts), false,
+    'mid mismatch must not read as bound');
+  const expired = parsePayload(encryptText('old', ka, 'a', 'b',
+    { id, ts: new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString() }));
+  assert.equal(peerBindingUpdate(true, expired, id, opts), false,
+    'verified but mts expired = false');
+  // bad signature never moves the state, in either direction
+  const forgedBound = { ...bound, sig_b64: flipB64(bound.sig_b64) };
+  assert.equal(peerBindingUpdate(null, forgedBound, id,
+    { ...opts, decrypted: true }), null, 'forged bound must not paint true');
+  assert.equal(peerBindingUpdate(false, forgedBound, id,
+    { ...opts, decrypted: true }), false);
+  const forgedUnbound = { ...unbound, sig_b64: flipB64(unbound.sig_b64) };
+  assert.equal(peerBindingUpdate(true, forgedUnbound, id, opts), true,
+    'forged unbound must not raise downgrade');
+  assert.equal(peerBindingUpdate(null, forgedUnbound, id, opts), null);
+  assert.equal(peerBindingUpdate(true, null, id, opts), true);
+  assert.equal(peerBindingUpdate(null, bound, id, {}), null, 'no sender key, no move');
 });
 
 test('ackTsFresh: fresh ok, stale/missing/future rejected', () => {

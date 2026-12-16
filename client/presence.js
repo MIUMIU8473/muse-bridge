@@ -89,6 +89,16 @@ function normalizeSupervisor(sup) {
     updatedAt: stamp(sup.updatedAt) };
 }
 
+// Peer-binding tri-state reported by the member's own daemon (see
+// crypto.js peerBindingUpdate): null = no verified peer payload yet
+// this boot (unknown, never shown red), true = binding normal,
+// false = binding downgrade alarm. Anything else is invalid.
+function normalizePeerBinding(v) {
+  if (v === null || v === undefined) return null;
+  if (v === true || v === false) return v;
+  throw new Error('invalid peerBinding');
+}
+
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
   const obj = {
@@ -100,6 +110,7 @@ function signPresence(fields, selfEdPem) {
     blockedReason: fields.blockedReason || null,
     queuePending: fields.queuePending ?? null,
     supervisor: normalizeSupervisor(fields.supervisor),
+    peerBinding: normalizePeerBinding(fields.peerBinding),
     lwt: !!fields.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
@@ -134,6 +145,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if (!Number.isFinite(Date.parse(p.ts)))
     throw new Error('presence invalid ts');
   if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
+  if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
   const { sig_b64, ...unsigned } = p;
   if (typeof sig_b64 !== 'string' ||
       Buffer.from(sig_b64, 'base64').length !== 64 ||
@@ -168,6 +180,7 @@ class PresenceTracker {
         lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch,
         blockedReason: null, queuePending: null,
         supervisor: prev ? prev.supervisor || null : null,
+        peerBinding: prev ? prev.peerBinding ?? null : null,
         deadBoot: p.bootId });
       return true;
     }
@@ -185,14 +198,15 @@ class PresenceTracker {
       state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
       ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
       queuePending: p.queuePending ?? null,
-      supervisor: normalizeSupervisor(p.supervisor), deadBoot: null });
+      supervisor: normalizeSupervisor(p.supervisor),
+      peerBinding: normalizePeerBinding(p.peerBinding), deadBoot: null });
     return true;
   }
   evaluate(member, now = Date.now()) {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
       lastSeen: null, queuePending: null, blockedReason: null,
-      supervisor: null, supervisorStale: false };
+      supervisor: null, supervisorStale: false, peerBinding: null };
     const age = now - r.lastSeen;
     let presence = r.state, suspect = false;
     if (r.state !== 'offline') {
@@ -216,6 +230,7 @@ class PresenceTracker {
       supervisor: sup,
       supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
         !(now - updated <= staleMs),
+      peerBinding: r.peerBinding ?? null,
       epoch: r.epoch };
   }
   snapshot(members, now = Date.now()) {
@@ -225,7 +240,7 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending, supervisor }) {
+  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding }) {
     this.self = checkName(self);
     this.room = room || null;
     this.epoch = epoch || 0;
@@ -234,6 +249,7 @@ class PresencePublisher {
     this.seq = 0;
     this.queuePending = queuePending || (() => null);
     this.supervisor = supervisor || null;
+    this.peerBinding = peerBinding || null;
     this.agent = null; // {state, blockedReason, expiresAt}
   }
   setAgent(state, opts = {}, now = Date.now()) {
@@ -258,7 +274,8 @@ class PresencePublisher {
       state: cur.state, ts: new Date(now).toISOString(),
       ttlMs: cur.ttlMs || 0, blockedReason: cur.blockedReason,
       queuePending: this.queuePending(),
-      supervisor: this.supervisor ? this.supervisor(now) : null },
+      supervisor: this.supervisor ? this.supervisor(now) : null,
+      peerBinding: this.peerBinding ? this.peerBinding() : null },
       this.selfEd);
   }
   willPayload(now = Date.now()) {
@@ -272,11 +289,12 @@ class PresencePublisher {
       from: this.self, bootId: this.bootId, seq: ++this.seq,
       state: 'offline', ts: new Date(now).toISOString(),
       supervisor: supervisorOverride !== undefined ? supervisorOverride
-        : (this.supervisor ? this.supervisor(now) : null) },
+        : (this.supervisor ? this.supervisor(now) : null),
+      peerBinding: this.peerBinding ? this.peerBinding() : null },
       this.selfEd);
   }
 }
 
 module.exports = { PRESENCE_STATES, AGENT_STATES, DEFAULTS, presenceTopic,
   configFromEnv, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher, normalizeSupervisor };
+  PresencePublisher, normalizeSupervisor, normalizePeerBinding };

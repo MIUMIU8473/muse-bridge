@@ -61,6 +61,38 @@ function checkBinding(payload,opts={}){
     if(maxAge>0&&now-ts>maxAge)throw new Error('payload inner ts outside replay window');
   }
 }
+// Peer-binding tri-state (daemon status `lastPeerBinding`, mirrored
+// into presence for the owner shell): null = no verified peer payload
+// yet this boot (unknown, not an alarm), true = last verified payload
+// was bound (mid === envelope id, mts inside the replay window) and
+// decrypted, false = last verified payload was unbound / mismatched /
+// expired (binding downgrade). Only a signature-verified payload may
+// move the state: an unverified or bad-signature payload must never
+// paint the UI green or raise a downgrade alarm, so it returns
+// `current` unchanged. A verified-but-unbound/mismatched/expired
+// payload is authenticated downgrade evidence and yields false even
+// though the message itself is then rejected. A bound payload yields
+// true only once it also decrypted (opts.decrypted): call once before
+// decrypting (downgrade evidence lands, bound stays pending) and again
+// after a successful decrypt; a decrypt failure simply never makes
+// the second call, leaving the state untouched.
+function peerBindingUpdate(current,payload,envelopeId,opts={}){
+  if(!payload||typeof payload.sig_b64!=='string'||!opts.senderEd) return current;
+  const {sig_b64,...unsigned}=payload;
+  let verified=false;
+  try{verified=c.verify(null,Buffer.from(JSON.stringify(unsigned)),
+    opts.senderEd,Buffer.from(sig_b64,'base64'))}catch(e){}
+  if(!verified) return current;
+  const hasMid=payload.mid!==undefined,hasMts=payload.mts!==undefined;
+  if(hasMid&&payload.mid!==envelopeId) return false;
+  if(hasMts){
+    const ts=Date.parse(payload.mts),now=opts.now||Date.now();
+    if(!Number.isFinite(ts)||ts-now>2*60*1000) return false;
+    if(opts.maxAgeMs>0&&now-ts>opts.maxAgeMs) return false;
+  }
+  if(!hasMid||!hasMts) return false;
+  return opts.decrypted?true:current;
+}
 function encryptText(text,keys,from,to,meta){
   const eph=c.generateKeyPairSync('x25519');
   const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(keys.peer.x25519)});
@@ -153,3 +185,4 @@ module.exports.unwrapKey=unwrapKey;
 module.exports.parsePayload=parsePayload;
 module.exports.checkName=checkName;
 module.exports.checkBinding=checkBinding;
+module.exports.peerBindingUpdate=peerBindingUpdate;
