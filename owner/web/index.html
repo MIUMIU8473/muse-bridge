@@ -106,6 +106,8 @@
 <div id="visibility" class="note">群聊 · owner 默认可读 ｜ 项目私聊 · ownerVisible 已关闭（owner 不带内容）｜ 个人私聊 · 默认不带内容给 owner ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
 <h2 style="font-size:16px">成员</h2>
 <div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，180 秒离线）。</span></div>
+<h2 style="font-size:16px">新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
+<div id="joins"><span class="note">暂无待审批新人。</span></div>
 <h2 style="font-size:16px">消息</h2>
 <div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
 
@@ -385,7 +387,7 @@ const MBView = (() => {
   function createViewModel(opts) {
     const o = opts || {};
     const vm = { room: o.room || null, epoch: o.epoch || null,
-                 members: [], messages: [], audit: [],
+                 members: [], messages: [], audit: [], joinRequests: [],
                  auditRetentionDays: o.auditRetentionDays === undefined
                    ? 30 : o.auditRetentionDays,
                  visibility: { group: true, projectPrivate: false,
@@ -435,6 +437,28 @@ const MBView = (() => {
               body: '群密钥 epoch ' + (ev.epoch ?? '?') +
                 (ev.status === 'group-key' ? ' 已应用' : ' 已持有') +
                 (ev.members ? '，成员 ' + ev.members.join(',') : '') };
+    } else if (ev.status === 'ok' && ev.inner &&
+               (ev.inner.type === 'join-request' ||
+                ev.inner.type === 'join-decision')) {
+      // Dual-track joining in the shell: invite/apply entrances share
+      // ONE approval record (client/join.js); the shell only mirrors
+      // it — pending first, owner decision final, never two states.
+      const jr = ev.inner.request || {};
+      let rec = vm.joinRequests.find((r) => r.id === jr.id);
+      if (!rec && jr.id) { rec = { ...jr }; vm.joinRequests.push(rec); }
+      if (rec && ev.inner.type === 'join-decision') {
+        rec.status = ev.inner.decision; rec.decidedBy = ev.from;
+        rec.decidedAt = ev.ts || null;
+      }
+      const tracks = rec && rec.tracks ? rec.tracks.join('+') : '?';
+      msg = { ...base, kind: 'system',
+              body: ev.inner.type === 'join-request'
+                ? '新人加入待审批: ' + (jr.candidateId || '?') +
+                  '（' + tracks + '，指纹 ' +
+                  String(jr.fingerprint || '').slice(0, 12) + '…）'
+                : '新人加入已' +
+                  (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
+                  ': ' + ((rec && rec.candidateId) || jr.id || '?') };
     } else if (ev.status === 'ok' && ev.inner &&
                ev.inner.type === 'visibility-change') {
       if (ev.inner.scope === 'project-private')
@@ -497,7 +521,9 @@ const MBView = (() => {
     return JSON.parse(JSON.stringify({
       room: vm.room, epoch: vm.epoch, visibility: vm.visibility,
       auditRetentionDays: vm.auditRetentionDays, audit: vm.audit,
-      members: vm.members, messages: vm.messages }));
+      members: vm.members, messages: vm.messages,
+      joinRequests: vm.joinRequests,
+      pendingJoinCount: pendingJoins(vm).length }));
   }
   // Presence tracker (P1 v2): signed records only (caller verifies);
   // bootId+seq monotonic, LWT kills only its own boot, agent-state TTL
@@ -565,6 +591,23 @@ const MBView = (() => {
     }
     return { apply, evaluate };
   }
+  // One-glance presence text: state + suspect + blocked reason +
+  // queue, so desktop/phone chips read identically.
+  const PRESENCE_LABEL = { unknown: '状态未知', offline: '离线',
+    'transport-only': '仅传输在线', ready: '就绪', working: '处理中',
+    blocked: '阻塞' };
+  function presenceLabel(member) {
+    if (!member) return '';
+    let text = member.suspect ? '疑似离线'
+      : (PRESENCE_LABEL[member.presence] || member.presence);
+    if (member.presence === 'blocked' && member.blockedReason)
+      text += '（' + member.blockedReason + '）';
+    if (member.queuePending) text += ' · 队列 ' + member.queuePending;
+    return text;
+  }
+  function pendingJoins(vm) {
+    return vm.joinRequests.filter((r) => r.status === 'pending');
+  }
   // One-glance supervisor text for the member chip. gaveUp must stay
   // visible even when presence is offline: that is the crash-loop
   // signal, distinct from a plain offline member.
@@ -594,7 +637,7 @@ const MBView = (() => {
   }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
            createPresenceTracker, visibilityLabel, pruneAudit,
-           supervisorLabel };
+           supervisorLabel, presenceLabel, pendingJoins };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -731,9 +774,7 @@ function renderShell() {
     chip.className = 'member';
     chip.dataset.presence = m.presence;
     chip.dataset.suspect = m.suspect ? '1' : '0';
-    let text = m.id + ' · ' + (m.suspect ? '疑似离线' : (PRESENCE_LABEL[m.presence] || m.presence));
-    if (m.presence === 'blocked' && m.blockedReason) text += '（' + m.blockedReason + '）';
-    if (m.queuePending) text += ' · 队列 ' + m.queuePending;
+    let text = m.id + ' · ' + MBView.presenceLabel(m);
     const supLabel = MBView.supervisorLabel(m);
     if (supLabel) text += ' · ' + supLabel;
     chip.dataset.supervisor = !m.supervisor ? 'none'
@@ -744,6 +785,24 @@ function renderShell() {
     chip.textContent = text;
     bar.appendChild(chip);
   }
+  const joins = $('joins');
+  joins.innerHTML = '';
+  const pending = MBView.pendingJoins(viewModel);
+  if (!viewModel.joinRequests.length)
+    joins.innerHTML = '<span class="note">暂无待审批新人。</span>';
+  for (const r of viewModel.joinRequests) {
+    const line = document.createElement('div');
+    line.className = 'member';
+    line.textContent = (r.status === 'pending' ? '待审批' :
+      r.status === 'approved' ? '已批准' : '已拒绝') + ' · ' +
+      r.candidateId + '（' + (r.tracks || []).join('+') +
+      (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
+      String(r.fingerprint || '').slice(0, 12) + '…）';
+    joins.appendChild(line);
+  }
+  if (pending.length)
+    joins.insertAdjacentHTML('afterbegin',
+      '<span class="note">待 owner 决定 ' + pending.length + ' 条</span> ');
   const log = $('log');
   log.innerHTML = '';
   let fold = null, foldCount = 0;
