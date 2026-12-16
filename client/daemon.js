@@ -286,6 +286,39 @@ async function supervise(env = process.env) {
   }
 }
 
+// Supervisor summary for presence heartbeat + status IPC (owner shell
+// display). Reads daemon-supervisor.json fresh each call and stamps
+// checkedAt=now: updatedAt only moves on start/exit, so staleness is
+// judged by checkedAt, never by updatedAt ageing during a stable run.
+// Pids are deliberately not exposed.
+function readSupervisorStatus(socketPath, env = process.env, now = Date.now()) {
+  const checkedAt = new Date(now).toISOString();
+  if (env.MB_SUPERVISED !== '1')
+    return { supervised: false, consecutiveRestarts: null,
+      totalRestarts: null, gaveUp: false, lastExit: null,
+      updatedAt: null, checkedAt };
+  let st = null;
+  try {
+    st = JSON.parse(fs.readFileSync(
+      supervisorPaths(socketPath, env).state, 'utf8'));
+  } catch (e) {}
+  if (!st || typeof st !== 'object')
+    return { supervised: true, consecutiveRestarts: null,
+      totalRestarts: null, gaveUp: false, lastExit: null,
+      updatedAt: null, checkedAt };
+  const e = st.lastExit;
+  return { supervised: true,
+    consecutiveRestarts: Number.isInteger(st.consecutiveRestarts)
+      ? st.consecutiveRestarts : null,
+    totalRestarts: Number.isInteger(st.totalRestarts)
+      ? st.totalRestarts : null,
+    gaveUp: !!st.gaveUp,
+    lastExit: e && typeof e === 'object' ? { at: e.at || null,
+      code: Number.isInteger(e.code) ? e.code : null,
+      signal: typeof e.signal === 'string' ? e.signal : null } : null,
+    updatedAt: st.updatedAt || null, checkedAt };
+}
+
 async function autostart(socketPath, env = process.env) {
   if (await daemonRunning(socketPath)) return true;
   const logPath = path.join(path.dirname(socketPath), 'daemon.log');
@@ -365,7 +398,8 @@ function serve() {
   const presencePub = new presenceLib.PresencePublisher({
     self, room: group ? group.room : null,
     epoch: group ? group.ring.currentEpoch : 0, selfEd: keys.selfEd,
-    queuePending: () => queue ? queue.size : null });
+    queuePending: () => queue ? queue.size : null,
+    supervisor: (now) => readSupervisorStatus(socketPath, process.env, now) });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
@@ -706,6 +740,7 @@ function serve() {
         if (req.cmd === 'status') return reply({ ok: true, connected,
           startedAt, received, sent, lastPeerBinding, peers, peer,
           supervised: process.env.MB_SUPERVISED === '1',
+          supervisor: readSupervisorStatus(socketPath),
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
           presence: presenceCfg.enabled
@@ -846,4 +881,5 @@ if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
-  supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths };
+  supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
+  readSupervisorStatus };

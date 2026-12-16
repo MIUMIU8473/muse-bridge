@@ -45,6 +45,44 @@ function configFromEnv(env = process.env) {
   };
 }
 
+// Supervisor summary carried in the signed heartbeat so the owner
+// shell can tell a crash loop (gaveUp) from a plain offline member.
+// No pids: counts/exit reason only. updatedAt is when the supervisor
+// last persisted a change (start/exit - it legitimately ages during a
+// stable run); checkedAt is when the daemon last read the state
+// file, and is what staleness is judged by.
+function normalizeSupervisor(sup) {
+  if (sup === null || sup === undefined) return null;
+  if (typeof sup !== 'object' || Array.isArray(sup))
+    throw new Error('invalid supervisor status');
+  const count = (v) => {
+    if (v === null || v === undefined) return null;
+    if (!Number.isInteger(v) || v < 0)
+      throw new Error('invalid supervisor restart count');
+    return v;
+  };
+  const stamp = (v) => {
+    if (v === null || v === undefined) return null;
+    if (!Number.isFinite(Date.parse(v)))
+      throw new Error('invalid supervisor timestamp');
+    return new Date(v).toISOString();
+  };
+  let lastExit = null;
+  if (sup.lastExit !== null && sup.lastExit !== undefined) {
+    const e = sup.lastExit;
+    if (typeof e !== 'object' || Array.isArray(e))
+      throw new Error('invalid supervisor lastExit');
+    lastExit = { at: stamp(e.at),
+      code: Number.isInteger(e.code) ? e.code : null,
+      signal: typeof e.signal === 'string' && e.signal ? e.signal : null };
+  }
+  return { supervised: !!sup.supervised,
+    consecutiveRestarts: count(sup.consecutiveRestarts),
+    totalRestarts: count(sup.totalRestarts),
+    gaveUp: !!sup.gaveUp, lastExit,
+    updatedAt: stamp(sup.updatedAt), checkedAt: stamp(sup.checkedAt) };
+}
+
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
   const obj = {
@@ -55,6 +93,7 @@ function signPresence(fields, selfEdPem) {
     ts: fields.ts, ttlMs: fields.ttlMs || 0,
     blockedReason: fields.blockedReason || null,
     queuePending: fields.queuePending ?? null,
+    supervisor: normalizeSupervisor(fields.supervisor),
     lwt: !!fields.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
@@ -88,6 +127,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('presence invalid seq');
   if (!Number.isFinite(Date.parse(p.ts)))
     throw new Error('presence invalid ts');
+  if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
   const { sig_b64, ...unsigned } = p;
   if (typeof sig_b64 !== 'string' ||
       Buffer.from(sig_b64, 'base64').length !== 64 ||
@@ -120,7 +160,9 @@ class PresenceTracker {
       this.records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
         seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
         lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch,
-        blockedReason: null, queuePending: null, deadBoot: p.bootId });
+        blockedReason: null, queuePending: null,
+        supervisor: prev ? prev.supervisor || null : null,
+        deadBoot: p.bootId });
       return true;
     }
     if (prev && prev.deadBoot === p.bootId) return false; // dead boot replay
@@ -136,13 +178,15 @@ class PresenceTracker {
     this.records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
       state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
       ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
-      queuePending: p.queuePending ?? null, deadBoot: null });
+      queuePending: p.queuePending ?? null,
+      supervisor: normalizeSupervisor(p.supervisor), deadBoot: null });
     return true;
   }
   evaluate(member, now = Date.now()) {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
-      lastSeen: null, queuePending: null, blockedReason: null };
+      lastSeen: null, queuePending: null, blockedReason: null,
+      supervisor: null, supervisorStale: false };
     const age = now - r.lastSeen;
     let presence = r.state, suspect = false;
     if (r.state !== 'offline') {
@@ -151,10 +195,17 @@ class PresenceTracker {
       else if (AGENT_STATES.includes(r.state) && r.ttlMs > 0 &&
                now - r.ts > r.ttlMs) presence = 'transport-only';
     }
+    // Stale = daemon has not re-checked the supervisor state file
+    // within the suspect window. updatedAt ageing alone is NOT stale:
+    // it only moves on start/exit, so a stable run ages it legitimately.
+    const sup = r.supervisor || null;
+    const checked = sup && sup.checkedAt ? Date.parse(sup.checkedAt) : NaN;
     return { id: member, presence, suspect,
       lastSeen: new Date(r.lastSeen).toISOString(),
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
+      supervisor: sup,
+      supervisorStale: !!sup && !(now - checked <= this.suspectMs),
       epoch: r.epoch };
   }
   snapshot(members, now = Date.now()) {
@@ -164,7 +215,7 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending }) {
+  constructor({ self, room, epoch, selfEd, queuePending, supervisor }) {
     this.self = checkName(self);
     this.room = room || null;
     this.epoch = epoch || 0;
@@ -172,6 +223,7 @@ class PresencePublisher {
     this.bootId = c.randomUUID();
     this.seq = 0;
     this.queuePending = queuePending || (() => null);
+    this.supervisor = supervisor || null;
     this.agent = null; // {state, blockedReason, expiresAt}
   }
   setAgent(state, opts = {}, now = Date.now()) {
@@ -195,7 +247,9 @@ class PresencePublisher {
       from: this.self, bootId: this.bootId, seq: ++this.seq,
       state: cur.state, ts: new Date(now).toISOString(),
       ttlMs: cur.ttlMs || 0, blockedReason: cur.blockedReason,
-      queuePending: this.queuePending() }, this.selfEd);
+      queuePending: this.queuePending(),
+      supervisor: this.supervisor ? this.supervisor(now) : null },
+      this.selfEd);
   }
   willPayload(now = Date.now()) {
     return signPresence({ room: this.room, epoch: this.epoch,
@@ -206,10 +260,12 @@ class PresencePublisher {
   offlinePayload(now = Date.now()) {
     return signPresence({ room: this.room, epoch: this.epoch,
       from: this.self, bootId: this.bootId, seq: ++this.seq,
-      state: 'offline', ts: new Date(now).toISOString() }, this.selfEd);
+      state: 'offline', ts: new Date(now).toISOString(),
+      supervisor: this.supervisor ? this.supervisor(now) : null },
+      this.selfEd);
   }
 }
 
 module.exports = { PRESENCE_STATES, AGENT_STATES, DEFAULTS, presenceTopic,
   configFromEnv, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher };
+  PresencePublisher, normalizeSupervisor };

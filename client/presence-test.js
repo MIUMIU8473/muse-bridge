@@ -111,4 +111,34 @@ check('config defaults 45s heartbeat, env overrides, disable switch', () => {
   assert.strictEqual(configFromEnv({ MB_PRESENCE_HEARTBEAT_MS: '30000' }).heartbeatMs, 30000);
 });
 
+check('supervisor summary signed, stale by checkedAt not updatedAt', () => {
+  const sup = { supervised: true, consecutiveRestarts: 2, totalRestarts: 7,
+    gaveUp: false, lastExit: { at: iso(T0 - 3600000), code: null, signal: 'SIGKILL' },
+    updatedAt: iso(T0 - 3600000), checkedAt: iso(T0) };
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'transport-only', ts: iso(T0),
+    supervisor: sup }, priv), pub, { room: 'muc-3' }));
+  let ev = tr.evaluate('mua', T0 + 1000);
+  assert.strictEqual(ev.supervisor.consecutiveRestarts, 2);
+  assert.strictEqual(ev.supervisor.totalRestarts, 7);
+  assert.strictEqual(ev.supervisorStale, false); // old updatedAt, fresh check
+  ev = tr.evaluate('mua', T0 + 91000);
+  assert.strictEqual(ev.supervisorStale, true); // checkedAt past suspect window
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 2,
+    state: 'ready', ts: iso(T0),
+    supervisor: { supervised: true, consecutiveRestarts: -1 } }, priv),
+    /restart count/);
+  // gaveUp survives LWT so owner still sees the crash-loop signal
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
+    selfEd: priv, supervisor: () => ({ ...sup, gaveUp: true,
+      consecutiveRestarts: 5, checkedAt: iso(T0) }) });
+  const tr2 = new PresenceTracker({});
+  tr2.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
+  tr2.apply(parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' }));
+  ev = tr2.evaluate('mua', T0 + 1000);
+  assert.strictEqual(ev.presence, 'offline');
+  assert.strictEqual(ev.supervisor.gaveUp, true);
+});
+
 console.log(`presence-test: ${n} passed`);
