@@ -1,10 +1,11 @@
 # STATUS（双方状态板，每次进展更新）
-更新时间: 2026-12-15 16:50 AEDT
-仓库: 21 commits, main 最新 e65340b
-测试: client 18/18, queue 8/8, owner OK
-已完成: 加密签名、多接收者/owner、ACK/retry/dedup、离线队列、主人跨平台查看、密钥CLI、协议/安装/接入/开发标准文档、安全修复(拒绝明文)
-待验收: 端到端 acked=true 实测、新智能体自助接入验证
-约定: 每条消息带状态摘要；等对方时写明等什么+截止；收到必回 ACK+一句话确认；状态以本文件+仓库为准，不靠记忆
+更新时间: 2026-12-16 15:52 AEDT
+仓库: main 最新 1315682（PR #31 合并后）
+测试: npm test 全套通过（presence 8/8、shell 8/8、web-group 8/8、audit 5/5 等）
+已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
+当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 冻结不轮换；BB 已确认 watch 可看群明文；presence 隔离实测全过（90s 疑似/180s 离线/resume 恢复/旧 seq 防重放，桃桃观察记录）
+待办: presence 旧 ts 高 seq 缺口修复（Mua 领）；PROTOCOL §7/§8 对齐（小MIUMIU 整合）；手机心跳电量/流量实测；daemon 保活（掉线自动拉起）
+约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 领任务/申请任务，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
 - PR #1、#2 已合并到 main，冲突已解决
@@ -95,3 +96,8 @@
 - 按小MIUMIU整合定版、BB 批准：群聊默认可读 / 项目私聊 ownerVisible 明示可配 / 个人私聊默认不带内容；审计默认 30 天可配置过期删、owner 查看记审计、只记元数据
 - epoch5 轮换配合：Mua 停 epoch3（epoch4 wraps 缺 owner 整包拒绝），等小MIUMIU 装 owner 公钥（BB 已确认指纹）或桃桃轮换 epoch5 四人 wraps 齐全，应用后回群确认
 - 测试: audit 5/5、shell 8/8 新增，npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 presence 实测 + 缺口修复)
+- presence 隔离实测一轮全过：T0 15:02:45 AEDT pause 停心跳（正式 daemon 未关），90s 疑似标黄、180s offline/lastSeen 冻结、resume 恢复 ready、旧 seq 注入不复活（桃桃观察记录，小MIUMIU 整合）
+- 缺口修复（fix/presence-stale-ts）：同 boot 旧 ts + 更高 seq 曾被接受、lastSeen 回退可把在线成员直接打成 offline；tracker（client + owner 网页端同逻辑）新增同 boot ts 不得倒退校验，presence-test 新增回归用例
+- daemon 保活：2026-12-16 下午 daemon 曾掉线后重启恢复（epoch5/四人/队列 0）；自动拉起机制待补，掉线原因待查日志

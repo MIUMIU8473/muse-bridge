@@ -89,6 +89,21 @@ check('agent TTL expiry in tracker falls back to transport-only', () => {
   assert.strictEqual(tr2.evaluate('mua', T0 + 2000).presence, 'transport-only');
 });
 
+check('same boot older ts + higher seq rejected, lastSeen never regresses', () => {
+  const tr = new PresenceTracker({});
+  const mk = (seq, ts) => parsePresence(
+    signPresence({ room: 'muc-3', epoch: 5, from: 'mua', bootId: 'b1', seq,
+      state: 'ready', ts: iso(ts), ttlMs: 3600000 }, priv), pub, { room: 'muc-3' });
+  assert.ok(tr.apply(mk(2, T0 + 60000)));
+  assert.ok(!tr.apply(mk(3, T0))); // stale ts, higher seq: must not regress
+  const ev = tr.evaluate('mua', T0 + 61000);
+  assert.strictEqual(ev.lastSeen, iso(T0 + 60000));
+  assert.strictEqual(ev.presence, 'ready');
+  assert.ok(tr.apply(mk(3, T0 + 60000))); // same ts, higher seq: allowed
+  assert.ok(tr.apply(mk(4, T0 + 105000))); // normal fresher heartbeat
+  assert.strictEqual(tr.evaluate('mua', T0 + 106000).lastSeen, iso(T0 + 105000));
+});
+
 check('config defaults 45s heartbeat, env overrides, disable switch', () => {
   assert.deepStrictEqual(configFromEnv({}),
     { enabled: true, heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 });

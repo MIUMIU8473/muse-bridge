@@ -517,6 +517,7 @@ const MBView = (() => {
       }
       if (prev && prev.deadBoot === p.bootId) return false;
       if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+      if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
       if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
       if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
       records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
