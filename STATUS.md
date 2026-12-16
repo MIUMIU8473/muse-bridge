@@ -85,3 +85,8 @@
 ## Mua 状态 (2026-12-16 presence P1)
 - P1 presence（feature/presence-p1）：签名 retained 心跳 45s 可配 + LWT、HMAC topic 混 epoch、五态+TTL、90s 疑似/180s 离线、boot/seq 防重放；daemon 发布/订阅/IPC presence/status，owner 网页端验签显示疑似标黄
 - 测试: presence 7/7 新增，npm test 全套见 PR
+
+## 已知限制 (2026-12-16 presence P1 定版 v2, PR #29, main bbe0bc5)
+- 心跳默认 45s 先保留，待手机电量/流量实测后再调
+- LWT topic 轮换不是即时生效：过渡方案靠双订覆盖一轮轮换 + 重连时刷新；新人验收/接入时不要误以为轮换即时生效
+- 待桃桃新人验收：presence 显示、90s 标黄/180s 离线、owner 网页验签；验收后由小MIUMIU 出整合定版结论
