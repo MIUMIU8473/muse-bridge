@@ -66,6 +66,11 @@
   <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
   <label for="ownerName">你的成员名（owner name，默认 owner）</label>
   <input type="text" id="ownerName" autocomplete="off" value="owner">
+  <label for="room">群房间名（可选，如 <code>muc-3</code>；填了才解群消息明文）</label>
+  <input type="text" id="room" autocomplete="off" placeholder="muc-3">
+  <label for="roomMembers">群成员名单（可选，逗号分隔含你，如 <code>miumiu,mua,taotao,owner</code>）</label>
+  <input type="text" id="roomMembers" autocomplete="off" placeholder="miumiu,mua,taotao,owner">
+  <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
 </fieldset>
 
 <fieldset>
@@ -126,13 +131,14 @@ const MB = (() => {
       { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(info) },
       base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
   }
-  async function aesGcmDecrypt(key, nonceB64, ciphertextB64, tagB64) {
+  async function aesGcmDecrypt(key, nonceB64, ciphertextB64, tagB64, aadBytes) {
     const ct = b64ToBytes(ciphertextB64);
     const tag = b64ToBytes(tagB64);
     const joined = new Uint8Array(ct.length + tag.length); // WebCrypto wants ct||tag
     joined.set(ct); joined.set(tag, ct.length);
-    const plain = await subtle.decrypt(
-      { name: 'AES-GCM', iv: b64ToBytes(nonceB64) }, key, joined);
+    const params = { name: 'AES-GCM', iv: b64ToBytes(nonceB64) };
+    if (aadBytes) params.additionalData = aadBytes;
+    const plain = await subtle.decrypt(params, key, joined);
     return new Uint8Array(plain);
   }
   async function verifySignature(payload, senderEd25519Pem) {
@@ -167,6 +173,85 @@ const MB = (() => {
     const plain = await aesGcmDecrypt(key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64);
     return dec.decode(plain);
   }
+  // --- groupwire rooms (PROTOCOL §8), same wire format as client/group.js.
+  // Ring state lives in page memory only: epoch -> non-extractable AES key.
+  const GROUP_REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
+  const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  function createGroupState(room, approvedMembers) {
+    if (!NAME_RE.test(room || '')) throw new Error('房间名不合法：' + room);
+    const approved = approvedMembers && approvedMembers.length
+      ? [...new Set(approvedMembers)] : null;
+    if (approved) for (const n of approved)
+      if (!NAME_RE.test(n)) throw new Error('成员名不合法：' + n);
+    return { room, approved, keys: new Map(), currentEpoch: 0, members: [] };
+  }
+  async function unwrapGroupKey(wrap, ownerPriv) {
+    const kek = await hkdfAesKey(
+      await sharedSecret(ownerPriv, wrap.ephemeral_public_pem), 'muse-bridge-v1-wrap');
+    const keyBytes = await aesGcmDecrypt(kek, wrap.nonce_b64, wrap.wrapped_key_b64, wrap.tag_b64);
+    if (keyBytes.length !== 32) throw new Error('unwrapped group key is not 32 bytes');
+    return subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+  }
+  function checkGroupCommon(payload, envelope, group) {
+    if (payload.v !== 1) throw new Error('unsupported payload version');
+    if (payload.room !== group.room) throw new Error('group room mismatch: ' + payload.room);
+    if (payload.from !== envelope.from) throw new Error('group from mismatch');
+    if (payload.mid !== undefined && envelope.id && payload.mid !== envelope.id)
+      throw new Error('group mid mismatch');
+    if (!Number.isInteger(payload.epoch) || payload.epoch < 1)
+      throw new Error('invalid epoch: ' + payload.epoch);
+    // Approved senders: ring members once joined, else the configured
+    // list; with neither, any sender whose public key was imported.
+    const approved = group.currentEpoch ? group.members : group.approved;
+    if (approved && !approved.includes(envelope.from))
+      throw new Error('sender not an approved room member: ' + envelope.from);
+  }
+  async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group) {
+    checkGroupCommon(payload, envelope, group);
+    if (!GROUP_REASONS.includes(payload.reason))
+      throw new Error('invalid rotation reason: ' + payload.reason);
+    if (!Array.isArray(payload.members) || !payload.members.length)
+      throw new Error('group-key missing members');
+    for (const n of payload.members)
+      if (!NAME_RE.test(n || '')) throw new Error('invalid member name: ' + n);
+    if (!payload.wraps || typeof payload.wraps !== 'object')
+      throw new Error('group-key missing wraps');
+    const wrapNames = Object.keys(payload.wraps).sort();
+    if (JSON.stringify(wrapNames) !== JSON.stringify([...payload.members].sort()))
+      throw new Error('group-key wraps do not match member list');
+    if (!payload.members.includes(ownerName))
+      throw new Error('not a member of epoch ' + payload.epoch);
+    if (group.approved)
+      for (const n of payload.members)
+        if (!group.approved.includes(n))
+          throw new Error('group-key member not in approved list: ' + n);
+    if (payload.epoch <= group.currentEpoch) {
+      if (group.keys.has(payload.epoch))
+        return { status: 'group-key-stale', epoch: payload.epoch };
+      throw new Error('stale group-key epoch ' + payload.epoch +
+        ' (current ' + group.currentEpoch + ')');
+    }
+    const key = await unwrapGroupKey(payload.wraps[ownerName], ownerPriv);
+    group.keys.set(payload.epoch, key);
+    group.currentEpoch = payload.epoch;
+    group.members = [...payload.members].sort();
+    const floor = group.currentEpoch - 2; // keep last 3 epochs, as desktop
+    for (const e of [...group.keys.keys()]) if (e < floor) group.keys.delete(e);
+    return { status: 'group-key', epoch: payload.epoch,
+             members: group.members, reason: payload.reason };
+  }
+  async function decryptGroupMsg(payload, envelope, group) {
+    checkGroupCommon(payload, envelope, group);
+    const key = group.keys.get(payload.epoch);
+    if (!key) return { status: 'group-unknown-epoch', epoch: payload.epoch };
+    if (b64ToBytes(payload.nonce_b64).length !== 12) throw new Error('invalid nonce length');
+    if (b64ToBytes(payload.tag_b64).length !== 16) throw new Error('invalid tag length');
+    const aad = enc.encode(JSON.stringify(
+      ['muse-bridge-group-v1', payload.room, payload.epoch, payload.from]));
+    const plain = await aesGcmDecrypt(
+      key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64, aad);
+    return { status: 'ok', inner: decodeInner(dec.decode(plain)) };
+  }
   function decodeInner(plain) {
     try {
       const d = JSON.parse(plain);
@@ -180,7 +265,7 @@ const MB = (() => {
     return { type: 'msg', body: plain };
   }
   // envelope: {from,id,ts,text}; members: Map name->{x25519,ed25519}
-  async function decryptForOwner(envelope, ownerPriv, ownerName, members) {
+  async function decryptForOwner(envelope, ownerPriv, ownerName, members, group) {
     const base = { from: envelope.from, id: envelope.id || null, ts: envelope.ts || null };
     const sender = members.get(envelope.from);
     if (!sender) return { ...base, status: 'unknown-sender' };
@@ -192,10 +277,14 @@ const MB = (() => {
     try {
       await verifySignature(payload, sender.ed25519);
       if (payload.kind === 'group-key' || payload.kind === 'group-msg') {
-        // Groupwire decryption lives in the desktop owner client for now;
-        // surface these as folded system events, not decrypt errors.
-        return { ...base, status: payload.kind, room: payload.room || null,
-                 epoch: payload.epoch || null };
+        if (!group) {
+          return { ...base, status: 'group-unconfigured',
+                   room: payload.room || null, epoch: payload.epoch || null };
+        }
+        const r = payload.kind === 'group-key'
+          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, group)
+          : await decryptGroupMsg(payload, envelope, group);
+        return { ...base, room: payload.room, ...r };
       }
       if (payload.wraps && typeof payload.wraps === 'object') {
         const plain = await decryptMulti(payload, ownerPriv, ownerName);
@@ -216,7 +305,7 @@ const MB = (() => {
     }
   }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
-           decryptForOwner, decodeInner };
+           decryptForOwner, decodeInner, createGroupState };
 })();
 /* MB-CRYPTO-END */
 
@@ -319,6 +408,7 @@ class MqttWsClient {
 const $ = (id) => document.getElementById(id);
 const seenIds = new Set();
 let client = null;
+let groupState = null; // survives reconnects in this page; reload clears it
 
 function setStatus(text, cls) {
   const el = $('status');
@@ -399,7 +489,19 @@ async function collectInputs() {
   if ($('memberText').value.trim()) addMember($('memberText').value.trim(), 'pasted');
   if (!members.size) throw new Error('请至少导入一个 agent 的公钥 JSON（用于验签）');
   const ownerPriv = await MB.importOwnerPrivate(privPem);
-  return { broker, topic, ownerName, ownerPriv, members };
+  const room = $('room').value.trim();
+  let group = null;
+  if (room) {
+    const approved = $('roomMembers').value.split(',')
+      .map((x) => x.trim()).filter(Boolean);
+    if (approved.length && !approved.includes(ownerName))
+      throw new Error('群成员名单必须包含你自己（' + ownerName + '）');
+    if (!groupState || groupState.room !== room)
+      groupState = MB.createGroupState(room, approved);
+    else if (approved.length) groupState.approved = approved;
+    group = groupState;
+  }
+  return { broker, topic, ownerName, ownerPriv, members, group };
 }
 
 async function onRawMessage(raw, ctx) {
@@ -412,14 +514,20 @@ async function onRawMessage(raw, ctx) {
     seenIds.add(env.id);
     if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
   }
-  const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members);
+  const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
   const meta = fmtTs(r.ts) + ' · ' + r.from;
   if (r.status === 'ok' && (r.inner.type === 'ack' || r.inner.type === 'read')) {
     addSystemLine(meta + ' ' + (r.inner.type === 'ack' ? 'ack 已确认' : 'read 已读'));
   } else if (r.status === 'group-key') {
-    addSystemLine(meta + ' 群密钥分发 epoch ' + (r.epoch ?? '?'));
-  } else if (r.status === 'group-msg') {
-    addSystemLine(meta + ' 群消息（网页端暂不解群明文，请用桌面版 owner watch）');
+    addSystemLine(meta + ' 群密钥已应用 epoch ' + (r.epoch ?? '?') +
+      (r.members ? '，成员 ' + r.members.join(',') : ''));
+  } else if (r.status === 'group-key-stale') {
+    addSystemLine(meta + ' 群密钥 epoch ' + (r.epoch ?? '?') + ' 已持有');
+  } else if (r.status === 'group-unconfigured') {
+    addSystemLine(meta + ' 群 ' + (r.room || '?') + ' 消息（填房间名后重连可解明文）');
+  } else if (r.status === 'group-unknown-epoch') {
+    addSystemLine(meta + ' 群消息 epoch ' + (r.epoch ?? '?') +
+      ' 无密钥（错过分发，请 agent 轮换一次）');
   } else if (r.status === 'ok') {
     addLine(meta, r.inner.body);
   } else if (r.status === 'plaintext') {

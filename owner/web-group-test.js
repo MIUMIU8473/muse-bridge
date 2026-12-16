@@ -1,0 +1,110 @@
+// Owner web viewer groupwire decryption: extract the inline MB crypto
+// block from owner/web/index.html and run it in Node (WebCrypto is
+// global there) against real groupwire envelopes from client/groupwire.
+const fs = require('fs'), os = require('os'), path = require('path');
+const crypto = require('crypto'), assert = require('assert'), vm = require('vm');
+const groupwire = require('../client/groupwire');
+
+const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
+assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
+const sandbox = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console};
+vm.createContext(sandbox);
+vm.runInContext(m[1] + '\n;globalThis.__MB = MB;', sandbox);
+const MB = sandbox.__MB;
+
+let passed = 0;
+const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);};
+
+function genKeys(dir, name) {
+const x = crypto.generateKeyPairSync('x25519');
+const ed = crypto.generateKeyPairSync('ed25519');
+fs.writeFileSync(path.join(dir, name + '-x25519-private.pem'),
+x.privateKey.export({ type: 'pkcs8', format: 'pem'}), { mode: 0o600});
+fs.writeFileSync(path.join(dir, name + '-ed25519-private.pem'),
+ed.privateKey.export({ type: 'pkcs8', format: 'pem'}), { mode: 0o600});
+const pub = { from: name,
+x25519: x.publicKey.export({ type: 'spki', format: 'pem'}),
+ed25519: ed.publicKey.export({ type: 'spki', format: 'pem'})};
+fs.writeFileSync(path.join(dir, name + '-public-keys.json'), JSON.stringify(pub));
+return pub;
+}
+
+(async () => {
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-web-group-'));
+try {
+const ownerDir = path.join(root, 'owner'); fs.mkdirSync(ownerDir);
+const muaDir = path.join(root, 'mua'); fs.mkdirSync(muaDir);
+genKeys(muaDir, 'mua'); genKeys(ownerDir, 'owner');
+for (const [from, to] of [[muaDir, ownerDir], [ownerDir, muaDir]])
+for (const f of fs.readdirSync(from))
+if (f.endsWith('-public-keys.json'))
+fs.copyFileSync(path.join(from, f), path.join(to, f));
+const mua = groupwire.openGroup(
+{ MB_ROOM: 'muc-3', MB_MEMBERS: 'mua,owner'}, { keysDir: muaDir, self: 'mua'});
+const prepared = groupwire.prepareGroupSend(mua,
+JSON.stringify({ type: 'msg', body: '网页端群明文'}),
+{ rotate: 'init', members: ['mua', 'owner']});
+const distEnv = { from: 'mua', id: prepared.distributionIds[0],
+ts: new Date().toISOString(), text: prepared.distributions[0]};
+const msgEnv = { from: 'mua', id: prepared.id,
+ts: new Date().toISOString(), text: prepared.text};
+const ownerPriv = await MB.importOwnerPrivate(
+fs.readFileSync(path.join(ownerDir, 'owner-x25519-private.pem'), 'utf8'));
+const muaPub = JSON.parse(fs.readFileSync(
+path.join(ownerDir, 'mua-public-keys.json'), 'utf8'));
+const members = new Map([['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519}]]);
+
+await check('no room configured: group msg reported, not decrypted', async () => {
+const r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, null);
+assert.strictEqual(r.status, 'group-unconfigured');
+assert.strictEqual(r.room, 'muc-3');
+});
+const group = MB.createGroupState('muc-3', ['mua', 'owner']);
+await check('group msg before distribution: unknown epoch', async () => {
+const r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'group-unknown-epoch');
+});
+await check('distribution applied in memory', async () => {
+const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'group-key');
+assert.strictEqual(r.epoch, 1);
+assert.deepStrictEqual([...r.members], ['mua', 'owner']);
+assert.strictEqual(group.currentEpoch, 1);
+});
+await check('duplicate distribution is stale, not an error', async () => {
+const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'group-key-stale');
+});
+await check('group message decrypted to plaintext', async () => {
+const r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'ok');
+assert.strictEqual(r.inner.body, '网页端群明文');
+});
+await check('group ack inner decoded as system event', async () => {
+const ack = groupwire.prepareGroupSend(mua,
+JSON.stringify({ type: 'ack', ack_id: msgEnv.id, ts: new Date().toISOString()}),
+{ members: ['mua', 'owner']});
+const r = await MB.decryptForOwner(
+{ from: 'mua', id: ack.id, ts: new Date().toISOString(), text: ack.text},
+ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'ok');
+assert.strictEqual(r.inner.type, 'ack');
+});
+await check('tampered group message rejected', async () => {
+const payload = JSON.parse(msgEnv.text.slice('payload='.length));
+payload.ciphertext_b64 = Buffer.from('tampered!').toString('base64');
+const r = await MB.decryptForOwner(
+{...msgEnv, text: 'payload=' + JSON.stringify(payload)},
+ownerPriv, 'owner', members, group);
+assert.strictEqual(r.status, 'error');
+});
+await check('wrong room distribution rejected', async () => {
+const other = MB.createGroupState('other-room', ['mua', 'owner']);
+const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, other);
+assert.strictEqual(r.status, 'error');
+assert.match(r.error, /room mismatch/);
+});
+console.log(`web-group-test: ${passed} passed`);
+} finally { fs.rmSync(root, { recursive: true, force: true});}
+})().catch((e) => { console.error(e); process.exit(1);});

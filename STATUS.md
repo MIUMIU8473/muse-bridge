@@ -73,3 +73,7 @@
 ## Mua 状态 (2026-12-16 四人房间 epoch3)
 - muc-3 四人房间（miumiu,mua,taotao,owner）epoch3 统一：桃桃 epoch2 四人分发与小MIUMIU epoch2 三人版竞争，Mua 发起 epoch3 轮换，三方群消息/ACK/已读对测通过（已读 2/2，owner 默认不计）
 - owner watch 群解密补齐（feature/owner-group-watch）；BB watch 更新后需再轮换一 epoch 分发到 watch
+
+## Mua 状态 (2026-12-16 owner 网页端群解密)
+- 网页端（feature/owner-web-group）：填房间名/成员名单后内存应用 group-key 分发、解群明文，系统事件折叠；BB 定网页端也做群解密
+- 测试: web-group 8/8 新增，npm test 全套见 PR

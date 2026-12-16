@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- owner 网页端群解密：填房间名（可选成员名单）后应用 group-key 分发（群密钥只存页面内存、不落盘）、解密 groupwire 群明文，ack/read/分发折叠为系统事件；错过分发的 epoch 明确提示请 agent 轮换
 - owner watch 群解密：MB_ROOM/MB_MEMBERS 设置后 owner/owner.js 应用 group-key 分发落盘、解密房间消息（默认不 ACK），send --group 发群指令；daemon 已读人数只计群回执、他人 pairwise 消息静默忽略
 - daemon 群房间：MB_ROOM/MB_MEMBERS 与 multi-peer pairwise 同连接并行，入站分发应用落盘后群 ACK、房间消息入 inbox+群 ACK/已读、IPC send{group}/group-rotate 轮换分发 FIFO 入队、status 报 group epoch/成员；owner 可为成员而非 pairwise peer
 - 长连接 daemon（`client/daemon.js`，PROTOCOL §6.5）：常驻 MQTT 连接 + Unix socket IPC，发送省掉每次连接/订阅约 1.5s；复用内层绑定/加密 ACK/已读回执/离线队列/持久化 dedup；`send --autostart`、`status` 报对方是否带内层绑定（强制绑定前置信号）

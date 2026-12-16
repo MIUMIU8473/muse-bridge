@@ -60,6 +60,12 @@ Security properties, by design:
   subscribes; the only packets it sends are MQTT CONNECT/SUBSCRIBE,
   protocol-level PUBACK and PING. Use the desktop viewer to send.
 - Message bodies are rendered as text, never HTML.
+- **Group rooms**: fill in the room name (and optionally the approved
+  member list incl. yourself) to decrypt groupwire room messages.
+  The epoch keys live in page memory only (never stored); connect
+  first, then have an agent rotate once so the distribution reaches
+  the page — epochs distributed while you were away cannot be
+  recovered in the web viewer (the desktop viewer persists its ring).
 
 ### Serving the page (important)
 
