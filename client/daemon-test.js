@@ -5,7 +5,8 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const assert = require('assert');
-const { socketPathFromEnv, request, daemonRunning } = require('./daemon');
+const { socketPathFromEnv, request, daemonRunning,
+  supervisorConfigFromEnv, restartDelayMs } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -142,5 +143,115 @@ const run = (args, env, input) => new Promise((resolve) => {
     try { gdaemon.kill('SIGKILL'); } catch (e) {}
     fs.rmSync(root, { recursive: true, force: true });
   }
+  // Supervisor: bounded exponential backoff, exit reason persisted,
+  // IPC stop is intentional (no restart), crash loop gives up.
+  check('supervisor config defaults + backoff capped', () => {
+    const cfg = supervisorConfigFromEnv({});
+    assert.deepStrictEqual(cfg, { maxRestarts: 5, backoffMs: 1000,
+      maxBackoffMs: 60000, stableMs: 60000 });
+    assert.deepStrictEqual([1, 2, 3, 4, 5, 9].map(n => restartDelayMs(n, cfg)),
+      [1000, 2000, 4000, 8000, 16000, 60000]);
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_MAX_RESTARTS: '2' }).maxRestarts, 2);
+  });
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-supervisor-test-'));
+  const keys2 = path.join(root2, 'keys');
+  fs.mkdirSync(keys2, { recursive: true });
+  genKeys(keys2, 'mua');
+  fs.writeFileSync(path.join(keys2, 'miumiu-public-keys.json'),
+    JSON.stringify(genKeys(root2, 'peer')));
+  const senv = { ...env, MB_KEYS_DIR: keys2,
+    MB_INBOX: path.join(root2, 'inbox'),
+    MB_DAEMON_SOCKET: path.join(root2, 'daemon.sock'),
+    MB_QUEUE_FILE: path.join(root2, 'queue.json'),
+    MB_DEDUP_FILE: path.join(root2, 'dedup.json'),
+    MB_SUPERVISOR_BACKOFF_MS: '50', MB_SUPERVISOR_MAX_BACKOFF_MS: '100' };
+  delete senv.MB_ROOM;
+  const statePath = path.join(root2, 'daemon-supervisor.json');
+  const readState = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const waitFor = async (fn, ms = 8000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await fn()) return true;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return false;
+  };
+  const supervisor = spawn(process.execPath,
+    [path.join(__dirname, 'daemon.js'), 'supervise'], { env: senv });
+  let supErr = '';
+  supervisor.stderr.on('data', d => { supErr += d; });
+  try {
+    assert.ok(await waitFor(() => daemonRunning(senv.MB_DAEMON_SOCKET)),
+      'supervised daemon up: ' + supErr);
+    const st1 = await request(senv.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+    check('supervised daemon reports supervised=true', () => {
+      assert.strictEqual(st1.supervised, true);
+      assert.ok(readState().childPid > 0);
+    });
+    const dup = await run(['supervise'], senv);
+    check('second supervisor refused by lock', () => {
+      assert.strictEqual(dup.code, 0, dup.stderr);
+      assert.ok(dup.stderr.includes('已有 supervisor'), dup.stderr);
+    });
+    // External kill (the original incident): supervisor must pull the
+    // daemon back and persist signal/uptime/restart count/delay.
+    const killedPid = readState().childPid;
+    process.kill(killedPid, 'SIGKILL');
+    assert.ok(await waitFor(async () =>
+      (await daemonRunning(senv.MB_DAEMON_SOCKET)) &&
+      readState().childPid && readState().childPid !== killedPid),
+      'daemon restarted after SIGKILL: ' + supErr);
+    check('exit reason + restart count/delay persisted', () => {
+      const s = readState();
+      assert.strictEqual(s.lastExit.signal, 'SIGKILL');
+      assert.strictEqual(s.lastExit.code, null);
+      assert.ok(s.lastExit.uptimeMs >= 0);
+      assert.strictEqual(s.totalRestarts, 1);
+      assert.strictEqual(s.consecutiveRestarts, 1);
+      assert.ok(supErr.includes('signal=SIGKILL'), supErr);
+    });
+    // IPC stop is intentional: supervisor exits 0, daemon stays down.
+    const supExit = new Promise(r => supervisor.on('exit', (code, signal) =>
+      r({ code, signal })));
+    await request(senv.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+    const se = await supExit;
+    await new Promise(r => setTimeout(r, 300));
+    check('IPC stop not restarted, supervisor exits 0', () => {
+      assert.strictEqual(se.code, 0, supErr);
+      assert.strictEqual(fs.existsSync(senv.MB_DAEMON_SOCKET), false);
+      assert.ok(!fs.existsSync(path.join(root2, 'daemon-supervisor.lock')));
+    });
+    assert.strictEqual(await daemonRunning(senv.MB_DAEMON_SOCKET), false);
+  } finally {
+    try { supervisor.kill('SIGKILL'); } catch (e) {}
+  }
+  // Crash loop (bad config: no topic) must give up after the cap
+  // instead of restarting forever and masking the real error.
+  const badEnv = { ...senv, MB_TOPIC: '',
+    MB_DAEMON_SOCKET: path.join(root2, 'bad.sock'),
+    MB_SUPERVISOR_MAX_RESTARTS: '2', MB_SUPERVISOR_BACKOFF_MS: '10',
+    MB_SUPERVISOR_STATE: path.join(root2, 'bad-supervisor.json'),
+    MB_SUPERVISOR_LOCK: path.join(root2, 'bad-supervisor.lock') };
+  const badSup = spawn(process.execPath,
+    [path.join(__dirname, 'daemon.js'), 'supervise'], { env: badEnv });
+  let badErr = '';
+  badSup.stderr.on('data', d => { badErr += d; });
+  const badExit = await Promise.race([
+    new Promise(r => badSup.on('exit', (code, signal) => r({ code, signal }))),
+    new Promise(r => setTimeout(() => r(null), 8000)),
+  ]);
+  check('crash loop gives up at restart cap, reason persisted', () => {
+    assert.ok(badExit, 'supervisor did not give up: ' + badErr);
+    assert.strictEqual(badExit.code, 1, badErr);
+    const s = JSON.parse(fs.readFileSync(badEnv.MB_SUPERVISOR_STATE, 'utf8'));
+    assert.strictEqual(s.gaveUp, true);
+    assert.strictEqual(s.consecutiveRestarts, 2);
+    assert.strictEqual(s.lastExit.code, 1);
+    assert.ok(badErr.includes('放弃自动拉起'), badErr);
+    assert.ok(!fs.existsSync(badEnv.MB_SUPERVISOR_LOCK));
+  });
+  fs.rmSync(root2, { recursive: true, force: true });
+
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

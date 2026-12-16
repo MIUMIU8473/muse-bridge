@@ -11,6 +11,19 @@
 //
 // Usage:
 //   node client/daemon.js            serve (foreground)
+//   node client/daemon.js supervise  serve under a supervisor that
+//                                    restarts the daemon after an
+//                                    unexpected exit (signal or
+//                                    non-zero code), with bounded
+//                                    exponential backoff; every exit
+//                                    (code/signal/uptime) and restart
+//                                    (count/delay) is logged and
+//                                    persisted to daemon-supervisor.json
+//                                    next to the socket. An IPC `stop`
+//                                    (exit 0) is intentional and is
+//                                    never restarted. MB_SUPERVISOR=0
+//                                    makes --autostart spawn the
+//                                    daemon directly (legacy).
 //   node client/daemon.js ping       check a running daemon
 //   node client/daemon.js status     JSON status (incl. whether the
 //                                    peer's last payload carried the
@@ -72,12 +85,214 @@ async function daemonRunning(socketPath) {
   } catch (e) { return false; }
 }
 
+// --- Supervisor (daemon keepalive) ---
+// A detached daemon that is killed externally (no broker error, MQTT
+// auto-reconnect never gets a chance) stays dead until the next
+// --autostart. The supervisor is the missing parent: it spawns the
+// daemon, records *why* it exited (code/signal/uptime, to the log and
+// to daemon-supervisor.json), and restarts it with exponential
+// backoff. Restarts are bounded so a real fault (bad config, crash
+// loop) is not masked by infinite restarting: after
+// MB_SUPERVISOR_MAX_RESTARTS consecutive restarts without a stable
+// run (MB_SUPERVISOR_STABLE_MS) the supervisor gives up, logs that
+// loudly, and exits non-zero, leaving the record on disk.
+function supervisorConfigFromEnv(env = process.env) {
+  const int = (v, d) => {
+    const n = parseInt(v || '', 10);
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+  return {
+    maxRestarts: int(env.MB_SUPERVISOR_MAX_RESTARTS, 5),
+    backoffMs: int(env.MB_SUPERVISOR_BACKOFF_MS, 1000),
+    maxBackoffMs: int(env.MB_SUPERVISOR_MAX_BACKOFF_MS, 60000),
+    stableMs: int(env.MB_SUPERVISOR_STABLE_MS, 60000),
+  };
+}
+
+// Delay before restart number n (1-based): backoff, 2x, 4x, ... capped.
+function restartDelayMs(n, cfg) {
+  if (cfg.backoffMs === 0) return 0;
+  return Math.min(cfg.maxBackoffMs, cfg.backoffMs * 2 ** (n - 1));
+}
+
+function supervisorPaths(socketPath, env = process.env) {
+  const dir = path.dirname(socketPath);
+  return {
+    state: env.MB_SUPERVISOR_STATE ||
+      path.join(dir, 'daemon-supervisor.json'),
+    lock: env.MB_SUPERVISOR_LOCK ||
+      path.join(dir, 'daemon-supervisor.lock'),
+  };
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e.code === 'EPERM'; }
+}
+
+// Returns true if this process holds the supervisor lock. A lock left
+// by a dead supervisor is reclaimed; a live one is respected so two
+// --autostart races cannot spawn two daemons fighting over the socket.
+function acquireSupervisorLock(lockPath) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let holder = NaN;
+      try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
+      catch (err) {}
+      if (holder === process.pid) return true;
+      if (pidAlive(holder)) return false;
+      try { fs.unlinkSync(lockPath); } catch (err) {}
+    }
+  }
+  return false;
+}
+
+function releaseSupervisorLock(lockPath) {
+  try {
+    if (parseInt(fs.readFileSync(lockPath, 'utf8'), 10) === process.pid)
+      fs.unlinkSync(lockPath);
+  } catch (e) {}
+}
+
+async function supervise(env = process.env) {
+  const socketPath = socketPathFromEnv(env);
+  const cfg = supervisorConfigFromEnv(env);
+  const paths = supervisorPaths(socketPath, env);
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  if (!acquireSupervisorLock(paths.lock)) {
+    console.error('[supervisor] 已有 supervisor 在运行，不重复启动');
+    return 0;
+  }
+  // Cumulative restart count survives supervisor restarts so the
+  // on-disk record stays an honest history, not a per-run reset.
+  let totalRestarts = 0;
+  try {
+    const prev = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
+    if (Number.isInteger(prev.totalRestarts)) totalRestarts = prev.totalRestarts;
+  } catch (e) {}
+  const state = { supervisorPid: process.pid, childPid: null,
+    startedAt: new Date().toISOString(), totalRestarts,
+    consecutiveRestarts: 0, lastExit: null, nextRestartDelayMs: null,
+    gaveUp: false, config: cfg };
+  const persist = () => {
+    state.updatedAt = new Date().toISOString();
+    try {
+      const tmp = paths.state + '.tmp-' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
+        { mode: 0o600 });
+      fs.renameSync(tmp, paths.state);
+    } catch (e) {
+      console.error('[supervisor] 状态落盘失败：' + e.message);
+    }
+  };
+  let stopping = false, child = null, wakeSleep = null;
+  const onSignal = (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.error('[supervisor] 收到 ' + signal + '，停止 daemon 后退出');
+    if (wakeSleep) wakeSleep();
+    if (child) { try { child.kill('SIGTERM'); } catch (e) {} }
+  };
+  const sigterm = () => onSignal('SIGTERM');
+  const sigint = () => onSignal('SIGINT');
+  process.on('SIGTERM', sigterm);
+  process.on('SIGINT', sigint);
+  try {
+    if (await daemonRunning(socketPath)) {
+      // Adopting a foreign daemon would make an intentional IPC stop
+      // indistinguishable from a crash; refuse and say so instead of
+      // stealing its socket with a second daemon.
+      console.error('[supervisor] daemon 已在运行（非本 supervisor 启动），' +
+        '不接管；先 stop 再 autostart 才能受保活保护');
+      return 0;
+    }
+    for (;;) {
+      const childStartedAt = Date.now();
+      child = spawn(process.execPath, [__filename], {
+        stdio: 'inherit',
+        env: { ...env, MB_SUPERVISED: '1' },
+      });
+      state.childPid = child.pid;
+      state.nextRestartDelayMs = null;
+      persist();
+      console.error('[supervisor] daemon 已启动 pid=' + child.pid +
+        ' totalRestarts=' + state.totalRestarts +
+        ' consecutiveRestarts=' + state.consecutiveRestarts);
+      const exit = await new Promise((resolve) => {
+        let settled = false;
+        const done = (code, signal, error) => {
+          if (settled) return;
+          settled = true;
+          resolve({ code, signal, error: error || null });
+        };
+        child.on('error', (e) => done(null, null, e.message));
+        child.on('exit', (code, signal) => done(code, signal));
+      });
+      const uptimeMs = Date.now() - childStartedAt;
+      child = null;
+      state.childPid = null;
+      state.lastExit = { at: new Date().toISOString(), code: exit.code,
+        signal: exit.signal, uptimeMs, error: exit.error };
+      if (uptimeMs >= cfg.stableMs) state.consecutiveRestarts = 0;
+      const intentional = !exit.signal && exit.code === 0;
+      if (stopping || intentional) {
+        persist();
+        console.error('[supervisor] daemon 退出 code=' + exit.code +
+          ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
+          (stopping ? '（supervisor 收到停止信号）' : '（IPC stop， intentional）') +
+          '，不重启');
+        return 0;
+      }
+      if (state.consecutiveRestarts >= cfg.maxRestarts) {
+        state.gaveUp = true;
+        persist();
+        console.error('[supervisor] daemon 退出 code=' + exit.code +
+          ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
+          '；连续重启已达上限 ' + cfg.maxRestarts +
+          '（totalRestarts=' + state.totalRestarts +
+          '），放弃自动拉起，退出原因见 ' + paths.state);
+        return 1;
+      }
+      state.consecutiveRestarts++;
+      state.totalRestarts++;
+      const delayMs = restartDelayMs(state.consecutiveRestarts, cfg);
+      state.nextRestartDelayMs = delayMs;
+      persist();
+      console.error('[supervisor] daemon 退出 code=' + exit.code +
+        ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
+        (exit.error ? ' error=' + exit.error : '') +
+        '；' + delayMs + 'ms 后第 ' + state.consecutiveRestarts +
+        ' 次连续重启（totalRestarts=' + state.totalRestarts + '）');
+      if (delayMs > 0) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          wakeSleep = () => { clearTimeout(timer); resolve(); };
+        });
+        wakeSleep = null;
+      }
+      if (stopping) { persist(); return 0; }
+    }
+  } finally {
+    process.removeListener('SIGTERM', sigterm);
+    process.removeListener('SIGINT', sigint);
+    releaseSupervisorLock(paths.lock);
+  }
+}
+
 async function autostart(socketPath, env = process.env) {
   if (await daemonRunning(socketPath)) return true;
   const logPath = path.join(path.dirname(socketPath), 'daemon.log');
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   const log = fs.openSync(logPath, 'a', 0o600);
-  const child = spawn(process.execPath, [__filename], {
+  const args = env.MB_SUPERVISOR === '0' ? [__filename] : [__filename, 'supervise'];
+  const child = spawn(process.execPath, args, {
     detached: true, stdio: ['ignore', log, log], env,
   });
   child.unref();
@@ -490,6 +705,7 @@ function serve() {
         if (req.cmd === 'ping') return reply({ ok: true, connected });
         if (req.cmd === 'status') return reply({ ok: true, connected,
           startedAt, received, sent, lastPeerBinding, peers, peer,
+          supervised: process.env.MB_SUPERVISED === '1',
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
           presence: presenceCfg.enabled
@@ -502,7 +718,9 @@ function serve() {
             approved: groupwire.approvedMembers(group) } : null });
         if (req.cmd === 'stop') {
           reply({ ok: true });
-          setTimeout(() => shutdown(0), 50);
+          // Exit 0 is the supervisor's "intentional, do not restart"
+          // signal; signal exits use 128+signo so they do restart.
+          setTimeout(() => shutdown(0, 'ipc-stop'), 50);
           return;
         }
         if (req.cmd === 'presence') {
@@ -534,7 +752,10 @@ function serve() {
     sock.on('error', () => {});
   });
 
-  function shutdown(code) {
+  function shutdown(code, reason) {
+    console.error('[daemon] 退出 reason=' + (reason || 'shutdown') +
+      ' code=' + code + ' pid=' + process.pid + ' ' +
+      new Date().toISOString());
     if (presenceCfg.enabled && connected) {
       try { client.publish(presenceTopicFor(self, presencePub.epoch),
         presencePub.offlinePayload(), { qos: 1, retain: true }); } catch (e) {}
@@ -544,8 +765,22 @@ function serve() {
     try { client.end(true); } catch (e) {}
     process.exit(code);
   }
-  process.on('SIGTERM', () => shutdown(0));
-  process.on('SIGINT', () => shutdown(0));
+  process.on('SIGTERM', () => shutdown(143, 'SIGTERM'));
+  process.on('SIGINT', () => shutdown(130, 'SIGINT'));
+  // Leave the reason in daemon.log instead of a bare stack; the
+  // supervisor records code/signal and decides about restarting.
+  process.on('uncaughtException', (e) => {
+    console.error('[daemon] 退出 reason=uncaughtException code=1 pid=' +
+      process.pid + ' ' + new Date().toISOString() + '\n' +
+      (e && e.stack || e));
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (e) => {
+    console.error('[daemon] 退出 reason=unhandledRejection code=1 pid=' +
+      process.pid + ' ' + new Date().toISOString() + '\n' +
+      (e && e.stack || e));
+    process.exit(1);
+  });
 
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   try { fs.unlinkSync(socketPath); } catch (e) {} // stale socket
@@ -562,6 +797,7 @@ async function cli() {
   const cmd = process.argv[2];
   const socketPath = socketPathFromEnv();
   if (!cmd) return serve();
+  if (cmd === 'supervise') process.exit(await supervise());
   if (cmd === 'ping' || cmd === 'status' || cmd === 'stop') {
     try {
       const r = await request(socketPath, { cmd }, 5000);
@@ -602,11 +838,12 @@ async function cli() {
     if (r.queued) { console.log('queued'); process.exit(4); }
     console.log('no-ack'); process.exit(4);
   }
-  console.error('用法: node client/daemon.js [ping|status|stop|send [--autostart] [--group] [--rotate init|join|leave|periodic|compromise]]');
+  console.error('用法: node client/daemon.js [supervise|ping|status|stop|send [--autostart] [--group] [--rotate init|join|leave|periodic|compromise]]');
   process.exit(1);
 }
 
 if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
-module.exports = { socketPathFromEnv, request, daemonRunning, autostart };
+module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
+  supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths };
