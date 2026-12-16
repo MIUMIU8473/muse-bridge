@@ -103,6 +103,7 @@ function serve() {
     makePublish, nextFlushDelayMs } = require('./outbox');
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker } = require('./read');
   const groupwire = require('./groupwire');
+  const presenceLib = require('./presence');
   const envInt = (v, d) => {
     const n = parseInt(v || '', 10);
     return Number.isFinite(n) && n >= 0 ? n : d;
@@ -141,7 +142,35 @@ function serve() {
   let lastPeerBinding = null, received = 0, sent = 0;
   let sendChain = Promise.resolve();
 
+  const presenceCfg = presenceLib.configFromEnv(process.env);
+  const presenceMembers = [...new Set([...peers,
+    ...(group ? (groupwire.approvedMembers(group) || []) : [])])]
+    .filter(m => m !== self);
+  const presenceTracker = new presenceLib.PresenceTracker(presenceCfg);
+  const presencePub = new presenceLib.PresencePublisher({
+    self, room: group ? group.room : null,
+    epoch: group ? group.ring.currentEpoch : 0, selfEd: keys.selfEd,
+    queuePending: () => queue ? queue.size : null });
+  const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
+    topic, group ? group.room : null, epoch, member);
+  let presenceTopics = new Map(); // topic -> member
+  function refreshPresenceTopics() {
+    const epoch = group ? group.ring.currentEpoch : 0;
+    presencePub.epoch = epoch;
+    const next = new Map();
+    for (const m of presenceMembers) {
+      next.set(presenceTopicFor(m, epoch), m);
+      // Transition: keep previous-epoch topic subscribed until a
+      // current-epoch record for that member cuts it over (tracker).
+      if (group && epoch > 1) next.set(presenceTopicFor(m, epoch - 1), m);
+    }
+    presenceTopics = next;
+    return [...next.keys()];
+  }
   const opts = { connectTimeout: 8000, reconnectPeriod: 1000, keepalive: 30 };
+  if (presenceCfg.enabled) opts.will = {
+    topic: presenceTopicFor(self, presencePub.epoch),
+    payload: presencePub.willPayload(), qos: 1, retain: true };
   if (process.env.HTTPS_PROXY) {
     const { HttpsProxyAgent } = require('https-proxy-agent');
     opts.wsOptions = { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) };
@@ -167,6 +196,15 @@ function serve() {
     } });
   const publish = makePublish(client, topic, ackTimeoutMs);
   const waitAck = (id, ms) => tracker.waitAck(id, ms);
+  function publishPresence() {
+    if (!presenceCfg.enabled || !connected) return;
+    try { client.publish(presenceTopicFor(self, presencePub.epoch),
+      presencePub.payload(), { qos: 1, retain: true }); } catch (e) {}
+  }
+  if (presenceCfg.enabled) {
+    const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
+    t.unref && t.unref();
+  }
 
   function runFlush() {
     if (!queue || !connected) return Promise.resolve();
@@ -198,6 +236,11 @@ function serve() {
     client.subscribe(topic, { qos: 1 }, (err) => {
       if (err) { console.error('错误：订阅失败：' + err.message); return; }
       console.error('[daemon] 已连接并订阅 ' + new Date().toISOString());
+      if (presenceCfg.enabled) {
+        for (const t of refreshPresenceTopics())
+          client.subscribe(t, { qos: 1 });
+        publishPresence();
+      }
       runFlush();
     });
   });
@@ -266,6 +309,11 @@ function serve() {
           r.epoch + ' reason=' + r.reason + ' members=' +
           r.members.join(','), group.room);
       client.publish(topic, groupAckPayload(d), { qos: 1 });
+      if (presenceCfg.enabled && connected) {
+        for (const t of refreshPresenceTopics())
+          client.subscribe(t, { qos: 1 });
+        publishPresence();
+      }
       return;
     }
     writeInbox(r.from, r.plain, group.room);
@@ -276,6 +324,17 @@ function serve() {
   }
 
   client.on('message', (t, m) => {
+    if (presenceTopics.has(t)) {
+      const member = presenceTopics.get(t);
+      try {
+        const pub = group ? groupwire.loadPublicKeys(group, member)
+          : keys.peers[member];
+        const rec = presenceLib.parsePresence(m.toString(), pub.ed25519,
+          { expectFrom: member, room: group ? group.room : null });
+        presenceTracker.apply(rec);
+      } catch (e) { /* unverified presence never counts */ }
+      return;
+    }
     if (m.length > 1024 * 1024) return;
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d && d.from === self) return;
@@ -433,6 +492,10 @@ function serve() {
           startedAt, received, sent, lastPeerBinding, peers, peer,
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
+          presence: presenceCfg.enabled
+            ? presenceTracker.snapshot(presenceMembers) : null,
+          selfPresence: presenceCfg.enabled
+            ? presencePub.currentState().state : null,
           group: group ? { room: group.room,
             epoch: (groupwire.refresh(group), group.ring.currentEpoch),
             members: group.ring.members,
@@ -441,6 +504,13 @@ function serve() {
           reply({ ok: true });
           setTimeout(() => shutdown(0), 50);
           return;
+        }
+        if (req.cmd === 'presence') {
+          presencePub.setAgent(req.state || null,
+            { blockedReason: req.blockedReason, ttlMs: req.ttlMs });
+          publishPresence();
+          return reply({ ok: true,
+            selfPresence: presencePub.currentState().state });
         }
         if (req.cmd === 'send' || req.cmd === 'group-rotate') {
           const body = req.body === undefined ? '' : req.body;
@@ -465,6 +535,10 @@ function serve() {
   });
 
   function shutdown(code) {
+    if (presenceCfg.enabled && connected) {
+      try { client.publish(presenceTopicFor(self, presencePub.epoch),
+        presencePub.offlinePayload(), { qos: 1, retain: true }); } catch (e) {}
+    }
     try { server.close(); } catch (e) {}
     try { fs.unlinkSync(socketPath); } catch (e) {}
     try { client.end(true); } catch (e) {}
@@ -496,6 +570,13 @@ async function cli() {
     } catch (e) {
       console.error('daemon 未运行：' + e.message); process.exit(1);
     }
+  }
+  if (cmd === 'presence') {
+    const state = process.argv[3];
+    if (!state) { console.error('用法: daemon.js presence ready|working|blocked|transport-only [blockedReason]'); process.exit(1); }
+    const r = await request(socketPath, { cmd: 'presence', state,
+      blockedReason: process.argv[4] || null }, 5000);
+    console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
   }
   if (cmd === 'send') {
     const body = fs.readFileSync(0, 'utf8');

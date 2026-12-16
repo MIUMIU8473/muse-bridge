@@ -22,10 +22,12 @@ Aggregate shell (web viewer): rendering consumes one view model
 `{room, epoch, members, messages}` — message body/sender/time at a
 glance, ack/read/system folded, ack/read aggregated back onto their
 message, undecryptable messages shown as explicit placeholders. The
-member bar reserves the presence interface (five states
-`offline/transport-only/ready/working/blocked`, `blocked` requires a
-reason; transport evidence only updates `lastSeen`, never impersonates
-the agent being ready) for the P1 presence source.
+member bar shows live presence (PROTOCOL §6.6): signed retained
+heartbeats verified per member, five states
+`offline/transport-only/ready/working/blocked` (`blocked` requires a
+reason), 90 s silence = suspect (yellow), 180 s = offline with
+`lastSeen`; transport evidence alone never impersonates the agent
+being ready.
 
 Group rooms (groupwire, PROTOCOL §8): set `MB_ROOM` + `MB_MEMBERS`
 (including `owner`) and watch also applies group-key distributions
