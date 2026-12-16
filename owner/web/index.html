@@ -56,6 +56,7 @@
   .member[data-presence="working"] { border-color: #2563eb; }
   .member[data-presence="blocked"] { border-color: #dc2626; }
   .member[data-presence="offline"] { opacity: .55; }
+  .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
   .readby { font-size: 12px; opacity: .65; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
 </style>
@@ -101,7 +102,7 @@
 </div>
 
 <h2 style="font-size:16px">成员</h2>
-<div id="members"><span class="note">连接后显示成员与在线状态（presence 接口已预留，状态源接入前为未知）。</span></div>
+<div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，180 秒离线）。</span></div>
 <h2 style="font-size:16px">消息</h2>
 <div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
 
@@ -314,8 +315,31 @@ const MB = (() => {
       return { ...base, status: 'error', error: e.message || String(e) };
     }
   }
+  // Presence (PROTOCOL §6.6): per-member HMAC topic (epoch mixed in),
+  // signed retained payload verified like every other payload.
+  async function presenceTopic(baseTopic, room, epoch, member) {
+    const key = await subtle.importKey('raw', enc.encode(baseTopic),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const mac = await subtle.sign('HMAC', key, enc.encode(
+      ['muse-bridge-presence-v1', room || '-', epoch || 0, member].join('|')));
+    return 'mb-presence/' + [...new Uint8Array(mac)]
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function verifyPresence(text, senderEd25519Pem, expectFrom, room) {
+    const p = JSON.parse(text);
+    if (!p || p.v !== 1 || p.kind !== 'presence') throw new Error('not presence');
+    if (p.from !== expectFrom) throw new Error('presence from mismatch');
+    if ((p.room || null) !== (room || null)) throw new Error('presence room mismatch');
+    if (!['offline','transport-only','ready','working','blocked'].includes(p.state))
+      throw new Error('invalid presence state');
+    if (p.state === 'blocked' && !p.blockedReason)
+      throw new Error('blocked presence requires blockedReason');
+    await verifySignature(p, senderEd25519Pem);
+    return p;
+  }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
-           decryptForOwner, decodeInner, createGroupState };
+           decryptForOwner, decodeInner, createGroupState,
+           presenceTopic, verifyPresence };
 })();
 /* MB-CRYPTO-END */
 
@@ -335,7 +359,7 @@ const MBView = (() => {
   const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
-             presence: 'unknown', lastSeen: null, queuePending: null,
+             presence: 'unknown', suspect: false, lastSeen: null, queuePending: null,
              blockedReason: null };
   }
   function createViewModel(opts) {
@@ -421,6 +445,7 @@ const MBView = (() => {
     const m = ensureMember(vm, id);
     m.presence = presence;
     m.blockedReason = presence === 'blocked' ? String(o.blockedReason) : null;
+    m.suspect = !!o.suspect;
     if (o.lastSeen !== undefined) m.lastSeen = o.lastSeen;
     if (o.queuePending !== undefined) m.queuePending = o.queuePending;
     return m;
@@ -430,7 +455,59 @@ const MBView = (() => {
       room: vm.room, epoch: vm.epoch,
       members: vm.members, messages: vm.messages }));
   }
-  return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot };
+  // Presence tracker (P1 v2): signed records only (caller verifies);
+  // bootId+seq monotonic, LWT kills only its own boot, agent-state TTL
+  // falls back to transport-only, 90 s suspect / 180 s offline.
+  function createPresenceTracker(opts) {
+    const o = opts || {};
+    const suspectMs = o.suspectMs || 90000, offlineMs = o.offlineMs || 180000;
+    const records = new Map();
+    function apply(p, now) {
+      now = now || Date.now();
+      const prev = records.get(p.from), ts = Date.parse(p.ts);
+      if (!Number.isFinite(ts)) return false;
+      if (p.lwt) {
+        if (prev && prev.bootId !== p.bootId) return false;
+        if (prev && prev.deadBoot === p.bootId) return false;
+        records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
+          seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
+          lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
+          blockedReason: null, queuePending: null, deadBoot: p.bootId });
+        return true;
+      }
+      if (prev && prev.deadBoot === p.bootId) return false;
+      if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+      if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
+      if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
+      records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
+        state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
+        ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
+        queuePending: p.queuePending ?? null, deadBoot: null });
+      return true;
+    }
+    function evaluate(member, now) {
+      now = now || Date.now();
+      const r = records.get(member);
+      if (!r) return { id: member, presence: 'unknown', suspect: false,
+        lastSeen: null, queuePending: null, blockedReason: null };
+      const age = now - r.lastSeen;
+      let presence = r.state, suspect = false;
+      if (r.state !== 'offline') {
+        if (age > offlineMs) presence = 'offline';
+        else if (age > suspectMs) suspect = true;
+        else if (['ready','working','blocked'].includes(r.state) &&
+                 r.ttlMs > 0 && now - r.ts > r.ttlMs)
+          presence = 'transport-only';
+      }
+      return { id: member, presence, suspect,
+        lastSeen: new Date(r.lastSeen).toISOString(),
+        queuePending: presence === 'offline' ? null : r.queuePending,
+        blockedReason: presence === 'blocked' ? r.blockedReason : null };
+    }
+    return { apply, evaluate };
+  }
+  return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
+           createPresenceTracker };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -453,7 +530,7 @@ function mqttString(s) {
 
 class MqttWsClient {
   constructor(url, topic, onMessage, onState) {
-    this.url = url; this.topic = topic;
+    this.url = url; this.topic = topic; this.topics = [topic];
     this.onMessage = onMessage; this.onState = onState;
     this.ws = null; this.buf = new Uint8Array(0);
     this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
@@ -476,6 +553,13 @@ class MqttWsClient {
       clearInterval(this.pingTimer);
       this.onState('closed', this.closedByUser ? '已断开' : '连接已关闭（broker 可能拒绝或网络中断）');
     };
+  }
+  subscribe(topics) {
+    if (!this.ws || this.ws.readyState !== 1) { this.topics = topics; return; }
+    const id = this.packetId++;
+    const body = [(id >> 8) & 0xff, id & 0xff];
+    for (const t of topics) body.push(...mqttString(t), 1); // QoS 1
+    this.ws.send(mqttPacket(8, 0x02, body)); // SUBSCRIBE
   }
   disconnect() {
     this.closedByUser = true;
@@ -505,9 +589,7 @@ class MqttWsClient {
   handle(type, flags, body) {
     if (type === 2) { // CONNACK
       if (body[1] !== 0) { this.onState('error', 'broker 拒绝连接，代码 ' + body[1]); return; }
-      const id = this.packetId++;
-      const sub = [(id >> 8) & 0xff, id & 0xff, ...mqttString(this.topic), 1]; // QoS 1
-      this.ws.send(mqttPacket(8, 0x02, sub)); // SUBSCRIBE
+      this.subscribe(this.topics);
       this.pingTimer = setInterval(() => {
         if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(12, 0, []));
       }, 30000);
@@ -523,7 +605,8 @@ class MqttWsClient {
       if (qos === 1 && packetId !== null) {
         this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
       }
-      this.onMessage(new TextDecoder().decode(payload));
+      this.onMessage(new TextDecoder().decode(payload),
+        new TextDecoder().decode(body.slice(2, 2 + topicLen)));
     }
     // PINGRESP (13) and others: ignore
   }
@@ -552,7 +635,8 @@ function renderShell() {
     const chip = document.createElement('span');
     chip.className = 'member';
     chip.dataset.presence = m.presence;
-    let text = m.id + ' · ' + (PRESENCE_LABEL[m.presence] || m.presence);
+    chip.dataset.suspect = m.suspect ? '1' : '0';
+    let text = m.id + ' · ' + (m.suspect ? '疑似离线' : (PRESENCE_LABEL[m.presence] || m.presence));
     if (m.presence === 'blocked' && m.blockedReason) text += '（' + m.blockedReason + '）';
     if (m.queuePending) text += ' · 队列 ' + m.queuePending;
     if (m.lastSeen) text += ' · 最后 ' + fmtTs(m.lastSeen);
@@ -676,8 +760,46 @@ $('connectBtn').addEventListener('click', async () => {
     $('connectBtn').disabled = true;
     $('disconnectBtn').disabled = false;
     setStatus('连接中…');
+    const tracker = MBView.createPresenceTracker({});
+    const presenceByTopic = new Map();
+    let presenceEpoch = -1;
+    const refreshPresence = async () => {
+      const epoch = ctx.group ? ctx.group.currentEpoch : 0;
+      if (epoch === presenceEpoch) return;
+      presenceEpoch = epoch;
+      presenceByTopic.clear();
+      const topics = [];
+      for (const m of ctx.shellMembers) {
+        if (m === ctx.ownerName || !ctx.members.get(m)) continue;
+        for (const e of (epoch > 1 ? [epoch, epoch - 1] : [epoch])) {
+          const t = await MB.presenceTopic(ctx.topic, ctx.room, e, m);
+          presenceByTopic.set(t, m); topics.push(t);
+        }
+      }
+      if (client) client.subscribe([ctx.topic, ...topics]);
+    };
+    const applyPresence = () => {
+      for (const m of ctx.shellMembers) {
+        const ev = tracker.evaluate(m);
+        if (ev.presence !== 'unknown')
+          MBView.setPresence(viewModel, m, ev.presence, ev);
+      }
+      renderShell();
+    };
     client = new MqttWsClient(ctx.broker, ctx.topic,
-      (raw) => { onRawMessage(raw, ctx); },
+      async (raw, topicName) => {
+        if (presenceByTopic.has(topicName)) {
+          const member = presenceByTopic.get(topicName);
+          try {
+            const rec = await MB.verifyPresence(raw,
+              ctx.members.get(member).ed25519, member, ctx.room);
+            if (tracker.apply(rec)) applyPresence();
+          } catch { /* unverified presence never counts */ }
+          return;
+        }
+        await onRawMessage(raw, ctx);
+        refreshPresence(); // epoch may have rotated
+      },
       (state, text) => {
         setStatus(text, state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
         if (state === 'closed' || state === 'error') {
@@ -686,6 +808,8 @@ $('connectBtn').addEventListener('click', async () => {
         }
       });
     client.connect();
+    refreshPresence();
+    setInterval(applyPresence, 15000); // suspect/offline transitions
   } catch (e) {
     setStatus('错误：' + e.message, 'err');
     $('connectBtn').disabled = false;

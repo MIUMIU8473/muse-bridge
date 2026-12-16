@@ -81,3 +81,7 @@
 ## Mua 状态 (2026-12-16 owner 聚合外壳 MVP)
 - P0 owner 明文聚合外壳（feature/owner-shell-mvp）：view model 唯一契约渲染、ack/read/system 折叠、readBy 聚合、解不开显式占位、成员栏 presence 五态接口预留（blocked 必带原因）
 - 测试: shell 7/7 新增，npm test 全套见 PR
+
+## Mua 状态 (2026-12-16 presence P1)
+- P1 presence（feature/presence-p1）：签名 retained 心跳 45s 可配 + LWT、HMAC topic 混 epoch、五态+TTL、90s 疑似/180s 离线、boot/seq 防重放；daemon 发布/订阅/IPC presence/status，owner 网页端验签显示疑似标黄
+- 测试: presence 7/7 新增，npm test 全套见 PR

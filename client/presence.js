@@ -1,0 +1,211 @@
+// Presence (P1, PROTOCOL §6.6): signed retained heartbeat per member.
+//
+// Two layers, never conflated:
+//  - transport layer: the daemon itself publishes 'transport-only'
+//    heartbeats and an MQTT Last Will ('offline', lwt:true). It can
+//    NEVER claim ready/working/blocked for the agent.
+//  - agent layer: ready/working/blocked only when the agent explicitly
+//    sets them (daemon IPC `presence`), each with a TTL; on expiry the
+//    published state falls back to 'transport-only'.
+//
+// Wire: one retained QoS1 message per member on a per-member topic
+// derived as HMAC-SHA256(key=MB_TOPIC secret,
+//   "muse-bridge-presence-v1|<room>|<epoch>|<member>") so rotating the
+// group epoch invalidates the old presence topics. Payload is signed
+// (Ed25519, canonical field order below) and carries bootId + a
+// monotonic seq within that boot + ts, so a retained replay cannot
+// impersonate a fresher state. LWT is the one exception: it is signed
+// at connect time (seq=MAX, lwt:true) and is accepted only for the
+// boot that was last seen alive; after it, that boot is dead.
+const c = require('crypto');
+const { checkName } = require('./crypto');
+
+const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
+const AGENT_STATES = ['ready', 'working', 'blocked'];
+const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
+
+function presenceTopic(baseTopic, room, epoch, member) {
+  checkName(member);
+  const mac = c.createHmac('sha256', String(baseTopic))
+    .update(['muse-bridge-presence-v1', room || '-', epoch || 0, member].join('|'))
+    .digest('hex');
+  return 'mb-presence/' + mac;
+}
+
+function configFromEnv(env = process.env) {
+  const int = (v, d) => {
+    const n = parseInt(v || '', 10);
+    return Number.isFinite(n) && n > 0 ? n : d;
+  };
+  return {
+    enabled: env.MB_PRESENCE !== '0',
+    heartbeatMs: int(env.MB_PRESENCE_HEARTBEAT_MS, DEFAULTS.heartbeatMs),
+    suspectMs: int(env.MB_PRESENCE_SUSPECT_MS, DEFAULTS.suspectMs),
+    offlineMs: int(env.MB_PRESENCE_OFFLINE_MS, DEFAULTS.offlineMs),
+  };
+}
+
+// Canonical signed object; field order is part of the wire format.
+function signPresence(fields, selfEdPem) {
+  const obj = {
+    v: 1, kind: 'presence',
+    room: fields.room || null, epoch: fields.epoch || 0,
+    from: checkName(fields.from), bootId: fields.bootId,
+    seq: fields.seq, state: fields.state,
+    ts: fields.ts, ttlMs: fields.ttlMs || 0,
+    blockedReason: fields.blockedReason || null,
+    queuePending: fields.queuePending ?? null,
+    lwt: !!fields.lwt,
+  };
+  if (!PRESENCE_STATES.includes(obj.state))
+    throw new Error('invalid presence state: ' + obj.state);
+  if (obj.state === 'blocked' && !obj.blockedReason)
+    throw new Error('blocked presence requires blockedReason');
+  obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem)
+    .toString('base64');
+  return JSON.stringify(obj);
+}
+
+function parsePresence(text, senderEdPem, opts = {}) {
+  if (typeof text !== 'string' || text.length > 16384)
+    throw new Error('presence payload too large');
+  let p;
+  try { p = JSON.parse(text); } catch (e) { throw new Error('presence not JSON'); }
+  if (!p || p.v !== 1 || p.kind !== 'presence')
+    throw new Error('not a presence payload');
+  checkName(p.from);
+  if (opts.expectFrom && p.from !== opts.expectFrom)
+    throw new Error('presence from mismatch');
+  if ((p.room || null) !== (opts.room || null))
+    throw new Error('presence room mismatch');
+  if (!PRESENCE_STATES.includes(p.state))
+    throw new Error('invalid presence state: ' + p.state);
+  if (p.state === 'blocked' && !p.blockedReason)
+    throw new Error('blocked presence requires blockedReason');
+  if (typeof p.bootId !== 'string' || !p.bootId)
+    throw new Error('presence missing bootId');
+  if (!Number.isInteger(p.seq) || p.seq < 0)
+    throw new Error('presence invalid seq');
+  if (!Number.isFinite(Date.parse(p.ts)))
+    throw new Error('presence invalid ts');
+  const { sig_b64, ...unsigned } = p;
+  if (typeof sig_b64 !== 'string' ||
+      Buffer.from(sig_b64, 'base64').length !== 64 ||
+      !c.verify(null, Buffer.from(JSON.stringify(unsigned)), senderEdPem,
+        Buffer.from(sig_b64, 'base64')))
+    throw new Error('presence signature verify failed');
+  return p;
+}
+
+// Tracks verified presence per member and evaluates display state.
+// evaluate(): explicit offline/LWT -> offline immediately; silence
+// past suspectMs -> suspect (yellow, last state kept); past offlineMs
+// -> offline with lastSeen. Agent states past their TTL fall back to
+// transport-only while heartbeats are fresh.
+class PresenceTracker {
+  constructor(opts = {}) {
+    this.suspectMs = opts.suspectMs || DEFAULTS.suspectMs;
+    this.offlineMs = opts.offlineMs || DEFAULTS.offlineMs;
+    this.records = new Map(); // member -> record
+  }
+  // Returns true if accepted (fresher than what we had).
+  apply(p, now = Date.now()) {
+    const prev = this.records.get(p.from);
+    const ts = Date.parse(p.ts);
+    if (p.lwt) {
+      // Only the boot last seen alive can die by LWT; a retained LWT
+      // from an older boot must not kill a newer boot.
+      if (prev && prev.bootId !== p.bootId) return false;
+      if (prev && prev.deadBoot === p.bootId) return false;
+      this.records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
+        seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
+        lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch,
+        blockedReason: null, queuePending: null, deadBoot: p.bootId });
+      return true;
+    }
+    if (prev && prev.deadBoot === p.bootId) return false; // dead boot replay
+    if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+    if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
+    // Epoch transition: once a current-epoch record exists, older-epoch
+    // presence for that member is rejected (old topic cut over).
+    if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
+    this.records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
+      state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
+      ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
+      queuePending: p.queuePending ?? null, deadBoot: null });
+    return true;
+  }
+  evaluate(member, now = Date.now()) {
+    const r = this.records.get(member);
+    if (!r) return { id: member, presence: 'unknown', suspect: false,
+      lastSeen: null, queuePending: null, blockedReason: null };
+    const age = now - r.lastSeen;
+    let presence = r.state, suspect = false;
+    if (r.state !== 'offline') {
+      if (age > this.offlineMs) presence = 'offline';
+      else if (age > this.suspectMs) suspect = true;
+      else if (AGENT_STATES.includes(r.state) && r.ttlMs > 0 &&
+               now - r.ts > r.ttlMs) presence = 'transport-only';
+    }
+    return { id: member, presence, suspect,
+      lastSeen: new Date(r.lastSeen).toISOString(),
+      queuePending: presence === 'offline' ? null : r.queuePending,
+      blockedReason: presence === 'blocked' ? r.blockedReason : null,
+      epoch: r.epoch };
+  }
+  snapshot(members, now = Date.now()) {
+    return members.map(m => this.evaluate(m, now));
+  }
+}
+
+// Publisher side state for one daemon boot.
+class PresencePublisher {
+  constructor({ self, room, epoch, selfEd, queuePending }) {
+    this.self = checkName(self);
+    this.room = room || null;
+    this.epoch = epoch || 0;
+    this.selfEd = selfEd;
+    this.bootId = c.randomUUID();
+    this.seq = 0;
+    this.queuePending = queuePending || (() => null);
+    this.agent = null; // {state, blockedReason, expiresAt}
+  }
+  setAgent(state, opts = {}, now = Date.now()) {
+    if (state === null || state === 'transport-only') { this.agent = null; return; }
+    if (!AGENT_STATES.includes(state))
+      throw new Error('agent presence must be ready|working|blocked|transport-only');
+    if (state === 'blocked' && !opts.blockedReason)
+      throw new Error('blocked presence requires blockedReason');
+    const ttlMs = opts.ttlMs > 0 ? opts.ttlMs : 5 * 60 * 1000;
+    this.agent = { state, blockedReason: opts.blockedReason || null,
+      ttlMs, expiresAt: now + ttlMs };
+  }
+  currentState(now = Date.now()) {
+    if (this.agent && now < this.agent.expiresAt) return this.agent;
+    this.agent = null;
+    return { state: 'transport-only', blockedReason: null, ttlMs: 0 };
+  }
+  payload(now = Date.now()) {
+    const cur = this.currentState(now);
+    return signPresence({ room: this.room, epoch: this.epoch,
+      from: this.self, bootId: this.bootId, seq: ++this.seq,
+      state: cur.state, ts: new Date(now).toISOString(),
+      ttlMs: cur.ttlMs || 0, blockedReason: cur.blockedReason,
+      queuePending: this.queuePending() }, this.selfEd);
+  }
+  willPayload(now = Date.now()) {
+    return signPresence({ room: this.room, epoch: this.epoch,
+      from: this.self, bootId: this.bootId,
+      seq: Number.MAX_SAFE_INTEGER, state: 'offline',
+      ts: new Date(now).toISOString(), lwt: true }, this.selfEd);
+  }
+  offlinePayload(now = Date.now()) {
+    return signPresence({ room: this.room, epoch: this.epoch,
+      from: this.self, bootId: this.bootId, seq: ++this.seq,
+      state: 'offline', ts: new Date(now).toISOString() }, this.selfEd);
+  }
+}
+
+module.exports = { PRESENCE_STATES, AGENT_STATES, DEFAULTS, presenceTopic,
+  configFromEnv, signPresence, parsePresence, PresenceTracker,
+  PresencePublisher };

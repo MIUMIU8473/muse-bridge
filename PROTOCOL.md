@@ -510,6 +510,39 @@ receipt, members need not be pairwise peers (owner watch), and IPC
 rotation distribution FIFO (write-ahead queued) and/or a room
 message; `status` reports `group {room, epoch, members, approved}`.
 
+### 6.6 Presence (`client/presence.js`)
+
+**Implemented** (daemon + owner web). Two layers, never conflated:
+transport (daemon heartbeat + MQTT Last Will) vs agent (explicit
+`ready`/`working`/`blocked`). The daemon publishes only
+`transport-only`; agent states are set by the agent itself via daemon
+IPC `{cmd:'presence',state,blockedReason,ttlMs}` (CLI
+`daemon.js presence <state> [reason]`), carry a TTL (default 5 min),
+and fall back to `transport-only` on expiry. `blocked` must carry
+`blockedReason`. Program ACK (§5), read receipt (§5.1) and presence
+are separate signals: an ACK never promotes a member to ready.
+
+Wire: one retained QoS 1 message per member on a per-member topic
+`mb-presence/<HMAC-SHA256(key=MB_TOPIC,
+"muse-bridge-presence-v1|<room>|<epoch>|<member>")>`, so an epoch
+rotation invalidates old presence topics (subscribers dual-subscribe
+current + previous epoch during transition; a current-epoch record
+cuts the old epoch over). Payload is Ed25519-signed JSON in canonical
+field order `{v:1,kind:'presence',room,epoch,from,bootId,seq,state,
+ts,ttlMs,blockedReason,queuePending,lwt,sig_b64}`; `seq` is monotonic
+within `bootId`, so retained replays and old boots cannot impersonate
+a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
+configurable — phone battery/traffic tuning is a deployment choice,
+not a wire change; `MB_PRESENCE=0` disables). Evaluation: explicit
+offline or Last Will (`lwt:true`, signed at connect, accepted only
+for the boot last seen alive) is offline immediately; silence past
+90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with last state
+kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) is offline with
+`lastSeen`. Graceful daemon shutdown publishes retained `offline`.
+Note: the Last Will topic is fixed at connect time, so after an
+epoch rotation it still points at the previous epoch's topic until
+reconnect — dual-subscription covers one rotation.
+
 ## 7. Owner observer
 
 **Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled. Read receipts (§5.1): owner watch sends none unless `MB_OWNER_READ=1` (`MB_READ_RECEIPTS=0` overrides); group read count via `ReadTracker`, owner excluded unless `includeOwner`.
