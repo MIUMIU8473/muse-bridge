@@ -149,13 +149,15 @@ const run = (args, env, input) => new Promise((resolve) => {
   check('supervisor config defaults + backoff capped', () => {
     const cfg = supervisorConfigFromEnv({});
     assert.deepStrictEqual(cfg, { maxRestarts: 5, backoffMs: 1000,
-      maxBackoffMs: 60000, stableMs: 60000 });
+      maxBackoffMs: 60000, stableMs: 60000, heartbeatMs: 15000 });
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_HEARTBEAT_MS: '200' }).heartbeatMs, 200);
     assert.deepStrictEqual([1, 2, 3, 4, 5, 9].map(n => restartDelayMs(n, cfg)),
       [1000, 2000, 4000, 8000, 16000, 60000]);
     assert.strictEqual(supervisorConfigFromEnv(
       { MB_SUPERVISOR_MAX_RESTARTS: '2' }).maxRestarts, 2);
   });
-  check('readSupervisorStatus: summary, checkedAt fresh, no pids', () => {
+  check('readSupervisorStatus: updatedAt only, never reader-freshened, no pids', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-status-'));
     const sock = path.join(dir, 'daemon.sock');
     const now = Date.parse('2026-12-16T05:00:00Z');
@@ -164,6 +166,8 @@ const run = (args, env, input) => new Promise((resolve) => {
       supervisorPid: 111, childPid: 222, totalRestarts: 7,
       consecutiveRestarts: 5, gaveUp: true,
       lastExit: { at: '2026-12-16T04:00:00.000Z', code: 1, signal: null, uptimeMs: 10 },
+      intentionalStop: false, stopReason: null,
+      config: { heartbeatMs: 15000 },
       updatedAt: '2026-12-16T04:00:00.000Z' }));
     const st = readSupervisorStatus(sock, { MB_SUPERVISED: '1' }, now);
     assert.strictEqual(st.supervised, true);
@@ -172,7 +176,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.gaveUp, true);
     assert.strictEqual(st.lastExit.code, 1);
     assert.strictEqual(st.updatedAt, '2026-12-16T04:00:00.000Z');
-    assert.strictEqual(st.checkedAt, '2026-12-16T05:00:00.000Z');
+    assert.strictEqual(st.heartbeatMs, 15000);
+    assert.ok(!('checkedAt' in st)); // reader must not freshen freshness
     assert.ok(!('supervisorPid' in st) && !('childPid' in st));
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -187,7 +192,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     MB_DAEMON_SOCKET: path.join(root2, 'daemon.sock'),
     MB_QUEUE_FILE: path.join(root2, 'queue.json'),
     MB_DEDUP_FILE: path.join(root2, 'dedup.json'),
-    MB_SUPERVISOR_BACKOFF_MS: '50', MB_SUPERVISOR_MAX_BACKOFF_MS: '100' };
+    MB_SUPERVISOR_BACKOFF_MS: '50', MB_SUPERVISOR_MAX_BACKOFF_MS: '100',
+    MB_SUPERVISOR_HEARTBEAT_MS: '200' };
   delete senv.MB_ROOM;
   const statePath = path.join(root2, 'daemon-supervisor.json');
   const readState = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -210,6 +216,13 @@ const run = (args, env, input) => new Promise((resolve) => {
     check('supervised daemon reports supervised=true', () => {
       assert.strictEqual(st1.supervised, true);
       assert.ok(readState().childPid > 0);
+    });
+    const hb1 = readState().updatedAt;
+    await new Promise(r => setTimeout(r, 550));
+    check('supervisor heartbeat rewrites state file periodically', () => {
+      assert.ok(Date.parse(readState().updatedAt) > Date.parse(hb1),
+        hb1 + ' -> ' + readState().updatedAt);
+      assert.strictEqual(readState().config.heartbeatMs, 200);
     });
     const dup = await run(['supervise'], senv);
     check('second supervisor refused by lock', () => {
@@ -243,6 +256,8 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.strictEqual(se.code, 0, supErr);
       assert.strictEqual(fs.existsSync(senv.MB_DAEMON_SOCKET), false);
       assert.ok(!fs.existsSync(path.join(root2, 'daemon-supervisor.lock')));
+      assert.strictEqual(readState().intentionalStop, true);
+      assert.strictEqual(readState().stopReason, 'ipc-stop');
     });
     assert.strictEqual(await daemonRunning(senv.MB_DAEMON_SOCKET), false);
   } finally {

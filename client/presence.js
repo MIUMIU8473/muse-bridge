@@ -47,10 +47,12 @@ function configFromEnv(env = process.env) {
 
 // Supervisor summary carried in the signed heartbeat so the owner
 // shell can tell a crash loop (gaveUp) from a plain offline member.
-// No pids: counts/exit reason only. updatedAt is when the supervisor
-// last persisted a change (start/exit - it legitimately ages during a
-// stable run); checkedAt is when the daemon last read the state
-// file, and is what staleness is judged by.
+// No pids: counts/exit reason only. The supervisor rewrites its
+// state file every heartbeatMs (default 15s, also during backoff),
+// so updatedAt alone judges freshness: stale past 3 cycles (45s
+// default). Nothing reader-side may refresh it. gaveUp is the main
+// state, stale secondary; intentionalStop (IPC stop) is distinct
+// and never accidental-stale.
 function normalizeSupervisor(sup) {
   if (sup === null || sup === undefined) return null;
   if (typeof sup !== 'object' || Array.isArray(sup))
@@ -79,8 +81,12 @@ function normalizeSupervisor(sup) {
   return { supervised: !!sup.supervised,
     consecutiveRestarts: count(sup.consecutiveRestarts),
     totalRestarts: count(sup.totalRestarts),
-    gaveUp: !!sup.gaveUp, lastExit,
-    updatedAt: stamp(sup.updatedAt), checkedAt: stamp(sup.checkedAt) };
+    gaveUp: !!sup.gaveUp,
+    intentionalStop: !!sup.intentionalStop,
+    stopReason: typeof sup.stopReason === 'string' && sup.stopReason
+      ? sup.stopReason : null,
+    heartbeatMs: count(sup.heartbeatMs), lastExit,
+    updatedAt: stamp(sup.updatedAt) };
 }
 
 // Canonical signed object; field order is part of the wire format.
@@ -195,17 +201,21 @@ class PresenceTracker {
       else if (AGENT_STATES.includes(r.state) && r.ttlMs > 0 &&
                now - r.ts > r.ttlMs) presence = 'transport-only';
     }
-    // Stale = daemon has not re-checked the supervisor state file
-    // within the suspect window. updatedAt ageing alone is NOT stale:
-    // it only moves on start/exit, so a stable run ages it legitimately.
+    // Stale = supervisor state file updatedAt older than 3 heartbeat
+    // cycles (45s at the 15s default). Only updatedAt counts; no
+    // reader-side timestamp may freshen it. Intentional stop is
+    // distinct, never stale. gaveUp stays the main state in the UI,
+    // stale is secondary information.
     const sup = r.supervisor || null;
-    const checked = sup && sup.checkedAt ? Date.parse(sup.checkedAt) : NaN;
+    const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
+    const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
     return { id: member, presence, suspect,
       lastSeen: new Date(r.lastSeen).toISOString(),
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
       supervisor: sup,
-      supervisorStale: !!sup && !(now - checked <= this.suspectMs),
+      supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
+        !(now - updated <= staleMs),
       epoch: r.epoch };
   }
   snapshot(members, now = Date.now()) {
@@ -257,11 +267,12 @@ class PresencePublisher {
       seq: Number.MAX_SAFE_INTEGER, state: 'offline',
       ts: new Date(now).toISOString(), lwt: true }, this.selfEd);
   }
-  offlinePayload(now = Date.now()) {
+  offlinePayload(now = Date.now(), supervisorOverride) {
     return signPresence({ room: this.room, epoch: this.epoch,
       from: this.self, bootId: this.bootId, seq: ++this.seq,
       state: 'offline', ts: new Date(now).toISOString(),
-      supervisor: this.supervisor ? this.supervisor(now) : null },
+      supervisor: supervisorOverride !== undefined ? supervisorOverride
+        : (this.supervisor ? this.supervisor(now) : null) },
       this.selfEd);
   }
 }

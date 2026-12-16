@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- supervisor 定版口径：状态文件 15s 周期心跳写盘（MB_SUPERVISOR_HEARTBEAT_MS 可配，覆盖退避等待与稳定长跑），stale 只认文件 updatedAt、阈值 45s=3 个周期，界面/读取侧不得刷新冒充新鲜；gaveUp 为主状态、stale 次级，IPC stop 以 intentionalStop/stopReason 单独区分不标意外 stale（签名 offline 心跳同步携带）；presence/owner 网页同判定，新鲜/过期/主动停止均有测试
 - owner 聚合壳并入 supervisor 状态：presence 签名心跳带 supervisor 摘要（supervised/consecutiveRestarts/totalRestarts/gaveUp/lastExit/updatedAt/checkedAt，不带 pid），owner 成员 chip 显示保活中/已放弃（达上限）/无保活、连续与累计重启、最近退出；stale 以 checkedAt 超 suspect 阈值判定（updatedAt 只在启动/退出落盘、稳定运行变旧不算 stale），gaveUp 在 offline 时仍明示；daemon status 同步报 supervisor
 - daemon 保活 supervisor（PROTOCOL §6.5）：autostart 改为拉起 supervisor 守护 daemon，外部被杀/信号/非零退出自动拉起，退出原因（code/signal/uptime）与重启次数/间隔落盘 daemon-supervisor.json 并写 daemon.log；指数退避（1s 起翻倍封顶 60s）、连续重启默认上限 5 次、稳定运行 60s 清零连续计数，达上限放弃并大声报错不掩盖真故障；IPC stop（exit 0）不误重启，信号退出改 143/130，supervisor 锁防重复，status 报 supervised，MB_SUPERVISOR=0 回退旧直拉
 - presence 缺口修复：同 boot 旧 ts + 更高 seq 的心跳不再被接受（client tracker 与 owner 网页端同逻辑），lastSeen 不回退、在线成员不会被迟到心跳直接打成 offline；presence 隔离实测全过（90s 疑似/180s 离线/resume/旧 seq 防重放）
