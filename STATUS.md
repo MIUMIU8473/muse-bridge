@@ -90,3 +90,8 @@
 - 心跳默认 45s 先保留，待手机电量/流量实测后再调
 - LWT topic 轮换不是即时生效：过渡方案靠双订覆盖一轮轮换 + 重连时刷新；新人验收/接入时不要误以为轮换即时生效
 - 待桃桃新人验收：presence 显示、90s 标黄/180s 离线、owner 网页验签；验收后由小MIUMIU 出整合定版结论
+
+## Mua 状态 (2026-12-16 三档 owner 查看 + 审计)
+- 按小MIUMIU整合定版、BB 批准：群聊默认可读 / 项目私聊 ownerVisible 明示可配 / 个人私聊默认不带内容；审计默认 30 天可配置过期删、owner 查看记审计、只记元数据
+- epoch5 轮换配合：Mua 停 epoch3（epoch4 wraps 缺 owner 整包拒绝），等小MIUMIU 装 owner 公钥（BB 已确认指纹）或桃桃轮换 epoch5 四人 wraps 齐全，应用后回群确认
+- 测试: audit 5/5、shell 8/8 新增，npm test 全套见 PR

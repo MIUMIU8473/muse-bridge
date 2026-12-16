@@ -101,4 +101,24 @@ check('presence five states; blocked without reason rejected', () => {
   assert.throws(() => MBView.setPresence(v, 'mua', 'online'), /invalid presence/);
 });
 
+check('three-tier visibility + audit 30d prune + owner-view audit', () => {
+  assert.match(MBView.visibilityLabel('group'), /默认可读/);
+  assert.match(MBView.visibilityLabel('personal-private'), /不带内容/);
+  const v = MBView.createViewModel({ room: 'muc-3' });
+  assert.strictEqual(v.auditRetentionDays, 30);
+  assert.strictEqual(v.visibility.projectPrivate, false);
+  MBView.ingest(v, { from: 'mua', id: 'v1', ts: T('01'), status: 'ok',
+    inner: { type: 'visibility-change', scope: 'project-private', ownerVisible: true } });
+  assert.strictEqual(v.visibility.projectPrivate, true);
+  assert.match(v.messages[0].body, /已开启/);
+  assert.match(v.messages[0].body, /envelope 仍可被 owner 解密/);
+  MBView.ingest(v, { from: 'mua', id: 'm9', ts: T('02'), status: 'ok',
+    inner: { type: 'msg', body: 'hi' } });
+  assert.ok(v.audit.some((e) => e.type === 'owner-view' && e.mid === 'm9'));
+  assert.ok(!JSON.stringify(v.audit).includes('hi'));
+  const old = [{ ts: '2026-11-01T00:00:00Z', type: 'owner-view' }];
+  assert.deepStrictEqual(
+    [...MBView.pruneAudit(old, 30, Date.parse('2026-12-16T00:00:00Z'))], []);
+});
+
 console.log(`shell-test: ${passed} passed`);
