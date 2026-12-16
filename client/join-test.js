@@ -212,4 +212,39 @@ check('unchecked approval snapshot survives later appended check', () => {
   assert.strictEqual(last.checkedBy, 'taotao');
 });
 
+check('idempotent replay still appends a carried fingerprint check', () => {
+  const s = createJoinStore();
+  const fp = '9'.repeat(64);
+  const a = s.submit({ track: 'apply', candidateId: 'n15',
+    room: 'muc-3', fingerprint: fp, idempotencyKey: 'req-n15-1' });
+  s.decide(a.record.id, 'approved'); // unchecked at decision
+  // Same key, now carrying a mismatch: audit appended, status kept,
+  // decision snapshot untouched — never silently dropped.
+  const replay = s.submit({ track: 'apply', candidateId: 'n15',
+    room: 'muc-3', fingerprint: fp, idempotencyKey: 'req-n15-1',
+    expectedFingerprint: 'a'.repeat(64),
+    fingerprintCheck: { checkedBy: 'miumiu' } });
+  assert.strictEqual(replay.replayed, true);
+  assert.strictEqual(replay.record.id, a.record.id);
+  assert.strictEqual(a.record.status, 'approved');
+  assert.strictEqual(a.record.fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(a.record.fingerprintCheckAtDecision, 'unchecked');
+  const last = a.record.transitions[a.record.transitions.length - 1];
+  assert.strictEqual(last.reason, 'fingerprint-check');
+  assert.strictEqual(last.previousFingerprintCheck, 'unchecked');
+  assert.strictEqual(last.checkedBy, 'miumiu');
+  // Replaying the same result again is a pure no-op.
+  const n = a.record.transitions.length;
+  s.submit({ track: 'apply', candidateId: 'n15', room: 'muc-3',
+    fingerprint: fp, idempotencyKey: 'req-n15-1',
+    expectedFingerprint: 'a'.repeat(64),
+    fingerprintCheck: { checkedBy: 'miumiu' } });
+  assert.strictEqual(a.record.transitions.length, n);
+  // A replay carrying only 'unchecked' never downgrades the record.
+  s.submit({ track: 'apply', candidateId: 'n15', room: 'muc-3',
+    fingerprint: fp, idempotencyKey: 'req-n15-1' });
+  assert.strictEqual(a.record.fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(a.record.transitions.length, n);
+});
+
 console.log(`join-test: ${passed} passed`);

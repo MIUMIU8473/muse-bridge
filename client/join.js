@@ -142,6 +142,12 @@ function createJoinStore(opts) {
     // whatever state it reached — a replay after rejection stays
     // rejected and creates nothing. Reusing a key for a different
     // candidate/room/fingerprint is a conflict, not a merge.
+    // One exception to replay purity: a real fingerprint-check result
+    // carried by the replay is still appended to the audit history
+    // (same-result/unchecked stays a no-op, status never flips), so a
+    // mismatch can never be silently dropped just because it arrived
+    // under an already-seen key. recordFingerprintCheck remains the
+    // explicit entry for a standalone later check.
     if (v.idempotencyKey) {
       const replay = records.find((r) =>
         (r.idempotencyKeys || []).includes(v.idempotencyKey));
@@ -150,6 +156,9 @@ function createJoinStore(opts) {
             replay.room !== v.room ||
             replay.fingerprint !== v.fingerprint)
           throw new Error('idempotencyKey already used for a different join request');
+        if (applyFingerprintCheck(replay, v.fingerprintCheck, ts)) {
+          replay.updatedAt = ts; persist();
+        }
         return { record: replay, created: false, replayed: true };
       }
     }
