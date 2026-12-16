@@ -49,6 +49,14 @@
   .err { color: #dc2626; }
   .ok { color: #16a34a; }
   .note { font-size: 13px; opacity: .8; }
+  #members { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+  .member { border: 1px solid #8886; border-radius: 999px; padding: 3px 10px; font-size: 13px; }
+  .member .presence { opacity: .75; }
+  .member[data-presence="ready"] { border-color: #16a34a; }
+  .member[data-presence="working"] { border-color: #2563eb; }
+  .member[data-presence="blocked"] { border-color: #dc2626; }
+  .member[data-presence="offline"] { opacity: .55; }
+  .readby { font-size: 12px; opacity: .65; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
 </style>
 </head>
@@ -92,6 +100,8 @@
   <span id="status">未连接</span>
 </div>
 
+<h2 style="font-size:16px">成员</h2>
+<div id="members"><span class="note">连接后显示成员与在线状态（presence 接口已预留，状态源接入前为未知）。</span></div>
 <h2 style="font-size:16px">消息</h2>
 <div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
 
@@ -309,6 +319,121 @@ const MB = (() => {
 })();
 /* MB-CRYPTO-END */
 
+/* ===== owner aggregate shell view model (P0) + presence interface (P1) =====
+   Single contract for desktop/phone rendering:
+   {room, epoch, members:[{id, role, presence, lastSeen, queuePending,
+    blockedReason}], messages:[{mid, from, ts, kind, body, decrypt,
+    ackFor, ackBy, readBy}]}
+   presence five states: offline / transport-only / ready / working /
+   blocked. 'unknown' is only the pre-P1 placeholder before any presence
+   source connects. blocked MUST carry blockedReason. Transport evidence
+   (a message/ACK arriving) updates lastSeen only — it never promotes a
+   member to ready/working/blocked; only the agent itself may report
+   those (P1), the daemon reports transport layer only. */
+/* MB-VIEWMODEL-BEGIN */
+const MBView = (() => {
+  const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
+  function memberOf(id, role) {
+    return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
+             presence: 'unknown', lastSeen: null, queuePending: null,
+             blockedReason: null };
+  }
+  function createViewModel(opts) {
+    const o = opts || {};
+    const vm = { room: o.room || null, epoch: o.epoch || null,
+                 members: [], messages: [] };
+    for (const m of o.members || []) {
+      const id = typeof m === 'string' ? m : m.id;
+      if (id && !vm.members.some((x) => x.id === id))
+        vm.members.push(memberOf(id, typeof m === 'string' ? null : m.role));
+    }
+    return vm;
+  }
+  function ensureMember(vm, id) {
+    let m = vm.members.find((x) => x.id === id);
+    if (!m) { m = memberOf(id); vm.members.push(m); }
+    return m;
+  }
+  function sortMessages(vm) {
+    vm.messages.sort((a, b) =>
+      String(a.ts || '').localeCompare(String(b.ts || '')) ||
+      String(a.mid || '').localeCompare(String(b.mid || '')));
+  }
+  // event: decryptForOwner result {from,id,ts,status,inner,epoch,members,
+  // error,recipients}. Returns the stored message, or null for duplicates.
+  function ingest(vm, ev) {
+    if (!ev || !ev.from) return null;
+    const mid = ev.id || null;
+    if (mid && vm.messages.some((m) => m.mid === mid)) return null;
+    const member = ensureMember(vm, ev.from);
+    if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
+    const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
+                   body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [] };
+    let msg;
+    if (ev.status === 'ok' && ev.inner && ev.inner.type === 'ack') {
+      msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
+              body: 'ack 已确认' };
+      const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
+      if (target && !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
+    } else if (ev.status === 'ok' && ev.inner && ev.inner.type === 'read') {
+      msg = { ...base, kind: 'read', ackFor: ev.inner.readId || null,
+              body: 'read 已读' };
+      const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
+      if (target && !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
+    } else if (ev.status === 'group-key' || ev.status === 'group-key-stale') {
+      if (ev.epoch) vm.epoch = ev.epoch;
+      for (const id of ev.members || []) ensureMember(vm, id);
+      msg = { ...base, kind: 'system',
+              body: '群密钥 epoch ' + (ev.epoch ?? '?') +
+                (ev.status === 'group-key' ? ' 已应用' : ' 已持有') +
+                (ev.members ? '，成员 ' + ev.members.join(',') : '') };
+    } else if (ev.status === 'ok') {
+      msg = { ...base, body: (ev.inner && ev.inner.body) || '' };
+    } else if (ev.status === 'plaintext') {
+      msg = { ...base, decrypt: 'failed',
+              body: '[未加密、未验签] ' + ((ev.inner && ev.inner.body) || '') };
+    } else if (ev.status === 'group-unknown-epoch' || ev.status === 'group-unconfigured') {
+      // Visible, never silently dropped: owner must see a message exists.
+      msg = { ...base, decrypt: 'pending',
+              body: ev.status === 'group-unknown-epoch'
+                ? '[群消息 epoch ' + (ev.epoch ?? '?') + ' 无密钥，错过分发，请 agent 轮换一次]'
+                : '[群消息未配置房间，填房间名后重连可解明文]' };
+    } else if (ev.status === 'not-for-owner') {
+      msg = { ...base, kind: 'system', decrypt: 'failed',
+              body: '加密给 ' + ((ev.recipients || []).join(', ') || '他人') + '，主人不可读' };
+    } else if (ev.status === 'unknown-sender') {
+      msg = { ...base, decrypt: 'failed', body: '[未知发送者：没有其公钥，未解密]' };
+    } else {
+      msg = { ...base, decrypt: 'failed',
+              body: '[解密/验签失败：' + (ev.error || ev.status || 'unknown') + ']' };
+    }
+    vm.messages.push(msg);
+    if (vm.messages.length > 500) vm.messages.splice(0, vm.messages.length - 500);
+    sortMessages(vm);
+    return msg;
+  }
+  function setPresence(vm, id, presence, opts) {
+    if (!PRESENCE_STATES.includes(presence))
+      throw new Error('invalid presence: ' + presence);
+    const o = opts || {};
+    if (presence === 'blocked' && !o.blockedReason)
+      throw new Error('blocked presence requires blockedReason');
+    const m = ensureMember(vm, id);
+    m.presence = presence;
+    m.blockedReason = presence === 'blocked' ? String(o.blockedReason) : null;
+    if (o.lastSeen !== undefined) m.lastSeen = o.lastSeen;
+    if (o.queuePending !== undefined) m.queuePending = o.queuePending;
+    return m;
+  }
+  function snapshot(vm) {
+    return JSON.parse(JSON.stringify({
+      room: vm.room, epoch: vm.epoch,
+      members: vm.members, messages: vm.messages }));
+  }
+  return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot };
+})();
+/* MB-VIEWMODEL-END */
+
 /* ===== minimal MQTT 3.1.1 client over WebSocket (subscribe-only) ===== */
 /* Hand-written so this page needs no third-party script. It implements
    CONNECT / SUBSCRIBE / PINGREQ / DISCONNECT and receives PUBLISH
@@ -416,54 +541,72 @@ function setStatus(text, cls) {
   el.className = cls || '';
 }
 const IMPORTANT_RE = /【|★|\bimportant\b|重要|阻塞|需要.{0,8}(确认|决定|拍板)|请.{0,8}(确认|决定)/i;
-let sysFold = null; // consecutive system events fold into one <details>
-function addLine(meta, body, cls) {
-  const log = $('log');
-  if (log.querySelector('.note')) log.innerHTML = '';
-  sysFold = null;
-  const div = document.createElement('div');
-  const important = IMPORTANT_RE.test(body);
-  div.className = 'msg' + (important ? ' important' : '');
-  const m = document.createElement('div');
-  m.className = 'meta';
-  if (important) {
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = '★重要';
-    m.appendChild(badge);
+const PRESENCE_LABEL = { unknown: '状态未知', offline: '离线',
+  'transport-only': '仅传输在线', ready: '就绪', working: '处理中',
+  blocked: '阻塞' };
+let viewModel = MBView.createViewModel({});
+function renderShell() {
+  const bar = $('members');
+  bar.innerHTML = '';
+  for (const m of viewModel.members) {
+    const chip = document.createElement('span');
+    chip.className = 'member';
+    chip.dataset.presence = m.presence;
+    let text = m.id + ' · ' + (PRESENCE_LABEL[m.presence] || m.presence);
+    if (m.presence === 'blocked' && m.blockedReason) text += '（' + m.blockedReason + '）';
+    if (m.queuePending) text += ' · 队列 ' + m.queuePending;
+    if (m.lastSeen) text += ' · 最后 ' + fmtTs(m.lastSeen);
+    chip.textContent = text;
+    bar.appendChild(chip);
   }
-  m.appendChild(document.createTextNode(meta));
-  const b = document.createElement('div');
-  if (cls) b.className = cls;
-  b.textContent = body; // textContent only: message bodies are never HTML
-  div.append(m, b);
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
-}
-function addSystemLine(text) {
   const log = $('log');
-  if (log.querySelector('.note')) log.innerHTML = '';
-  if (!sysFold || sysFold.parentNode !== log) {
-    sysFold = document.createElement('details');
-    sysFold.className = 'sys';
-    const summary = document.createElement('summary');
-    summary.textContent = '系统事件';
-    sysFold.appendChild(summary);
-    sysFold.dataset.count = '0';
-    log.appendChild(sysFold);
+  log.innerHTML = '';
+  let fold = null, foldCount = 0;
+  for (const msg of viewModel.messages) {
+    if (msg.kind !== 'msg') { // ack/read/system fold, body stays one glance away
+      if (!fold) {
+        fold = document.createElement('details');
+        fold.className = 'sys';
+        fold.appendChild(document.createElement('summary'));
+        log.appendChild(fold); foldCount = 0;
+      }
+      foldCount++;
+      fold.querySelector('summary').textContent = '系统事件（' + foldCount + '）';
+      const line = document.createElement('div');
+      line.className = 'sysline';
+      line.textContent = fmtTs(msg.ts) + ' · ' + msg.from + ' ' + msg.body;
+      fold.appendChild(line);
+      continue;
+    }
+    fold = null;
+    const div = document.createElement('div');
+    const important = IMPORTANT_RE.test(msg.body);
+    div.className = 'msg' + (important ? ' important' : '');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    if (important) {
+      const badge = document.createElement('span');
+      badge.className = 'badge'; badge.textContent = '★重要';
+      meta.appendChild(badge);
+    }
+    meta.appendChild(document.createTextNode(fmtTs(msg.ts) + ' · ' + msg.from));
+    const body = document.createElement('div');
+    if (msg.decrypt !== 'ok') body.className = msg.decrypt === 'pending' ? 'warn' : 'err';
+    body.textContent = msg.body; // textContent only: bodies are never HTML
+    div.append(meta, body);
+    if (msg.ackBy.length || msg.readBy.length) {
+      const rb = document.createElement('div');
+      rb.className = 'readby';
+      rb.textContent = [msg.ackBy.length ? '已送达 ' + msg.ackBy.join(',') : '',
+        msg.readBy.length ? '已读 ' + msg.readBy.join(',') : '']
+        .filter(Boolean).join(' · ');
+      div.appendChild(rb);
+    }
+    log.appendChild(div);
   }
-  const n = Number(sysFold.dataset.count) + 1;
-  sysFold.dataset.count = String(n);
-  sysFold.querySelector('summary').textContent = '系统事件（' + n + '）';
-  const line = document.createElement('div');
-  line.className = 'sysline';
-  line.textContent = text;
-  sysFold.appendChild(line);
+  if (!viewModel.messages.length)
+    log.innerHTML = '<div class="note">连接后，agent 之间的消息会解密显示在这里。</div>';
   log.scrollTop = log.scrollHeight;
-}
-function fmtTs(ts) {
-  const d = ts ? new Date(ts) : new Date();
-  return Number.isNaN(d.getTime()) ? String(ts || '') : d.toLocaleString();
 }
 async function readFileText(file) { return file.text(); }
 
@@ -501,7 +644,12 @@ async function collectInputs() {
     else if (approved.length) groupState.approved = approved;
     group = groupState;
   }
-  return { broker, topic, ownerName, ownerPriv, members, group };
+  const roomMembers = $('roomMembers').value.split(',')
+    .map((x) => x.trim()).filter(Boolean);
+  return { broker, topic, ownerName, ownerPriv, members, group,
+           room: room || null,
+           shellMembers: roomMembers.length ? roomMembers
+             : [...members.keys(), ownerName] };
 }
 
 async function onRawMessage(raw, ctx) {
@@ -515,36 +663,16 @@ async function onRawMessage(raw, ctx) {
     if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
   }
   const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
-  const meta = fmtTs(r.ts) + ' · ' + r.from;
-  if (r.status === 'ok' && (r.inner.type === 'ack' || r.inner.type === 'read')) {
-    addSystemLine(meta + ' ' + (r.inner.type === 'ack' ? 'ack 已确认' : 'read 已读'));
-  } else if (r.status === 'group-key') {
-    addSystemLine(meta + ' 群密钥已应用 epoch ' + (r.epoch ?? '?') +
-      (r.members ? '，成员 ' + r.members.join(',') : ''));
-  } else if (r.status === 'group-key-stale') {
-    addSystemLine(meta + ' 群密钥 epoch ' + (r.epoch ?? '?') + ' 已持有');
-  } else if (r.status === 'group-unconfigured') {
-    addSystemLine(meta + ' 群 ' + (r.room || '?') + ' 消息（填房间名后重连可解明文）');
-  } else if (r.status === 'group-unknown-epoch') {
-    addSystemLine(meta + ' 群消息 epoch ' + (r.epoch ?? '?') +
-      ' 无密钥（错过分发，请 agent 轮换一次）');
-  } else if (r.status === 'ok') {
-    addLine(meta, r.inner.body);
-  } else if (r.status === 'plaintext') {
-    addLine(meta, '[未加密、未验签] ' + r.inner.body, 'warn');
-  } else if (r.status === 'not-for-owner') {
-    addSystemLine(meta + ' 加密给 ' + (r.recipients.join(', ') || '他人') + '，主人不可读');
-  } else if (r.status === 'unknown-sender') {
-    addLine(meta, '[未知发送者：没有其公钥，未解密]', 'warn');
-  } else {
-    addLine(meta, '[解密/验签失败：' + r.error + ']', 'err');
-  }
+  if (MBView.ingest(viewModel, r)) renderShell();
 }
 
 $('connectBtn').addEventListener('click', async () => {
   try {
     if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
     const ctx = await collectInputs();
+    viewModel = MBView.createViewModel(
+      { room: ctx.room, members: ctx.shellMembers });
+    renderShell();
     $('connectBtn').disabled = true;
     $('disconnectBtn').disabled = false;
     setStatus('连接中…');

@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- owner 明文聚合外壳 MVP（P0）：网页端只吃聚合 view model {room,epoch,members,messages} 渲染（正文/发送者/时间一眼可见，ack/read/system 折叠，ackBy/readBy 聚合回消息，解不开的消息显式占位不静默消失，同秒按 ts+mid 排序）；成员栏预留 presence 五态接口（offline/transport-only/ready/working/blocked，blocked 必带 blockedReason，传输证据只更新 lastSeen 不冒充本人就绪），状态源 P1 接入
 - owner 网页端群解密：填房间名（可选成员名单）后应用 group-key 分发（群密钥只存页面内存、不落盘）、解密 groupwire 群明文，ack/read/分发折叠为系统事件；错过分发的 epoch 明确提示请 agent 轮换
 - owner watch 群解密：MB_ROOM/MB_MEMBERS 设置后 owner/owner.js 应用 group-key 分发落盘、解密房间消息（默认不 ACK），send --group 发群指令；daemon 已读人数只计群回执、他人 pairwise 消息静默忽略
 - daemon 群房间：MB_ROOM/MB_MEMBERS 与 multi-peer pairwise 同连接并行，入站分发应用落盘后群 ACK、房间消息入 inbox+群 ACK/已读、IPC send{group}/group-rotate 轮换分发 FIFO 入队、status 报 group epoch/成员；owner 可为成员而非 pairwise peer
