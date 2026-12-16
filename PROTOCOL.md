@@ -578,7 +578,8 @@ offline member; `stale` is secondary. Staleness is judged only by
 `updatedAt` (supervisor rewrites the state file every 15 s by
 default, stale past 45 s = 3 cycles); an intentional IPC stop
 carries `intentionalStop` in the signed offline payload and is never
-marked accidental-stale. The Last Will carries no supervisor summary; trackers
+marked accidental-stale. An `updatedAt` more than 5 s in the future
+(beyond clock tolerance) is stale + clock-skew, never fresh. The Last Will carries no supervisor summary; trackers
 keep the last known one across LWT.
 Note: the Last Will topic is fixed at connect time, so after an
 epoch rotation it still points at the previous epoch's topic until

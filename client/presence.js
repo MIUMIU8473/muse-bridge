@@ -206,7 +206,8 @@ class PresenceTracker {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
       lastSeen: null, queuePending: null, blockedReason: null,
-      supervisor: null, supervisorStale: false, peerBinding: null };
+      supervisor: null, supervisorStale: false, supervisorClockSkew: false,
+        peerBinding: null };
     const age = now - r.lastSeen;
     let presence = r.state, suspect = false;
     if (r.state !== 'offline') {
@@ -223,13 +224,18 @@ class PresenceTracker {
     const sup = r.supervisor || null;
     const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
     const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
+    // A future updatedAt beyond clock tolerance (5s) must not mask
+    // staleness: flag stale + clock skew instead of looking fresh
+    // until wall-clock catches up.
+    const clockSkew = Number.isFinite(updated) && updated - now > 5000;
     return { id: member, presence, suspect,
       lastSeen: new Date(r.lastSeen).toISOString(),
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
       supervisor: sup,
+      supervisorClockSkew: clockSkew,
       supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
-        !(now - updated <= staleMs),
+        (clockSkew || !(now - updated <= staleMs)),
       peerBinding: r.peerBinding ?? null,
       epoch: r.epoch };
   }

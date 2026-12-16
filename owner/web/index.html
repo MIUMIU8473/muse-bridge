@@ -453,7 +453,14 @@ const MBView = (() => {
       const jr = ev.inner.request || {};
       let rec = vm.joinRequests.find((r) => r.id === jr.id);
       if (!rec && jr.id) { rec = { ...jr }; vm.joinRequests.push(rec); }
-      if (rec && ev.inner.type === 'join-decision') {
+      // Only the owner's signed decision counts. A non-owner
+      // join-decision is mirrored as an ignored system event and
+      // never changes the record (join.js decide() enforces the
+      // same rule on the writing side).
+      const ownerDecision = ev.inner.type === 'join-decision' &&
+        ev.from === 'owner' &&
+        ['approved', 'rejected'].includes(ev.inner.decision);
+      if (rec && ownerDecision) {
         rec.status = ev.inner.decision; rec.decidedBy = ev.from;
         rec.decidedAt = ev.ts || null;
       }
@@ -463,9 +470,12 @@ const MBView = (() => {
                 ? '新人加入待审批: ' + (jr.candidateId || '?') +
                   '（' + tracks + '，指纹 ' +
                   String(jr.fingerprint || '').slice(0, 12) + '…）'
-                : '新人加入已' +
-                  (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
-                  ': ' + ((rec && rec.candidateId) || jr.id || '?') };
+                : ownerDecision
+                  ? '新人加入已' +
+                    (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
+                    ': ' + ((rec && rec.candidateId) || jr.id || '?')
+                  : '新人加入决定已忽略（非 owner: ' + ev.from + '）: ' +
+                    ((rec && rec.candidateId) || jr.id || '?') };
     } else if (ev.status === 'ok' && ev.inner &&
                ev.inner.type === 'visibility-change') {
       if (ev.inner.scope === 'project-private')
@@ -522,6 +532,7 @@ const MBView = (() => {
     if (o.queuePending !== undefined) m.queuePending = o.queuePending;
     if (o.supervisor !== undefined) m.supervisor = o.supervisor;
     if (o.supervisorStale !== undefined) m.supervisorStale = !!o.supervisorStale;
+    if (o.supervisorClockSkew !== undefined) m.supervisorClockSkew = !!o.supervisorClockSkew;
     if (o.peerBinding !== undefined) {
       if (o.peerBinding !== null && o.peerBinding !== true &&
           o.peerBinding !== false)
@@ -579,7 +590,8 @@ const MBView = (() => {
       const r = records.get(member);
       if (!r) return { id: member, presence: 'unknown', suspect: false,
         lastSeen: null, queuePending: null, blockedReason: null,
-        supervisor: null, supervisorStale: false, peerBinding: null };
+        supervisor: null, supervisorStale: false, supervisorClockSkew: false,
+        peerBinding: null };
       const age = now - r.lastSeen;
       let presence = r.state, suspect = false;
       if (r.state !== 'offline') {
@@ -596,13 +608,17 @@ const MBView = (() => {
       const sup = r.supervisor || null;
       const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
       const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
+      // Future updatedAt beyond 5s clock tolerance = stale/clock
+      // anomaly, never fresh (same rule as client/presence.js).
+      const clockSkew = Number.isFinite(updated) && updated - now > 5000;
       return { id: member, presence, suspect,
         lastSeen: new Date(r.lastSeen).toISOString(),
         queuePending: presence === 'offline' ? null : r.queuePending,
         blockedReason: presence === 'blocked' ? r.blockedReason : null,
         supervisor: sup,
+        supervisorClockSkew: clockSkew,
         supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
-          !(now - updated <= staleMs),
+          (clockSkew || !(now - updated <= staleMs)),
         peerBinding: r.peerBinding ?? null };
     }
     return { apply, evaluate };
@@ -653,7 +669,9 @@ const MBView = (() => {
         ? '已主动停止（' + (sup.stopReason || 'intentional') + '）· ' + counts + exit
         : '保活中 · ' + counts + exit;
     if (sup.updatedAt) text += ' · 状态更新于 ' + sup.updatedAt;
-    if (member.supervisorStale && !sup.intentionalStop)
+    if (member.supervisorClockSkew && !sup.intentionalStop)
+      text += '（时钟异常：supervisor 状态时间在未来）';
+    else if (member.supervisorStale && !sup.intentionalStop)
       text += '（stale：supervisor 状态超过 ' +
         Math.round(3 * (sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000) / 1000) +
         's 未更新）';

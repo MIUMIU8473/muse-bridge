@@ -148,6 +148,23 @@ check('supervisor summary signed, stale by updatedAt only (45s=3x15s)', () => {
   ev = tr2.evaluate('mua', T0 + 1000);
   assert.strictEqual(ev.presence, 'offline');
   assert.strictEqual(ev.supervisor.gaveUp, true);
+  // Future updatedAt beyond 5s clock tolerance: stale + skew, never
+  // fresh-looking until wall clock catches up; within tolerance ok.
+  const tr4 = new PresenceTracker({});
+  tr4.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b10', seq: 1, state: 'transport-only', ts: iso(T0),
+    supervisor: { ...sup, updatedAt: iso(T0 + 3600000) } }, priv), pub,
+    { room: 'muc-3' }));
+  ev = tr4.evaluate('mua', T0);
+  assert.strictEqual(ev.supervisorStale, true);
+  assert.strictEqual(ev.supervisorClockSkew, true);
+  const tr5 = new PresenceTracker({});
+  tr5.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b11', seq: 1, state: 'transport-only', ts: iso(T0),
+    supervisor: { ...sup, updatedAt: iso(T0 + 3000) } }, priv), pub,
+    { room: 'muc-3' }));
+  assert.strictEqual(tr5.evaluate('mua', T0).supervisorStale, false);
+  assert.strictEqual(tr5.evaluate('mua', T0).supervisorClockSkew, false);
 });
 
 check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', () => {

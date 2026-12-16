@@ -6,8 +6,10 @@ const { createJoinStore, fingerprintOf } = require('./join');
 
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
-const keys = { x25519: '-----BEGIN PUBLIC KEY-----\nAAA\n-----END PUBLIC KEY-----',
-               ed25519: '-----BEGIN PUBLIC KEY-----\nBBB\n-----END PUBLIC KEY-----' };
+const crypto = require('crypto');
+const pubPem = (t) => crypto.generateKeyPairSync(t).publicKey
+  .export({ type: 'spki', format: 'pem' });
+const keys = { x25519: pubPem('x25519'), ed25519: pubPem('ed25519') };
 
 check('invite and apply for same candidate merge into one pending record', () => {
   const s = createJoinStore();
@@ -245,6 +247,61 @@ check('idempotent replay still appends a carried fingerprint check', () => {
     fingerprint: fp, idempotencyKey: 'req-n15-1' });
   assert.strictEqual(a.record.fingerprintCheck.result, 'mismatch');
   assert.strictEqual(a.record.transitions.length, n);
+});
+
+check('canonical fingerprint covers both keys, domain-separated', () => {
+  const fp = fingerprintOf(keys);
+  assert.match(fp, /^[0-9a-f]{64}$/);
+  // Either key changing changes it; swapping types is rejected.
+  assert.notStrictEqual(fingerprintOf({ ...keys, x25519: pubPem('x25519') }), fp);
+  assert.notStrictEqual(fingerprintOf({ ...keys, ed25519: pubPem('ed25519') }), fp);
+  assert.throws(() => fingerprintOf({ x25519: keys.ed25519, ed25519: keys.x25519 }),
+    /must be/);
+  // expectedFingerprint only recognises the canonical value.
+  const s = createJoinStore();
+  const { record } = s.submit({ track: 'apply', candidateId: 'n16',
+    room: 'muc-3', publicKeys: keys, expectedFingerprint: fp,
+    fingerprintCheck: { checkedBy: 'owner' } });
+  assert.strictEqual(record.fingerprint, fp);
+  assert.strictEqual(record.fingerprintCheck.result, 'match');
+});
+
+check('expiry is per-track: one live track can be approved', () => {
+  const s = createJoinStore();
+  const past = '2020-01-01T00:00:00Z', future = '2999-01-01T00:00:00Z';
+  const a = s.submit({ track: 'invite', candidateId: 'n17', room: 'muc-3',
+    fingerprint: '1'.repeat(64), invitedBy: 'mua', expiresAt: past });
+  s.submit({ track: 'apply', candidateId: 'n17', room: 'muc-3',
+    fingerprint: '1'.repeat(64), expiresAt: future });
+  assert.deepStrictEqual(a.record.trackExpiresAt,
+    { invite: past, apply: future });
+  assert.strictEqual(s.decide(a.record.id, 'approved').changed, true);
+  // Both tracks expired: approval refused until a track is renewed.
+  const b = s.submit({ track: 'invite', candidateId: 'n18', room: 'muc-3',
+    fingerprint: '2'.repeat(64), invitedBy: 'mua', expiresAt: past });
+  s.submit({ track: 'apply', candidateId: 'n18', room: 'muc-3',
+    fingerprint: '2'.repeat(64), expiresAt: past });
+  assert.throws(() => s.decide(b.record.id, 'approved'), /every track/);
+  s.submit({ track: 'apply', candidateId: 'n18', room: 'muc-3',
+    fingerprint: '2'.repeat(64), expiresAt: future });
+  assert.strictEqual(s.decide(b.record.id, 'approved').changed, true);
+});
+
+check('concurrent writers on one file lose no records', () => {
+  const { execFileSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-conc-'));
+  const file = path.join(dir, 'join-records.json');
+  const script = 'const { createJoinStore } = require(' +
+    JSON.stringify(path.join(__dirname, 'join')) + ');' +
+    'const s = createJoinStore({ file: ' + JSON.stringify(file) + ' });' +
+    'for (let i = 0; i < 25; i++) s.submit({ track: "apply",' +
+    ' candidateId: process.argv[1] + i, room: "muc-3",' +
+    ' fingerprint: "a".repeat(64) });';
+  const cmd = ['w1-', 'w2-', 'w3-', 'w4-'].map((prefix) =>
+    JSON.stringify(process.execPath) + ' -e ' + JSON.stringify(script) +
+    ' ' + prefix + ' &').join(' ') + ' wait';
+  execFileSync('bash', ['-c', cmd], { stdio: 'pipe' });
+  assert.strictEqual(createJoinStore({ file }).list().length, 100);
 });
 
 console.log(`join-test: ${passed} passed`);

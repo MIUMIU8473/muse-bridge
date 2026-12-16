@@ -26,12 +26,32 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const FP_RE = /^[0-9a-f]{16,128}$/i;
 const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
 
+const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
+// Canonical join fingerprint: domain-separated SHA-256 over BOTH
+// public keys' SPKI DER, Ed25519 first then X25519, each
+// length-prefixed so no boundary ambiguity. This is the ONLY
+// fingerprint join records / expectedFingerprint recognise; the CLI
+// (cli/mb.js) derives it through this same function so the value an
+// owner compares out of band can never differ from the record's.
 function fingerprintOf(publicKeys) {
-  // Stable fingerprint over the public-key JSON, same idea as the
-  // owner trust-anchor fingerprint BB confirms out of band.
-  const canonical = JSON.stringify({
-    x25519: publicKeys.x25519, ed25519: publicKeys.ed25519 });
-  return crypto.createHash('sha256').update(canonical).digest('hex');
+  if (!publicKeys || typeof publicKeys.ed25519 !== 'string' ||
+      typeof publicKeys.x25519 !== 'string')
+    throw new Error('join fingerprint needs ed25519 + x25519 public keys');
+  const hash = crypto.createHash('sha256');
+  hash.update(FINGERPRINT_DOMAIN + '\0');
+  for (const [type, pem] of [['ed25519', publicKeys.ed25519],
+                             ['x25519', publicKeys.x25519]]) {
+    let key;
+    try { key = crypto.createPublicKey(pem); }
+    catch (e) { throw new Error('invalid ' + type + ' public key: ' + e.message); }
+    if (key.asymmetricKeyType !== type)
+      throw new Error(type + ' public key must be ' + type +
+        ', got ' + key.asymmetricKeyType);
+    const der = key.export({ type: 'spki', format: 'der' });
+    const len = Buffer.alloc(4); len.writeUInt32BE(der.length);
+    hash.update(type + '\0'); hash.update(len); hash.update(der);
+  }
+  return hash.digest('hex');
 }
 
 function normalizeFingerprintCheck(input, fingerprint, nowIso) {
@@ -97,16 +117,49 @@ function createJoinStore(opts) {
   const o = opts || {};
   const file = o.file || null;
   let records = [];
-  if (file && fs.existsSync(file))
-    records = JSON.parse(fs.readFileSync(file, 'utf8')).records || [];
+  function load() {
+    if (!file) return; // in-memory store: records are the state
+    records = fs.existsSync(file)
+      ? JSON.parse(fs.readFileSync(file, 'utf8')).records || [] : [];
+  }
+  load();
   function persist() {
     if (!file) return;
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = file + '.tmp-' + process.pid;
+    const tmp = file + '.tmp-' + process.pid + '-' +
+      crypto.randomBytes(6).toString('hex');
     fs.writeFileSync(tmp, JSON.stringify({ records }, null, 2),
       { mode: 0o600 });
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, 0o600); } catch {}
+  }
+  // Cross-process lock: several surfaces (desktop / phone export /
+  // chat tooling) share one record file, so every mutation re-reads
+  // inside an exclusive lockfile and writes atomically; without it
+  // two writers each persist their stale snapshot and records vanish.
+  function withLock(fn) {
+    if (!file) return fn();
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const lock = file + '.lock';
+    const deadline = Date.now() + 10000;
+    for (;;) {
+      try {
+        const fd = fs.openSync(lock, 'wx', 0o600);
+        fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
+        break;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        try { // break a lock abandoned by a crashed holder
+          if (Date.now() - fs.statSync(lock).mtimeMs > 30000)
+            fs.unlinkSync(lock);
+        } catch {}
+        if (Date.now() > deadline)
+          throw new Error('join store lock timeout: ' + lock);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+    }
+    try { load(); return fn(); }
+    finally { try { fs.unlinkSync(lock); } catch {} }
   }
   function transition(record, to, at, by, reason, extra) {
     const from = record.status;
@@ -115,6 +168,21 @@ function createJoinStore(opts) {
     if (!Array.isArray(record.transitions)) record.transitions = [];
     record.transitions.push({ from, to, at, by: by || null,
                               reason: reason || null, ...(extra || {}) });
+  }
+  // Expiry is per entrance track: invite and apply carry separate
+  // deadlines; approval needs at least one track unexpired (a null
+  // deadline never expires). Legacy records only have expiresAt,
+  // which applied to every track they arrived on.
+  function trackExpiresAt(record) {
+    if (record.trackExpiresAt) return record.trackExpiresAt;
+    const out = {};
+    for (const t of record.tracks || []) out[t] = record.expiresAt || null;
+    return out;
+  }
+  function syncExpiry(record) {
+    const vals = Object.values(trackExpiresAt(record));
+    record.expiresAt = vals.some((v) => !v) ? null
+      : vals.sort().slice(-1)[0] || null;
   }
   // A later fingerprint check never rewrites history: the current
   // result updates, but the change is appended to transitions with
@@ -175,6 +243,13 @@ function createJoinStore(opts) {
       if (!existing.tracks.includes(v.track)) {
         existing.tracks.push(v.track); changed = true;
       }
+      // This entrance renews only its own track's deadline; the
+      // other track keeps whatever expiry it already had.
+      existing.trackExpiresAt = trackExpiresAt(existing);
+      if (existing.trackExpiresAt[v.track] !== v.expiresAt) {
+        existing.trackExpiresAt[v.track] = v.expiresAt; changed = true;
+      }
+      syncExpiry(existing);
       if (v.invitedBy && !existing.invitedBy) {
         existing.invitedBy = v.invitedBy; changed = true;
       }
@@ -214,7 +289,9 @@ function createJoinStore(opts) {
       tracks: [v.track],
       invitedBy: v.invitedBy, note: v.note,
       status: 'pending', createdAt: ts, updatedAt: ts,
-      expiresAt: v.expiresAt, decidedBy: null, decidedAt: null,
+      expiresAt: v.expiresAt,
+      trackExpiresAt: { [v.track]: v.expiresAt },
+      decidedBy: null, decidedAt: null,
       decisionNote: null, fingerprintCheckAtDecision: null,
       fingerprintCheckOverride: null,
       idempotencyKey, idempotencyKeys: [idempotencyKey],
@@ -248,11 +325,14 @@ function createJoinStore(opts) {
       throw new Error('join request already ' + record.status +
         '; final decision cannot flip');
     }
-    if (record.expiresAt &&
-        Date.parse(record.expiresAt) < Date.now() &&
-        decision === 'approved')
-      throw new Error('join request expired; candidate must re-apply');
     const ts = (d.now || new Date()).toISOString();
+    if (decision === 'approved') {
+      const deadlines = Object.values(trackExpiresAt(record));
+      const live = deadlines.some((v) => !v || Date.parse(v) >= Date.parse(ts));
+      if (!live)
+        throw new Error('join request expired on every track; ' +
+          'candidate must re-apply');
+    }
     const checkAtDecision = (record.fingerprintCheck &&
       record.fingerprintCheck.result) || 'unchecked';
     // A recorded fingerprint mismatch blocks approval by default.
@@ -316,11 +396,17 @@ function createJoinStore(opts) {
     return { record, changed };
   }
   return {
-    submit, decide, markJoined, recordFingerprintCheck,
-    get: (id) => records.find((r) => r.id === id) || null,
-    list: (status) => records.filter((r) => !status || r.status === status),
-    pendingCount: () => records.filter((r) => r.status === 'pending').length,
+    submit: (input, now) => withLock(() => submit(input, now)),
+    decide: (id, decision, o2) => withLock(() => decide(id, decision, o2)),
+    markJoined: (id, o2) => withLock(() => markJoined(id, o2)),
+    recordFingerprintCheck: (id, input, o2) =>
+      withLock(() => recordFingerprintCheck(id, input, o2)),
+    get: (id) => { load(); return records.find((r) => r.id === id) || null; },
+    list: (status) => { load();
+      return records.filter((r) => !status || r.status === status); },
+    pendingCount: () => { load();
+      return records.filter((r) => r.status === 'pending').length; },
   };
 }
 
-module.exports = { TRACKS, fingerprintOf, createJoinStore };
+module.exports = { TRACKS, FINGERPRINT_DOMAIN, fingerprintOf, createJoinStore };

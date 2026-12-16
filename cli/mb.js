@@ -21,6 +21,7 @@ const c = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { fingerprintOf } = require('../client/join');
 
 const DEFAULT_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -104,6 +105,10 @@ function validatePublicKeys(obj, label) {
   const ed25519 = checkPublicKey(obj.ed25519, 'ed25519', label + ' ed25519');
   return {
     x25519, ed25519,
+    // Per-key fingerprints stay for display; `fingerprint` is the
+    // canonical domain-separated Ed25519+X25519 value join records
+    // and expectedFingerprint use — same derivation, never a second one.
+    fingerprint: fingerprintOf({ x25519, ed25519 }),
     fingerprints: { x25519: fingerprint(x25519), ed25519: fingerprint(ed25519) },
   };
 }
@@ -168,6 +173,7 @@ function cmdInit(opts) {
   console.log('public keys:     ' + files.pub);
   console.log('x25519  SHA-256: ' + fingerprint(keys.x25519));
   console.log('ed25519 SHA-256: ' + fingerprint(keys.ed25519));
+  console.log('join fingerprint: ' + fingerprintOf(keys));
   console.log('\nPrivate keys must never leave this computer. ' +
               'Next: node cli/mb.js join --id ' + id);
 }
@@ -207,6 +213,7 @@ function cmdJoin(opts) {
     from: id, // same field name as <id>-public-keys.json
     x25519: keys.x25519,
     ed25519: keys.ed25519,
+    fingerprint: keys.fingerprint,
     fingerprints: keys.fingerprints,
     created_at: new Date().toISOString(),
   };
@@ -243,6 +250,10 @@ function cmdApprove(opts) {
 
   // If the request carries fingerprints, they must match the keys inside —
   // catches a request mangled or swapped in transit.
+  if (req.fingerprint && req.fingerprint !== keys.fingerprint) {
+    fail('canonical join fingerprint in the request does not match ' +
+         'the public keys in the request — do not approve');
+  }
   if (req.fingerprints) {
     for (const type of ['x25519', 'ed25519']) {
       if (req.fingerprints[type] &&
@@ -288,6 +299,7 @@ function cmdApprove(opts) {
   roster.members = roster.members.filter(m => m.id !== id);
   roster.members.push({
     id,
+    fingerprint: keys.fingerprint,
     x25519_fingerprint: keys.fingerprints.x25519,
     ed25519_fingerprint: keys.fingerprints.ed25519,
     approved_at: new Date().toISOString(),
@@ -300,6 +312,7 @@ function cmdApprove(opts) {
   console.log('roster:          ' + rosterFile);
   console.log('x25519  SHA-256: ' + keys.fingerprints.x25519);
   console.log('ed25519 SHA-256: ' + keys.fingerprints.ed25519);
+  console.log('join fingerprint: ' + keys.fingerprint);
   console.log('\nConfirm these fingerprints with "' + id +
               '" over a separate trusted channel before trusting messages.');
 }
@@ -324,6 +337,7 @@ function cmdList(opts) {
         readJsonFile(publicKeysPath(dir, id), 'member "' + id + '"'), id);
       return {
         id,
+        fingerprint: keys.fingerprint,
         x25519_fingerprint: keys.fingerprints.x25519,
         ed25519_fingerprint: keys.fingerprints.ed25519,
         approved_at: approvedAt[id] || null,
@@ -341,6 +355,7 @@ function cmdList(opts) {
   console.log('approved members in ' + dir + ':');
   for (const m of members) {
     console.log('\n' + m.id + (m.approved_at ? '  (approved ' + m.approved_at + ')' : ''));
+    console.log('  join fingerprint: ' + m.fingerprint);
     console.log('  x25519  SHA-256: ' + m.x25519_fingerprint);
     console.log('  ed25519 SHA-256: ' + m.ed25519_fingerprint);
   }

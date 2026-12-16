@@ -81,8 +81,12 @@ fingerprints, merging approval times from `members.json` when present.
 
 ## Fingerprints
 
-A fingerprint is the lowercase hex SHA-256 of the public key's SPKI DER
-encoding. Before trusting a new member, compare the fingerprints printed
+A per-key fingerprint is the lowercase hex SHA-256 of that public key's
+SPKI DER encoding. The **join fingerprint** is the canonical value join
+records and `expectedFingerprint` use: domain-separated
+(`muse-bridge-join-fingerprint-v1`) SHA-256 over both keys' SPKI DER
+(Ed25519 then X25519, length-prefixed), derived by the same
+`client/join.js fingerprintOf` in CLI and join store. Before trusting a new member, compare the fingerprints printed
 by `approve` / `list` with the ones the member shows from their own
 `init` / `join`, over a channel separate from the one that carried the
 join request.

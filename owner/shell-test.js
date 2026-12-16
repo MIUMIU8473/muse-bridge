@@ -156,6 +156,18 @@ check('supervisor status in member chip: gaveUp, counts, stale', () => {
       lastExit: null, heartbeatMs: 15000, updatedAt: T('10') } }, now);
   assert.strictEqual(tr.evaluate('mua', now + 45000).supervisorStale, false);
   assert.strictEqual(tr.evaluate('mua', now + 45001).supervisorStale, true);
+  // Future updatedAt beyond 5s tolerance: stale + clock skew.
+  const tr2 = MBView.createPresenceTracker({});
+  tr2.apply({ from: 'mua', bootId: 'b2', seq: 1, state: 'transport-only',
+    ts: T('10'), epoch: 5, supervisor: { supervised: true,
+      consecutiveRestarts: 0, totalRestarts: 1, gaveUp: false,
+      lastExit: null, heartbeatMs: 15000,
+      updatedAt: new Date(now + 3600000).toISOString() } }, now);
+  assert.strictEqual(tr2.evaluate('mua', now).supervisorStale, true);
+  assert.strictEqual(tr2.evaluate('mua', now).supervisorClockSkew, true);
+  assert.match(MBView.supervisorLabel(
+    { supervisor: tr2.evaluate('mua', now).supervisor,
+      supervisorStale: true, supervisorClockSkew: true }), /时钟异常/);
 });
 
 check('dual-track join mirrors one record; presence label one glance', () => {
@@ -167,6 +179,13 @@ check('dual-track join mirrors one record; presence label one glance', () => {
     inner: { type: 'join-request', request: req } });
   assert.strictEqual(MBView.pendingJoins(v).length, 1);
   assert.match(v.messages[0].body, /待审批/);
+  // Non-owner decision must not move the record.
+  MBView.ingest(v, { from: 'mua', id: 'j1b', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+             request: { id: 'join-1' } } });
+  assert.strictEqual(MBView.snapshot(v).joinRequests[0].status, 'pending');
+  assert.strictEqual(MBView.pendingJoins(v).length, 1);
+  assert.match(v.messages[v.messages.length - 1].body, /非 owner/);
   MBView.ingest(v, { from: 'owner', id: 'j2', ts: T('02'), status: 'ok',
     inner: { type: 'join-decision', decision: 'approved',
              request: { id: 'join-1' } } });
