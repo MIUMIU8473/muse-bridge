@@ -192,6 +192,48 @@ check('dual-track join mirrors one record; presence label one glance', () => {
   assert.strictEqual(MBView.pendingJoins(v).length, 0);
   assert.strictEqual(MBView.snapshot(v).joinRequests[0].status, 'approved');
   assert.strictEqual(MBView.snapshot(v).pendingJoinCount, 0);
+  // Final-state guard: a later contrary owner decision cannot flip
+  // approved -> rejected, and decidedAt keeps the first decision.
+  MBView.ingest(v, { from: 'owner', id: 'j3', ts: T('03'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'rejected',
+             request: { id: 'join-1' } } });
+  assert.strictEqual(MBView.snapshot(v).joinRequests[0].status, 'approved');
+  assert.strictEqual(MBView.snapshot(v).joinRequests[0].decidedAt, T('02'));
+  assert.match(v.messages[v.messages.length - 1].body, /终局已定.*不可翻案/);
+  // Mirror merge: a later request syncs tracks + mismatch but its
+  // stale 'pending' snapshot never resurrects a final record.
+  const v2 = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  const base = { id: 'join-2', candidateId: 'latecomer', room: 'muc-3',
+    fingerprint: 'b'.repeat(64), status: 'pending' };
+  MBView.ingest(v2, { from: 'latecomer', id: 'k1', ts: T('01'),
+    status: 'ok', inner: { type: 'join-request', request: { ...base,
+      tracks: ['apply'],
+      fingerprintCheck: { result: 'unchecked' } } } });
+  MBView.ingest(v2, { from: 'miumiu', id: 'k2', ts: T('02'),
+    status: 'ok', inner: { type: 'join-request', request: { ...base,
+      tracks: ['invite'], invitedBy: 'miumiu',
+      fingerprintCheck: { result: 'mismatch', checkedBy: 'taotao' } } } });
+  let rec2 = MBView.snapshot(v2).joinRequests[0];
+  assert.deepStrictEqual([...rec2.tracks], ['apply', 'invite']);
+  assert.strictEqual(rec2.fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(rec2.invitedBy, 'miumiu');
+  assert.strictEqual(MBView.pendingJoins(v2).length, 1);
+  MBView.ingest(v2, { from: 'owner', id: 'k3', ts: T('03'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'rejected',
+             request: { id: 'join-2' } } });
+  MBView.ingest(v2, { from: 'owner', id: 'k4', ts: T('04'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+             request: { id: 'join-2' } } });
+  assert.strictEqual(MBView.snapshot(v2).joinRequests[0].status, 'rejected');
+  assert.match(v2.messages[v2.messages.length - 1].body, /不可翻案/);
+  MBView.ingest(v2, { from: 'latecomer', id: 'k5', ts: T('05'),
+    status: 'ok', inner: { type: 'join-request', request: { ...base,
+      tracks: ['apply'],
+      fingerprintCheck: { result: 'unchecked' } } } });
+  rec2 = MBView.snapshot(v2).joinRequests[0];
+  assert.strictEqual(rec2.status, 'rejected'); // request cannot rewrite
+  assert.strictEqual(rec2.fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(MBView.pendingJoins(v2).length, 0);
   MBView.setPresence(v, 'mua', 'blocked',
     { blockedReason: '等审批', queuePending: 3 });
   assert.strictEqual(MBView.presenceLabel(v.members[0]),

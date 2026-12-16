@@ -452,30 +452,92 @@ const MBView = (() => {
       // it — pending first, owner decision final, never two states.
       const jr = ev.inner.request || {};
       let rec = vm.joinRequests.find((r) => r.id === jr.id);
-      if (!rec && jr.id) { rec = { ...jr }; vm.joinRequests.push(rec); }
+      if (!rec && jr.id) {
+        rec = { ...jr, tracks: [...(jr.tracks || [])] };
+        vm.joinRequests.push(rec);
+      }
+      // Mirror merge: a later request for the same record syncs the
+      // fields that can still move — tracks (union, both entrances),
+      // a real fingerprint-check result (mismatch/match; 'unchecked'
+      // never downgrades a recorded result, same as join.js),
+      // inviter and per-track expiry — and fills identity fields a
+      // decision-first record may lack. It never rewrites status or
+      // the decision fields: once final, a request snapshot that
+      // still says 'pending' must not resurrect the record.
+      if (rec) {
+        for (const f of ['candidateId', 'room', 'fingerprint'])
+          if (!rec[f] && jr[f]) rec[f] = jr[f];
+        const incomingTracks = jr.tracks ||
+          (jr.track ? [jr.track === 'self' ? 'apply' : jr.track] : []);
+        if (!Array.isArray(rec.tracks)) rec.tracks = [];
+        for (const t of incomingTracks)
+          if (t && !rec.tracks.includes(t)) rec.tracks.push(t);
+        let check = jr.fingerprintCheck || null;
+        if (!check && jr.expectedFingerprint && rec.fingerprint)
+          check = { result: String(jr.expectedFingerprint).toLowerCase() ===
+                      String(rec.fingerprint).toLowerCase()
+                      ? 'match' : 'mismatch',
+                    expectedFingerprint: jr.expectedFingerprint };
+        if (check && ['match', 'mismatch'].includes(check.result))
+          rec.fingerprintCheck = { ...check };
+        else if (check && check.result === 'unchecked' &&
+                 !rec.fingerprintCheck)
+          rec.fingerprintCheck = { ...check };
+        if (jr.invitedBy && !rec.invitedBy) rec.invitedBy = jr.invitedBy;
+        if (jr.trackExpiresAt)
+          rec.trackExpiresAt = { ...(rec.trackExpiresAt || {}),
+                                 ...jr.trackExpiresAt };
+        if (jr.expiresAt !== undefined) rec.expiresAt = jr.expiresAt;
+        if (!rec.status && ev.inner.type === 'join-request')
+          rec.status = 'pending';
+      }
       // Only the owner's signed decision counts. A non-owner
       // join-decision is mirrored as an ignored system event and
       // never changes the record (join.js decide() enforces the
-      // same rule on the writing side).
+      // same rule on the writing side). Final-state guard: an
+      // approved/rejected (or joined, which already passed
+      // approval) record can never flip — a later contrary owner
+      // decision is mirrored as ignored, a repeat of the same
+      // decision is an idempotent no-op keeping decidedAt.
       const ownerDecision = ev.inner.type === 'join-decision' &&
         ev.from === 'owner' &&
         ['approved', 'rejected'].includes(ev.inner.decision);
-      if (rec && ownerDecision) {
+      const finalStatus = rec &&
+        ['approved', 'rejected', 'joined'].includes(rec.status)
+        ? rec.status : null;
+      const decisionFlip = !!(ownerDecision && finalStatus &&
+        ev.inner.decision !== finalStatus &&
+        !(finalStatus === 'joined' && ev.inner.decision === 'approved'));
+      if (rec && ownerDecision && !finalStatus) {
         rec.status = ev.inner.decision; rec.decidedBy = ev.from;
         rec.decidedAt = ev.ts || null;
       }
-      const tracks = rec && rec.tracks ? rec.tracks.join('+') : '?';
+      const tracks = rec && rec.tracks && rec.tracks.length
+        ? rec.tracks.join('+') : '?';
+      const who = (rec && rec.candidateId) || jr.candidateId || jr.id || '?';
       msg = { ...base, kind: 'system',
               body: ev.inner.type === 'join-request'
-                ? '新人加入待审批: ' + (jr.candidateId || '?') +
+                ? (finalStatus
+                    ? '新人加入' +
+                      (finalStatus === 'approved' ? '已批准' :
+                       finalStatus === 'joined' ? '已加入' : '已拒绝') +
+                      '（后续 request 已合并，终局不变）: '
+                    : '新人加入待审批: ') + who +
                   '（' + tracks + '，指纹 ' +
-                  String(jr.fingerprint || '').slice(0, 12) + '…）'
-                : ownerDecision
-                  ? '新人加入已' +
-                    (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
-                    ': ' + ((rec && rec.candidateId) || jr.id || '?')
-                  : '新人加入决定已忽略（非 owner: ' + ev.from + '）: ' +
-                    ((rec && rec.candidateId) || jr.id || '?') };
+                  String((rec && rec.fingerprint) ||
+                         jr.fingerprint || '').slice(0, 12) + '…' +
+                  (rec && rec.fingerprintCheck &&
+                   rec.fingerprintCheck.result === 'mismatch'
+                    ? '，指纹核对✗不一致' : '') + '）'
+                : decisionFlip
+                  ? '新人加入决定已忽略（终局已定: ' + finalStatus +
+                    '，不可翻案）: ' + who
+                  : ownerDecision
+                    ? '新人加入已' +
+                      (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
+                      ': ' + who
+                    : '新人加入决定已忽略（非 owner: ' + ev.from + '）: ' +
+                      who };
     } else if (ev.status === 'ok' && ev.inner &&
                ev.inner.type === 'visibility-change') {
       if (ev.inner.scope === 'project-private')

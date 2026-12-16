@@ -48,6 +48,17 @@ check('expired invite cannot be approved; private keys refused', () => {
   assert.throws(() => s.submit({ track: 'apply', candidateId: 'n4',
     room: 'muc-3', fingerprint: 'c'.repeat(64),
     note: '-----BEGIN PRIVATE KEY-----' }), /private keys/);
+  // Lowercase private-key note refused too (case-insensitive).
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'n4b',
+    room: 'muc-3', fingerprint: 'c'.repeat(64),
+    note: 'my private key is attached' }), /private keys/);
+  // Canonical fingerprint is exactly 64 hex: a 16-hex prefix is
+  // display truncation, never a record/expected fingerprint.
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'n4c',
+    room: 'muc-3', fingerprint: 'c'.repeat(16) }), /fingerprint/);
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'n4d',
+    room: 'muc-3', fingerprint: 'c'.repeat(64),
+    expectedFingerprint: 'c'.repeat(16) }), /expectedFingerprint/);
   assert.throws(() => s.submit({ track: 'side-door', candidateId: 'n5',
     room: 'muc-3', fingerprint: 'd'.repeat(64) }), /track/);
 });

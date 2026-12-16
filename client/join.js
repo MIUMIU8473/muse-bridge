@@ -23,7 +23,10 @@ const crypto = require('crypto');
 
 const TRACKS = ['invite', 'apply']; // 'self' accepted as alias of apply
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const FP_RE = /^[0-9a-f]{16,128}$/i;
+// Canonical fingerprint is a SHA-256 hex digest: exactly 64 hex
+// chars. Shorter prefixes (e.g. 16 hex) are display truncation,
+// never a fingerprint a record or expectedFingerprint may carry.
+const FP_RE = /^[0-9a-f]{64}$/i;
 const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
 
 const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
@@ -94,7 +97,9 @@ function validateSubmit(input, nowIso) {
   if (!fingerprint || !FP_RE.test(fingerprint))
     throw new Error('join request needs publicKeys or fingerprint');
   fingerprint = fingerprint.toLowerCase();
-  if (JSON.stringify(o).includes('PRIVATE KEY'))
+  // Case-insensitive: a lowercase 'private key' note is refused
+  // exactly like a PEM header — no private material in any casing.
+  if (/private[\s_-]*key/i.test(JSON.stringify(o)))
     throw new Error('private keys must never enter a join record');
   let idempotencyKey = o.idempotencyKey || null;
   if (idempotencyKey !== null &&
