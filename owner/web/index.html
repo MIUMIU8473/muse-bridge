@@ -820,11 +820,16 @@ function renderShell() {
   for (const r of viewModel.joinRequests) {
     const line = document.createElement('div');
     line.className = 'member';
+    const check = r.fingerprintCheck && r.fingerprintCheck.result;
     line.textContent = (r.status === 'pending' ? '待审批' :
-      r.status === 'approved' ? '已批准' : '已拒绝') + ' · ' +
+      r.status === 'approved' ? '已批准' :
+      r.status === 'joined' ? '已加入' : '已拒绝') + ' · ' +
       r.candidateId + '（' + (r.tracks || []).join('+') +
       (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
-      String(r.fingerprint || '').slice(0, 12) + '…）';
+      String(r.fingerprint || '').slice(0, 12) + '…' +
+      (check === 'match' ? '，指纹核对✓' :
+       check === 'mismatch' ? '，指纹核对✗不一致' :
+       check === 'unchecked' ? '，指纹未核对' : '') + '）';
     joins.appendChild(line);
   }
   if (pending.length)

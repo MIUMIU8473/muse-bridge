@@ -5,13 +5,22 @@
 // decides), so computer UI, phone web and Muse chat reading the same
 // record can never disagree. Records hold public-key fingerprints
 // only — never private keys, never message bodies.
+//
+// Audit shape (16:15 定版): candidate identity, fingerprint +
+// fingerprint-check result, entrance track(s), inviter, owner
+// decision/time, full status-transition history
+// (pending/approved/rejected/joined) and idempotency keys, so a
+// replayed submission can never turn a rejection into an approval.
+// Re-applying after a rejection creates a NEW record linked to the
+// previous one; history is never overwritten.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const TRACKS = ['invite', 'apply'];
+const TRACKS = ['invite', 'apply']; // 'self' accepted as alias of apply
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const FP_RE = /^[0-9a-f]{16,128}$/i;
+const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
 
 function fingerprintOf(publicKeys) {
   // Stable fingerprint over the public-key JSON, same idea as the
@@ -21,9 +30,36 @@ function fingerprintOf(publicKeys) {
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
-function validateSubmit(input) {
+function normalizeFingerprintCheck(input, fingerprint, nowIso) {
+  const c = (input && input.fingerprintCheck) || {};
+  let expected = c.expectedFingerprint || input.expectedFingerprint || null;
+  if (expected) {
+    if (!FP_RE.test(expected))
+      throw new Error('invalid expectedFingerprint');
+    expected = expected.toLowerCase();
+  }
+  let result = c.result || null;
+  if (result && !CHECK_RESULTS.includes(result))
+    throw new Error('fingerprintCheck.result must be unchecked|match|mismatch');
+  if (expected) {
+    const derived = expected === fingerprint ? 'match' : 'mismatch';
+    if (result && result !== derived)
+      throw new Error('fingerprintCheck.result contradicts expectedFingerprint');
+    result = derived;
+  }
+  if (!result) result = 'unchecked';
+  return {
+    result,
+    expectedFingerprint: expected,
+    checkedBy: result === 'unchecked' ? null : (c.checkedBy || null),
+    checkedAt: result === 'unchecked' ? null : (c.checkedAt || nowIso),
+  };
+}
+
+function validateSubmit(input, nowIso) {
   const o = input || {};
-  if (!TRACKS.includes(o.track))
+  const track = o.track === 'self' ? 'apply' : o.track;
+  if (!TRACKS.includes(track))
     throw new Error('join track must be invite|apply');
   if (!NAME_RE.test(o.candidateId || ''))
     throw new Error('invalid candidateId');
@@ -33,11 +69,19 @@ function validateSubmit(input) {
   if (o.publicKeys) fingerprint = fingerprintOf(o.publicKeys);
   if (!fingerprint || !FP_RE.test(fingerprint))
     throw new Error('join request needs publicKeys or fingerprint');
+  fingerprint = fingerprint.toLowerCase();
   if (JSON.stringify(o).includes('PRIVATE KEY'))
     throw new Error('private keys must never enter a join record');
-  return { track: o.track, candidateId: o.candidateId, room: o.room,
-           fingerprint: fingerprint.toLowerCase(),
-           invitedBy: o.track === 'invite' ? (o.invitedBy || null) : null,
+  let idempotencyKey = o.idempotencyKey || null;
+  if (idempotencyKey !== null &&
+      (typeof idempotencyKey !== 'string' || !idempotencyKey ||
+       idempotencyKey.length > 128))
+    throw new Error('invalid idempotencyKey');
+  return { track, candidateId: o.candidateId, room: o.room,
+           fingerprint,
+           fingerprintCheck: normalizeFingerprintCheck(o, fingerprint, nowIso),
+           idempotencyKey,
+           invitedBy: track === 'invite' ? (o.invitedBy || null) : null,
            note: o.note ? String(o.note).slice(0, 200) : null,
            expiresAt: o.expiresAt || null };
 }
@@ -60,31 +104,94 @@ function createJoinStore(opts) {
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, 0o600); } catch {}
   }
+  function transition(record, to, at, by, reason) {
+    const from = record.status;
+    record.status = to;
+    record.updatedAt = at;
+    if (!Array.isArray(record.transitions)) record.transitions = [];
+    record.transitions.push({ from, to, at, by: by || null,
+                              reason: reason || null });
+  }
   function submit(input, now) {
-    const v = validateSubmit(input);
     const ts = (now || new Date()).toISOString();
+    const v = validateSubmit(input, ts);
+    // Idempotent replay: the same key returns the original record in
+    // whatever state it reached — a replay after rejection stays
+    // rejected and creates nothing. Reusing a key for a different
+    // candidate/room/fingerprint is a conflict, not a merge.
+    if (v.idempotencyKey) {
+      const replay = records.find((r) =>
+        (r.idempotencyKeys || []).includes(v.idempotencyKey));
+      if (replay) {
+        if (replay.candidateId !== v.candidateId ||
+            replay.room !== v.room ||
+            replay.fingerprint !== v.fingerprint)
+          throw new Error('idempotencyKey already used for a different join request');
+        return { record: replay, created: false, replayed: true };
+      }
+    }
     // Same candidate+room+fingerprint while pending = same record,
     // whichever track arrived second; both tracks are remembered.
-    const pending = records.find((r) => r.status === 'pending' &&
+    // Already approved/joined with the same fingerprint likewise
+    // returns the existing record instead of demanding re-approval.
+    const existing = records.find((r) =>
+      ['pending', 'approved', 'joined'].includes(r.status) &&
       r.candidateId === v.candidateId && r.room === v.room &&
       r.fingerprint === v.fingerprint);
-    if (pending) {
-      if (!pending.tracks.includes(v.track)) pending.tracks.push(v.track);
-      if (v.invitedBy && !pending.invitedBy) pending.invitedBy = v.invitedBy;
-      pending.updatedAt = ts;
-      persist();
-      return { record: pending, created: false };
+    if (existing) {
+      let changed = false;
+      if (!existing.tracks.includes(v.track)) {
+        existing.tracks.push(v.track); changed = true;
+      }
+      if (v.invitedBy && !existing.invitedBy) {
+        existing.invitedBy = v.invitedBy; changed = true;
+      }
+      // A real check result upgrades 'unchecked'; 'unchecked' never
+      // downgrades a recorded match/mismatch.
+      if (v.fingerprintCheck.result !== 'unchecked' &&
+          (!existing.fingerprintCheck ||
+           existing.fingerprintCheck.result === 'unchecked')) {
+        existing.fingerprintCheck = v.fingerprintCheck; changed = true;
+      }
+      if (v.idempotencyKey) {
+        if (!Array.isArray(existing.idempotencyKeys))
+          existing.idempotencyKeys = [];
+        existing.idempotencyKeys.push(v.idempotencyKey); changed = true;
+      }
+      if (changed) { existing.updatedAt = ts; persist(); }
+      return { record: existing, created: false };
     }
+    // New attempt (first time, or re-apply after rejection / with a
+    // changed fingerprint): new record linked to the previous one
+    // for this candidate+room; the old record is left untouched.
+    const prior = [...records].reverse().find((r) =>
+      r.candidateId === v.candidateId && r.room === v.room) || null;
+    const idempotencyKey = v.idempotencyKey || 'auto-' +
+      crypto.createHash('sha256')
+        .update([v.room, v.candidateId, v.fingerprint, ts,
+                 crypto.randomBytes(8).toString('hex')].join('|'))
+        .digest('hex').slice(0, 32);
     const record = {
+      // idempotencyKey in the hash: a same-second re-apply after
+      // rejection must not collide with the previous record's id.
       id: 'join-' + crypto.createHash('sha256')
-        .update([v.room, v.candidateId, v.fingerprint, ts].join('|'))
+        .update([v.room, v.candidateId, v.fingerprint, ts,
+                 idempotencyKey].join('|'))
         .digest('hex').slice(0, 16),
       room: v.room, candidateId: v.candidateId,
-      fingerprint: v.fingerprint, tracks: [v.track],
+      fingerprint: v.fingerprint,
+      fingerprintCheck: v.fingerprintCheck,
+      tracks: [v.track],
       invitedBy: v.invitedBy, note: v.note,
       status: 'pending', createdAt: ts, updatedAt: ts,
       expiresAt: v.expiresAt, decidedBy: null, decidedAt: null,
       decisionNote: null,
+      idempotencyKey, idempotencyKeys: [idempotencyKey],
+      previousRecordId: prior ? prior.id : null,
+      attempt: prior ? (prior.attempt || 1) + 1 : 1,
+      transitions: [{ from: null, to: 'pending', at: ts,
+                      by: v.invitedBy || v.candidateId,
+                      reason: v.track }],
     };
     records.push(record);
     persist();
@@ -102,7 +209,11 @@ function createJoinStore(opts) {
     const record = records.find((r) => r.id === id);
     if (!record) throw new Error('unknown join request: ' + id);
     if (record.status !== 'pending') {
-      if (record.status === decision) return { record, changed: false };
+      // 'joined' already passed approval; repeating approve is a
+      // no-op, trying to reject afterwards is a flip.
+      if (record.status === decision ||
+          (record.status === 'joined' && decision === 'approved'))
+        return { record, changed: false };
       throw new Error('join request already ' + record.status +
         '; final decision cannot flip');
     }
@@ -110,16 +221,38 @@ function createJoinStore(opts) {
         Date.parse(record.expiresAt) < Date.now() &&
         decision === 'approved')
       throw new Error('join request expired; candidate must re-apply');
-    record.status = decision;
+    // A recorded fingerprint mismatch blocks approval outright;
+    // 'unchecked' stays visible in the record and the owner's
+    // decision remains the final authority.
+    if (decision === 'approved' && record.fingerprintCheck &&
+        record.fingerprintCheck.result === 'mismatch')
+      throw new Error('fingerprint check mismatch; cannot approve');
+    const ts = (d.now || new Date()).toISOString();
     record.decidedBy = 'owner';
-    record.decidedAt = (d.now || new Date()).toISOString();
-    record.updatedAt = record.decidedAt;
+    record.decidedAt = ts;
     record.decisionNote = d.note ? String(d.note).slice(0, 200) : null;
+    transition(record, decision, ts, 'owner', record.decisionNote);
+    persist();
+    return { record, changed: true };
+  }
+  // approved -> joined once the newcomer is actually in (member list
+  // updated / rotation done by the caller). Idempotent; pending or
+  // rejected records can never jump straight to joined.
+  function markJoined(id, opts2) {
+    const d = opts2 || {};
+    const record = records.find((r) => r.id === id);
+    if (!record) throw new Error('unknown join request: ' + id);
+    if (record.status === 'joined') return { record, changed: false };
+    if (record.status !== 'approved')
+      throw new Error('only an approved join request can become joined (now ' +
+        record.status + ')');
+    transition(record, 'joined', (d.now || new Date()).toISOString(),
+               d.by || 'owner', d.note || null);
     persist();
     return { record, changed: true };
   }
   return {
-    submit, decide,
+    submit, decide, markJoined,
     get: (id) => records.find((r) => r.id === id) || null,
     list: (status) => records.filter((r) => !status || r.status === status),
     pendingCount: () => records.filter((r) => r.status === 'pending').length,

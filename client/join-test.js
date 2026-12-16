@@ -65,4 +65,79 @@ check('persisted store is one shared 0600 record file across surfaces', () => {
   assert.ok(!fs.readFileSync(file, 'utf8').includes('PRIVATE'));
 });
 
+check('audit fields: fingerprint check, transitions, idempotency, joined', () => {
+  const s = createJoinStore();
+  const fp = 'e'.repeat(64);
+  const a = s.submit({ track: 'self', candidateId: 'n7', room: 'muc-3',
+    fingerprint: fp, expectedFingerprint: fp,
+    fingerprintCheck: { checkedBy: 'miumiu' },
+    idempotencyKey: 'req-n7-1' });
+  assert.deepStrictEqual(a.record.tracks, ['apply']); // self alias
+  assert.strictEqual(a.record.fingerprintCheck.result, 'match');
+  assert.strictEqual(a.record.fingerprintCheck.checkedBy, 'miumiu');
+  assert.ok(a.record.fingerprintCheck.checkedAt);
+  assert.strictEqual(a.record.idempotencyKey, 'req-n7-1');
+  assert.strictEqual(a.record.previousRecordId, null);
+  assert.strictEqual(a.record.attempt, 1);
+  assert.deepStrictEqual(
+    a.record.transitions.map((t) => [t.from, t.to]),
+    [[null, 'pending']]);
+  // Replay with the same key returns the same record, creates nothing.
+  const replay = s.submit({ track: 'apply', candidateId: 'n7',
+    room: 'muc-3', fingerprint: fp, idempotencyKey: 'req-n7-1' });
+  assert.strictEqual(replay.created, false);
+  assert.strictEqual(replay.replayed, true);
+  assert.strictEqual(replay.record.id, a.record.id);
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'n8',
+    room: 'muc-3', fingerprint: fp, idempotencyKey: 'req-n7-1' }),
+    /idempotencyKey/);
+  assert.throws(() => s.markJoined(a.record.id), /approved/);
+  s.decide(a.record.id, 'approved');
+  assert.strictEqual(s.markJoined(a.record.id).changed, true);
+  assert.strictEqual(s.markJoined(a.record.id).changed, false);
+  assert.strictEqual(s.decide(a.record.id, 'approved').changed, false);
+  assert.throws(() => s.decide(a.record.id, 'rejected'), /cannot flip/);
+  assert.deepStrictEqual(
+    a.record.transitions.map((t) => t.to),
+    ['pending', 'approved', 'joined']);
+  assert.strictEqual(a.record.transitions[1].by, 'owner');
+});
+
+check('rejected replay stays rejected; re-apply links a new record', () => {
+  const s = createJoinStore();
+  const fp = 'f'.repeat(64);
+  const a = s.submit({ track: 'invite', candidateId: 'n9', room: 'muc-3',
+    fingerprint: fp, invitedBy: 'mua', idempotencyKey: 'req-n9-1' });
+  assert.strictEqual(a.record.fingerprintCheck.result, 'unchecked');
+  s.decide(a.record.id, 'rejected');
+  const replay = s.submit({ track: 'invite', candidateId: 'n9',
+    room: 'muc-3', fingerprint: fp, invitedBy: 'mua',
+    idempotencyKey: 'req-n9-1' });
+  assert.strictEqual(replay.record.id, a.record.id);
+  assert.strictEqual(replay.record.status, 'rejected');
+  assert.strictEqual(s.pendingCount(), 0);
+  const b = s.submit({ track: 'apply', candidateId: 'n9', room: 'muc-3',
+    fingerprint: fp, idempotencyKey: 'req-n9-2' });
+  assert.strictEqual(b.created, true);
+  assert.notStrictEqual(b.record.id, a.record.id);
+  assert.strictEqual(b.record.previousRecordId, a.record.id);
+  assert.strictEqual(b.record.attempt, 2);
+  assert.strictEqual(s.get(a.record.id).status, 'rejected'); // untouched
+  assert.strictEqual(s.pendingCount(), 1);
+});
+
+check('fingerprint mismatch is recorded and blocks approval', () => {
+  const s = createJoinStore();
+  const { record } = s.submit({ track: 'apply', candidateId: 'n10',
+    room: 'muc-3', fingerprint: '1'.repeat(64),
+    expectedFingerprint: '2'.repeat(64) });
+  assert.strictEqual(record.fingerprintCheck.result, 'mismatch');
+  assert.throws(() => s.decide(record.id, 'approved'), /mismatch/);
+  assert.strictEqual(s.decide(record.id, 'rejected').changed, true);
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'n11',
+    room: 'muc-3', fingerprint: '3'.repeat(64),
+    expectedFingerprint: '3'.repeat(64),
+    fingerprintCheck: { result: 'mismatch' } }), /contradicts/);
+});
+
 console.log(`join-test: ${passed} passed`);
