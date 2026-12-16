@@ -121,4 +121,33 @@ check('three-tier visibility + audit 30d prune + owner-view audit', () => {
     [...MBView.pruneAudit(old, 30, Date.parse('2026-12-16T00:00:00Z'))], []);
 });
 
+check('supervisor status in member chip: gaveUp, counts, stale', () => {
+  const v = MBView.createViewModel({ members: ['mua', 'taotao'] });
+  const sup = { supervised: true, consecutiveRestarts: 5, totalRestarts: 9,
+    gaveUp: true, lastExit: { at: T('01'), code: 1, signal: null },
+    updatedAt: T('01'), checkedAt: T('02') };
+  MBView.setPresence(v, 'mua', 'offline',
+    { supervisor: sup, supervisorStale: true });
+  const label = MBView.supervisorLabel(v.members[0]);
+  assert.match(label, /保活已放弃/);
+  assert.match(label, /连续重启 5/);
+  assert.match(label, /累计 9/);
+  assert.match(label, /最近退出 code 1/);
+  assert.match(label, /stale/);
+  assert.strictEqual(MBView.snapshot(v).members[0].supervisor.gaveUp, true);
+  MBView.setPresence(v, 'taotao', 'ready',
+    { supervisor: { supervised: false } });
+  assert.strictEqual(MBView.supervisorLabel(v.members[1]), '无保活');
+  // tracker: stale by checkedAt, not by old updatedAt
+  const tr = MBView.createPresenceTracker({});
+  const now = Date.parse(T('10'));
+  tr.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
+    ts: T('10'), epoch: 5, supervisor: { supervised: true,
+      consecutiveRestarts: 0, totalRestarts: 1, gaveUp: false,
+      lastExit: null, updatedAt: '2026-12-16T04:00:00.000Z',
+      checkedAt: T('10') } }, now);
+  assert.strictEqual(tr.evaluate('mua', now + 1000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', now + 91000).supervisorStale, true);
+});
+
 console.log(`shell-test: ${passed} passed`);

@@ -56,6 +56,8 @@
   .member[data-presence="working"] { border-color: #2563eb; }
   .member[data-presence="blocked"] { border-color: #dc2626; }
   .member[data-presence="offline"] { opacity: .55; }
+  .member[data-supervisor="gave-up"] { border-color: #dc2626; opacity: 1; }
+  .member[data-supervisor-stale="1"] { border-style: dashed; }
   .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
   .readby { font-size: 12px; opacity: .65; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
@@ -378,7 +380,7 @@ const MBView = (() => {
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
              presence: 'unknown', suspect: false, lastSeen: null, queuePending: null,
-             blockedReason: null };
+             blockedReason: null, supervisor: null, supervisorStale: false };
   }
   function createViewModel(opts) {
     const o = opts || {};
@@ -487,6 +489,8 @@ const MBView = (() => {
     m.suspect = !!o.suspect;
     if (o.lastSeen !== undefined) m.lastSeen = o.lastSeen;
     if (o.queuePending !== undefined) m.queuePending = o.queuePending;
+    if (o.supervisor !== undefined) m.supervisor = o.supervisor;
+    if (o.supervisorStale !== undefined) m.supervisorStale = !!o.supervisorStale;
     return m;
   }
   function snapshot(vm) {
@@ -512,7 +516,9 @@ const MBView = (() => {
         records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
           seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
           lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
-          blockedReason: null, queuePending: null, deadBoot: p.bootId });
+          blockedReason: null, queuePending: null,
+        supervisor: prev ? prev.supervisor || null : null,
+        deadBoot: p.bootId });
         return true;
       }
       if (prev && prev.deadBoot === p.bootId) return false;
@@ -523,14 +529,16 @@ const MBView = (() => {
       records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
         ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
-        queuePending: p.queuePending ?? null, deadBoot: null });
+        queuePending: p.queuePending ?? null,
+        supervisor: p.supervisor || null, deadBoot: null });
       return true;
     }
     function evaluate(member, now) {
       now = now || Date.now();
       const r = records.get(member);
       if (!r) return { id: member, presence: 'unknown', suspect: false,
-        lastSeen: null, queuePending: null, blockedReason: null };
+        lastSeen: null, queuePending: null, blockedReason: null,
+        supervisor: null, supervisorStale: false };
       const age = now - r.lastSeen;
       let presence = r.state, suspect = false;
       if (r.state !== 'offline') {
@@ -540,15 +548,44 @@ const MBView = (() => {
                  r.ttlMs > 0 && now - r.ts > r.ttlMs)
           presence = 'transport-only';
       }
+      // Stale judged by checkedAt (daemon re-reads the state file
+      // every heartbeat), not updatedAt: updatedAt only moves on
+      // start/exit and ages legitimately during a stable run.
+      const sup = r.supervisor || null;
+      const checked = sup && sup.checkedAt ? Date.parse(sup.checkedAt) : NaN;
       return { id: member, presence, suspect,
         lastSeen: new Date(r.lastSeen).toISOString(),
         queuePending: presence === 'offline' ? null : r.queuePending,
-        blockedReason: presence === 'blocked' ? r.blockedReason : null };
+        blockedReason: presence === 'blocked' ? r.blockedReason : null,
+        supervisor: sup,
+        supervisorStale: !!sup && !(now - checked <= suspectMs) };
     }
     return { apply, evaluate };
   }
+  // One-glance supervisor text for the member chip. gaveUp must stay
+  // visible even when presence is offline: that is the crash-loop
+  // signal, distinct from a plain offline member.
+  function supervisorLabel(member) {
+    const sup = member && member.supervisor;
+    if (!sup) return '';
+    if (!sup.supervised) return '无保活';
+    const exit = sup.lastExit
+      ? ' · 最近退出 ' + (sup.lastExit.signal ||
+          ('code ' + (sup.lastExit.code ?? '?'))) +
+        (sup.lastExit.at ? ' ' + sup.lastExit.at : '') : '';
+    const counts = '连续重启 ' + (sup.consecutiveRestarts ?? '?') +
+      ' · 累计 ' + (sup.totalRestarts ?? '?');
+    let text = sup.gaveUp
+      ? '保活已放弃（达重启上限）· ' + counts + exit
+      : '保活中 · ' + counts + exit;
+    if (sup.updatedAt) text += ' · 状态更新于 ' + sup.updatedAt;
+    if (member.supervisorStale)
+      text += '（stale：supervisor 状态未及时复查）';
+    return text;
+  }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
-           createPresenceTracker, visibilityLabel, pruneAudit };
+           createPresenceTracker, visibilityLabel, pruneAudit,
+           supervisorLabel };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -688,6 +725,12 @@ function renderShell() {
     let text = m.id + ' · ' + (m.suspect ? '疑似离线' : (PRESENCE_LABEL[m.presence] || m.presence));
     if (m.presence === 'blocked' && m.blockedReason) text += '（' + m.blockedReason + '）';
     if (m.queuePending) text += ' · 队列 ' + m.queuePending;
+    const supLabel = MBView.supervisorLabel(m);
+    if (supLabel) text += ' · ' + supLabel;
+    chip.dataset.supervisor = !m.supervisor ? 'none'
+      : m.supervisor.gaveUp ? 'gave-up'
+      : m.supervisor.supervised ? 'supervised' : 'none';
+    chip.dataset.supervisorStale = m.supervisorStale ? '1' : '0';
     if (m.lastSeen) text += ' · 最后 ' + fmtTs(m.lastSeen);
     chip.textContent = text;
     bar.appendChild(chip);

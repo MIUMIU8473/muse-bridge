@@ -549,7 +549,7 @@ rotation invalidates old presence topics (subscribers dual-subscribe
 current + previous epoch during transition; a current-epoch record
 cuts the old epoch over). Payload is Ed25519-signed JSON in canonical
 field order `{v:1,kind:'presence',room,epoch,from,bootId,seq,state,
-ts,ttlMs,blockedReason,queuePending,lwt,sig_b64}`; `seq` is monotonic
+ts,ttlMs,blockedReason,queuePending,supervisor,lwt,sig_b64}`; `seq` is monotonic
 within `bootId`, so retained replays and old boots cannot impersonate
 a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
 configurable — phone battery/traffic tuning is a deployment choice,
@@ -558,7 +558,17 @@ offline or Last Will (`lwt:true`, signed at connect, accepted only
 for the boot last seen alive) is offline immediately; silence past
 90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with last state
 kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) is offline with
-`lastSeen`. Graceful daemon shutdown publishes retained `offline`.
+`lastSeen`. Graceful daemon shutdown publishes retained `offline`. The signed
+payload also carries a `supervisor` summary (§6.5: `supervised`,
+`consecutiveRestarts`, `totalRestarts`, `gaveUp`, `lastExit{code,signal,at}`,
+`updatedAt`, `checkedAt`; no pids) so the owner shell shows keepalive
+state on the member chip — `gaveUp` stays visible even while offline,
+distinguishing a crash loop from a plain offline member. `updatedAt`
+only moves on supervisor start/exit and ages legitimately during a
+stable run; staleness is judged by `checkedAt` (daemon re-reads the
+state file every heartbeat) past the suspect window, rendered as a
+`stale` marker. The Last Will carries no supervisor summary; trackers
+keep the last known one across LWT.
 Note: the Last Will topic is fixed at connect time, so after an
 epoch rotation it still points at the previous epoch's topic until
 reconnect — dual-subscription covers one rotation.
