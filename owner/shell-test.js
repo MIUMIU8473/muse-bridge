@@ -178,6 +178,32 @@ check('supervisor chip: degraded main state, legacy gaveUp, stale', () => {
     ts: new Date(t0 + 3000).toISOString(), epoch: 5, ttlMs: 3600000 },
     t0 + 3000);
   assert.strictEqual(trL.evaluate('mua', t0 + 4000).suspect, false);
+  // tracker: LWT real order — will signed at connect (ts before the
+  // heartbeats), delivered after ungraceful drop; connId decides.
+  const trC = MBView.createPresenceTracker({});
+  trC.apply({ from: 'mua', bootId: 'b1', connId: 'c1', seq: 1,
+    state: 'ready', ts: new Date(t0 + 1000).toISOString(), epoch: 5,
+    ttlMs: 3600000 }, t0 + 1000);
+  trC.apply({ from: 'mua', bootId: 'b1', connId: 'c1', seq: 2,
+    state: 'ready', ts: new Date(t0 + 46000).toISOString(), epoch: 5,
+    ttlMs: 3600000 }, t0 + 46000);
+  assert.strictEqual(trC.evaluate('mua', t0 + 47000).suspect, false);
+  assert.strictEqual(trC.apply({ from: 'mua', bootId: 'b1', connId: 'c1',
+    seq: Number.MAX_SAFE_INTEGER, state: 'offline', lwt: true,
+    ts: new Date(t0).toISOString(), epoch: 5 }, t0 + 48000), true);
+  ev = trC.evaluate('mua', t0 + 48000);
+  assert.strictEqual(ev.presence, 'ready'); // suspect only
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.degradedReason, 'lwt-received');
+  // reconnect heartbeat (new connId) clears; old connection LWT rejected
+  trC.apply({ from: 'mua', bootId: 'b1', connId: 'c2', seq: 3,
+    state: 'ready', ts: new Date(t0 + 51000).toISOString(), epoch: 5,
+    ttlMs: 3600000 }, t0 + 51000);
+  assert.strictEqual(trC.evaluate('mua', t0 + 52000).suspect, false);
+  assert.strictEqual(trC.apply({ from: 'mua', bootId: 'b1', connId: 'c1',
+    seq: Number.MAX_SAFE_INTEGER, state: 'offline', lwt: true,
+    ts: new Date(t0).toISOString(), epoch: 5 }, t0 + 52000), false);
+  assert.strictEqual(trC.evaluate('mua', t0 + 52000).suspect, false);
   const trM = MBView.createPresenceTracker({});
   trM.apply({ from: 'taotao', bootId: 'b1', seq: 1, state: 'ready',
     ts: T('10'), epoch: 5, ttlMs: 3600000, endpoint: 'mobile' }, t0);

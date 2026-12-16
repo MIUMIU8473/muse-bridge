@@ -346,6 +346,9 @@ const MB = (() => {
     if (p.peerBinding !== undefined && p.peerBinding !== null &&
         p.peerBinding !== true && p.peerBinding !== false)
       throw new Error('invalid peerBinding');
+    if (p.connId !== undefined && p.connId !== null &&
+        (typeof p.connId !== 'string' || !p.connId || p.connId.length > 128))
+      throw new Error('invalid connId');
     await verifySignature(p, senderEd25519Pem);
     return p;
   }
@@ -558,13 +561,22 @@ const MBView = (() => {
       const prev = records.get(p.from), ts = Date.parse(p.ts);
       if (!Number.isFinite(ts)) return false;
       if (p.lwt) {
-        // LWT only marks suspect/degraded, never offline; old LWT
-        // (other boot / older ts) never overwrites a newer heartbeat.
+        // LWT only marks suspect/degraded, never offline. The will is
+        // signed at connect time (ts older than that connection's
+        // heartbeats by construction), so freshness is connId, not
+        // ts: only the LWT of the connection last seen alive (same
+        // boot + connId) counts; an old connection's LWT after a
+        // reconnect heartbeat is rejected. Legacy no-connId pairs
+        // keep the old ts rule. (Mirrors client/presence.js.)
         if (prev && prev.bootId !== p.bootId) return false;
-        if (prev && ts < prev.ts) return false;
+        if (prev && (prev.connId || p.connId)) {
+          if (!prev.connId || !p.connId || prev.connId !== p.connId)
+            return false;
+        } else if (prev && ts < prev.ts) return false;
         if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
         if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
         records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
+          connId: prev ? prev.connId || null : p.connId || null,
           seq: prev ? prev.seq : 0,
           state: prev ? prev.state : 'unknown',
           ts: prev ? prev.ts : ts,
@@ -584,7 +596,8 @@ const MBView = (() => {
       if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
       if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
       if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-      records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
+      records.set(p.from, { from: p.from, bootId: p.bootId,
+        connId: p.connId || null, seq: p.seq,
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
         ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
         queuePending: p.queuePending ?? null,

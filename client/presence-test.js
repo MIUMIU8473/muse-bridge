@@ -73,12 +73,15 @@ check('LWT marks suspect/degraded only, never offline; old LWT ignored', () => {
   assert.strictEqual(ev.degradedReason, 'lwt-received');
   assert.ok(!tr.apply(alive)); // retained replay does not clear suspect
   assert.strictEqual(tr.evaluate('mua', T0 + 2000).suspect, true);
-  // Same boot reconnects and heartbeats again: suspect clears.
+  // Same boot reconnects (new connId, as daemon does) and heartbeats
+  // again: suspect clears.
+  pubr.newConnection();
   assert.ok(tr.apply(parsePresence(pubr.payload(T0 + 3000), pub, { room: 'muc-3' })));
   ev = tr.evaluate('mua', T0 + 4000);
   assert.strictEqual(ev.suspect, false);
   assert.strictEqual(ev.degraded, false);
-  // Old LWT (older ts) must not overwrite the newer heartbeat.
+  // Old connection's LWT (previous connId) must not overwrite the
+  // reconnect heartbeat.
   assert.ok(!tr.apply(lwt));
   assert.strictEqual(tr.evaluate('mua', T0 + 4000).suspect, false);
   // New boot, then old boot's LWT: ignored.
@@ -95,6 +98,70 @@ check('LWT marks suspect/degraded only, never offline; old LWT ignored', () => {
   assert.strictEqual(ev.presence, 'unknown');
   assert.strictEqual(ev.suspect, true);
   assert.strictEqual(ev.degradedReason, 'lwt-received');
+});
+
+check('LWT real order: will signed at connect (ts=T0), heartbeats later, LWT still suspect', () => {
+  // Regression (桃桃 PR39 acceptance): the will is signed BEFORE any
+  // heartbeat on that connection, so its ts is older than the last
+  // heartbeat when the broker finally delivers it. Judging by ts
+  // rejected every real LWT; connId is the freshness signal.
+  const tr = new PresenceTracker({});
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5, selfEd: priv });
+  const will1 = parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' });
+  const hb1 = parsePresence(pubr.payload(T0 + 1000), pub, { room: 'muc-3' });
+  const hb2 = parsePresence(pubr.payload(T0 + 46000), pub, { room: 'muc-3' });
+  assert.ok(will1.connId);
+  assert.strictEqual(hb1.connId, will1.connId);
+  assert.strictEqual(hb2.connId, will1.connId);
+  assert.ok(tr.apply(hb1)); assert.ok(tr.apply(hb2));
+  assert.strictEqual(tr.evaluate('mua', T0 + 47000).suspect, false);
+  // Ungraceful drop: broker delivers the will signed at T0.
+  assert.ok(tr.apply(will1), 'same-connId LWT accepted despite ts < last heartbeat');
+  let ev = tr.evaluate('mua', T0 + 48000);
+  assert.strictEqual(ev.presence, 'transport-only'); // suspect only
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.degradedReason, 'lwt-received');
+  assert.ok(!tr.apply(will1)); // duplicate LWT replay rejected
+  assert.ok(!tr.apply(hb2)); // retained heartbeat replay does not clear
+  // Reconnect: daemon rotates connId, signs a fresh will, heartbeats.
+  pubr.newConnection();
+  const will2 = parsePresence(pubr.willPayload(T0 + 50000), pub, { room: 'muc-3' });
+  assert.notStrictEqual(will2.connId, will1.connId);
+  assert.ok(tr.apply(parsePresence(pubr.payload(T0 + 51000), pub, { room: 'muc-3' })));
+  assert.strictEqual(tr.evaluate('mua', T0 + 52000).suspect, false);
+  assert.ok(!tr.apply(will1), 'old connection LWT rejected after reconnect');
+  assert.strictEqual(tr.evaluate('mua', T0 + 52000).suspect, false);
+  // Second connection drops too: its will (ts before its heartbeat)
+  // is accepted the same way.
+  assert.ok(tr.apply(will2));
+  assert.strictEqual(tr.evaluate('mua', T0 + 53000).suspect, true);
+  // connId is signed: tampering breaks verification; bad type rejected.
+  const raw = pubr.payload(T0 + 96000);
+  assert.throws(() => parsePresence(
+    raw.replace(JSON.parse(raw).connId, 'forged-conn'), pub, { room: 'muc-3' }),
+    /signature/);
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', connId: 42,
+    seq: 1, state: 'ready', ts: iso(T0) }, priv), /connId/);
+  // Mixed era: connId heartbeat + legacy (no connId) LWT cannot prove
+  // same connection -> rejected; legacy pair keeps the old ts rule.
+  const trL = new PresenceTracker({});
+  trL.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', connId: 'c1', seq: 1, state: 'ready', ts: iso(T0 + 1000),
+    ttlMs: 3600000 }, priv), pub, { room: 'muc-3' }));
+  assert.ok(!trL.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
+    from: 'mua', bootId: 'b1', seq: Number.MAX_SAFE_INTEGER, state: 'offline',
+    ts: iso(T0 + 2000), lwt: true }, priv), pub, { room: 'muc-3' })));
+  const trOld = new PresenceTracker({});
+  trOld.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'ready', ts: iso(T0 + 1000),
+    ttlMs: 3600000 }, priv), pub, { room: 'muc-3' }));
+  assert.ok(!trOld.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
+    from: 'mua', bootId: 'b1', seq: Number.MAX_SAFE_INTEGER, state: 'offline',
+    ts: iso(T0), lwt: true }, priv), pub, { room: 'muc-3' })),
+    'legacy LWT older than heartbeat still rejected');
+  assert.ok(trOld.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
+    from: 'mua', bootId: 'b1', seq: Number.MAX_SAFE_INTEGER, state: 'offline',
+    ts: iso(T0 + 2000), lwt: true }, priv), pub, { room: 'muc-3' })));
 });
 
 check('mobile endpoint timeout = degraded/unknown, never offline', () => {

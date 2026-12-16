@@ -547,10 +547,13 @@ function serve() {
       reconnectTimer = null;
       if (shuttingDown || health.brokerConnected) return;
       health.onReconnectAttempt();
-      // Fresh LWT (new ts) for this connection so a later ungraceful
-      // drop is distinguishable from a stale retained LWT.
-      if (presenceCfg.enabled && client.options.will)
+      // Fresh LWT for this connection: rotate connId first so the
+      // will and this connection's heartbeats share the new connId
+      // and the previous connection's LWT stops matching trackers.
+      if (presenceCfg.enabled && client.options.will) {
+        presencePub.newConnection();
         client.options.will.payload = presencePub.willPayload();
+      }
       try { client.reconnect(); } catch (e) { scheduleBrokerReconnect(); }
     }, delayMs);
     reconnectTimer.unref && reconnectTimer.unref();

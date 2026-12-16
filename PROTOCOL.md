@@ -578,17 +578,25 @@ Wire: one retained QoS 1 message per member on a per-member topic
 rotation invalidates old presence topics (subscribers dual-subscribe
 current + previous epoch during transition; a current-epoch record
 cuts the old epoch over). Payload is Ed25519-signed JSON in canonical
-field order `{v:1,kind:'presence',room,epoch,from,bootId,seq,state,
+field order `{v:1,kind:'presence',room,epoch,from,bootId,connId,seq,state,
 ts,ttlMs,blockedReason,queuePending,supervisor,peerBinding,endpoint,health,lwt,sig_b64}`; `seq` is monotonic
 within `bootId`, so retained replays and old boots cannot impersonate
 a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
 configurable — phone battery/traffic tuning is a deployment choice,
 not a wire change; `MB_PRESENCE=0` disables). Evaluation: explicit
 signed offline (IPC stop) is offline immediately; a Last Will
-(`lwt:true`, signed bootId+seq+ts, fresh ts per connection,
-accepted only for the boot last seen alive and never overwriting a
-newer heartbeat) marks **suspect/degraded only, never offline** —
-the same boot may reconnect and heartbeat again, clearing it.
+(`lwt:true`, signed bootId+connId+seq+ts) marks **suspect/degraded
+only, never offline**. The will is signed at connect time, so its
+`ts` predates that connection's heartbeats by construction and must
+not be compared against them: each connection carries a `connId`
+(rotated on every reconnect) shared by the will and that
+connection's heartbeats, and a tracker accepts an LWT only when its
+`connId` matches the last heartbeat's (same boot) — an old
+connection's LWT arriving after a reconnect heartbeat is rejected,
+and the same boot reconnecting and heartbeating again clears
+suspect. Legacy payloads with no `connId` on either side keep the
+older ts rule; a pair where only one side has a `connId` cannot
+prove same connection and the LWT is rejected.
 Silence past 90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with
 last state kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) a
 **resident** endpoint (`MB_ENDPOINT=resident`, default) is offline

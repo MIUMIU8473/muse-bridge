@@ -21,10 +21,16 @@
 // (Ed25519, canonical field order below) and carries bootId + a
 // monotonic seq within that boot + ts, so a retained replay cannot
 // impersonate a fresher state. LWT is the one exception: it is signed
-// at connect time (seq=MAX, lwt:true, fresh ts per connection) and
-// accepted only for the boot last seen alive with ts not older than
-// the last heartbeat; it marks suspect only, and that boot's next
-// heartbeat (higher real seq, fresher ts) clears it.
+// at connect time (seq=MAX, lwt:true), so its ts is by construction
+// OLDER than every heartbeat sent on that connection — comparing LWT
+// ts against the last heartbeat ts rejects every real LWT. Instead
+// each connection carries a connId (rotated on every reconnect): the
+// will and that connection's heartbeats share it, and a tracker
+// accepts an LWT only when its connId matches the last heartbeat's
+// connId (same boot). An old connection's LWT arriving after a
+// reconnect heartbeat (new connId) is rejected; the LWT marks
+// suspect only, and the next heartbeat clears it. Legacy payloads
+// with no connId on either side keep the old ts rule.
 const c = require('crypto');
 const { checkName } = require('./crypto');
 
@@ -114,6 +120,15 @@ function normalizePeerBinding(v) {
   throw new Error('invalid peerBinding');
 }
 
+// Connection generation within a boot: the will signed at connect
+// time and that connection's heartbeats share one connId; a reconnect
+// rotates it. null = legacy peer that predates connId.
+function normalizeConnId(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'string' && v && v.length <= 128) return v;
+  throw new Error('invalid connId');
+}
+
 function normalizeEndpoint(v) {
   if (v === null || v === undefined) return 'resident'; // pre-guardian peers
   if (ENDPOINTS.includes(v)) return v;
@@ -161,6 +176,7 @@ function signPresence(fields, selfEdPem) {
     v: 1, kind: 'presence',
     room: fields.room || null, epoch: fields.epoch || 0,
     from: checkName(fields.from), bootId: fields.bootId,
+    connId: normalizeConnId(fields.connId),
     seq: fields.seq, state: fields.state,
     ts: fields.ts, ttlMs: fields.ttlMs || 0,
     blockedReason: fields.blockedReason || null,
@@ -198,6 +214,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('blocked presence requires blockedReason');
   if (typeof p.bootId !== 'string' || !p.bootId)
     throw new Error('presence missing bootId');
+  if (p.connId !== undefined) normalizeConnId(p.connId);
   if (!Number.isInteger(p.seq) || p.seq < 0)
     throw new Error('presence invalid seq');
   if (!Number.isFinite(Date.parse(p.ts)))
@@ -234,16 +251,26 @@ class PresenceTracker {
     const ts = Date.parse(p.ts);
     if (p.lwt) {
       // LWT only marks SUSPECT (degraded), never offline: the same
-      // boot may reconnect and heartbeat again. An old LWT (other
-      // boot, or ts older than the last heartbeat) must not
-      // overwrite a newer heartbeat. The LWT seq is MAX_SAFE_INTEGER
-      // (signed at connect), so it is never stored as record seq —
-      // that would block the boot's next real heartbeat.
+      // boot may reconnect and heartbeat again. The will is signed at
+      // connect time, so its ts predates that connection's heartbeats
+      // by construction — freshness is judged by connId, not ts: only
+      // the LWT of the connection last seen alive (same boot, same
+      // connId) counts, however old its ts is. An old connection's
+      // LWT after a reconnect heartbeat (new connId) is rejected, as
+      // is a connId-era LWT/heartbeat pair where only one side has a
+      // connId (cannot prove same connection). Legacy pairs with no
+      // connId on either side keep the old ts rule. The LWT seq is
+      // MAX_SAFE_INTEGER, so it is never stored as record seq — that
+      // would block the boot's next real heartbeat.
       if (prev && prev.bootId !== p.bootId) return false;
-      if (prev && ts < prev.ts) return false;
+      if (prev && (prev.connId || p.connId)) {
+        if (!prev.connId || !p.connId || prev.connId !== p.connId)
+          return false;
+      } else if (prev && ts < prev.ts) return false;
       if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
       if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
       this.records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
+        connId: prev ? prev.connId || null : p.connId || null,
         seq: prev ? prev.seq : 0,
         state: prev ? prev.state : 'unknown',
         ts: prev ? prev.ts : ts,
@@ -268,7 +295,8 @@ class PresenceTracker {
     // Epoch transition: once a current-epoch record exists, older-epoch
     // presence for that member is rejected (old topic cut over).
     if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-    this.records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
+    this.records.set(p.from, { from: p.from, bootId: p.bootId,
+      connId: p.connId || null, seq: p.seq,
       state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
       ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
       queuePending: p.queuePending ?? null,
@@ -344,6 +372,10 @@ class PresencePublisher {
     this.epoch = epoch || 0;
     this.selfEd = selfEd;
     this.bootId = c.randomUUID();
+    // Connection generation: starts with the first connection; the
+    // daemon calls newConnection() before signing the will for each
+    // reconnect, so will + that connection's heartbeats share connId.
+    this.connId = c.randomUUID();
     this.seq = 0;
     this.queuePending = queuePending || (() => null);
     this.supervisor = supervisor || null;
@@ -352,6 +384,10 @@ class PresencePublisher {
     this.health = health || null;
     this.agent = null; // {state, blockedReason, expiresAt}
   }
+  // Rotate the connection generation. Call BEFORE willPayload() for
+  // a new (re)connection; heartbeats after that carry the new connId,
+  // so the previous connection's LWT no longer matches the tracker.
+  newConnection() { this.connId = c.randomUUID(); return this.connId; }
   setAgent(state, opts = {}, now = Date.now()) {
     if (state === null || state === 'transport-only') { this.agent = null; return; }
     if (!AGENT_STATES.includes(state))
@@ -370,8 +406,8 @@ class PresencePublisher {
   payload(now = Date.now()) {
     const cur = this.currentState(now);
     return signPresence({ room: this.room, epoch: this.epoch,
-      from: this.self, bootId: this.bootId, seq: ++this.seq,
-      state: cur.state, ts: new Date(now).toISOString(),
+      from: this.self, bootId: this.bootId, connId: this.connId,
+      seq: ++this.seq, state: cur.state, ts: new Date(now).toISOString(),
       ttlMs: cur.ttlMs || 0, blockedReason: cur.blockedReason,
       queuePending: this.queuePending(),
       supervisor: this.supervisor ? this.supervisor(now) : null,
@@ -382,15 +418,15 @@ class PresencePublisher {
   }
   willPayload(now = Date.now()) {
     return signPresence({ room: this.room, epoch: this.epoch,
-      from: this.self, bootId: this.bootId,
+      from: this.self, bootId: this.bootId, connId: this.connId,
       seq: Number.MAX_SAFE_INTEGER, state: 'offline',
       ts: new Date(now).toISOString(), endpoint: this.endpoint,
       lwt: true }, this.selfEd);
   }
   offlinePayload(now = Date.now(), supervisorOverride) {
     return signPresence({ room: this.room, epoch: this.epoch,
-      from: this.self, bootId: this.bootId, seq: ++this.seq,
-      state: 'offline', ts: new Date(now).toISOString(),
+      from: this.self, bootId: this.bootId, connId: this.connId,
+      seq: ++this.seq, state: 'offline', ts: new Date(now).toISOString(),
       supervisor: supervisorOverride !== undefined ? supervisorOverride
         : (this.supervisor ? this.supervisor(now) : null),
       peerBinding: this.peerBinding ? this.peerBinding() : null,
@@ -402,5 +438,5 @@ class PresencePublisher {
 
 module.exports = { PRESENCE_STATES, AGENT_STATES, ENDPOINTS, DEFAULTS,
   presenceTopic, configFromEnv, signPresence, parsePresence,
-  PresenceTracker, PresencePublisher, normalizeSupervisor,
+  PresenceTracker, PresencePublisher, normalizeSupervisor, normalizeConnId,
   normalizePeerBinding, normalizeEndpoint, normalizeHealth };
