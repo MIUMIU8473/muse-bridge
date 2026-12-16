@@ -125,6 +125,10 @@ class PresenceTracker {
     }
     if (prev && prev.deadBoot === p.bootId) return false; // dead boot replay
     if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+    // Same boot, higher seq but older ts (clock step / delayed retained
+    // copy): accepting it would regress lastSeen and could flip a live
+    // member straight to offline. ts must not go backwards within a boot.
+    if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
     if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
     // Epoch transition: once a current-epoch record exists, older-epoch
     // presence for that member is rejected (old topic cut over).

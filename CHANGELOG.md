@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- presence 缺口修复：同 boot 旧 ts + 更高 seq 的心跳不再被接受（client tracker 与 owner 网页端同逻辑），lastSeen 不回退、在线成员不会被迟到心跳直接打成 offline；presence 隔离实测全过（90s 疑似/180s 离线/resume/旧 seq 防重放）
 - 三档 owner 查看 + 审计（PROTOCOL §7.1）：群聊 owner 默认可读、项目私聊 ownerVisible 可配明示（开启只对新消息、签名 visibility-change 通知、界面写清开启期间 envelope 仍可被 owner 解密）、个人私聊默认不带内容；审计只记元数据不记正文，默认保留 30 天可配置（MB_AUDIT_RETENTION_DAYS）过期删除，owner 查看记 owner-view；桌面 watch 横幅 + 网页外壳横幅
 - presence 在线状态（P1，PROTOCOL §6.6）：签名 retained 心跳（默认 45s 可配）+ MQTT Last Will，per-member HMAC topic 混入 epoch；daemon 只报 transport-only，ready/working/blocked 本人显式设置带 TTL（blocked 必带原因）；90s 疑似离线标黄、180s 离线显 lastSeen，bootId+seq 防 retained 重放冒充；owner 网页端订阅验签显示，daemon status 报 presence
 - owner 明文聚合外壳 MVP（P0）：网页端只吃聚合 view model {room,epoch,members,messages} 渲染（正文/发送者/时间一眼可见，ack/read/system 折叠，ackBy/readBy 聚合回消息，解不开的消息显式占位不静默消失，同秒按 ts+mid 排序）；成员栏预留 presence 五态接口（offline/transport-only/ready/working/blocked，blocked 必带 blockedReason，传输证据只更新 lastSeen 不冒充本人就绪），状态源 P1 接入
