@@ -2,8 +2,14 @@
 //
 // Two layers, never conflated:
 //  - transport layer: the daemon itself publishes 'transport-only'
-//    heartbeats and an MQTT Last Will ('offline', lwt:true). It can
-//    NEVER claim ready/working/blocked for the agent.
+//    heartbeats and an MQTT Last Will (state 'offline', lwt:true,
+//    signed bootId+seq+ts). An LWT only marks the member SUSPECT
+//    (degraded, last state kept), never offline: the same boot may
+//    reconnect and heartbeat again, and an old LWT must not
+//    overwrite a newer heartbeat. Only an explicit signed offline
+//    (IPC stop) or, for resident endpoints, silence past offlineMs
+//    is offline. Mobile endpoints time out to degraded/unknown,
+//    never offline. The daemon can NEVER claim ready/working/blocked.
 //  - agent layer: ready/working/blocked only when the agent explicitly
 //    sets them (daemon IPC `presence`), each with a TTL; on expiry the
 //    published state falls back to 'transport-only'.
@@ -15,12 +21,15 @@
 // (Ed25519, canonical field order below) and carries bootId + a
 // monotonic seq within that boot + ts, so a retained replay cannot
 // impersonate a fresher state. LWT is the one exception: it is signed
-// at connect time (seq=MAX, lwt:true) and is accepted only for the
-// boot that was last seen alive; after it, that boot is dead.
+// at connect time (seq=MAX, lwt:true, fresh ts per connection) and
+// accepted only for the boot last seen alive with ts not older than
+// the last heartbeat; it marks suspect only, and that boot's next
+// heartbeat (higher real seq, fresher ts) clears it.
 const c = require('crypto');
 const { checkName } = require('./crypto');
 
 const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
+const ENDPOINTS = ['resident', 'mobile'];
 const AGENT_STATES = ['ready', 'working', 'blocked'];
 const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
 
@@ -42,11 +51,12 @@ function configFromEnv(env = process.env) {
     heartbeatMs: int(env.MB_PRESENCE_HEARTBEAT_MS, DEFAULTS.heartbeatMs),
     suspectMs: int(env.MB_PRESENCE_SUSPECT_MS, DEFAULTS.suspectMs),
     offlineMs: int(env.MB_PRESENCE_OFFLINE_MS, DEFAULTS.offlineMs),
+    endpoint: ENDPOINTS.includes(env.MB_ENDPOINT) ? env.MB_ENDPOINT : 'resident',
   };
 }
 
 // Supervisor summary carried in the signed heartbeat so the owner
-// shell can tell a crash loop (gaveUp) from a plain offline member.
+// shell can tell a crash loop (degraded) from a plain offline member.
 // No pids: counts/exit reason only. The supervisor rewrites its
 // state file every heartbeatMs (default 15s, also during backoff),
 // so updatedAt alone judges freshness: stale past 3 cycles (45s
@@ -81,7 +91,12 @@ function normalizeSupervisor(sup) {
   return { supervised: !!sup.supervised,
     consecutiveRestarts: count(sup.consecutiveRestarts),
     totalRestarts: count(sup.totalRestarts),
+    // gaveUp is legacy (pre-guardian supervisors gave up permanently);
+    // the guardian never does — degraded + reason replaces it.
     gaveUp: !!sup.gaveUp,
+    degraded: !!sup.degraded,
+    degradedReason: typeof sup.degradedReason === 'string' && sup.degradedReason
+      ? sup.degradedReason.slice(0, 300) : null,
     intentionalStop: !!sup.intentionalStop,
     stopReason: typeof sup.stopReason === 'string' && sup.stopReason
       ? sup.stopReason : null,
@@ -99,6 +114,47 @@ function normalizePeerBinding(v) {
   throw new Error('invalid peerBinding');
 }
 
+function normalizeEndpoint(v) {
+  if (v === null || v === undefined) return 'resident'; // pre-guardian peers
+  if (ENDPOINTS.includes(v)) return v;
+  throw new Error('invalid endpoint');
+}
+
+// Split health summary (keepalive.js HealthTracker snapshot):
+// brokerConnected / subscribed are separate facts, lastAckAt /
+// lastPresenceAt prove end-to-end life, wall + monotonic clocks.
+function normalizeHealth(h) {
+  if (h === null || h === undefined) return null;
+  if (typeof h !== 'object' || Array.isArray(h))
+    throw new Error('invalid health');
+  const stamp = (v) => {
+    if (v === null || v === undefined) return null;
+    if (!Number.isFinite(Date.parse(v))) throw new Error('invalid health timestamp');
+    return new Date(v).toISOString();
+  };
+  const count = (v) => {
+    if (v === null || v === undefined) return 0;
+    if (!Number.isInteger(v) || v < 0) throw new Error('invalid health count');
+    return v;
+  };
+  return { brokerConnected: !!h.brokerConnected,
+    subscribed: !!h.subscribed,
+    endpoint: normalizeEndpoint(h.endpoint),
+    connectedSince: stamp(h.connectedSince),
+    subscribedSince: stamp(h.subscribedSince),
+    disconnectedSince: stamp(h.disconnectedSince),
+    reconnectAttempts: count(h.reconnectAttempts),
+    lastAckAt: stamp(h.lastAckAt),
+    lastPresenceAt: stamp(h.lastPresenceAt),
+    degradedReason: typeof h.degradedReason === 'string' && h.degradedReason
+      ? h.degradedReason.slice(0, 300) : null,
+    lastDisconnectedSince: stamp(h.lastDisconnectedSince),
+    lastOutageMs: Number.isFinite(h.lastOutageMs) ? Math.round(h.lastOutageMs) : null,
+    lastReconnectAttempts: count(h.lastReconnectAttempts),
+    updatedAt: stamp(h.updatedAt),
+    monotonicMs: Number.isFinite(h.monotonicMs) ? Math.round(h.monotonicMs) : null };
+}
+
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
   const obj = {
@@ -111,6 +167,8 @@ function signPresence(fields, selfEdPem) {
     queuePending: fields.queuePending ?? null,
     supervisor: normalizeSupervisor(fields.supervisor),
     peerBinding: normalizePeerBinding(fields.peerBinding),
+    endpoint: normalizeEndpoint(fields.endpoint),
+    health: normalizeHealth(fields.health),
     lwt: !!fields.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
@@ -146,6 +204,8 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('presence invalid ts');
   if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
   if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
+  if (p.endpoint !== undefined) normalizeEndpoint(p.endpoint);
+  if (p.health !== undefined) normalizeHealth(p.health);
   const { sig_b64, ...unsigned } = p;
   if (typeof sig_b64 !== 'string' ||
       Buffer.from(sig_b64, 'base64').length !== 64 ||
@@ -156,10 +216,12 @@ function parsePresence(text, senderEdPem, opts = {}) {
 }
 
 // Tracks verified presence per member and evaluates display state.
-// evaluate(): explicit offline/LWT -> offline immediately; silence
-// past suspectMs -> suspect (yellow, last state kept); past offlineMs
-// -> offline with lastSeen. Agent states past their TTL fall back to
-// transport-only while heartbeats are fresh.
+// evaluate(): explicit signed offline -> offline immediately; LWT ->
+// suspect/degraded only (last state kept); silence past suspectMs ->
+// suspect (yellow, last state kept); past offlineMs -> offline with
+// lastSeen for resident endpoints, degraded/unknown for mobile.
+// Agent states past their TTL fall back to transport-only while
+// heartbeats are fresh.
 class PresenceTracker {
   constructor(opts = {}) {
     this.suspectMs = opts.suspectMs || DEFAULTS.suspectMs;
@@ -171,21 +233,33 @@ class PresenceTracker {
     const prev = this.records.get(p.from);
     const ts = Date.parse(p.ts);
     if (p.lwt) {
-      // Only the boot last seen alive can die by LWT; a retained LWT
-      // from an older boot must not kill a newer boot.
+      // LWT only marks SUSPECT (degraded), never offline: the same
+      // boot may reconnect and heartbeat again. An old LWT (other
+      // boot, or ts older than the last heartbeat) must not
+      // overwrite a newer heartbeat. The LWT seq is MAX_SAFE_INTEGER
+      // (signed at connect), so it is never stored as record seq —
+      // that would block the boot's next real heartbeat.
       if (prev && prev.bootId !== p.bootId) return false;
-      if (prev && prev.deadBoot === p.bootId) return false;
+      if (prev && ts < prev.ts) return false;
+      if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
+      if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
       this.records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
-        seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
-        lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch,
-        blockedReason: null, queuePending: null,
+        seq: prev ? prev.seq : 0,
+        state: prev ? prev.state : 'unknown',
+        ts: prev ? prev.ts : ts,
+        lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
+        ttlMs: prev ? prev.ttlMs || 0 : 0,
+        blockedReason: prev ? prev.blockedReason : null,
+        queuePending: prev ? prev.queuePending : null,
         supervisor: prev ? prev.supervisor || null : null,
         peerBinding: prev ? prev.peerBinding ?? null : null,
-        deadBoot: p.bootId });
+        endpoint: prev ? prev.endpoint : normalizeEndpoint(p.endpoint),
+        health: prev ? prev.health || null : null,
+        lwtAt: ts, deadBoot: null });
       return true;
     }
-    if (prev && prev.deadBoot === p.bootId) return false; // dead boot replay
-    if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+    if (prev && prev.bootId === p.bootId && p.seq <= prev.seq &&
+        !(prev.lwtAt && ts > prev.ts)) return false;
     // Same boot, higher seq but older ts (clock step / delayed retained
     // copy): accepting it would regress lastSeen and could flip a live
     // member straight to offline. ts must not go backwards within a boot.
@@ -199,31 +273,55 @@ class PresenceTracker {
       ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
       queuePending: p.queuePending ?? null,
       supervisor: normalizeSupervisor(p.supervisor),
-      peerBinding: normalizePeerBinding(p.peerBinding), deadBoot: null });
+      peerBinding: normalizePeerBinding(p.peerBinding),
+      endpoint: normalizeEndpoint(p.endpoint),
+      health: normalizeHealth(p.health), lwtAt: null, deadBoot: null });
     return true;
   }
   evaluate(member, now = Date.now()) {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
-      lastSeen: null, queuePending: null, blockedReason: null,
+      degraded: false, degradedReason: null, endpoint: 'resident',
+      health: null, lastSeen: null, queuePending: null, blockedReason: null,
       supervisor: null, supervisorStale: false, peerBinding: null };
     const age = now - r.lastSeen;
+    const endpoint = r.endpoint || 'resident';
     let presence = r.state, suspect = false;
-    if (r.state !== 'offline') {
-      if (age > this.offlineMs) presence = 'offline';
-      else if (age > this.suspectMs) suspect = true;
+    let degraded = false, degradedReason = null;
+    if (r.state === 'unknown') { suspect = true; degraded = true;
+      degradedReason = 'lwt-received'; }
+    else if (r.state !== 'offline') {
+      if (age > this.offlineMs) {
+        if (endpoint === 'mobile') {
+          // Mobile endpoints sleep/roam: timeout is degraded/unknown,
+          // never offline.
+          presence = 'unknown'; suspect = true;
+          degraded = true; degradedReason = 'mobile-timeout';
+        } else presence = 'offline';
+      } else if (age > this.suspectMs) suspect = true;
       else if (AGENT_STATES.includes(r.state) && r.ttlMs > 0 &&
                now - r.ts > r.ttlMs) presence = 'transport-only';
+      if (r.lwtAt && presence !== 'offline') {
+        suspect = true; degraded = true;
+        degradedReason = degradedReason || 'lwt-received';
+      }
     }
+    const sup = r.supervisor || null;
+    if (sup && sup.degraded && presence !== 'offline') {
+      degraded = true;
+      degradedReason = sup.degradedReason || degradedReason || 'supervisor-degraded';
+    }
+    if (r.health && r.health.degradedReason && presence !== 'offline' &&
+        !degraded) { degraded = true; degradedReason = r.health.degradedReason; }
     // Stale = supervisor state file updatedAt older than 3 heartbeat
     // cycles (45s at the 15s default). Only updatedAt counts; no
     // reader-side timestamp may freshen it. Intentional stop is
-    // distinct, never stale. gaveUp stays the main state in the UI,
-    // stale is secondary information.
-    const sup = r.supervisor || null;
+    // distinct, never stale. Degraded (crash-loop slow-retry) is the
+    // main state in the UI, stale secondary; gaveUp is legacy only.
     const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
     const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
-    return { id: member, presence, suspect,
+    return { id: member, presence, suspect, degraded, degradedReason,
+      endpoint, health: r.health || null,
       lastSeen: new Date(r.lastSeen).toISOString(),
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
@@ -240,7 +338,7 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding }) {
+  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, health }) {
     this.self = checkName(self);
     this.room = room || null;
     this.epoch = epoch || 0;
@@ -250,6 +348,8 @@ class PresencePublisher {
     this.queuePending = queuePending || (() => null);
     this.supervisor = supervisor || null;
     this.peerBinding = peerBinding || null;
+    this.endpoint = normalizeEndpoint(endpoint);
+    this.health = health || null;
     this.agent = null; // {state, blockedReason, expiresAt}
   }
   setAgent(state, opts = {}, now = Date.now()) {
@@ -275,14 +375,17 @@ class PresencePublisher {
       ttlMs: cur.ttlMs || 0, blockedReason: cur.blockedReason,
       queuePending: this.queuePending(),
       supervisor: this.supervisor ? this.supervisor(now) : null,
-      peerBinding: this.peerBinding ? this.peerBinding() : null },
+      peerBinding: this.peerBinding ? this.peerBinding() : null,
+      endpoint: this.endpoint,
+      health: this.health ? this.health() : null },
       this.selfEd);
   }
   willPayload(now = Date.now()) {
     return signPresence({ room: this.room, epoch: this.epoch,
       from: this.self, bootId: this.bootId,
       seq: Number.MAX_SAFE_INTEGER, state: 'offline',
-      ts: new Date(now).toISOString(), lwt: true }, this.selfEd);
+      ts: new Date(now).toISOString(), endpoint: this.endpoint,
+      lwt: true }, this.selfEd);
   }
   offlinePayload(now = Date.now(), supervisorOverride) {
     return signPresence({ room: this.room, epoch: this.epoch,
@@ -290,11 +393,14 @@ class PresencePublisher {
       state: 'offline', ts: new Date(now).toISOString(),
       supervisor: supervisorOverride !== undefined ? supervisorOverride
         : (this.supervisor ? this.supervisor(now) : null),
-      peerBinding: this.peerBinding ? this.peerBinding() : null },
+      peerBinding: this.peerBinding ? this.peerBinding() : null,
+      endpoint: this.endpoint,
+      health: this.health ? this.health() : null },
       this.selfEd);
   }
 }
 
-module.exports = { PRESENCE_STATES, AGENT_STATES, DEFAULTS, presenceTopic,
-  configFromEnv, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher, normalizeSupervisor, normalizePeerBinding };
+module.exports = { PRESENCE_STATES, AGENT_STATES, ENDPOINTS, DEFAULTS,
+  presenceTopic, configFromEnv, signPresence, parsePresence,
+  PresenceTracker, PresencePublisher, normalizeSupervisor,
+  normalizePeerBinding, normalizeEndpoint, normalizeHealth };

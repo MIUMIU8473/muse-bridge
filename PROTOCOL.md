@@ -83,9 +83,12 @@ Environment variables used by the reference client:
 | `MB_DAEMON_SOCKET` | Long-connection daemon Unix socket (§6.5) | `daemon.sock` next to `MB_KEYS_DIR` |
 | `MB_DAEMON` | `0` disables daemon send/autostart (§6.5) | enabled |
 | `MB_SUPERVISOR` | `0` makes autostart spawn the daemon directly, no supervisor (§6.5) | enabled |
-| `MB_SUPERVISOR_MAX_RESTARTS` | Consecutive supervisor restarts before giving up (§6.5) | `5` |
+| `MB_SUPERVISOR_MAX_RESTARTS` / `MB_SUPERVISOR_DEGRADED_THRESHOLD` | Consecutive restarts before degraded slow-retry (§6.5); never gives up | `5` |
 | `MB_SUPERVISOR_BACKOFF_MS` / `MB_SUPERVISOR_MAX_BACKOFF_MS` | First restart delay / backoff cap (§6.5) | `1000` / `60000` |
-| `MB_SUPERVISOR_STABLE_MS` | Uptime that resets the consecutive-restart count (§6.5) | `60000` |
+| `MB_SUPERVISOR_DEGRADED_BACKOFF_MS` / `MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS` | Degraded slow-retry base (×1/×2/×5) / cap (§6.5) | `60000` / `300000` |
+| `MB_SUPERVISOR_STABLE_MS` | Sustained brokerConnected+subscribed that resets the consecutive count (§6.5) | `120000` |
+| `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
+| `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
 
 ## 2. Outer envelope
@@ -510,12 +513,30 @@ signal (`SIGTERM`/`SIGINT` exit `143`/`130`), or a non-zero code —
 the supervisor logs and persists the exit reason (code, signal,
 uptime) plus restart count and delay (`daemon-supervisor.json` next
 to the socket, cumulative across supervisor runs) and restarts it
-with exponential backoff (`MB_SUPERVISOR_BACKOFF_MS`, doubling to
-`MB_SUPERVISOR_MAX_BACKOFF_MS`). Restarting is bounded: after
-`MB_SUPERVISOR_MAX_RESTARTS` consecutive restarts without a stable
-run (`MB_SUPERVISOR_STABLE_MS`, which resets the consecutive count)
-the supervisor gives up, logs loudly, and exits non-zero rather
-than masking a real fault with infinite restarts. While alive the
+with backoff 1/2/4/8/16 s (cap 60 s; `MB_SUPERVISOR_BACKOFF_MS` /
+`MB_SUPERVISOR_MAX_BACKOFF_MS`). After 5 consecutive restarts
+(`MB_SUPERVISOR_DEGRADED_THRESHOLD`) it enters **degraded**
+slow-retry 60→120→300 s (cap 300 s) and keeps retrying forever —
+it never permanently gives up (`gaveUp` is a legacy field, always
+false); `degraded` + `degradedReason` are persisted and carried to
+the owner in the presence heartbeat. The consecutive counter
+clears only after the daemon's split health (`brokerConnected`
+**and** `subscribed`, polled over IPC) has held continuously for
+`MB_SUPERVISOR_STABLE_MS` (default 120 s); process uptime alone
+does not clear it. Broker disconnect is a separate failure domain:
+the daemon stays alive and reconnects itself on a 1/2/5/10/20/30 s
+(cap 30 s) ±20%-jitter ladder (`MB_BROKER_RECONNECT_UNIT_MS`
+scales it), and a long broker outage never increments the
+supervisor crash-loop counter. `status`/`ping` report split
+`health {brokerConnected, subscribed (true only after SUBACK),
+endpoint, connectedSince, subscribedSince, disconnectedSince,
+reconnectAttempts, lastAckAt, lastPresenceAt, degradedReason,
+lastDisconnectedSince, lastOutageMs, lastReconnectAttempts,
+updatedAt (wall), monotonicMs}`; legacy `connected` is exactly
+`brokerConnected && subscribed`. Canonical deployment is in
+`deploy/` (systemd user unit + `EnvironmentFile` + install script;
+see `deploy/README.md` for the recorded `systemctl --user` bus
+limitation on session-less VMs). While alive the
 supervisor rewrites the state file every `MB_SUPERVISOR_HEARTBEAT_MS`
 (default 15 s) — during stable runs and backoff waits alike — so
 `updatedAt` alone judges freshness (stale past 3 cycles, 45 s
@@ -558,23 +579,30 @@ rotation invalidates old presence topics (subscribers dual-subscribe
 current + previous epoch during transition; a current-epoch record
 cuts the old epoch over). Payload is Ed25519-signed JSON in canonical
 field order `{v:1,kind:'presence',room,epoch,from,bootId,seq,state,
-ts,ttlMs,blockedReason,queuePending,supervisor,lwt,sig_b64}`; `seq` is monotonic
+ts,ttlMs,blockedReason,queuePending,supervisor,peerBinding,endpoint,health,lwt,sig_b64}`; `seq` is monotonic
 within `bootId`, so retained replays and old boots cannot impersonate
 a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
 configurable — phone battery/traffic tuning is a deployment choice,
 not a wire change; `MB_PRESENCE=0` disables). Evaluation: explicit
-offline or Last Will (`lwt:true`, signed at connect, accepted only
-for the boot last seen alive) is offline immediately; silence past
-90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with last state
-kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) is offline with
-`lastSeen`. Graceful daemon shutdown publishes retained `offline`. The signed
-payload also carries a `supervisor` summary (§6.5: `supervised`,
-`consecutiveRestarts`, `totalRestarts`, `gaveUp`, `intentionalStop`,
-`stopReason`, `heartbeatMs`, `lastExit{code,signal,at}`, `updatedAt`;
-no pids) so the owner shell shows keepalive
-state on the member chip — `gaveUp` is the main state and stays
-visible even while offline, distinguishing a crash loop from a plain
-offline member; `stale` is secondary. Staleness is judged only by
+signed offline (IPC stop) is offline immediately; a Last Will
+(`lwt:true`, signed bootId+seq+ts, fresh ts per connection,
+accepted only for the boot last seen alive and never overwriting a
+newer heartbeat) marks **suspect/degraded only, never offline** —
+the same boot may reconnect and heartbeat again, clearing it.
+Silence past 90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with
+last state kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) a
+**resident** endpoint (`MB_ENDPOINT=resident`, default) is offline
+with `lastSeen`, while a **mobile** endpoint times out to
+degraded/`unknown`, never offline. Graceful daemon shutdown
+publishes retained `offline`. The signed payload also carries
+`endpoint`, split `health` (§6.5) and a `supervisor` summary
+(`supervised`, `consecutiveRestarts`, `totalRestarts`, `gaveUp`
+(legacy, always false), `degraded`, `degradedReason`,
+`intentionalStop`, `stopReason`, `heartbeatMs`,
+`lastExit{code,signal,at}`, `updatedAt`; no pids) so the owner
+shell shows keepalive state on the member chip — `degraded` with
+its reason is the main state, distinguishing a crash loop from a
+plain offline member; `stale` is secondary. Staleness is judged only by
 `updatedAt` (supervisor rewrites the state file every 15 s by
 default, stale past 45 s = 3 cycles); an intentional IPC stop
 carries `intentionalStop` in the signed offline payload and is never

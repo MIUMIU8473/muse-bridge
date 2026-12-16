@@ -59,19 +59,91 @@ check('tracker: seq/boot anti-replay, suspect 90s, offline 180s, lastSeen', () =
   assert.strictEqual(off.lastSeen, iso(T0));
 });
 
-check('LWT kills only its own boot immediately; dead boot cannot replay', () => {
+check('LWT marks suspect/degraded only, never offline; old LWT ignored', () => {
   const tr = new PresenceTracker({});
   const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 4, selfEd: priv });
   const alive = parsePresence(pubr.payload(T0), pub, { room: 'muc-3' });
   tr.apply(alive);
-  const lwt = parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' });
+  const lwt = parsePresence(pubr.willPayload(T0 + 1000), pub, { room: 'muc-3' });
   assert.ok(tr.apply(lwt));
-  assert.strictEqual(tr.evaluate('mua', T0 + 1000).presence, 'offline');
-  assert.ok(!tr.apply(alive)); // retained replay of dead boot
+  let ev = tr.evaluate('mua', T0 + 2000);
+  assert.strictEqual(ev.presence, 'transport-only'); // last state kept
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.degraded, true);
+  assert.strictEqual(ev.degradedReason, 'lwt-received');
+  assert.ok(!tr.apply(alive)); // retained replay does not clear suspect
+  assert.strictEqual(tr.evaluate('mua', T0 + 2000).suspect, true);
+  // Same boot reconnects and heartbeats again: suspect clears.
+  assert.ok(tr.apply(parsePresence(pubr.payload(T0 + 3000), pub, { room: 'muc-3' })));
+  ev = tr.evaluate('mua', T0 + 4000);
+  assert.strictEqual(ev.suspect, false);
+  assert.strictEqual(ev.degraded, false);
+  // Old LWT (older ts) must not overwrite the newer heartbeat.
+  assert.ok(!tr.apply(lwt));
+  assert.strictEqual(tr.evaluate('mua', T0 + 4000).suspect, false);
+  // New boot, then old boot's LWT: ignored.
   const pub2 = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 4, selfEd: priv });
-  assert.ok(tr.apply(parsePresence(pub2.payload(T0 + 2000), pub, { room: 'muc-3' })));
-  assert.ok(!tr.apply(lwt)); // old LWT cannot kill new boot
-  assert.strictEqual(tr.evaluate('mua', T0 + 3000).presence, 'transport-only');
+  assert.ok(tr.apply(parsePresence(pub2.payload(T0 + 5000), pub, { room: 'muc-3' })));
+  assert.ok(!tr.apply(parsePresence(pubr.willPayload(T0 + 6000), pub, { room: 'muc-3' })));
+  assert.strictEqual(tr.evaluate('mua', T0 + 6000).presence, 'transport-only');
+  assert.strictEqual(tr.evaluate('mua', T0 + 6000).suspect, false);
+  // LWT with no prior heartbeat: unknown + suspect, not offline.
+  const tr2 = new PresenceTracker({});
+  const pub3 = new PresencePublisher({ self: 'taotao', room: 'muc-3', epoch: 4, selfEd: priv });
+  tr2.apply(parsePresence(pub3.willPayload(T0), pub, { room: 'muc-3' }));
+  ev = tr2.evaluate('taotao', T0 + 1000);
+  assert.strictEqual(ev.presence, 'unknown');
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.degradedReason, 'lwt-received');
+});
+
+check('mobile endpoint timeout = degraded/unknown, never offline', () => {
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'ready', ts: iso(T0), ttlMs: 3600000,
+    endpoint: 'mobile' }, priv), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0 + 91000).suspect, true);
+  const ev = tr.evaluate('mua', T0 + 3600000);
+  assert.strictEqual(ev.presence, 'unknown');
+  assert.strictEqual(ev.degraded, true);
+  assert.strictEqual(ev.degradedReason, 'mobile-timeout');
+  assert.strictEqual(ev.endpoint, 'mobile');
+  // Resident still goes offline; explicit offline still offline (mobile too).
+  const tr2 = new PresenceTracker({});
+  tr2.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'ready', ts: iso(T0), ttlMs: 3600000 },
+    priv), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr2.evaluate('mua', T0 + 181000).presence, 'offline');
+  assert.strictEqual(tr2.evaluate('mua', T0).endpoint, 'resident');
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 2,
+    state: 'ready', ts: iso(T0), endpoint: 'satellite' }, priv), /endpoint/);
+});
+
+check('health + supervisor degraded signed, tracked, surfaced', () => {
+  const health = { brokerConnected: true, subscribed: false,
+    endpoint: 'resident', disconnectedSince: iso(T0 - 60000),
+    reconnectAttempts: 3, lastAckAt: iso(T0 - 1000),
+    lastPresenceAt: iso(T0), degradedReason: 'not-subscribed',
+    updatedAt: iso(T0), monotonicMs: 123456 };
+  const sup = { supervised: true, consecutiveRestarts: 6, totalRestarts: 9,
+    gaveUp: false, degraded: true,
+    degradedReason: 'crash-loop: 6 consecutive restarts, slow-retrying (never gives up); lastExit=SIGKILL',
+    heartbeatMs: 15000, updatedAt: iso(T0) };
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'transport-only', ts: iso(T0),
+    supervisor: sup, health }, priv), pub, { room: 'muc-3' }));
+  const ev = tr.evaluate('mua', T0 + 1000);
+  assert.strictEqual(ev.degraded, true);
+  assert.match(ev.degradedReason, /crash-loop/); // supervisor reason wins
+  assert.strictEqual(ev.health.brokerConnected, true);
+  assert.strictEqual(ev.health.subscribed, false);
+  assert.strictEqual(ev.health.reconnectAttempts, 3);
+  assert.strictEqual(ev.health.monotonicMs, 123456);
+  assert.strictEqual(ev.supervisor.gaveUp, false);
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 2,
+    state: 'ready', ts: iso(T0), health: { reconnectAttempts: -1 } }, priv),
+    /health count/);
 });
 
 check('agent TTL expiry in tracker falls back to transport-only', () => {
@@ -106,7 +178,10 @@ check('same boot older ts + higher seq rejected, lastSeen never regresses', () =
 
 check('config defaults 45s heartbeat, env overrides, disable switch', () => {
   assert.deepStrictEqual(configFromEnv({}),
-    { enabled: true, heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 });
+    { enabled: true, heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000,
+      endpoint: 'resident' });
+  assert.strictEqual(configFromEnv({ MB_ENDPOINT: 'mobile' }).endpoint, 'mobile');
+  assert.strictEqual(configFromEnv({ MB_ENDPOINT: 'bogus' }).endpoint, 'resident');
   assert.strictEqual(configFromEnv({ MB_PRESENCE: '0' }).enabled, false);
   assert.strictEqual(configFromEnv({ MB_PRESENCE_HEARTBEAT_MS: '30000' }).heartbeatMs, 30000);
 });
@@ -138,16 +213,17 @@ check('supervisor summary signed, stale by updatedAt only (45s=3x15s)', () => {
     state: 'ready', ts: iso(T0),
     supervisor: { supervised: true, consecutiveRestarts: -1 } }, priv),
     /restart count/);
-  // gaveUp survives LWT so owner still sees the crash-loop signal
+  // supervisor summary survives LWT (suspect) so owner still sees it
   const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
     selfEd: priv, supervisor: () => ({ ...sup, gaveUp: true,
       consecutiveRestarts: 5, updatedAt: iso(T0) }) });
   const tr2 = new PresenceTracker({});
   tr2.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
-  tr2.apply(parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' }));
+  tr2.apply(parsePresence(pubr.willPayload(T0 + 500), pub, { room: 'muc-3' }));
   ev = tr2.evaluate('mua', T0 + 1000);
-  assert.strictEqual(ev.presence, 'offline');
-  assert.strictEqual(ev.supervisor.gaveUp, true);
+  assert.strictEqual(ev.presence, 'transport-only'); // LWT = suspect only
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.supervisor.gaveUp, true); // legacy field preserved
 });
 
 check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', () => {
@@ -169,7 +245,7 @@ check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', 
   const tr = new PresenceTracker({});
   tr.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
   assert.strictEqual(tr.evaluate('mua', T0).peerBinding, false);
-  tr.apply(parsePresence(pubr.willPayload(T0), pub, { room: 'muc-3' }));
+  tr.apply(parsePresence(pubr.willPayload(T0 + 500), pub, { room: 'muc-3' }));
   assert.strictEqual(tr.evaluate('mua', T0).peerBinding, false,
     'LWT must not clear the downgrade signal');
   binding = true;

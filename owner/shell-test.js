@@ -121,7 +121,7 @@ check('three-tier visibility + audit 30d prune + owner-view audit', () => {
     [...MBView.pruneAudit(old, 30, Date.parse('2026-12-16T00:00:00Z'))], []);
 });
 
-check('supervisor status in member chip: gaveUp, counts, stale', () => {
+check('supervisor chip: degraded main state, legacy gaveUp, stale', () => {
   const v = MBView.createViewModel({ members: ['mua', 'taotao'] });
   const sup = { supervised: true, consecutiveRestarts: 5, totalRestarts: 9,
     gaveUp: true, lastExit: { at: T('01'), code: 1, signal: null },
@@ -147,6 +147,43 @@ check('supervisor status in member chip: gaveUp, counts, stale', () => {
   const stopLabel = MBView.supervisorLabel(stopped);
   assert.match(stopLabel, /已主动停止（ipc-stop）/);
   assert.doesNotMatch(stopLabel, /stale/);
+  // degraded (guardian slow-retry, never gives up) is the main state
+  // with its reason, ahead of stale; presence label shows it too.
+  const deg = { supervisor: { supervised: true, gaveUp: false,
+      degraded: true, degradedReason: 'crash-loop: 6 consecutive restarts',
+      consecutiveRestarts: 6, totalRestarts: 9,
+      lastExit: { at: T('01'), code: null, signal: 'SIGKILL' },
+      heartbeatMs: 15000, updatedAt: T('01') }, supervisorStale: true };
+  const degLabel = MBView.supervisorLabel(deg);
+  assert.match(degLabel, /degraded 慢重试（永不放弃）：crash-loop/);
+  assert.ok(degLabel.indexOf('degraded') < degLabel.indexOf('stale'));
+  MBView.setPresence(v, 'mua', 'unknown',
+    { suspect: true, degraded: true, degradedReason: 'mobile-timeout',
+      endpoint: 'mobile' });
+  assert.match(MBView.presenceLabel(v.members[0]), /degraded（mobile-timeout）/);
+  assert.strictEqual(v.members[0].endpoint, 'mobile');
+  // tracker: LWT suspect-only, mobile timeout degraded/unknown
+  const trL = MBView.createPresenceTracker({});
+  const t0 = Date.parse(T('10'));
+  trL.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'ready',
+    ts: T('10'), epoch: 5, ttlMs: 3600000 }, t0);
+  trL.apply({ from: 'mua', bootId: 'b1', seq: Number.MAX_SAFE_INTEGER,
+    state: 'offline', lwt: true, ts: new Date(t0 + 1000).toISOString(),
+    epoch: 5 }, t0 + 1000);
+  let ev = trL.evaluate('mua', t0 + 2000);
+  assert.strictEqual(ev.presence, 'ready');
+  assert.strictEqual(ev.suspect, true);
+  assert.strictEqual(ev.degradedReason, 'lwt-received');
+  trL.apply({ from: 'mua', bootId: 'b1', seq: 2, state: 'ready',
+    ts: new Date(t0 + 3000).toISOString(), epoch: 5, ttlMs: 3600000 },
+    t0 + 3000);
+  assert.strictEqual(trL.evaluate('mua', t0 + 4000).suspect, false);
+  const trM = MBView.createPresenceTracker({});
+  trM.apply({ from: 'taotao', bootId: 'b1', seq: 1, state: 'ready',
+    ts: T('10'), epoch: 5, ttlMs: 3600000, endpoint: 'mobile' }, t0);
+  ev = trM.evaluate('taotao', t0 + 3600000);
+  assert.strictEqual(ev.presence, 'unknown');
+  assert.strictEqual(ev.degradedReason, 'mobile-timeout');
   // tracker: stale by updatedAt only, 45s = 3x15s heartbeat
   const tr = MBView.createPresenceTracker({});
   const now = Date.parse(T('10'));

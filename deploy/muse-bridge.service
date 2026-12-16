@@ -1,0 +1,29 @@
+# muse-bridge keep-online guardian — canonical systemd user unit.
+# Install: deploy/install-systemd.sh (see deploy/README.md).
+# The supervisor inside daemon.js does the restart backoff/degraded
+# slow-retry; systemd only restarts the supervisor itself if it dies.
+[Unit]
+Description=muse-bridge daemon (keep-online guardian)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# EnvironmentFile holds MB_* (topic secret, keys dir, peers, room).
+# Keep it 0600; never commit a filled copy.
+EnvironmentFile=%h/.config/muse-bridge/muse-bridge.env
+# Adjust the repo path if not ~/workspace/muse-bridge-repo.
+WorkingDirectory=%h/workspace/muse-bridge-repo
+ExecStart=/usr/bin/node %h/workspace/muse-bridge-repo/client/daemon.js supervise
+# IPC stop exits 0 and must stay stopped; only failures restart.
+Restart=on-failure
+RestartSec=5
+# Supervisor already backs off internally; this only covers the
+# supervisor process itself dying.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+StandardOutput=append:%h/.local/state/muse-bridge/daemon.log
+StandardError=append:%h/.local/state/muse-bridge/daemon.log
+
+[Install]
+WantedBy=default.target
