@@ -125,7 +125,7 @@ check('supervisor status in member chip: gaveUp, counts, stale', () => {
   const v = MBView.createViewModel({ members: ['mua', 'taotao'] });
   const sup = { supervised: true, consecutiveRestarts: 5, totalRestarts: 9,
     gaveUp: true, lastExit: { at: T('01'), code: 1, signal: null },
-    updatedAt: T('01'), checkedAt: T('02') };
+    heartbeatMs: 15000, updatedAt: T('01') };
   MBView.setPresence(v, 'mua', 'offline',
     { supervisor: sup, supervisorStale: true });
   const label = MBView.supervisorLabel(v.members[0]);
@@ -138,16 +138,24 @@ check('supervisor status in member chip: gaveUp, counts, stale', () => {
   MBView.setPresence(v, 'taotao', 'ready',
     { supervisor: { supervised: false } });
   assert.strictEqual(MBView.supervisorLabel(v.members[1]), '无保活');
-  // tracker: stale by checkedAt, not by old updatedAt
+  // gaveUp is the main state, stale secondary; intentional stop distinct
+  assert.ok(label.indexOf('保活已放弃') < label.indexOf('stale'));
+  const stopped = { supervisor: { supervised: true, gaveUp: false,
+      intentionalStop: true, stopReason: 'ipc-stop',
+      consecutiveRestarts: 0, totalRestarts: 1, lastExit: null,
+      heartbeatMs: 15000, updatedAt: T('01') }, supervisorStale: true };
+  const stopLabel = MBView.supervisorLabel(stopped);
+  assert.match(stopLabel, /已主动停止（ipc-stop）/);
+  assert.doesNotMatch(stopLabel, /stale/);
+  // tracker: stale by updatedAt only, 45s = 3x15s heartbeat
   const tr = MBView.createPresenceTracker({});
   const now = Date.parse(T('10'));
   tr.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
     ts: T('10'), epoch: 5, supervisor: { supervised: true,
       consecutiveRestarts: 0, totalRestarts: 1, gaveUp: false,
-      lastExit: null, updatedAt: '2026-12-16T04:00:00.000Z',
-      checkedAt: T('10') } }, now);
-  assert.strictEqual(tr.evaluate('mua', now + 1000).supervisorStale, false);
-  assert.strictEqual(tr.evaluate('mua', now + 91000).supervisorStale, true);
+      lastExit: null, heartbeatMs: 15000, updatedAt: T('10') } }, now);
+  assert.strictEqual(tr.evaluate('mua', now + 45000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', now + 45001).supervisorStale, true);
 });
 
 console.log(`shell-test: ${passed} passed`);

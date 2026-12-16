@@ -548,17 +548,20 @@ const MBView = (() => {
                  r.ttlMs > 0 && now - r.ts > r.ttlMs)
           presence = 'transport-only';
       }
-      // Stale judged by checkedAt (daemon re-reads the state file
-      // every heartbeat), not updatedAt: updatedAt only moves on
-      // start/exit and ages legitimately during a stable run.
+      // Stale judged ONLY by supervisor updatedAt: it rewrites the
+      // state file every 15s (also in backoff), stale past 45s =
+      // 3 cycles. No reader-side time may freshen it. Intentional
+      // (IPC) stop is distinct, never accidental-stale.
       const sup = r.supervisor || null;
-      const checked = sup && sup.checkedAt ? Date.parse(sup.checkedAt) : NaN;
+      const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
+      const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
       return { id: member, presence, suspect,
         lastSeen: new Date(r.lastSeen).toISOString(),
         queuePending: presence === 'offline' ? null : r.queuePending,
         blockedReason: presence === 'blocked' ? r.blockedReason : null,
         supervisor: sup,
-        supervisorStale: !!sup && !(now - checked <= suspectMs) };
+        supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
+          !(now - updated <= staleMs) };
     }
     return { apply, evaluate };
   }
@@ -575,12 +578,18 @@ const MBView = (() => {
         (sup.lastExit.at ? ' ' + sup.lastExit.at : '') : '';
     const counts = '连续重启 ' + (sup.consecutiveRestarts ?? '?') +
       ' · 累计 ' + (sup.totalRestarts ?? '?');
+    // Priority: gaveUp is the main state, stale secondary;
+    // intentional stop is its own state, never accidental-stale.
     let text = sup.gaveUp
       ? '保活已放弃（达重启上限）· ' + counts + exit
-      : '保活中 · ' + counts + exit;
+      : sup.intentionalStop
+        ? '已主动停止（' + (sup.stopReason || 'intentional') + '）· ' + counts + exit
+        : '保活中 · ' + counts + exit;
     if (sup.updatedAt) text += ' · 状态更新于 ' + sup.updatedAt;
-    if (member.supervisorStale)
-      text += '（stale：supervisor 状态未及时复查）';
+    if (member.supervisorStale && !sup.intentionalStop)
+      text += '（stale：supervisor 状态超过 ' +
+        Math.round(3 * (sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000) / 1000) +
+        's 未更新）';
     return text;
   }
   return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,

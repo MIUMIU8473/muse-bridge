@@ -86,6 +86,7 @@ Environment variables used by the reference client:
 | `MB_SUPERVISOR_MAX_RESTARTS` | Consecutive supervisor restarts before giving up (§6.5) | `5` |
 | `MB_SUPERVISOR_BACKOFF_MS` / `MB_SUPERVISOR_MAX_BACKOFF_MS` | First restart delay / backoff cap (§6.5) | `1000` / `60000` |
 | `MB_SUPERVISOR_STABLE_MS` | Uptime that resets the consecutive-restart count (§6.5) | `60000` |
+| `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
 
 ## 2. Outer envelope
 
@@ -514,8 +515,16 @@ with exponential backoff (`MB_SUPERVISOR_BACKOFF_MS`, doubling to
 `MB_SUPERVISOR_MAX_RESTARTS` consecutive restarts without a stable
 run (`MB_SUPERVISOR_STABLE_MS`, which resets the consecutive count)
 the supervisor gives up, logs loudly, and exits non-zero rather
-than masking a real fault with infinite restarts. An IPC `stop`
-(exit `0`) is intentional and is never restarted; a supervisor lock
+than masking a real fault with infinite restarts. While alive the
+supervisor rewrites the state file every `MB_SUPERVISOR_HEARTBEAT_MS`
+(default 15 s) — during stable runs and backoff waits alike — so
+`updatedAt` alone judges freshness (stale past 3 cycles, 45 s
+default); no reader-side timestamp may freshen it, and a dead or
+write-failing supervisor therefore shows stale instead of a frozen
+healthy value. An IPC `stop`
+(exit `0`) is intentional, recorded as `intentionalStop`/`stopReason`
+(`ipc-stop`, or `supervisor-signal` for a signalled supervisor), and
+is never restarted or shown as accidental-stale; a supervisor lock
 file prevents duplicate supervisors, and a daemon not started by
 the supervisor is not adopted. `status` reports `supervised` and
 `lastPeerBinding` (whether
@@ -560,14 +569,16 @@ for the boot last seen alive) is offline immediately; silence past
 kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) is offline with
 `lastSeen`. Graceful daemon shutdown publishes retained `offline`. The signed
 payload also carries a `supervisor` summary (§6.5: `supervised`,
-`consecutiveRestarts`, `totalRestarts`, `gaveUp`, `lastExit{code,signal,at}`,
-`updatedAt`, `checkedAt`; no pids) so the owner shell shows keepalive
-state on the member chip — `gaveUp` stays visible even while offline,
-distinguishing a crash loop from a plain offline member. `updatedAt`
-only moves on supervisor start/exit and ages legitimately during a
-stable run; staleness is judged by `checkedAt` (daemon re-reads the
-state file every heartbeat) past the suspect window, rendered as a
-`stale` marker. The Last Will carries no supervisor summary; trackers
+`consecutiveRestarts`, `totalRestarts`, `gaveUp`, `intentionalStop`,
+`stopReason`, `heartbeatMs`, `lastExit{code,signal,at}`, `updatedAt`;
+no pids) so the owner shell shows keepalive
+state on the member chip — `gaveUp` is the main state and stays
+visible even while offline, distinguishing a crash loop from a plain
+offline member; `stale` is secondary. Staleness is judged only by
+`updatedAt` (supervisor rewrites the state file every 15 s by
+default, stale past 45 s = 3 cycles); an intentional IPC stop
+carries `intentionalStop` in the signed offline payload and is never
+marked accidental-stale. The Last Will carries no supervisor summary; trackers
 keep the last known one across LWT.
 Note: the Last Will topic is fixed at connect time, so after an
 epoch rotation it still points at the previous epoch's topic until

@@ -106,6 +106,11 @@ function supervisorConfigFromEnv(env = process.env) {
     backoffMs: int(env.MB_SUPERVISOR_BACKOFF_MS, 1000),
     maxBackoffMs: int(env.MB_SUPERVISOR_MAX_BACKOFF_MS, 60000),
     stableMs: int(env.MB_SUPERVISOR_STABLE_MS, 60000),
+    // Periodic state-file heartbeat: updatedAt must keep moving while
+    // the supervisor lives (stable run AND backoff wait), so staleness
+    // can be judged from updatedAt alone. 15s write, 45s stale = 3
+    // cycles of slack against a missed write / clock jitter.
+    heartbeatMs: int(env.MB_SUPERVISOR_HEARTBEAT_MS, 15000),
   };
 }
 
@@ -180,7 +185,8 @@ async function supervise(env = process.env) {
   const state = { supervisorPid: process.pid, childPid: null,
     startedAt: new Date().toISOString(), totalRestarts,
     consecutiveRestarts: 0, lastExit: null, nextRestartDelayMs: null,
-    gaveUp: false, config: cfg };
+    gaveUp: false, intentionalStop: false, stopReason: null,
+    config: cfg };
   const persist = () => {
     state.updatedAt = new Date().toISOString();
     try {
@@ -192,6 +198,10 @@ async function supervise(env = process.env) {
       console.error('[supervisor] 状态落盘失败：' + e.message);
     }
   };
+  persist();
+  const heartbeat = cfg.heartbeatMs > 0
+    ? setInterval(persist, cfg.heartbeatMs) : null;
+  if (heartbeat) heartbeat.unref();
   let stopping = false, child = null, wakeSleep = null;
   const onSignal = (signal) => {
     if (stopping) return;
@@ -243,6 +253,8 @@ async function supervise(env = process.env) {
       if (uptimeMs >= cfg.stableMs) state.consecutiveRestarts = 0;
       const intentional = !exit.signal && exit.code === 0;
       if (stopping || intentional) {
+        state.intentionalStop = true;
+        state.stopReason = stopping ? 'supervisor-signal' : 'ipc-stop';
         persist();
         console.error('[supervisor] daemon 退出 code=' + exit.code +
           ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
@@ -280,6 +292,7 @@ async function supervise(env = process.env) {
       if (stopping) { persist(); return 0; }
     }
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
     process.removeListener('SIGTERM', sigterm);
     process.removeListener('SIGINT', sigint);
     releaseSupervisorLock(paths.lock);
@@ -287,25 +300,24 @@ async function supervise(env = process.env) {
 }
 
 // Supervisor summary for presence heartbeat + status IPC (owner shell
-// display). Reads daemon-supervisor.json fresh each call and stamps
-// checkedAt=now: updatedAt only moves on start/exit, so staleness is
-// judged by checkedAt, never by updatedAt ageing during a stable run.
+// display). Freshness is judged ONLY by the file's updatedAt, which
+// the supervisor rewrites every heartbeatMs (default 15s, stale at
+// 45s = 3 cycles) including during backoff waits and stable runs.
+// Nothing on the read side may stamp a fresh time: if the supervisor
+// dies or its writes fail, updatedAt stops and stale must show.
 // Pids are deliberately not exposed.
-function readSupervisorStatus(socketPath, env = process.env, now = Date.now()) {
-  const checkedAt = new Date(now).toISOString();
-  if (env.MB_SUPERVISED !== '1')
-    return { supervised: false, consecutiveRestarts: null,
-      totalRestarts: null, gaveUp: false, lastExit: null,
-      updatedAt: null, checkedAt };
+function readSupervisorStatus(socketPath, env = process.env) {
+  const base = { supervised: false, consecutiveRestarts: null,
+    totalRestarts: null, gaveUp: false, intentionalStop: false,
+    stopReason: null, heartbeatMs: null, lastExit: null,
+    updatedAt: null };
+  if (env.MB_SUPERVISED !== '1') return base;
   let st = null;
   try {
     st = JSON.parse(fs.readFileSync(
       supervisorPaths(socketPath, env).state, 'utf8'));
   } catch (e) {}
-  if (!st || typeof st !== 'object')
-    return { supervised: true, consecutiveRestarts: null,
-      totalRestarts: null, gaveUp: false, lastExit: null,
-      updatedAt: null, checkedAt };
+  if (!st || typeof st !== 'object') return { ...base, supervised: true };
   const e = st.lastExit;
   return { supervised: true,
     consecutiveRestarts: Number.isInteger(st.consecutiveRestarts)
@@ -313,10 +325,14 @@ function readSupervisorStatus(socketPath, env = process.env, now = Date.now()) {
     totalRestarts: Number.isInteger(st.totalRestarts)
       ? st.totalRestarts : null,
     gaveUp: !!st.gaveUp,
+    intentionalStop: !!st.intentionalStop,
+    stopReason: typeof st.stopReason === 'string' ? st.stopReason : null,
+    heartbeatMs: st.config && Number.isInteger(st.config.heartbeatMs)
+      ? st.config.heartbeatMs : null,
     lastExit: e && typeof e === 'object' ? { at: e.at || null,
       code: Number.isInteger(e.code) ? e.code : null,
       signal: typeof e.signal === 'string' ? e.signal : null } : null,
-    updatedAt: st.updatedAt || null, checkedAt };
+    updatedAt: st.updatedAt || null };
 }
 
 async function autostart(socketPath, env = process.env) {
@@ -399,7 +415,7 @@ function serve() {
     self, room: group ? group.room : null,
     epoch: group ? group.ring.currentEpoch : 0, selfEd: keys.selfEd,
     queuePending: () => queue ? queue.size : null,
-    supervisor: (now) => readSupervisorStatus(socketPath, process.env, now) });
+    supervisor: () => readSupervisorStatus(socketPath, process.env) });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
@@ -792,8 +808,16 @@ function serve() {
       ' code=' + code + ' pid=' + process.pid + ' ' +
       new Date().toISOString());
     if (presenceCfg.enabled && connected) {
+      // IPC stop is intentional: say so in the signed offline payload
+      // (the supervisor records it in the state file too, but no
+      // heartbeat follows to carry that), so it is never shown as an
+      // accidental stale/offline.
+      const supOverride = reason === 'ipc-stop'
+        ? { ...readSupervisorStatus(socketPath),
+            intentionalStop: true, stopReason: 'ipc-stop' } : undefined;
       try { client.publish(presenceTopicFor(self, presencePub.epoch),
-        presencePub.offlinePayload(), { qos: 1, retain: true }); } catch (e) {}
+        presencePub.offlinePayload(Date.now(), supOverride),
+        { qos: 1, retain: true }); } catch (e) {}
     }
     try { server.close(); } catch (e) {}
     try { fs.unlinkSync(socketPath); } catch (e) {}
