@@ -126,9 +126,29 @@ function pidAlive(pid) {
   catch (e) { return e.code === 'EPERM'; }
 }
 
+// True only if pid is alive AND actually a daemon supervisor. After a
+// host restart the lock file survives but its pid may have been reused
+// by an unrelated live process; pidAlive alone then blocks recovery
+// forever (observed 2026-12-18: stale lock, manual clear needed). On
+// Linux verify /proc/<pid>/cmdline is `daemon.js supervise`; a holder
+// that is anything else (or a zombie with empty cmdline) is stale.
+// Without /proc (macOS) fall back to pidAlive, the old behaviour.
+function pidIsSupervisor(pid) {
+  if (!pidAlive(pid)) return false;
+  if (!fs.existsSync('/proc/self/cmdline')) return true;
+  let args;
+  try {
+    args = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8')
+      .split('\0').filter(Boolean);
+  } catch (e) { return false; } // died between the two checks
+  return args.some(a => path.basename(a) === 'daemon.js') &&
+    args.includes('supervise');
+}
+
 // Returns true if this process holds the supervisor lock. A lock left
-// by a dead supervisor is reclaimed; a live one is respected so two
-// --autostart races cannot spawn two daemons fighting over the socket.
+// by a dead supervisor (or a reused pid) is reclaimed; a live
+// supervisor is respected so two --autostart races cannot spawn two
+// daemons fighting over the socket.
 function acquireSupervisorLock(lockPath) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -142,7 +162,7 @@ function acquireSupervisorLock(lockPath) {
       try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
       catch (err) {}
       if (holder === process.pid) return true;
-      if (pidAlive(holder)) return false;
+      if (pidIsSupervisor(holder)) return false;
       try { fs.unlinkSync(lockPath); } catch (err) {}
     }
   }
