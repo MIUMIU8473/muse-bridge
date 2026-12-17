@@ -419,6 +419,7 @@ function readSupervisorStatus(socketPath, env = process.env) {
     totalRestarts: null, gaveUp: false, degraded: false,
     degradedReason: null, intentionalStop: false,
     stopReason: null, heartbeatMs: null, lastExit: null,
+    watchdogRestarts: null, lastWatchdog: null,
     updatedAt: null };
   if (env.MB_SUPERVISED !== '1') return base;
   let st = null;
@@ -444,6 +445,13 @@ function readSupervisorStatus(socketPath, env = process.env) {
     lastExit: e && typeof e === 'object' ? { at: e.at || null,
       code: Number.isInteger(e.code) ? e.code : null,
       signal: typeof e.signal === 'string' ? e.signal : null } : null,
+    watchdogRestarts: Number.isInteger(st.watchdogRestarts)
+      ? st.watchdogRestarts : null,
+    // Reason/at only — never the child pid (same no-pids rule).
+    lastWatchdog: st.lastWatchdog && typeof st.lastWatchdog === 'object'
+      ? { at: st.lastWatchdog.at || null,
+          reason: typeof st.lastWatchdog.reason === 'string'
+            ? st.lastWatchdog.reason : null } : null,
     updatedAt: st.updatedAt || null };
 }
 

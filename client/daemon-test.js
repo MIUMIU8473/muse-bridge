@@ -224,6 +224,9 @@ const run = (args, env, input) => new Promise((resolve) => {
       consecutiveRestarts: 5, gaveUp: true,
       lastExit: { at: '2026-12-16T04:00:00.000Z', code: 1, signal: null, uptimeMs: 10 },
       intentionalStop: false, stopReason: null,
+      watchdogRestarts: 2,
+      lastWatchdog: { at: '2026-12-16T04:30:00.000Z',
+        reason: 'unhealthy 95000ms', childPid: 222 },
       config: { heartbeatMs: 15000 },
       updatedAt: '2026-12-16T04:00:00.000Z' }));
     const st = readSupervisorStatus(sock, { MB_SUPERVISED: '1' }, now);
@@ -234,6 +237,9 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.lastExit.code, 1);
     assert.strictEqual(st.updatedAt, '2026-12-16T04:00:00.000Z');
     assert.strictEqual(st.heartbeatMs, 15000);
+    assert.strictEqual(st.watchdogRestarts, 2);
+    assert.strictEqual(st.lastWatchdog.reason, 'unhealthy 95000ms');
+    assert.ok(!('childPid' in st.lastWatchdog));
     assert.ok(!('checkedAt' in st)); // reader must not freshen freshness
     assert.ok(!('supervisorPid' in st) && !('childPid' in st));
     fs.rmSync(dir, { recursive: true, force: true });
