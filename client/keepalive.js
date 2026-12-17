@@ -245,7 +245,10 @@ function watchdogDecision(health, nowMs, cfg) {
   if (attemptStaleMs < cfg.watchdogAttemptStaleMs) {
     return no('recovery-attempts-advancing');
   }
-  return { fire: true,
+  // Attempt-frozen: process may still be alive, give SIGTERM a
+  // full 5 s to exit cleanly before SIGKILL (IPC-unreachable,
+  // decided supervisor-side, uses 2 s — the loop is already dead).
+  return { fire: true, graceMs: 5000,
     reason: 'unhealthy ' + unhealthyMs + 'ms with no recovery ' +
       'attempt for ' + (lastAttempt === null ? 'ever (none recorded)'
         : attemptStaleMs + 'ms') };

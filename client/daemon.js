@@ -292,7 +292,7 @@ async function supervise(env = process.env) {
             else if (healthNullSince === null) {
               healthNullSince = Date.now();
             } else if (Date.now() - healthNullSince >= cfg.watchdogMs) {
-              decision = { fire: true,
+              decision = { fire: true, graceMs: 2000,
                 reason: 'IPC health unreachable for ' +
                   (Date.now() - healthNullSince) + 'ms' };
             }
@@ -308,7 +308,7 @@ async function supervise(env = process.env) {
               try { victim.kill('SIGTERM'); } catch (e) {}
               const grace = setTimeout(() => {
                 try { victim.kill('SIGKILL'); } catch (e) {}
-              }, 5000);
+              }, decision.graceMs || 5000);
               grace.unref && grace.unref();
             }
           }

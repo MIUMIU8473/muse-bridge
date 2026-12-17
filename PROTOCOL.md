@@ -528,7 +528,9 @@ in health as `lastReconnectAttemptAt`/`lastSubscribeRetryAt`) has
 fired for `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` (default
 60 s — above the worst real-outage attempt gap: 30 s ladder cap
 ×1.2 jitter + 8 s connect timeout ≈ 44 s) — or IPC health is unreachable that long — the supervisor
-restarts the daemon (SIGTERM, SIGKILL after 5 s) and records
+restarts the daemon (SIGTERM, then SIGKILL after a grace of
+5 s for attempt-frozen, 2 s for IPC-unreachable whose event loop
+is already dead) and records
 `watchdogRestarts`/`lastWatchdog`; this is supervisor-initiated
 recovery, never counted toward crash-loop degraded. A real broker
 outage keeps attempts advancing on the ≤30 s ladder, so the

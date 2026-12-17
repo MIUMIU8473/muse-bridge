@@ -134,8 +134,9 @@ check('watchdog: stuck attempts fire, real outage does not', () => {
   assert.strictEqual(advancing.fire, false);
   assert.strictEqual(advancing.reason, 'recovery-attempts-advancing');
   // Timer frozen: last attempt long ago, or none ever recorded.
-  assert.strictEqual(watchdogDecision(down(t0 + 1000), t0 + 100000, cfg).fire,
-    true);
+  const frozen = watchdogDecision(down(t0 + 1000), t0 + 100000, cfg);
+  assert.strictEqual(frozen.fire, true);
+  assert.strictEqual(frozen.graceMs, 5000);
   assert.strictEqual(watchdogDecision(down(null), t0 + 90000, cfg).fire,
     true);
   // Connected but never subscribed, subscribe retries advancing: no fire;
