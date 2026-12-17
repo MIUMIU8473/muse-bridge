@@ -50,7 +50,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
     MB_KEYS_DIR: keysDir, MB_INBOX: path.join(root, 'inbox'),
     MB_BROKER: 'wss://127.0.0.1:9/mqtt', HTTPS_PROXY: '',
-    MB_DAEMON_SOCKET: path.join(root, 'daemon.sock') };
+    MB_DAEMON_SOCKET: path.join(root, 'daemon.sock'),
+    MB_BROKER_RECONNECT_UNIT_MS: '50' };
   delete env.MB_ROOM;
 
   const daemon = spawn(process.execPath,
@@ -64,11 +65,20 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(daemonErr.includes('[daemon]'), daemonErr);
     });
     const status = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
-    check('status shape', () => {
+    check('status shape + split health (broker down)', () => {
       assert.strictEqual(status.ok, true);
       assert.strictEqual(status.connected, false); // broker unreachable
       assert.strictEqual(status.lastPeerBinding, null);
       assert.strictEqual(status.queueRemaining, 0);
+      const h = status.health;
+      assert.strictEqual(h.brokerConnected, false);
+      assert.strictEqual(h.subscribed, false);
+      assert.strictEqual(h.degradedReason, 'broker-disconnected');
+      assert.ok(h.disconnectedSince);
+      assert.strictEqual(h.lastAckAt, null);
+      assert.ok(Number.isFinite(h.monotonicMs));
+      assert.ok(h.updatedAt);
+      assert.strictEqual(h.endpoint, 'resident');
     });
     const sent = await run(['send'], env, 'hello daemon');
     check('send with broker down queues (exit 4)', () => {
@@ -82,6 +92,17 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(!q.includes('hello daemon'));
       assert.ok(q.includes('payload='));
     });
+    // Broker-down daemon stays alive and retries on its own ladder:
+    // reconnectAttempts grows, process does not crash-loop.
+    let attempts = 0;
+    for (let i = 0; i < 40 && attempts < 2; i++) {
+      const st = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+      attempts = st.health.reconnectAttempts;
+      if (attempts < 2) await new Promise(r => setTimeout(r, 100));
+    }
+    check('broker reconnect attempts grow while daemon stays alive', () => {
+      assert.ok(attempts >= 2, 'attempts=' + attempts);
+    });
     const bad = await request(env.MB_DAEMON_SOCKET, { cmd: 'nope' }, 5000);
     check('unknown cmd rejected', () => assert.strictEqual(bad.ok, false));
     const stopped = await run(['stop'], env);
@@ -90,6 +111,24 @@ const run = (args, env, input) => new Promise((resolve) => {
     check('daemon exited and socket removed', () => {
       assert.ok(!fs.existsSync(env.MB_DAEMON_SOCKET));
     });
+    // Persistent queue verification: queued ciphertext survives a
+    // full daemon restart and is still pending (not lost, not acked).
+    const daemon2 = spawn(process.execPath,
+      [path.join(__dirname, 'daemon.js')], { env });
+    try {
+      for (let i = 0; i < 50 && !(await daemonRunning(env.MB_DAEMON_SOCKET)); i++)
+        await new Promise(r => setTimeout(r, 100));
+      const status3 = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+      check('queue persists across daemon restart', () => {
+        assert.strictEqual(status3.queueRemaining, 1);
+        const q = fs.readFileSync(path.join(root, 'outbox-queue.json'), 'utf8');
+        assert.ok(q.includes('payload=') && !q.includes('hello daemon'));
+      });
+      await request(env.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+      await new Promise(r => daemon2.on('exit', r));
+    } finally {
+      try { daemon2.kill('SIGKILL'); } catch (e) {}
+    }
   } finally {
     try { daemon.kill('SIGKILL'); } catch (e) {}
   }
@@ -146,16 +185,22 @@ const run = (args, env, input) => new Promise((resolve) => {
   }
   // Supervisor: bounded exponential backoff, exit reason persisted,
   // IPC stop is intentional (no restart), crash loop gives up.
-  check('supervisor config defaults + backoff capped', () => {
+  check('supervisor config defaults + guardian ladders', () => {
     const cfg = supervisorConfigFromEnv({});
-    assert.deepStrictEqual(cfg, { maxRestarts: 5, backoffMs: 1000,
-      maxBackoffMs: 60000, stableMs: 60000, heartbeatMs: 15000 });
+    assert.strictEqual(cfg.maxRestarts, 5);
+    assert.strictEqual(cfg.degradedThreshold, 5);
+    assert.strictEqual(cfg.backoffMs, 1000);
+    assert.strictEqual(cfg.maxBackoffMs, 60000);
+    assert.strictEqual(cfg.degradedBackoffMs, 60000);
+    assert.strictEqual(cfg.degradedMaxBackoffMs, 300000);
+    assert.strictEqual(cfg.stableMs, 120000);
+    assert.strictEqual(cfg.heartbeatMs, 15000);
     assert.strictEqual(supervisorConfigFromEnv(
       { MB_SUPERVISOR_HEARTBEAT_MS: '200' }).heartbeatMs, 200);
-    assert.deepStrictEqual([1, 2, 3, 4, 5, 9].map(n => restartDelayMs(n, cfg)),
-      [1000, 2000, 4000, 8000, 16000, 60000]);
-    assert.strictEqual(supervisorConfigFromEnv(
-      { MB_SUPERVISOR_MAX_RESTARTS: '2' }).maxRestarts, 2);
+    // 1/2/4/8/16 then degraded 60/120/300 cap — never gives up.
+    assert.deepStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9].map(
+      n => restartDelayMs(n, cfg)),
+      [1000, 2000, 4000, 8000, 16000, 60000, 120000, 300000, 300000]);
   });
   check('readSupervisorStatus: updatedAt only, never reader-freshened, no pids', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-status-'));
@@ -263,29 +308,53 @@ const run = (args, env, input) => new Promise((resolve) => {
   } finally {
     try { supervisor.kill('SIGKILL'); } catch (e) {}
   }
-  // Crash loop (bad config: no topic) must give up after the cap
-  // instead of restarting forever and masking the real error.
+  // Crash loop (bad config: no topic): guardian enters degraded
+  // slow-retry and NEVER permanently gives up — supervisor stays
+  // alive, degraded+reason persisted, gaveUp stays false. Only an
+  // explicit signal stops it.
   const badEnv = { ...senv, MB_TOPIC: '',
     MB_DAEMON_SOCKET: path.join(root2, 'bad.sock'),
-    MB_SUPERVISOR_MAX_RESTARTS: '2', MB_SUPERVISOR_BACKOFF_MS: '10',
+    MB_SUPERVISOR_DEGRADED_THRESHOLD: '2', MB_SUPERVISOR_BACKOFF_MS: '10',
+    MB_SUPERVISOR_DEGRADED_BACKOFF_MS: '30',
+    MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS: '50',
+    MB_SUPERVISOR_HEALTH_POLL_MS: '50',
     MB_SUPERVISOR_STATE: path.join(root2, 'bad-supervisor.json'),
     MB_SUPERVISOR_LOCK: path.join(root2, 'bad-supervisor.lock') };
   const badSup = spawn(process.execPath,
     [path.join(__dirname, 'daemon.js'), 'supervise'], { env: badEnv });
-  let badErr = '';
+  let badErr = '', badExited = null;
   badSup.stderr.on('data', d => { badErr += d; });
-  const badExit = await Promise.race([
-    new Promise(r => badSup.on('exit', (code, signal) => r({ code, signal }))),
-    new Promise(r => setTimeout(() => r(null), 8000)),
-  ]);
-  check('crash loop gives up at restart cap, reason persisted', () => {
-    assert.ok(badExit, 'supervisor did not give up: ' + badErr);
-    assert.strictEqual(badExit.code, 1, badErr);
-    const s = JSON.parse(fs.readFileSync(badEnv.MB_SUPERVISOR_STATE, 'utf8'));
-    assert.strictEqual(s.gaveUp, true);
-    assert.strictEqual(s.consecutiveRestarts, 2);
-    assert.strictEqual(s.lastExit.code, 1);
-    assert.ok(badErr.includes('放弃自动拉起'), badErr);
+  badSup.on('exit', (code, signal) => { badExited = { code, signal }; });
+  const badState = () => JSON.parse(
+    fs.readFileSync(badEnv.MB_SUPERVISOR_STATE, 'utf8'));
+  assert.ok(await waitFor(() => {
+    try { const st = badState();
+      return st.degraded && st.consecutiveRestarts >= 3; }
+    catch (e) { return false; }
+  }, 8000), 'supervisor enters degraded: ' + badErr);
+  check('crash loop degraded slow-retry, never gaveUp, still alive', () => {
+    const st = badState();
+    assert.strictEqual(st.degraded, true);
+    assert.match(st.degradedReason, /crash-loop/);
+    assert.strictEqual(st.gaveUp, false);
+    assert.strictEqual(st.lastExit.code, 1);
+    assert.ok(st.nextRestartDelayMs === null ||
+      st.nextRestartDelayMs <= 50, JSON.stringify(st));
+    assert.strictEqual(badExited, null); // did not give up / exit
+    assert.ok(badErr.includes('DEGRADED'), badErr);
+  });
+  const before = badState().totalRestarts;
+  assert.ok(await waitFor(() => badState().totalRestarts > before, 8000),
+    'degraded supervisor keeps retrying: ' + badErr);
+  check('degraded supervisor keeps retrying (totalRestarts grows)', () => {
+    assert.ok(badState().totalRestarts > before);
+    assert.strictEqual(badExited, null);
+  });
+  badSup.kill('SIGTERM');
+  assert.ok(await waitFor(() => badExited !== null, 8000),
+    'supervisor stops on signal: ' + badErr);
+  check('signal stops degraded supervisor, lock released', () => {
+    assert.strictEqual(badExited.code, 0, badErr);
     assert.ok(!fs.existsSync(badEnv.MB_SUPERVISOR_LOCK));
   });
   fs.rmSync(root2, { recursive: true, force: true });

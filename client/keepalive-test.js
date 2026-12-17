@@ -1,0 +1,113 @@
+// Keep-online guardian 定版: dual independent backoff ladders,
+// degraded slow-retry (never gives up), sustained-health reset gate,
+// split health with wall+monotonic clocks.
+const assert = require('assert');
+const { supervisorConfigFromEnv, restartDelayMs, isDegraded,
+  degradedReasonFor, brokerReconnectDelayMs, HealthTracker,
+  StableHealthGate } = require('./keepalive');
+
+let n = 0;
+const check = (name, fn) => { fn(); n++; console.log('ok - ' + name); };
+
+check('supervisor defaults are the 定版 values', () => {
+  const cfg = supervisorConfigFromEnv({});
+  assert.strictEqual(cfg.backoffMs, 1000);
+  assert.strictEqual(cfg.maxBackoffMs, 60000);
+  assert.strictEqual(cfg.degradedThreshold, 5);
+  assert.strictEqual(cfg.degradedBackoffMs, 60000);
+  assert.strictEqual(cfg.degradedMaxBackoffMs, 300000);
+  assert.strictEqual(cfg.stableMs, 120000);
+  assert.strictEqual(cfg.heartbeatMs, 15000);
+});
+
+check('supervisor ladder 1/2/4/8/16 then degraded 60/120/300 cap', () => {
+  const cfg = supervisorConfigFromEnv({});
+  assert.deepStrictEqual([1, 2, 3, 4, 5].map(i => restartDelayMs(i, cfg)),
+    [1000, 2000, 4000, 8000, 16000]);
+  assert.deepStrictEqual([6, 7, 8, 9, 20].map(i => restartDelayMs(i, cfg)),
+    [60000, 120000, 300000, 300000, 300000]);
+  assert.strictEqual(isDegraded(4, cfg), false);
+  assert.strictEqual(isDegraded(5, cfg), true);
+  assert.match(degradedReasonFor(5, { signal: 'SIGKILL', code: null }, cfg),
+    /crash-loop: 5 consecutive.*SIGKILL/);
+  assert.strictEqual(degradedReasonFor(4, null, cfg), null);
+});
+
+check('broker ladder 1/2/5/10/20/30 cap with ±20% jitter bounds', () => {
+  const noJitter = { jitter: false };
+  assert.deepStrictEqual([1, 2, 3, 4, 5, 6, 7, 99].map(i =>
+    brokerReconnectDelayMs(i, noJitter)),
+    [1000, 2000, 5000, 10000, 20000, 30000, 30000, 30000]);
+  for (const [rng, lo, hi] of [[() => 0, 800, 800], [() => 1, 1200, 1200],
+                               [() => 0.5, 1000, 1000]]) {
+    const d = brokerReconnectDelayMs(1, { rng });
+    assert.ok(d >= lo && d <= hi, d);
+  }
+  assert.strictEqual(brokerReconnectDelayMs(3, { jitter: false, unitMs: 10 }), 50);
+});
+
+check('health split: connected != subscribed, degraded reasons, clocks', () => {
+  let t = 1000000, mono = 5000;
+  const h = new HealthTracker({ now: () => t, mono: () => mono,
+    endpoint: 'mobile' });
+  let s = h.snapshot();
+  assert.strictEqual(s.brokerConnected, false);
+  assert.strictEqual(s.subscribed, false);
+  assert.strictEqual(s.degradedReason, 'broker-disconnected');
+  assert.ok(s.disconnectedSince);
+  assert.strictEqual(s.endpoint, 'mobile');
+  assert.strictEqual(s.monotonicMs, 5000);
+  h.onReconnectAttempt(); h.onReconnectAttempt();
+  t += 3000; h.onBrokerConnected();
+  s = h.snapshot();
+  assert.strictEqual(s.brokerConnected, true);
+  assert.strictEqual(s.subscribed, false); // only after SUBACK
+  assert.strictEqual(s.degradedReason, 'not-subscribed');
+  assert.strictEqual(s.reconnectAttempts, 2);
+  t += 100; h.onSubscribed();
+  s = h.snapshot();
+  assert.strictEqual(s.subscribed, true);
+  assert.strictEqual(s.degradedReason, null);
+  assert.strictEqual(s.disconnectedSince, null);
+  assert.strictEqual(s.reconnectAttempts, 0);
+  assert.strictEqual(s.lastReconnectAttempts, 2);
+  assert.strictEqual(s.lastOutageMs, 3100);
+  h.onAck(); h.onPresencePublished();
+  s = h.snapshot();
+  assert.ok(s.lastAckAt && s.lastPresenceAt);
+  t += 1000; h.onDisconnected(new Error('boom'));
+  s = h.snapshot();
+  assert.strictEqual(s.brokerConnected, false);
+  assert.strictEqual(s.subscribed, false);
+  assert.strictEqual(s.degradedReason, 'broker-disconnected');
+  assert.strictEqual(s.lastError, 'boom');
+  // Repeated down events do not move disconnectedSince.
+  const since = s.disconnectedSince;
+  t += 5000; h.onDisconnected();
+  assert.strictEqual(h.snapshot().disconnectedSince, since);
+});
+
+check('stable gate: 120s brokerConnected+subscribed, monotonic, once', () => {
+  let mono = 0;
+  const gate = new StableHealthGate(120000, () => mono);
+  const healthy = { brokerConnected: true, subscribed: true };
+  assert.strictEqual(gate.observe(null), false);
+  assert.strictEqual(gate.observe({ brokerConnected: true, subscribed: false }), false);
+  assert.strictEqual(gate.observe(healthy), false); // stretch starts
+  mono = 119999;
+  assert.strictEqual(gate.observe(healthy), false);
+  mono = 120000;
+  assert.strictEqual(gate.observe(healthy), true); // sustained: clear
+  mono = 240000;
+  assert.strictEqual(gate.observe(healthy), false); // once per stretch
+  // Broker drop resets the stretch; uptime alone never fires it.
+  assert.strictEqual(gate.observe({ brokerConnected: false, subscribed: false }), false);
+  mono = 300000;
+  assert.strictEqual(gate.observe(healthy), false);
+  mono = 419999;
+  assert.strictEqual(gate.observe(healthy), false);
+  mono = 420000;
+  assert.strictEqual(gate.observe(healthy), true);
+});
+
+console.log(`keepalive-test: ${n} passed`);

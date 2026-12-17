@@ -1,0 +1,206 @@
+// Keep-online guardian (定版): dual independent backoff + health.
+//
+// Two failure domains, never conflated:
+//  - Broker disconnect: the daemon process stays alive and reconnects
+//    itself with 1/2/5/10/20/30 s backoff (cap 30 s) ±20% jitter.
+//    A long broker outage is NOT a crash loop and never increments
+//    the supervisor restart counter.
+//  - Daemon process exit: the supervisor restarts it with
+//    1/2/4/8/16 s backoff (cap 60 s); after 5 consecutive restarts
+//    it enters degraded slow-retry 60→120→300 s (cap 300 s) and
+//    keeps retrying forever — it never permanently gives up.
+//    Degraded + reason is surfaced to the owner (presence/status).
+// The consecutive counter resets only after brokerConnected AND
+// subscribed have held continuously for stableMs (default 120 s):
+// mere process uptime (e.g. alive but broker-down) does not reset.
+
+const BROKER_RECONNECT_STEPS_MS = [1000, 2000, 5000, 10000, 20000, 30000];
+const DEGRADED_STEPS = [1, 2, 5]; // × degradedBackoffMs → 60/120/300 s
+
+function supervisorConfigFromEnv(env = process.env) {
+  const int = (v, d) => {
+    const n = parseInt(v || '', 10);
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+  return {
+    // Legacy name kept: consecutive restarts before degraded (was
+    // "before giving up"; the guardian never gives up permanently).
+    maxRestarts: int(env.MB_SUPERVISOR_MAX_RESTARTS, 5),
+    degradedThreshold: int(env.MB_SUPERVISOR_DEGRADED_THRESHOLD,
+      int(env.MB_SUPERVISOR_MAX_RESTARTS, 5)),
+    backoffMs: int(env.MB_SUPERVISOR_BACKOFF_MS, 1000),
+    maxBackoffMs: int(env.MB_SUPERVISOR_MAX_BACKOFF_MS, 60000),
+    degradedBackoffMs: int(env.MB_SUPERVISOR_DEGRADED_BACKOFF_MS, 60000),
+    degradedMaxBackoffMs: int(env.MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS, 300000),
+    // Sustained brokerConnected+subscribed required to clear the
+    // consecutive counter (定版 120 s).
+    stableMs: int(env.MB_SUPERVISOR_STABLE_MS, 120000),
+    healthPollMs: int(env.MB_SUPERVISOR_HEALTH_POLL_MS, 1000),
+    // Periodic state-file heartbeat: updatedAt must keep moving while
+    // the supervisor lives (stable run AND backoff wait), so staleness
+    // can be judged from updatedAt alone. 15s write, 45s stale = 3
+    // cycles of slack against a missed write / clock jitter.
+    heartbeatMs: int(env.MB_SUPERVISOR_HEARTBEAT_MS, 15000),
+  };
+}
+
+// Delay before restart number n (1-based). Normal phase:
+// backoff, 2x, 4x, 8x, 16x (cap maxBackoffMs). Once consecutive
+// restarts reach the degraded threshold, slow-retry takes over:
+// degradedBackoffMs × 1, ×2, ×5, then capped (60/120/300 s default).
+function restartDelayMs(n, cfg) {
+  if (n > cfg.degradedThreshold) {
+    const k = Math.min(n - cfg.degradedThreshold - 1, DEGRADED_STEPS.length - 1);
+    return Math.min(cfg.degradedMaxBackoffMs,
+      cfg.degradedBackoffMs * DEGRADED_STEPS[k]);
+  }
+  if (cfg.backoffMs === 0) return 0;
+  return Math.min(cfg.maxBackoffMs, cfg.backoffMs * 2 ** (n - 1));
+}
+
+function isDegraded(consecutiveRestarts, cfg) {
+  return consecutiveRestarts >= cfg.degradedThreshold;
+}
+
+function degradedReasonFor(consecutiveRestarts, lastExit, cfg) {
+  if (!isDegraded(consecutiveRestarts, cfg)) return null;
+  const exit = lastExit
+    ? ' lastExit=' + (lastExit.signal || ('code ' + lastExit.code)) : '';
+  return 'crash-loop: ' + consecutiveRestarts +
+    ' consecutive restarts, slow-retrying (never gives up);' + exit;
+}
+
+// Broker reconnect delay for attempt n (1-based): 1/2/5/10/20/30 s
+// cap, ±20% jitter. rng injectable for tests; unitMs scales the
+// whole ladder (deployment/test tuning, default 1 s unit).
+function brokerReconnectDelayMs(n, opts = {}) {
+  const unitMs = opts.unitMs > 0 ? opts.unitMs : 1000;
+  const idx = Math.min(Math.max(n, 1), BROKER_RECONNECT_STEPS_MS.length) - 1;
+  const base = (BROKER_RECONNECT_STEPS_MS[idx] / 1000) * unitMs;
+  const rng = opts.rng || Math.random;
+  const jitter = opts.jitter === false ? 0 : (rng() * 0.4 - 0.2);
+  return Math.round(base * (1 + jitter));
+}
+
+function brokerConfigFromEnv(env = process.env) {
+  const n = parseInt(env.MB_BROKER_RECONNECT_UNIT_MS || '', 10);
+  return { unitMs: Number.isFinite(n) && n > 0 ? n : 1000 };
+}
+
+// Split health, wall + monotonic clocks. brokerConnected and
+// subscribed are separate facts (subscribed only after the SUBACK);
+// lastAckAt / lastPresenceAt prove end-to-end life, not just TCP.
+class HealthTracker {
+  constructor(opts = {}) {
+    this.now = opts.now || (() => Date.now());
+    this.mono = opts.mono || (() => Math.round(performance.now()));
+    this.endpoint = opts.endpoint || 'resident';
+    const t = this.now();
+    this.brokerConnected = false;
+    this.subscribed = false;
+    this.connectedSince = null;
+    this.subscribedSince = null;
+    this.disconnectedSince = t;
+    this.reconnectAttempts = 0;
+    this.lastAckAt = null;
+    this.lastPresenceAt = null;
+    this.lastError = null;
+    this.lastDisconnectedSince = null;
+    this.lastOutageMs = null;
+    this.lastReconnectAttempts = 0;
+  }
+  onBrokerConnected() {
+    if (this.brokerConnected) return;
+    this.brokerConnected = true;
+    this.connectedSince = this.now();
+  }
+  onSubscribed() {
+    this.onBrokerConnected();
+    if (this.subscribed) return;
+    this.subscribed = true;
+    this.subscribedSince = this.now();
+    if (this.disconnectedSince !== null) {
+      this.lastDisconnectedSince = this.disconnectedSince;
+      this.lastOutageMs = this.subscribedSince - this.disconnectedSince;
+      this.lastReconnectAttempts = this.reconnectAttempts;
+    }
+    this.disconnectedSince = null;
+    this.reconnectAttempts = 0;
+    this.lastError = null;
+  }
+  onDisconnected(err) {
+    if (!this.brokerConnected && !this.subscribed &&
+        this.disconnectedSince !== null) {
+      if (err) this.lastError = String(err.message || err);
+      return;
+    }
+    this.brokerConnected = false;
+    this.subscribed = false;
+    this.connectedSince = null;
+    this.subscribedSince = null;
+    this.disconnectedSince = this.now();
+    if (err) this.lastError = String(err.message || err);
+  }
+  onReconnectAttempt() { this.reconnectAttempts++; }
+  onAck() { this.lastAckAt = this.now(); }
+  onPresencePublished() { this.lastPresenceAt = this.now(); }
+  get healthy() { return this.brokerConnected && this.subscribed; }
+  degradedReason() {
+    if (!this.brokerConnected) return 'broker-disconnected';
+    if (!this.subscribed) return 'not-subscribed';
+    return null;
+  }
+  snapshot() {
+    const iso = (t) => t === null ? null : new Date(t).toISOString();
+    return {
+      brokerConnected: this.brokerConnected,
+      subscribed: this.subscribed,
+      endpoint: this.endpoint,
+      connectedSince: iso(this.connectedSince),
+      subscribedSince: iso(this.subscribedSince),
+      disconnectedSince: iso(this.disconnectedSince),
+      reconnectAttempts: this.reconnectAttempts,
+      lastAckAt: iso(this.lastAckAt),
+      lastPresenceAt: iso(this.lastPresenceAt),
+      degradedReason: this.degradedReason(),
+      lastDisconnectedSince: iso(this.lastDisconnectedSince),
+      lastOutageMs: this.lastOutageMs,
+      lastReconnectAttempts: this.lastReconnectAttempts,
+      lastError: this.lastError,
+      updatedAt: new Date(this.now()).toISOString(),
+      monotonicMs: this.mono(),
+    };
+  }
+}
+
+// Supervisor-side sustained-health gate: feed it health snapshots
+// (or null when the daemon is unreachable); it reports true exactly
+// once per healthy stretch, when brokerConnected+subscribed have
+// held for stableMs on the monotonic clock.
+class StableHealthGate {
+  constructor(stableMs, mono) {
+    this.stableMs = stableMs;
+    this.mono = mono || (() => performance.now());
+    this.sinceMono = null;
+    this.fired = false;
+  }
+  observe(health) {
+    if (!health || !health.brokerConnected || !health.subscribed) {
+      this.sinceMono = null;
+      this.fired = false;
+      return false;
+    }
+    const t = this.mono();
+    if (this.sinceMono === null) this.sinceMono = t;
+    if (!this.fired && t - this.sinceMono >= this.stableMs) {
+      this.fired = true;
+      return true;
+    }
+    return false;
+  }
+}
+
+module.exports = { BROKER_RECONNECT_STEPS_MS, supervisorConfigFromEnv,
+  restartDelayMs, isDegraded, degradedReasonFor,
+  brokerReconnectDelayMs, brokerConfigFromEnv,
+  HealthTracker, StableHealthGate };

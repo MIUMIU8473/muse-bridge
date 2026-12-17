@@ -57,6 +57,7 @@
   .member[data-presence="blocked"] { border-color: #dc2626; }
   .member[data-presence="offline"] { opacity: .55; }
   .member[data-supervisor="gave-up"] { border-color: #dc2626; opacity: 1; }
+  .member[data-degraded="1"] { border-color: #d97706; opacity: 1; }
   .member[data-supervisor-stale="1"] { border-style: dashed; }
   .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
   /* peerBinding tri-state: unknown (null) is neutral, never red;
@@ -108,7 +109,7 @@
 
 <div id="visibility" class="note">群聊 · owner 默认可读 ｜ 项目私聊 · ownerVisible 已关闭（owner 不带内容）｜ 个人私聊 · 默认不带内容给 owner ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
 <h2 style="font-size:16px">成员</h2>
-<div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，180 秒离线）。</span></div>
+<div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，常驻端 180 秒离线、移动端超时标 degraded/未知，LWT 只标疑似不标离线）。</span></div>
 <h2 style="font-size:16px">新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
 <div id="joins"><span class="note">暂无待审批新人。</span></div>
 <h2 style="font-size:16px">消息</h2>
@@ -345,6 +346,9 @@ const MB = (() => {
     if (p.peerBinding !== undefined && p.peerBinding !== null &&
         p.peerBinding !== true && p.peerBinding !== false)
       throw new Error('invalid peerBinding');
+    if (p.connId !== undefined && p.connId !== null &&
+        (typeof p.connId !== 'string' || !p.connId || p.connId.length > 128))
+      throw new Error('invalid connId');
     await verifySignature(p, senderEd25519Pem);
     return p;
   }
@@ -387,7 +391,9 @@ const MBView = (() => {
   }
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
-             presence: 'unknown', suspect: false, lastSeen: null, queuePending: null,
+             presence: 'unknown', suspect: false, degraded: false,
+             degradedReason: null, endpoint: 'resident', health: null,
+             lastSeen: null, queuePending: null,
              blockedReason: null, supervisor: null, supervisorStale: false,
              peerBinding: null };
   }
@@ -591,7 +597,7 @@ const MBView = (() => {
     return msg;
   }
   function setPresence(vm, id, presence, opts) {
-    if (!PRESENCE_STATES.includes(presence))
+    if (presence !== 'unknown' && !PRESENCE_STATES.includes(presence))
       throw new Error('invalid presence: ' + presence);
     const o = opts || {};
     if (presence === 'blocked' && !o.blockedReason)
@@ -600,6 +606,10 @@ const MBView = (() => {
     m.presence = presence;
     m.blockedReason = presence === 'blocked' ? String(o.blockedReason) : null;
     m.suspect = !!o.suspect;
+    if (o.degraded !== undefined) m.degraded = !!o.degraded;
+    if (o.degradedReason !== undefined) m.degradedReason = o.degradedReason;
+    if (o.endpoint !== undefined) m.endpoint = o.endpoint;
+    if (o.health !== undefined) m.health = o.health;
     if (o.lastSeen !== undefined) m.lastSeen = o.lastSeen;
     if (o.queuePending !== undefined) m.queuePending = o.queuePending;
     if (o.supervisor !== undefined) m.supervisor = o.supervisor;
@@ -621,9 +631,10 @@ const MBView = (() => {
       joinRequests: vm.joinRequests,
       pendingJoinCount: pendingJoins(vm).length }));
   }
-  // Presence tracker (P1 v2): signed records only (caller verifies);
-  // bootId+seq monotonic, LWT kills only its own boot, agent-state TTL
-  // falls back to transport-only, 90 s suspect / 180 s offline.
+  // Presence tracker: signed records only (caller verifies);
+  // bootId+seq monotonic, LWT suspect-only (never offline, old LWT
+  // never overwrites newer heartbeat), agent TTL fallback, 90s
+  // suspect / 180s offline (resident) or degraded/unknown (mobile).
   function createPresenceTracker(opts) {
     const o = opts || {};
     const suspectMs = o.suspectMs || 90000, offlineMs = o.offlineMs || 180000;
@@ -633,57 +644,98 @@ const MBView = (() => {
       const prev = records.get(p.from), ts = Date.parse(p.ts);
       if (!Number.isFinite(ts)) return false;
       if (p.lwt) {
+        // LWT only marks suspect/degraded, never offline. The will is
+        // signed at connect time (ts older than that connection's
+        // heartbeats by construction), so freshness is connId, not
+        // ts: only the LWT of the connection last seen alive (same
+        // boot + connId) counts; an old connection's LWT after a
+        // reconnect heartbeat is rejected. Legacy no-connId pairs
+        // keep the old ts rule. (Mirrors client/presence.js.)
         if (prev && prev.bootId !== p.bootId) return false;
-        if (prev && prev.deadBoot === p.bootId) return false;
+        if (prev && (prev.connId || p.connId)) {
+          if (!prev.connId || !p.connId || prev.connId !== p.connId)
+            return false;
+        } else if (prev && ts < prev.ts) return false;
+        if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
+        if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
         records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
-          seq: p.seq, state: 'offline', ts: prev ? prev.ts : ts,
+          connId: prev ? prev.connId || null : p.connId || null,
+          seq: prev ? prev.seq : 0,
+          state: prev ? prev.state : 'unknown',
+          ts: prev ? prev.ts : ts,
           lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
-          blockedReason: null, queuePending: null,
-        supervisor: prev ? prev.supervisor || null : null,
-        peerBinding: prev ? (prev.peerBinding ?? null) : null,
-        deadBoot: p.bootId });
+          ttlMs: prev ? prev.ttlMs || 0 : 0,
+          blockedReason: prev ? prev.blockedReason : null,
+          queuePending: prev ? prev.queuePending : null,
+          supervisor: prev ? prev.supervisor || null : null,
+          peerBinding: prev ? (prev.peerBinding ?? null) : null,
+          endpoint: prev ? prev.endpoint : (p.endpoint || 'resident'),
+          health: prev ? prev.health || null : null,
+          lwtAt: ts });
         return true;
       }
-      if (prev && prev.deadBoot === p.bootId) return false;
-      if (prev && prev.bootId === p.bootId && p.seq <= prev.seq) return false;
+      if (prev && prev.bootId === p.bootId && p.seq <= prev.seq &&
+          !(prev.lwtAt && ts > prev.ts)) return false;
       if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
       if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
       if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-      records.set(p.from, { from: p.from, bootId: p.bootId, seq: p.seq,
+      records.set(p.from, { from: p.from, bootId: p.bootId,
+        connId: p.connId || null, seq: p.seq,
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
         ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
         queuePending: p.queuePending ?? null,
         supervisor: p.supervisor || null,
-        peerBinding: p.peerBinding ?? null, deadBoot: null });
+        peerBinding: p.peerBinding ?? null,
+        endpoint: p.endpoint || 'resident',
+        health: p.health || null, lwtAt: null });
       return true;
     }
     function evaluate(member, now) {
       now = now || Date.now();
       const r = records.get(member);
       if (!r) return { id: member, presence: 'unknown', suspect: false,
-        lastSeen: null, queuePending: null, blockedReason: null,
+        degraded: false, degradedReason: null, endpoint: 'resident',
+        health: null, lastSeen: null, queuePending: null, blockedReason: null,
         supervisor: null, supervisorStale: false, supervisorClockSkew: false,
         peerBinding: null };
       const age = now - r.lastSeen;
+      const endpoint = r.endpoint || 'resident';
       let presence = r.state, suspect = false;
-      if (r.state !== 'offline') {
-        if (age > offlineMs) presence = 'offline';
-        else if (age > suspectMs) suspect = true;
+      let degraded = false, degradedReason = null;
+      if (r.state === 'unknown') { suspect = true; degraded = true;
+        degradedReason = 'lwt-received'; }
+      else if (r.state !== 'offline') {
+        if (age > offlineMs) {
+          if (endpoint === 'mobile') {
+            presence = 'unknown'; suspect = true;
+            degraded = true; degradedReason = 'mobile-timeout';
+          } else presence = 'offline';
+        } else if (age > suspectMs) suspect = true;
         else if (['ready','working','blocked'].includes(r.state) &&
                  r.ttlMs > 0 && now - r.ts > r.ttlMs)
           presence = 'transport-only';
+        if (r.lwtAt && presence !== 'offline') {
+          suspect = true; degraded = true;
+          degradedReason = degradedReason || 'lwt-received';
+        }
       }
-      // Stale judged ONLY by supervisor updatedAt: it rewrites the
-      // state file every 15s (also in backoff), stale past 45s =
-      // 3 cycles. No reader-side time may freshen it. Intentional
-      // (IPC) stop is distinct, never accidental-stale.
       const sup = r.supervisor || null;
+      if (sup && sup.degraded && presence !== 'offline') {
+        degraded = true;
+        degradedReason = sup.degradedReason || degradedReason || 'supervisor-degraded';
+      }
+      if (r.health && r.health.degradedReason && presence !== 'offline' &&
+          !degraded) { degraded = true; degradedReason = r.health.degradedReason; }
+      // Stale judged ONLY by supervisor updatedAt (15s rewrite, stale
+      // past 45s). Degraded is the main state, stale secondary;
+      // intentional stop distinct, never accidental-stale.
       const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
       const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
       // Future updatedAt beyond 5s clock tolerance = stale/clock
       // anomaly, never fresh (same rule as client/presence.js).
       const clockSkew = Number.isFinite(updated) && updated - now > 5000;
-      return { id: member, presence, suspect,
+      return { id: member, presence, suspect, degraded, degradedReason,
+        endpoint, health: r.health || null,
         lastSeen: new Date(r.lastSeen).toISOString(),
         queuePending: presence === 'offline' ? null : r.queuePending,
         blockedReason: presence === 'blocked' ? r.blockedReason : null,
@@ -706,6 +758,9 @@ const MBView = (() => {
       : (PRESENCE_LABEL[member.presence] || member.presence);
     if (member.presence === 'blocked' && member.blockedReason)
       text += '（' + member.blockedReason + '）';
+    if (member.degraded)
+      text += ' · degraded' + (member.degradedReason
+        ? '（' + member.degradedReason + '）' : '');
     if (member.queuePending) text += ' · 队列 ' + member.queuePending;
     return text;
   }
@@ -736,9 +791,9 @@ const MBView = (() => {
   function pendingJoins(vm) {
     return vm.joinRequests.filter((r) => r.status === 'pending');
   }
-  // One-glance supervisor text for the member chip. gaveUp must stay
-  // visible even when presence is offline: that is the crash-loop
-  // signal, distinct from a plain offline member.
+  // One-glance supervisor text. Degraded (crash-loop slow-retry,
+  // never gives up) is the main state and stays visible with its
+  // reason; gaveUp is legacy from pre-guardian supervisors.
   function supervisorLabel(member) {
     const sup = member && member.supervisor;
     if (!sup) return '';
@@ -749,10 +804,12 @@ const MBView = (() => {
         (sup.lastExit.at ? ' ' + sup.lastExit.at : '') : '';
     const counts = '连续重启 ' + (sup.consecutiveRestarts ?? '?') +
       ' · 累计 ' + (sup.totalRestarts ?? '?');
-    // Priority: gaveUp is the main state, stale secondary;
-    // intentional stop is its own state, never accidental-stale.
-    let text = sup.gaveUp
-      ? '保活已放弃（达重启上限）· ' + counts + exit
+    let text = sup.degraded
+      ? '保活 degraded 慢重试（永不放弃）' +
+        (sup.degradedReason ? '：' + sup.degradedReason : '') +
+        ' · ' + counts + exit
+      : sup.gaveUp
+      ? '保活已放弃（旧版达重启上限）· ' + counts + exit
       : sup.intentionalStop
         ? '已主动停止（' + (sup.stopReason || 'intentional') + '）· ' + counts + exit
         : '保活中 · ' + counts + exit;
@@ -910,7 +967,9 @@ function renderShell() {
       ' · ' + MBView.bindingLabel(m);
     const supLabel = MBView.supervisorLabel(m);
     if (supLabel) text += ' · ' + supLabel;
+    chip.dataset.degraded = m.degraded ? '1' : '0';
     chip.dataset.supervisor = !m.supervisor ? 'none'
+      : m.supervisor.degraded ? 'degraded'
       : m.supervisor.gaveUp ? 'gave-up'
       : m.supervisor.supervised ? 'supervised' : 'none';
     chip.dataset.supervisorStale = m.supervisorStale ? '1' : '0';
@@ -1070,7 +1129,7 @@ $('connectBtn').addEventListener('click', async () => {
     const applyPresence = () => {
       for (const m of ctx.shellMembers) {
         const ev = tracker.evaluate(m);
-        if (ev.presence !== 'unknown')
+        if (ev.presence !== 'unknown' || ev.degraded)
           MBView.setPresence(viewModel, m, ev.presence, ev);
       }
       renderShell();

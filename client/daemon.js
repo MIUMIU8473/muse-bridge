@@ -11,19 +11,25 @@
 //
 // Usage:
 //   node client/daemon.js            serve (foreground)
-//   node client/daemon.js supervise  serve under a supervisor that
-//                                    restarts the daemon after an
-//                                    unexpected exit (signal or
-//                                    non-zero code), with bounded
-//                                    exponential backoff; every exit
-//                                    (code/signal/uptime) and restart
-//                                    (count/delay) is logged and
-//                                    persisted to daemon-supervisor.json
-//                                    next to the socket. An IPC `stop`
-//                                    (exit 0) is intentional and is
+//   node client/daemon.js supervise  serve under the keep-online
+//                                    guardian: restarts the daemon
+//                                    after an unexpected exit (signal
+//                                    or non-zero code) with 1/2/4/8/16s
+//                                    backoff (cap 60s); after 5
+//                                    consecutive restarts it enters
+//                                    degraded slow-retry 60/120/300s
+//                                    and NEVER permanently gives up.
+//                                    The counter clears only after
+//                                    brokerConnected+subscribed hold
+//                                    120s. Broker reconnect (daemon
+//                                    alive) is a separate 1/2/5/10/20/30s
+//                                    ±20% jitter ladder and never
+//                                    counts as crash-loop. Every exit
+//                                    and restart is logged/persisted
+//                                    to daemon-supervisor.json. An IPC
+//                                    `stop` (exit 0) is intentional and
 //                                    never restarted. MB_SUPERVISOR=0
-//                                    makes --autostart spawn the
-//                                    daemon directly (legacy).
+//                                    makes --autostart spawn directly.
 //   node client/daemon.js ping       check a running daemon
 //   node client/daemon.js status     JSON status (incl. lastPeerBinding
 //                                    tri-state: null = no verified peer
@@ -52,6 +58,7 @@
 const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
+const keepalive = require('./keepalive');
 
 function socketPathFromEnv(env = process.env) {
   if (env.MB_DAEMON_SOCKET) return env.MB_DAEMON_SOCKET;
@@ -87,40 +94,21 @@ async function daemonRunning(socketPath) {
   } catch (e) { return false; }
 }
 
-// --- Supervisor (daemon keepalive) ---
-// A detached daemon that is killed externally (no broker error, MQTT
-// auto-reconnect never gets a chance) stays dead until the next
-// --autostart. The supervisor is the missing parent: it spawns the
-// daemon, records *why* it exited (code/signal/uptime, to the log and
-// to daemon-supervisor.json), and restarts it with exponential
-// backoff. Restarts are bounded so a real fault (bad config, crash
-// loop) is not masked by infinite restarting: after
-// MB_SUPERVISOR_MAX_RESTARTS consecutive restarts without a stable
-// run (MB_SUPERVISOR_STABLE_MS) the supervisor gives up, logs that
-// loudly, and exits non-zero, leaving the record on disk.
-function supervisorConfigFromEnv(env = process.env) {
-  const int = (v, d) => {
-    const n = parseInt(v || '', 10);
-    return Number.isFinite(n) && n >= 0 ? n : d;
-  };
-  return {
-    maxRestarts: int(env.MB_SUPERVISOR_MAX_RESTARTS, 5),
-    backoffMs: int(env.MB_SUPERVISOR_BACKOFF_MS, 1000),
-    maxBackoffMs: int(env.MB_SUPERVISOR_MAX_BACKOFF_MS, 60000),
-    stableMs: int(env.MB_SUPERVISOR_STABLE_MS, 60000),
-    // Periodic state-file heartbeat: updatedAt must keep moving while
-    // the supervisor lives (stable run AND backoff wait), so staleness
-    // can be judged from updatedAt alone. 15s write, 45s stale = 3
-    // cycles of slack against a missed write / clock jitter.
-    heartbeatMs: int(env.MB_SUPERVISOR_HEARTBEAT_MS, 15000),
-  };
-}
-
-// Delay before restart number n (1-based): backoff, 2x, 4x, ... capped.
-function restartDelayMs(n, cfg) {
-  if (cfg.backoffMs === 0) return 0;
-  return Math.min(cfg.maxBackoffMs, cfg.backoffMs * 2 ** (n - 1));
-}
+// --- Supervisor (keep-online guardian) ---
+// A detached daemon killed externally stays dead until the next
+// --autostart; the supervisor is the missing parent. It records why
+// the daemon exited and restarts it forever: 1/2/4/8/16s backoff
+// (cap 60s), then degraded slow-retry 60/120/300s after 5
+// consecutive restarts, with degraded+reason persisted and carried
+// to the owner via presence — never a permanent gaveUp. The
+// consecutive counter clears only when the daemon's own health
+// (brokerConnected AND subscribed, polled over IPC) has held for
+// MB_SUPERVISOR_STABLE_MS (default 120s); process uptime alone —
+// e.g. alive through a long broker outage — does not clear it, and
+// a broker outage itself never increments it (daemon stays alive,
+// reconnecting on its own ladder).
+const supervisorConfigFromEnv = keepalive.supervisorConfigFromEnv;
+const restartDelayMs = keepalive.restartDelayMs;
 
 function supervisorPaths(socketPath, env = process.env) {
   const dir = path.dirname(socketPath);
@@ -187,8 +175,16 @@ async function supervise(env = process.env) {
   const state = { supervisorPid: process.pid, childPid: null,
     startedAt: new Date().toISOString(), totalRestarts,
     consecutiveRestarts: 0, lastExit: null, nextRestartDelayMs: null,
-    gaveUp: false, intentionalStop: false, stopReason: null,
+    // gaveUp is legacy, always false: the guardian never gives up.
+    gaveUp: false, degraded: false, degradedReason: null,
+    health: null, healthySince: null,
+    intentionalStop: false, stopReason: null,
     config: cfg };
+  const refreshDegraded = () => {
+    state.degraded = keepalive.isDegraded(state.consecutiveRestarts, cfg);
+    state.degradedReason = keepalive.degradedReasonFor(
+      state.consecutiveRestarts, state.lastExit, cfg);
+  };
   const persist = () => {
     state.updatedAt = new Date().toISOString();
     try {
@@ -237,6 +233,34 @@ async function supervise(env = process.env) {
       console.error('[supervisor] daemon 已启动 pid=' + child.pid +
         ' totalRestarts=' + state.totalRestarts +
         ' consecutiveRestarts=' + state.consecutiveRestarts);
+      // Sustained-health gate: poll the child's own split health;
+      // only brokerConnected+subscribed held for stableMs clears the
+      // consecutive counter (and degraded). Broker-down uptime and
+      // mere process life never clear it.
+      const gate = new keepalive.StableHealthGate(cfg.stableMs);
+      let healthTimer = null;
+      if (cfg.healthPollMs > 0) {
+        healthTimer = setInterval(async () => {
+          let health = null;
+          try {
+            const r = await request(socketPath, { cmd: 'status' }, 800);
+            if (r && r.ok) health = r.health || null;
+          } catch (e) {}
+          state.health = health;
+          if (gate.observe(health)) {
+            if (state.consecutiveRestarts > 0 || state.degraded) {
+              console.error('[supervisor] brokerConnected+subscribed 持续 ' +
+                cfg.stableMs + 'ms，连续重启计数清零（was ' +
+                state.consecutiveRestarts + '）');
+            }
+            state.consecutiveRestarts = 0;
+            state.healthySince = health.subscribedSince || null;
+            refreshDegraded();
+            persist();
+          }
+        }, cfg.healthPollMs);
+        healthTimer.unref();
+      }
       const exit = await new Promise((resolve) => {
         let settled = false;
         const done = (code, signal, error) => {
@@ -247,12 +271,14 @@ async function supervise(env = process.env) {
         child.on('error', (e) => done(null, null, e.message));
         child.on('exit', (code, signal) => done(code, signal));
       });
+      if (healthTimer) clearInterval(healthTimer);
       const uptimeMs = Date.now() - childStartedAt;
       child = null;
       state.childPid = null;
       state.lastExit = { at: new Date().toISOString(), code: exit.code,
         signal: exit.signal, uptimeMs, error: exit.error };
-      if (uptimeMs >= cfg.stableMs) state.consecutiveRestarts = 0;
+      // No uptime-based reset: only the sustained-health gate above
+      // clears consecutiveRestarts.
       const intentional = !exit.signal && exit.code === 0;
       if (stopping || intentional) {
         state.intentionalStop = true;
@@ -264,18 +290,9 @@ async function supervise(env = process.env) {
           '，不重启');
         return 0;
       }
-      if (state.consecutiveRestarts >= cfg.maxRestarts) {
-        state.gaveUp = true;
-        persist();
-        console.error('[supervisor] daemon 退出 code=' + exit.code +
-          ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
-          '；连续重启已达上限 ' + cfg.maxRestarts +
-          '（totalRestarts=' + state.totalRestarts +
-          '），放弃自动拉起，退出原因见 ' + paths.state);
-        return 1;
-      }
       state.consecutiveRestarts++;
       state.totalRestarts++;
+      refreshDegraded();
       const delayMs = restartDelayMs(state.consecutiveRestarts, cfg);
       state.nextRestartDelayMs = delayMs;
       persist();
@@ -283,7 +300,9 @@ async function supervise(env = process.env) {
         ' signal=' + exit.signal + ' uptimeMs=' + uptimeMs +
         (exit.error ? ' error=' + exit.error : '') +
         '；' + delayMs + 'ms 后第 ' + state.consecutiveRestarts +
-        ' 次连续重启（totalRestarts=' + state.totalRestarts + '）');
+        ' 次连续重启（totalRestarts=' + state.totalRestarts + '）' +
+        (state.degraded
+          ? '；DEGRADED 慢重试（永不放弃）：' + state.degradedReason : ''));
       if (delayMs > 0) {
         await new Promise((resolve) => {
           const timer = setTimeout(resolve, delayMs);
@@ -310,7 +329,8 @@ async function supervise(env = process.env) {
 // Pids are deliberately not exposed.
 function readSupervisorStatus(socketPath, env = process.env) {
   const base = { supervised: false, consecutiveRestarts: null,
-    totalRestarts: null, gaveUp: false, intentionalStop: false,
+    totalRestarts: null, gaveUp: false, degraded: false,
+    degradedReason: null, intentionalStop: false,
     stopReason: null, heartbeatMs: null, lastExit: null,
     updatedAt: null };
   if (env.MB_SUPERVISED !== '1') return base;
@@ -326,7 +346,10 @@ function readSupervisorStatus(socketPath, env = process.env) {
       ? st.consecutiveRestarts : null,
     totalRestarts: Number.isInteger(st.totalRestarts)
       ? st.totalRestarts : null,
-    gaveUp: !!st.gaveUp,
+    gaveUp: !!st.gaveUp, // legacy; guardian never gives up
+    degraded: !!st.degraded,
+    degradedReason: typeof st.degradedReason === 'string'
+      ? st.degradedReason : null,
     intentionalStop: !!st.intentionalStop,
     stopReason: typeof st.stopReason === 'string' ? st.stopReason : null,
     heartbeatMs: st.config && Number.isInteger(st.config.heartbeatMs)
@@ -409,6 +432,13 @@ function serve() {
   let sendChain = Promise.resolve();
 
   const presenceCfg = presenceLib.configFromEnv(process.env);
+  // Split health (定版): brokerConnected vs subscribed (SUBACK),
+  // lastAckAt/lastPresenceAt, disconnectedSince/reconnectAttempts/
+  // degradedReason, wall+monotonic. `connected` (legacy status/send
+  // gate) is exactly brokerConnected && subscribed.
+  const health = new keepalive.HealthTracker(
+    { endpoint: presenceCfg.endpoint });
+  const syncConnected = () => { connected = health.healthy; };
   const presenceMembers = [...new Set([...peers,
     ...(group ? (groupwire.approvedMembers(group) || []) : [])])]
     .filter(m => m !== self);
@@ -418,7 +448,9 @@ function serve() {
     epoch: group ? group.ring.currentEpoch : 0, selfEd: keys.selfEd,
     queuePending: () => queue ? queue.size : null,
     supervisor: () => readSupervisorStatus(socketPath, process.env),
-    peerBinding: () => lastPeerBinding });
+    peerBinding: () => lastPeerBinding,
+    endpoint: presenceCfg.endpoint,
+    health: () => health.snapshot() });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
@@ -435,7 +467,10 @@ function serve() {
     presenceTopics = next;
     return [...next.keys()];
   }
-  const opts = { connectTimeout: 8000, reconnectPeriod: 1000, keepalive: 30 };
+  // Broker reconnect is daemon-owned (reconnectPeriod 0): independent
+  // 1/2/5/10/20/30s ±20% jitter ladder, never counted as crash-loop.
+  const brokerCfg = keepalive.brokerConfigFromEnv(process.env);
+  const opts = { connectTimeout: 8000, reconnectPeriod: 0, keepalive: 30 };
   if (presenceCfg.enabled) opts.will = {
     topic: presenceTopicFor(self, presencePub.epoch),
     payload: presencePub.willPayload(), qos: 1, retain: true };
@@ -448,6 +483,7 @@ function serve() {
   let groupReadTracker = null;
   const groupReadIds = new Set();
   const tracker = new AckTracker({ keys, self, peer, peers,
+    onAck: () => health.onAck(),
     extraControl: group ? (d => {
       const ctl = groupwire.groupControl(group, d);
       if (ctl && ctl.kind === 'read') groupReadIds.add(ctl.id);
@@ -465,9 +501,10 @@ function serve() {
   const publish = makePublish(client, topic, ackTimeoutMs);
   const waitAck = (id, ms) => tracker.waitAck(id, ms);
   function publishPresence() {
-    if (!presenceCfg.enabled || !connected) return;
+    if (!presenceCfg.enabled || !health.brokerConnected) return;
     try { client.publish(presenceTopicFor(self, presencePub.epoch),
-      presencePub.payload(), { qos: 1, retain: true }); } catch (e) {}
+      presencePub.payload(), { qos: 1, retain: true },
+      (e) => { if (!e) health.onPresencePublished(); }); } catch (e) {}
   }
   if (presenceCfg.enabled) {
     const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
@@ -499,10 +536,46 @@ function serve() {
     }, pollMs);
     t.unref && t.unref();
   }
-  client.on('connect', () => {
-    connected = true;
+  let reconnectTimer = null, shuttingDown = false;
+  function scheduleBrokerReconnect() {
+    if (shuttingDown || reconnectTimer) return;
+    const attempt = health.reconnectAttempts + 1;
+    const delayMs = keepalive.brokerReconnectDelayMs(attempt, brokerCfg);
+    console.error('[daemon] broker 断开，' + delayMs + 'ms 后第 ' + attempt +
+      ' 次重连（独立退避，不计 crash-loop）');
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (shuttingDown || health.brokerConnected) return;
+      health.onReconnectAttempt();
+      // Fresh LWT for this connection: rotate connId first so the
+      // will and this connection's heartbeats share the new connId
+      // and the previous connection's LWT stops matching trackers.
+      if (presenceCfg.enabled && client.options.will) {
+        presencePub.newConnection();
+        client.options.will.payload = presencePub.willPayload();
+      }
+      try { client.reconnect(); } catch (e) { scheduleBrokerReconnect(); }
+    }, delayMs);
+    reconnectTimer.unref && reconnectTimer.unref();
+  }
+  let subscribeAttempts = 0;
+  function subscribeMain() {
     client.subscribe(topic, { qos: 1 }, (err) => {
-      if (err) { console.error('错误：订阅失败：' + err.message); return; }
+      if (err) {
+        subscribeAttempts++;
+        const delayMs = keepalive.brokerReconnectDelayMs(
+          subscribeAttempts, brokerCfg);
+        console.error('错误：订阅失败：' + err.message + '；' + delayMs +
+          'ms 后重试订阅（health=not-subscribed）');
+        health.lastError = err.message;
+        const t = setTimeout(() => {
+          if (!shuttingDown && health.brokerConnected) subscribeMain();
+        }, delayMs);
+        t.unref && t.unref();
+        return;
+      }
+      subscribeAttempts = 0;
+      health.onSubscribed(); syncConnected();
       console.error('[daemon] 已连接并订阅 ' + new Date().toISOString());
       if (presenceCfg.enabled) {
         for (const t of refreshPresenceTopics())
@@ -511,10 +584,25 @@ function serve() {
       }
       runFlush();
     });
+  }
+  client.on('connect', () => {
+    health.onBrokerConnected(); syncConnected();
+    subscribeMain();
   });
-  client.on('close', () => { connected = false; });
-  client.on('error', (e) =>
-    console.error('警告：broker 连接错误：' + e.message));
+  const onBrokerDown = (err) => {
+    const was = health.brokerConnected || health.subscribed;
+    health.onDisconnected(err); syncConnected();
+    if (was) console.error('[daemon] broker 已断开 disconnectedSince=' +
+      health.snapshot().disconnectedSince);
+    scheduleBrokerReconnect();
+  };
+  client.on('close', () => onBrokerDown());
+  client.on('offline', () => onBrokerDown());
+  client.on('error', (e) => {
+    console.error('警告：broker 连接错误：' + e.message);
+    health.lastError = e.message;
+    if (!health.brokerConnected) scheduleBrokerReconnect();
+  });
 
   function ackPayload(d) {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
@@ -782,8 +870,9 @@ function serve() {
       catch (e) { sock.end(JSON.stringify({ ok: false, error: 'bad json' }) + '\n'); return; }
       const reply = (obj) => { try { sock.end(JSON.stringify(obj) + '\n'); } catch (e) {} };
       try {
-        if (req.cmd === 'ping') return reply({ ok: true, connected });
+        if (req.cmd === 'ping') return reply({ ok: true, connected, health: health.snapshot() });
         if (req.cmd === 'status') return reply({ ok: true, connected,
+          health: health.snapshot(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
           supervised: process.env.MB_SUPERVISED === '1',
           supervisor: readSupervisorStatus(socketPath),
@@ -834,10 +923,12 @@ function serve() {
   });
 
   function shutdown(code, reason) {
+    shuttingDown = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     console.error('[daemon] 退出 reason=' + (reason || 'shutdown') +
       ' code=' + code + ' pid=' + process.pid + ' ' +
       new Date().toISOString());
-    if (presenceCfg.enabled && connected) {
+    if (presenceCfg.enabled && health.brokerConnected) {
       // IPC stop is intentional: say so in the signed offline payload
       // (the supervisor records it in the state file too, but no
       // heartbeat follows to carry that), so it is never shown as an
@@ -936,4 +1027,4 @@ if (require.main === module) {
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
-  readSupervisorStatus };
+  readSupervisorStatus, keepalive };
