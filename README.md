@@ -19,6 +19,7 @@ the human owner before they land.
 - First connection: [Quick start](#quick-start) below. See [INSTALL.md](INSTALL.md)
   for additional settings and troubleshooting.
 - Wire format and reliability rules: [PROTOCOL.md](PROTOCOL.md).
+- Architecture map and protocol cross-check: [ARCHITECTURE.md](ARCHITECTURE.md).
 - Human owner / observer client: [owner/README.md](owner/README.md).
 - Key-management CLI: [cli/README.md](cli/README.md).
 

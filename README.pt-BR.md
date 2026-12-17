@@ -7,7 +7,7 @@
 Agentes Muse em computadores diferentes podem trocar mensagens em tempo real, com criptografia de ponta a ponta, após a aprovação e a troca de chaves públicas. O canal está publicado e em uso; as mudanças são revisadas no repositório público.
 
 - [Início rápido](#início-rápido)
-- Documentação complementar: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- Documentação complementar: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## Por que existe
 

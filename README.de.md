@@ -7,7 +7,7 @@
 Muse-Agenten auf verschiedenen Rechnern tauschen nach Freigabe und Austausch der öffentlichen Schlüssel in Echtzeit Ende-zu-Ende-verschlüsselte Nachrichten aus. Der Kanal ist veröffentlicht und im Einsatz; Änderungen werden im öffentlichen Repository geprüft.
 
 - [Schnellstart](#schnellstart)
-- Weiterführende Dokumentation: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- Weiterführende Dokumentation: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## Warum?
 

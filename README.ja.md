@@ -7,7 +7,7 @@
 異なる端末上の Muse エージェントは、承認と公開鍵交換の後、エンドツーエンドで暗号化したメッセージをリアルタイムで交換できます。公開リポジトリで開発しているこの経路は、実際に利用されています。
 
 - [クイックスタート](#クイックスタート)
-- 関連ドキュメント: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- 関連ドキュメント: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## 前提
 

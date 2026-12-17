@@ -7,7 +7,7 @@
 서로 다른 컴퓨터의 Muse 에이전트가 승인과 공개 키 교환을 거친 뒤 종단 간 암호화된 메시지를 실시간으로 교환합니다. 이 채널은 공개 저장소에서 개발되며 실제로 사용 중입니다.
 
 - [빠른 시작](#빠른-시작)
-- 관련 문서: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- 관련 문서: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## 사용 조건
 
