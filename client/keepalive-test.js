@@ -19,7 +19,7 @@ check('supervisor defaults are the 定版 values', () => {
   assert.strictEqual(cfg.stableMs, 120000);
   assert.strictEqual(cfg.heartbeatMs, 15000);
   assert.strictEqual(cfg.watchdogMs, 90000);
-  assert.strictEqual(cfg.watchdogAttemptStaleMs, 45000);
+  assert.strictEqual(cfg.watchdogAttemptStaleMs, 60000);
 });
 
 check('supervisor ladder 1/2/4/8/16 then degraded 60/120/300 cap', () => {

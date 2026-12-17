@@ -81,7 +81,7 @@ Environment variables used by the reference client:
 | `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
-| `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `45000` |
+| `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `60000` |
 
 ## 2. Outer envelope
 
@@ -526,7 +526,8 @@ daemon: if health has been unhealthy (not `brokerConnected` +
 no recovery attempt (broker reconnect or subscribe retry, stamped
 in health as `lastReconnectAttemptAt`/`lastSubscribeRetryAt`) has
 fired for `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` (default
-45 s) — or IPC health is unreachable that long — the supervisor
+60 s — above the worst real-outage attempt gap: 30 s ladder cap
+×1.2 jitter + 8 s connect timeout ≈ 44 s) — or IPC health is unreachable that long — the supervisor
 restarts the daemon (SIGTERM, SIGKILL after 5 s) and records
 `watchdogRestarts`/`lastWatchdog`; this is supervisor-initiated
 recovery, never counted toward crash-loop degraded. A real broker

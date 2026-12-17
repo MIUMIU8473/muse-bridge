@@ -49,7 +49,7 @@ function supervisorConfigFromEnv(env = process.env) {
     // cap 30 s), so it never triggers a restart. 0 disables.
     watchdogMs: int(env.MB_SUPERVISOR_WATCHDOG_MS, 90000),
     watchdogAttemptStaleMs: int(
-      env.MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS, 45000),
+      env.MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS, 60000),
   };
 }
 
