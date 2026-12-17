@@ -317,6 +317,32 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.strictEqual(readState().stopReason, 'ipc-stop');
     });
     assert.strictEqual(await daemonRunning(senv.MB_DAEMON_SOCKET), false);
+    // Stale lock whose pid was reused by a live unrelated process
+    // (host restart): must be reclaimed, not block recovery forever.
+    // process.pid is this test runner — alive, but not a supervisor.
+    if (fs.existsSync('/proc/self/cmdline')) {
+      fs.writeFileSync(path.join(root2, 'daemon-supervisor.lock'),
+        String(process.pid));
+      const sup2 = spawn(process.execPath,
+        [path.join(__dirname, 'daemon.js'), 'supervise'], { env: senv });
+      let sup2Err = '';
+      sup2.stderr.on('data', d => { sup2Err += d; });
+      try {
+        assert.ok(await waitFor(() => daemonRunning(senv.MB_DAEMON_SOCKET)),
+          'stale lock with reused pid reclaimed: ' + sup2Err);
+        check('stale supervisor lock (reused pid) reclaimed', () => {
+          assert.strictEqual(
+            parseInt(fs.readFileSync(
+              path.join(root2, 'daemon-supervisor.lock'), 'utf8'), 10),
+            sup2.pid);
+        });
+        const sup2Exit = new Promise(r => sup2.on('exit', c => r(c)));
+        await request(senv.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+        assert.strictEqual(await sup2Exit, 0, sup2Err);
+      } finally {
+        try { sup2.kill('SIGKILL'); } catch (e) {}
+      }
+    }
   } finally {
     try { supervisor.kill('SIGKILL'); } catch (e) {}
   }
