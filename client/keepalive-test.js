@@ -4,7 +4,7 @@
 const assert = require('assert');
 const { supervisorConfigFromEnv, restartDelayMs, isDegraded,
   degradedReasonFor, brokerReconnectDelayMs, HealthTracker,
-  StableHealthGate } = require('./keepalive');
+  StableHealthGate, watchdogDecision } = require('./keepalive');
 
 let n = 0;
 const check = (name, fn) => { fn(); n++; console.log('ok - ' + name); };
@@ -18,6 +18,8 @@ check('supervisor defaults are the 定版 values', () => {
   assert.strictEqual(cfg.degradedMaxBackoffMs, 300000);
   assert.strictEqual(cfg.stableMs, 120000);
   assert.strictEqual(cfg.heartbeatMs, 15000);
+  assert.strictEqual(cfg.watchdogMs, 90000);
+  assert.strictEqual(cfg.watchdogAttemptStaleMs, 45000);
 });
 
 check('supervisor ladder 1/2/4/8/16 then degraded 60/120/300 cap', () => {
@@ -108,6 +110,51 @@ check('stable gate: 120s brokerConnected+subscribed, monotonic, once', () => {
   assert.strictEqual(gate.observe(healthy), false);
   mono = 420000;
   assert.strictEqual(gate.observe(healthy), true);
+});
+
+check('watchdog: stuck attempts fire, real outage does not', () => {
+  const cfg = supervisorConfigFromEnv({});
+  const t0 = 1000000;
+  const iso = (t) => new Date(t).toISOString();
+  const down = (attemptAt) => ({ brokerConnected: false,
+    subscribed: false, disconnectedSince: iso(t0),
+    lastReconnectAttemptAt: attemptAt === null ? null : iso(attemptAt),
+    lastSubscribeRetryAt: null });
+  // Healthy / disabled / no health / inside window: never fire.
+  assert.strictEqual(watchdogDecision(
+    { brokerConnected: true, subscribed: true }, t0 + 999999, cfg).fire,
+    false);
+  assert.strictEqual(watchdogDecision(down(null), t0 + 999999,
+    { ...cfg, watchdogMs: 0 }).fire, false);
+  assert.strictEqual(watchdogDecision(null, t0 + 999999, cfg).fire, false);
+  assert.strictEqual(watchdogDecision(down(null), t0 + 89999, cfg).fire,
+    false);
+  // Real broker outage: attempts keep advancing (<=30s ladder).
+  const advancing = watchdogDecision(down(t0 + 80000), t0 + 100000, cfg);
+  assert.strictEqual(advancing.fire, false);
+  assert.strictEqual(advancing.reason, 'recovery-attempts-advancing');
+  // Timer frozen: last attempt long ago, or none ever recorded.
+  assert.strictEqual(watchdogDecision(down(t0 + 1000), t0 + 100000, cfg).fire,
+    true);
+  assert.strictEqual(watchdogDecision(down(null), t0 + 90000, cfg).fire,
+    true);
+  // Connected but never subscribed, subscribe retries advancing: no fire;
+  // retries frozen: fire.
+  const notSub = (retryAt) => ({ brokerConnected: true, subscribed: false,
+    disconnectedSince: iso(t0), lastReconnectAttemptAt: null,
+    lastSubscribeRetryAt: iso(retryAt) });
+  assert.strictEqual(watchdogDecision(notSub(t0 + 90000), t0 + 100000, cfg)
+    .fire, false);
+  assert.strictEqual(watchdogDecision(notSub(t0 + 1000), t0 + 100000, cfg)
+    .fire, true);
+  // Tracker stamps attempt times for the watchdog to read.
+  let t = t0;
+  const h = new HealthTracker({ now: () => t, mono: () => 0 });
+  h.onReconnectAttempt();
+  t += 5000; h.onSubscribeRetry();
+  const s = h.snapshot();
+  assert.strictEqual(s.lastReconnectAttemptAt, iso(t0));
+  assert.strictEqual(s.lastSubscribeRetryAt, iso(t0 + 5000));
 });
 
 console.log(`keepalive-test: ${n} passed`);

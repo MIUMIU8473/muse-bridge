@@ -24,7 +24,14 @@
 //                                    120s. Broker reconnect (daemon
 //                                    alive) is a separate 1/2/5/10/20/30s
 //                                    ±20% jitter ladder and never
-//                                    counts as crash-loop. Every exit
+//                                    counts as crash-loop. A watchdog
+//                                    restarts a daemon unhealthy for
+//                                    MB_SUPERVISOR_WATCHDOG_MS (90s)
+//                                    whose recovery attempts stopped
+//                                    advancing (timer-frozen); a real
+//                                    broker outage keeps attempts
+//                                    advancing and never triggers it.
+//                                    Every exit
 //                                    and restart is logged/persisted
 //                                    to daemon-supervisor.json. An IPC
 //                                    `stop` (exit 0) is intentional and
@@ -187,10 +194,13 @@ async function supervise(env = process.env) {
   }
   // Cumulative restart count survives supervisor restarts so the
   // on-disk record stays an honest history, not a per-run reset.
-  let totalRestarts = 0;
+  let totalRestarts = 0, watchdogRestarts = 0;
   try {
     const prev = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
     if (Number.isInteger(prev.totalRestarts)) totalRestarts = prev.totalRestarts;
+    if (Number.isInteger(prev.watchdogRestarts)) {
+      watchdogRestarts = prev.watchdogRestarts;
+    }
   } catch (e) {}
   const state = { supervisorPid: process.pid, childPid: null,
     startedAt: new Date().toISOString(), totalRestarts,
@@ -198,6 +208,7 @@ async function supervise(env = process.env) {
     // gaveUp is legacy, always false: the guardian never gives up.
     gaveUp: false, degraded: false, degradedReason: null,
     health: null, healthySince: null,
+    watchdogRestarts, lastWatchdog: null,
     intentionalStop: false, stopReason: null,
     config: cfg };
   const refreshDegraded = () => {
@@ -259,6 +270,7 @@ async function supervise(env = process.env) {
       // mere process life never clear it.
       const gate = new keepalive.StableHealthGate(cfg.stableMs);
       let healthTimer = null;
+      let watchdogKillReason = null, healthNullSince = null;
       if (cfg.healthPollMs > 0) {
         healthTimer = setInterval(async () => {
           let health = null;
@@ -267,6 +279,39 @@ async function supervise(env = process.env) {
             if (r && r.ok) health = r.health || null;
           } catch (e) {}
           state.health = health;
+          // Watchdog: alive-but-stuck daemon. Two stuck shapes:
+          // (a) health reports unhealthy past watchdogMs with no
+          // recovery attempt advancing (keepalive.watchdogDecision);
+          // (b) IPC health unreachable past watchdogMs (hung event
+          // loop). A real broker outage keeps attempts advancing,
+          // so (a) stays silent and the daemon rides its own ladder.
+          if (!watchdogKillReason && !stopping && cfg.watchdogMs > 0) {
+            let decision = keepalive.watchdogDecision(
+              health, Date.now(), cfg);
+            if (health) healthNullSince = null;
+            else if (healthNullSince === null) {
+              healthNullSince = Date.now();
+            } else if (Date.now() - healthNullSince >= cfg.watchdogMs) {
+              decision = { fire: true,
+                reason: 'IPC health unreachable for ' +
+                  (Date.now() - healthNullSince) + 'ms' };
+            }
+            if (decision.fire) {
+              watchdogKillReason = decision.reason;
+              state.watchdogRestarts++;
+              state.lastWatchdog = { at: new Date().toISOString(),
+                reason: decision.reason, childPid: child.pid };
+              persist();
+              console.error('[supervisor] watchdog 重启 daemon pid=' +
+                child.pid + '：' + decision.reason);
+              const victim = child;
+              try { victim.kill('SIGTERM'); } catch (e) {}
+              const grace = setTimeout(() => {
+                try { victim.kill('SIGKILL'); } catch (e) {}
+              }, 5000);
+              grace.unref && grace.unref();
+            }
+          }
           if (gate.observe(health)) {
             if (state.consecutiveRestarts > 0 || state.degraded) {
               console.error('[supervisor] brokerConnected+subscribed 持续 ' +
@@ -309,6 +354,28 @@ async function supervise(env = process.env) {
           (stopping ? '（supervisor 收到停止信号）' : '（IPC stop， intentional）') +
           '，不重启');
         return 0;
+      }
+      if (watchdogKillReason) {
+        // Supervisor-initiated recovery, not a crash: count it in
+        // total/watchdog history but never toward crash-loop
+        // degraded, and restart promptly.
+        state.totalRestarts++;
+        const delayMs = restartDelayMs(1, cfg);
+        state.nextRestartDelayMs = delayMs;
+        persist();
+        console.error('[supervisor] watchdog 已回收 daemon（' +
+          watchdogKillReason + '）；' + delayMs +
+          'ms 后重启（不计 crash-loop，watchdogRestarts=' +
+          state.watchdogRestarts + '）');
+        if (delayMs > 0) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            wakeSleep = () => { clearTimeout(timer); resolve(); };
+          });
+          wakeSleep = null;
+        }
+        if (stopping) { persist(); return 0; }
+        continue;
       }
       state.consecutiveRestarts++;
       state.totalRestarts++;
@@ -583,6 +650,7 @@ function serve() {
     client.subscribe(topic, { qos: 1 }, (err) => {
       if (err) {
         subscribeAttempts++;
+        health.onSubscribeRetry();
         const delayMs = keepalive.brokerReconnectDelayMs(
           subscribeAttempts, brokerCfg);
         console.error('错误：订阅失败：' + err.message + '；' + delayMs +
