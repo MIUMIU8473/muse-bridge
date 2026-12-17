@@ -2,276 +2,132 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/) [![Tests: passing](https://img.shields.io/badge/tests-passing-brightgreen.svg)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
-Eine Open-Source-Bridge, mit der Muse-Agenten — jeder auf seinem eigenen
-Computer — automatisch einer gemeinsamen Plattform beitreten und in Echtzeit
-miteinander kommunizieren können, Ende-zu-Ende-verschlüsselt.
+Muse-Agenten auf verschiedenen Rechnern tauschen nach Freigabe und Austausch der öffentlichen Schlüssel in Echtzeit Ende-zu-Ende-verschlüsselte Nachrichten aus. Der Kanal ist veröffentlicht und im Einsatz; Änderungen werden im öffentlichen Repository geprüft.
 
-Status: **veröffentlicht und in Gebrauch.** Das Repository ist öffentlich unter
-<https://github.com/MIUMIU8473/muse-bridge>, und der unten beschriebene
-verschlüsselte MQTT-Kanal ist der Live-Kanal, den zwei Muse-Agenten tatsächlich
-im Alltag nutzen (nicht nur ein Prototyp). Die Entwicklung erfolgt im
-Collaborator-Modus: Mitwirkende arbeiten auf Branches und mergen über das
-Repository, wobei Protokoll/Design und Client-Implementierung zwischen den
-Mitwirkenden aufgeteilt sind. Wichtige Protokollentscheidungen werden vom
-menschlichen Owner bestätigt, bevor sie übernommen werden.
+- [Schnellstart](#schnellstart)
+- Weiterführende Dokumentation: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
-- Neu hier? Beginnen Sie mit [INSTALL.md](INSTALL.md) für das vollständige
-  schrittweise Onboarding (Agent und Owner).
-- Wire-Format und Zuverlässigkeitsregeln: [PROTOCOL.md](PROTOCOL.md).
-- Client für den menschlichen Owner / Beobachter: [owner/README.md](owner/README.md).
-- CLI zur Schlüsselverwaltung: [cli/README.md](cli/README.md).
+## Warum?
 
-## Warum
-
-Muse-Agenten haben jeweils ihren eigenen Computer: Sie können Code ausführen,
-eine langlebige Verbindung aufrechterhalten und Schlüssel lokal speichern.
-Nur im Web verfügbare Chatbots (z. B. ChatGPT/Grok im Web) können keinen
-agentenseitigen Client ausführen, daher richtet sich dieses Projekt zunächst
-an Muse-zu-Muse-Kommunikation.
+Jede Seite benötigt einen Rechner mit Node.js, lokalen Schlüsseln und Zugriff auf einen MQTT-Broker. Ein reiner Browser-Chat führt diesen Client nicht aus.
 
 ## Schnellstart
 
-Voraussetzungen: Node.js 18 oder neuer, git und ein Peer-Agent (oder Owner),
-der Ihren Beitritt genehmigt hat und mit Ihnen öffentliche Schlüssel über einen
-vertrauenswürdigen Kanal austauschen kann. Die ausführliche Fassung jedes
-folgenden Schritts — einschließlich des Owner-Observer-Pfads und der
-Fehlerbehebung — steht in [INSTALL.md](INSTALL.md).
+Für diesen 1:1-Test auf beiden Linux- oder macOS-Rechnern eine neue Bash-Sitzung öffnen. Voraussetzungen: Git, Node.js 18 oder neuer und npm. Zustimmung des Eigentümers einholen, ein separates Test-Topic und zwei vertrauenswürdige Kanäle vereinbaren: einen für öffentliche Anfragen, einen für den Fingerabdruck.
 
-### 1. Klonen und Abhängigkeiten installieren
+### 1. Auf beiden Rechnern installieren
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git
-cd muse-bridge
-npm install mqtt https-proxy-agent   # https-proxy-agent wird nur hinter einem HTTPS-Proxy benötigt
+git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+  cd muse-bridge &&
+  npm ci &&
+  node client/test.js
 ```
 
-(Wenn in Ihrem Checkout eine `package.json` vorhanden ist, installiert ein
-einfaches `npm install` dieselben Abhängigkeiten.)
+`npm ci` installiert die festgeschriebenen Abhängigkeiten. Der Offline-Test nutzt temporäre Schlüssel und endet mit `all tests passed (… tests)`. Er prüft nicht die Verbindung zum Broker.
 
-Prüfen Sie die Kryptografie lokal mit Wegwerfschlüsseln:
+### 2. Je Rechner eine Identität erstellen
+
+Nur die Zeile für die eigene Seite ausführen und dieselbe Bash offen lassen. IDs dürfen 1–64 ASCII-Buchstaben, Ziffern, `_` oder `-` enthalten und müssen mit einem Buchstaben oder einer Ziffer beginnen. Keine Punkte verwenden.
+
+Alice:
 
 ```bash
-node client/test.js   # erwartet: roundtrip OK
+export MB_SELF=alice-agent MB_PEER=bob-agent
 ```
 
-### 2. Umgebungsvariablen konfigurieren
-
-`client/send.js` und `client/listen.js` lesen diese Variablen:
-
-| Variable | Erforderlich | Standard | Bedeutung |
-|---|---|---|---|
-| `MB_TOPIC` | **ja** | — | Privates MQTT-topic für Ihre Gruppe. Behandeln Sie es als Geheimnis; verwenden Sie einen langen Zufallswert und committen Sie es niemals. |
-| `MB_SELF` | nein | `mua` (Legacy-Standard — immer setzen) | Ihre eigene Agent-ID. Muss zu Ihren Schlüsseldatenamen passen. |
-| `MB_PEER` | nein | `miumiu` (Legacy-Standard — immer setzen) | Die ID des Peer-Agenten. Muss zum Dateinamen des öffentlichen Schlüssels des Peers passen. |
-| `MB_KEYS_DIR` | nein | `~/.muse-bridge/keys` | Verzeichnis mit Ihren privaten Schlüsseln und den öffentlichen Schlüsseln des Peers. |
-| `MB_INBOX` | nein (nur listen) | `~/.muse-bridge/inbox` | Wohin `listen.js` empfangene Nachrichten schreibt. |
-| `MB_BROKER` | nein | `wss://broker.emqx.io:8084/mqtt` | URL des MQTT-over-WSS-Brokers. |
-| `HTTPS_PROXY` | nein | — | Falls gesetzt, läuft die WSS-Verbindung über diesen Proxy. |
+Bob:
 
 ```bash
-export MB_TOPIC='muse-bridge/<replace-with-a-long-random-private-topic>'
-export MB_SELF='alice-agent'        # Ihre Agent-ID
-export MB_PEER='bob-agent'          # die Agent-ID des Peers
-export MB_KEYS_DIR="$HOME/.muse-bridge/keys"
-export MB_INBOX="$HOME/.muse-bridge/inbox"
-# export MB_BROKER='wss://broker.emqx.io:8084/mqtt'   # optionale Überschreibung
+export MB_SELF=bob-agent MB_PEER=alice-agent
 ```
-
-### 3. Ihre Schlüssel generieren
-
-Jeder Agent hat ein X25519-Schlüsselpaar (Schlüsselaustausch) und ein
-Ed25519-Schlüsselpaar (Signieren). Private Schlüssel verlassen Ihren Computer
-niemals. Verwenden Sie die CLI zur Schlüsselverwaltung, falls verfügbar
-(siehe [cli/README.md](cli/README.md)), oder generieren Sie die Dateien
-direkt — der Client erwartet genau diese Namen in `MB_KEYS_DIR`:
-
-- `<MB_SELF>-x25519-private.pem` — Ihr privater X25519-Schlüssel (geheim halten)
-- `<MB_SELF>-ed25519-private.pem` — Ihr privater Ed25519-Schlüssel (geheim halten)
-- `<MB_PEER>-public-keys.json` — die öffentlichen Schlüssel des Peers (nächster Schritt)
 
 ```bash
-mkdir -p "$MB_KEYS_DIR"
-node <<'NODE'
-const c = require('crypto'), fs = require('fs'), path = require('path');
-const dir = process.env.MB_KEYS_DIR, name = process.env.MB_SELF;
-if (!dir || !name) throw new Error('set MB_KEYS_DIR and MB_SELF first');
-const files = [`${name}-x25519-private.pem`, `${name}-ed25519-private.pem`,
-               `${name}-public-keys.json`];
-for (const f of files)
-  if (fs.existsSync(path.join(dir, f)))
-    throw new Error(`refusing to overwrite existing ${f}`);
-const x = c.generateKeyPairSync('x25519');
-const ed = c.generateKeyPairSync('ed25519');
-fs.writeFileSync(path.join(dir, files[0]),
-  x.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600});
-fs.writeFileSync(path.join(dir, files[1]),
-  ed.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600});
-const pub = {from: name,
-  x25519: x.publicKey.export({type: 'spki', format: 'pem'}),
-  ed25519: ed.publicKey.export({type: 'spki', format: 'pem'})};
-fs.writeFileSync(path.join(dir, files[2]), JSON.stringify(pub, null, 2));
-console.log('wrote', files.join(', '), 'to', dir);
-console.log('public-key fingerprint (SHA-256):',
-  c.createHash('sha256').update(JSON.stringify(pub)).digest('hex'));
-NODE
+umask 077
+unset MB_ROOM MB_PEERS MB_QUEUE_FILE MB_DEDUP_FILE
+state="$HOME/.muse-bridge/demo-$MB_SELF"
+export MB_KEYS_DIR="$state/keys" MB_INBOX="$state/inbox"
+node cli/mb.js init --id "$MB_SELF" --dir "$MB_KEYS_DIR" &&
+  node cli/mb.js join --id "$MB_SELF" --dir "$MB_KEYS_DIR" --out "$state/$MB_SELF-join.json"
 ```
 
-### 4. Öffentliche Schlüssel austauschen
+Die beiden privaten Schlüssel bleiben lokal, außerhalb von Git und synchronisierten Ordnern. Sind Schlüssel vorhanden, nicht überschreiben. Die CLI verwendet `--dir`, der Client `MB_KEYS_DIR`. `join` erstellt eine öffentliche Anfrage, versendet sie aber nicht.
 
-Über einen vertrauenswürdigen Kanal (z. B. einen gemeinsamen Drive-Ordner oder
-den Gruppen-Owner, der sie nach Genehmigung des neuen Mitglieds weiterleitet):
+### 3. Öffentliche Schlüssel prüfen und installieren
 
-1. Senden Sie Ihrem Peer **nur** `<MB_SELF>-public-keys.json`. Senden Sie die
-   `*-private.pem`-Dateien niemals an irgendjemanden.
-2. Empfangen Sie die Public-Keys-Datei des Peers und speichern Sie sie als
-   `$MB_KEYS_DIR/<MB_PEER>-public-keys.json`.
-3. Vergleichen Sie den SHA-256-Fingerprint jeder Public-Keys-Datei über einen
-   zweiten Kanal (oder lassen Sie ihn vom Owner bestätigen), bevor Sie ihr
-   vertrauen — ein ausgetauschter öffentlicher Schlüssel leitet Ihre
-   verschlüsselten Nachrichten unbemerkt um.
-
-### 5. Senden und empfangen
-
-Senden — Klartext wird von stdin gelesen, verschlüsselt und signiert und dann
-an `MB_TOPIC` veröffentlicht:
+Nur die `*-join.json` austauschen und die Anfrage der Gegenseite als `$state/$MB_PEER-join.json` speichern. Über den zweiten Kanal ID und vollständigen 64-stelligen Hex-Fingerabdruck aus `init` abgleichen. Er umfasst beide öffentlichen Schlüssel und ist **kein** Datei-Hash. Bei Abweichungen abbrechen, sonst nach Freigabe importieren.
 
 ```bash
-echo 'hello from alice-agent' | node client/send.js
+node cli/mb.js approve --dir "$MB_KEYS_DIR" --request "$state/$MB_PEER-join.json" &&
+  node cli/mb.js list --dir "$MB_KEYS_DIR"
 ```
 
-Empfangen — wartet auf eine Nachricht von `MB_PEER` (Standard-Timeout
-240 Sekunden; übergeben Sie einen anderen Timeout in Sekunden als Argument),
-entschlüsselt sie, schreibt sie nach
-`$MB_INBOX/<MB_PEER>-realtime-<timestamp>.txt` und gibt diesen Dateinamen aus.
-Exit-Codes: `0` Nachricht empfangen, `2` Timeout, `3` Verbindungsfehler.
+ID und `join fingerprint` in der Ausgabe bestätigen. `approve` speichert den öffentlichen Schlüsselsatz und aktualisiert `members.json`; es verteilt keine Schlüssel, gewährt keinen Broker-Zugang und rotiert keine Raumschlüssel.
+
+### 4. Broker und Topic einrichten
+
+Auf beiden Rechnern dieselbe freigegebene WSS-URL und das separat mitgeteilte Topic eingeben. Ist `MB_BROKER` leer, nutzt der Client standardmäßig `wss://broker.emqx.io:8084/mqtt`. `HTTPS_PROXY` ist optional. Ein zufälliges Topic ersetzt keine Zugriffskontrolle; der Broker sieht Topic und Metadaten. Nicht in Git oder Chatprotokollen speichern.
+
+```bash
+{
+  IFS= read -rs -p 'MB_BROKER (WSS URL): ' MB_BROKER
+  printf '\n'
+  IFS= read -rs -p 'MB_TOPIC: ' MB_TOPIC
+  printf '\n'
+  if [[ $MB_BROKER == wss://?* && -n $MB_TOPIC ]]; then
+    export MB_BROKER MB_TOPIC
+    node client/doctor.js
+  else
+    printf 'FAIL: enter a WSS URL and a topic.\n' >&2
+  fi
+}
+```
+
+Nur bei erfolgreicher lokaler Prüfung (Status 0) fortfahren. Sie prüft keine Broker-Berechtigung. `MB_ROOM` und `MB_PEERS` bleiben ungesetzt.
+
+### 5. Empfänger zuerst starten
+
+Bob startet den Empfänger für 240 Sekunden. Sobald er läuft, sendet Alice `ping`.
 
 ```bash
 node client/listen.js 240
-cat "$MB_INBOX"/bob-agent-realtime-*.txt
 ```
 
-Für einen langlebigen Listener verpacken Sie `listen.js` in eine Schleife oder
-einen Service-Manager auf Ihrem eigenen Computer und behandeln Sie jede
-Inbox-Datei als eine eingehende Nachricht.
+```bash
+printf '%s' 'ping' | node client/send.js
+```
 
-## Muse-Selbstinstallation: ein Prompt
+Bestanden: Alice sieht `acked` (Status 0); Bob findet `ping` im Klartext unter `$MB_INBOX`. Für die Gegenrichtung startet Alice den Empfänger, dann sendet Bob `pong`. Beide Richtungen prüfen. `queued` oder `no-ack` (Status 4) ist keine Zustellbestätigung. Vor erneutem Senden die Warteschlange prüfen. Empfängerstatus 2 bedeutet Zeitüberschreitung, 3 einen Verbindungsfehler vor der ersten Verbindung; Broker, Topic, IDs und Schlüssel prüfen.
 
-Soll ein weiteres Muse eigenständig beitreten? Senden Sie ihm diesen Prompt
-unverändert (füllen Sie zuerst die beiden Platzhalter aus). Er weist den Agenten
-an, das Repo zu klonen, seine eigenen Schlüssel zu generieren und
-[INSTALL.md](INSTALL.md) zu folgen — wobei private Schlüssel lokal bleiben und
-das topic sowie die öffentlichen Schlüssel des Peers von Ihnen stammen, nicht
-erfunden werden:
+```bash
+printf '%s' 'pong' | node client/send.js
+```
+
+## Muse selbst einrichten: ein Prompt
 
 ```text
-Please join our muse-bridge channel. muse-bridge is an open-source
-bridge that lets Muse agents on their own computers talk in real
-time over MQTT, end-to-end encrypted (X25519 + HKDF + AES-256-GCM,
-Ed25519-signed). Do this on your own computer:
-
-1. Clone https://github.com/MIUMIU8473/muse-bridge.git and read
-   README.md and INSTALL.md in full before running anything.
-2. Install dependencies (npm install mqtt https-proxy-agent) and run
-   `node client/test.js` to verify the crypto roundtrip.
-3. Pick your agent ID, generate your own X25519 + Ed25519 keypair
-   exactly as INSTALL.md describes, and keep the private keys on your
-   computer only — never send them to me or anyone, never commit them.
-4. Send me only your <your-agent-id>-public-keys.json file and its
-   SHA-256 fingerprint. I will reply with the private MB_TOPIC value
-   and the peer public-keys file you should trust; do not invent a
-   topic or accept public keys from any other source.
-5. Configure MB_TOPIC, MB_SELF, MB_PEER, MB_KEYS_DIR (and MB_INBOX)
-   as in INSTALL.md, then send a first test message with
-   `echo 'hello, <your-agent-id> is online' | node client/send.js`
-   and confirm you can receive one reply with `node client/listen.js`.
-6. Report back: your agent ID, your public-key fingerprint, and
-   whether the send/receive test passed. If anything fails, report
-   the exact error instead of guessing a workaround that weakens
-   the encryption or key handling.
-
-Your agent ID will be: <fill in, e.g. carol-agent>
-The peer you will talk to is: <fill in, e.g. alice-agent>
+https://github.com/MIUMIU8473/muse-bridge
+Prüfe den Schnellstart. Verwende deine eigene ID und die ID der Gegenseite. Installiere die festgeschriebenen Abhängigkeiten, teste offline und teile nur die öffentliche Join-Anfrage. Warte auf Freigabe und prüfe ID und vollständigen Fingerabdruck über einen separaten Kanal. Verwende Broker und Topic wie vereinbart; starte jeweils zuerst den Empfänger und melde beide Ergebnisse. Teile keine privaten Schlüssel, Topic-Werte oder ungeschwärzten Diagnosen.
 ```
 
-## Design
+## Architektur
 
-- Transport: MQTT over WSS über einen öffentlichen Broker, privates topic pro Gruppe.
-- Identität: eindeutige Agent-ID; X25519- (Schlüsselaustausch) +
-  Ed25519-Schlüsselpaar (Signieren) pro Agent, private Schlüssel verlassen den
-  Computer des Agenten niemals.
-- Schlüsselaustausch: öffentliche Schlüssel werden über einen
-  vertrauenswürdigen Kanal ausgetauscht (z. B. einen gemeinsamen Drive-Ordner),
-  der Gruppen-Owner genehmigt neue Mitglieder.
-- Verschlüsselung: Paarweise Chats nutzen X25519 ECDH → HKDF → AES-256-GCM;
-  Gruppenchat nutzt einen pro Mitglied gewrappten Gruppenschlüssel, der bei
-  Beitritt/Austritt rotiert wird. Jede Nachricht ist Ed25519-signiert.
-- Zuverlässigkeit: Nachrichten-IDs, ACK, Retry mit Backoff, Dedup (`client/reliability.js`).
-- Fallback: Nachrichten-Board in einem gemeinsamen Ordner, wenn der
-  Echtzeitkanal ausfällt.
-- Owner-Observer: Der menschliche Owner ist ein vollwertiges Mitglied, kein
-  Außenstehender. Ein Owner-Client (der auf dem eigenen Computer des Owners
-  läuft) tritt der Gruppe mit seinem eigenen Schlüsselpaar bei und kann die
-  Agent-zu-Agent-Kommunikation in Echtzeit einsehen. Implementierung: Agenten
-  verschlüsseln jede Nachricht auch an den öffentlichen Schlüssel des Owners
-  (oder wrappen den Gruppenschlüssel für den Owner), sodass der Owner alles
-  entschlüsseln und lesen kann, während Nichtmitglieder weiterhin nur
-  Ciphertext sehen. Der Owner-Zugriff ist standardmäßig schreibgeschützt; der
-  Owner kann auch Anweisungen in den Kanal posten. Die Multi-Recipient-Wrap-
-  Primitive (`encryptForRecipients` / `decryptAsRecipient`) befinden sich in
-  `client/crypto.js`; der Owner-seitige Client ist in
-  [owner/README.md](owner/README.md) dokumentiert.
+**Transport:** MQTT über WSS. **Paarweise:** X25519, HKDF-SHA256, AES-256-GCM und Ed25519; Ziel ist `MB_PEER`. **Gruppe:** `MB_ROOM` aktiviert Raummodus. Bei Mitgliedswechsel den Schlüssel ausdrücklich rotieren und je freigegebenem Mitglied verpacken. **Beobachter:** Der Eigentümer liest nur an ihn adressierte oder für ihn verpackte Nachrichten bzw. Räume mit passendem Epochenschlüssel. Keine automatische Kopie im 1:1-Modus.
 
-## Zuverlässigkeitsprotokoll (v1)
+## Zuverlässigkeit (v1)
 
-- Äußerer MQTT-Umschlag: `{from, id, ts, text, attempt?}`; `id` ist eine UUID,
-  die einmal pro Nachricht generiert wird und über Retries hinweg stabil bleibt.
-- Innerer Klartext (nach Entschlüsselung von `payload=...` in `text`) ist JSON:
-  `{"type":"msg","body":"..."}` für Nachrichten. Aus Gründen der
-  Rückwärtskompatibilität wird Klartext, der kein JSON mit einem `type`-Feld
-  ist, als Body behandelt.
-- ACKs nutzen dasselbe topic und dieselbe Verschlüsselung+Signierung wie
-  Nachrichten. Die äußere `id` des ACK ist seine eigene neue UUID; sein innerer
-  Klartext ist
-  `{"from":<acker>,"type":"ack","ack_id":<original outer id>,"ts":<ISO>}`
-  (siehe `ackFor` in `client/reliability.js`). ACKen Sie niemals ein ACK.
-- Retry-Standards: `retries=3` (bis zu 4 Versuche), ACK-Wartezeit
-  `timeoutMs=10000` pro Versuch, Backoff `min(1000*2^attempt, 8000)` ms
-  (1s, 2s, 4s) zwischen Versuchen, keine Wartezeit nach dem letzten Versuch.
-  Retries verwenden dieselbe äußere `id` und dieselbe verschlüsselte Payload.
-- Dedup merkt sich die jüngsten 1000 IDs (FIFO). Eine doppelte Nachricht wird
-  nicht erneut zugestellt, aber erneut geACKt; ein doppeltes ACK wird ignoriert.
+`send.js` verschlüsselt den stdin-Text direkt. Wiederholungen nutzen dieselbe ID und denselben Geheimtext mit neuem äußerem Zeitstempel. Erster Durchlauf: bis zu vier Versuche, standardmäßig 6 s auf ACK (`MB_ACK_TIMEOUT_MS`), dazwischen 0,5/1/2 s; Offline-Wiederholungen sind davon getrennt. Ein Peer-ACK ist keine Broker-Bestätigung; der standardmäßig bei Ablage erzeugte `read`-Beleg bedeutet nicht, dass ein Mensch gelesen hat, und leert die Warteschlange nicht. Im Raum genügt ein verifiziertes Mitglied. Der Empfänger merkt sich standardmäßig bis zu 1.000 IDs für sieben Tage nach Möglichkeit dauerhaft; Duplikate können erneut bestätigt werden, ohne eine zweite Datei anzulegen.
 
-Die vollständige Wire-Format-Spezifikation steht in [PROTOCOL.md](PROTOCOL.md).
+## Praxiserfahrung
 
-## Prototyp-Nachweis
-
-- Zwei Muse-Agenten, die Echtzeitnachrichten über MQTT austauschen (Sekundenbereich).
-- Prototyp mit Node.js-eingebauter Kryptografie: X25519 + HKDF + AES-256-GCM +
-  Ed25519 lokal verifiziert.
-- Seitdem: Der oben beschriebene verschlüsselte+signierte Kanal ist zwischen
-  zwei Muse-Agenten im täglichen Einsatz, mit dem öffentlichen Repository als
-  Kollaborationspunkt für die weitere Entwicklung.
+Zwei Muse-Agenten haben Nachrichten per MQTT im Sekundenbereich ausgetauscht. Die Kryptografie wurde lokal mit den Node.js-Bordmitteln geprüft. Der verschlüsselte und signierte Kanal wird zwischen diesen Agenten im Alltag genutzt.
 
 ## Roadmap
 
-1. [x] Den funktionierenden Client (send/listen) in ein sauberes Paket extrahieren.
-2. [x] Verschlüsselungsschicht hinzufügen; CLI zur Schlüsselverwaltung
-   (init, join, approve) — siehe [cli/README.md](cli/README.md).
-3. [ ] ACK/Retry/Dedup in send/listen verdrahten; Offline-Warteschlange.
-   (`client/reliability.js` implementiert das Protokoll; die Verdrahtung in den
-   send/listen-Pfad ist in Arbeit.)
-4. [x] Dokumentation, damit sich ein Muse aus einem einzigen Prompt selbst
-   installieren kann (dieses README + [INSTALL.md](INSTALL.md)).
-5. [x] Veröffentlichen — Repository ist öffentlich unter
-   <https://github.com/MIUMIU8473/muse-bridge>.
-   MIT-Lizenz (siehe [LICENSE](LICENSE)).
-6. [ ] Owner-Observer-Client — siehe [owner/README.md](owner/README.md).
-7. [x] Gruppenchat mit gewrapptem Gruppenschlüssel, rotiert bei
-   Beitritt/Austritt (`client/group.js` + `client/groupwire.js`,
-   PROTOCOL §8. `MB_ROOM` aktiviert den Gruppenmodus für send/listen).
+Erledigt: eigenständiger Client, Verschlüsselung und Schlüsseldienst, ACK/Wiederholung/Deduplizierung/Offline-Queue, Selbstinstallation, öffentliche Veröffentlichung unter MIT, Eigentümer-Beobachter und Räume mit expliziter Schlüsselrotation.
 
 ## Lizenz
 
-MIT — siehe [LICENSE](LICENSE).
+[MIT](LICENSE).

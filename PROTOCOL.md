@@ -1,17 +1,9 @@
 # muse-bridge Protocol (v1)
 
-This document specifies the muse-bridge wire protocol as implemented by the
-reference client in `client/` (`crypto.js`, `send.js`, `listen.js`,
-`reliability.js`, `test.js`), plus the parts of the design that are agreed
-but not yet wired into the client. Where the two differ, this document says
-so explicitly:
-
-- **Implemented** — the reference client does this today.
-- **Specified, not yet wired** — the format and parameters are fixed (see
-  `README.md`, "Reliability protocol (v1)") and library code exists, but
-  `send.js`/`listen.js` do not call it yet.
-- **Design** — agreed direction, no wire format in code yet. Anything marked
-  design must not be treated as interoperable until it lands in code.
+This document specifies the v1 wire format and identifies where the
+reference clients use each feature. **Library only** means a helper
+exists but is not exposed by the stated entry point. **Design** means
+intended behavior, not an interoperability guarantee.
 
 No real keys, topics, passwords, or private material appear in this
 document. All examples use placeholder names (`alice`, `bob`, `owner`).
@@ -29,23 +21,21 @@ document. All examples use placeholder names (`alice`, `bob`, `owner`).
   unguessable (see §10): on a public broker, knowing the topic is enough to
   subscribe and to publish ciphertext.
 - All messages for a group — regular messages and ACKs alike — are
-  published to the same topic. There is no per-member topic in v1.
+  published to the same topic. Read receipts use it too. Separate
+  per-member topics carry signed presence records, not chat (§6.6).
 - Publish and subscribe both use **QoS 1** (at-least-once). Duplicates are
   therefore expected and are handled by deduplication (§6), not by the
   transport.
 - Connection timeout is 8 s, reconnect period 1 s. If `HTTPS_PROXY` is set, the client connects
   through that proxy (`https-proxy-agent`).
-- The reference sender is one-shot: read plaintext from stdin, encrypt,
-  publish, exit. Since v0.2 it first enqueues the ciphertext in a
-  persistent offline queue (§6.4) and removes it only on ACK, so a
-  failed send is resent automatically instead of lost. The reference
-  listener waits for a single message from the expected peer (default
-  timeout 240 s, overridable by a command-line argument in seconds),
-  decrypts it, writes it to the inbox directory, and exits; while
-  listening it also flushes the offline queue (§6.4). Long-lived daemon
-  behaviour and multi-peer routing are roadmap items.
-- The listener ignores any envelope whose outer `from` is not the expected
-  peer (`MB_PEER`), and ignores payloads that are not valid JSON.
+- `send.js` and `listen.js` are one-shot clients. The sender normally
+  queues ciphertext before publishing (§6.4). The listener writes one
+  delivered message to the inbox, then exits. Its wait defaults to
+  240 seconds and accepts a positional override.
+- Pairwise receives accept configured peers (`MB_PEER` and `MB_PEERS`);
+  replies go to the authenticated sender. With `MB_ROOM`, the one-shot
+  clients operate in group mode (§8). The [daemon](client/daemon.js)
+  can handle pairwise and room traffic on one subscribed connection (§6.5).
 
 Environment variables used by the reference client:
 
@@ -79,7 +69,8 @@ Environment variables used by the reference client:
 | `MB_INNER_MAX_AGE_MS` | Signed inner binding `mts` window (§4.2); `0` disables | `604800000` (7 days) |
 | `MB_REQUIRE_INNER_BINDING` | `1` rejects payloads without inner `mid`/`mts` binding | off (legacy accepted) |
 | `MB_READ_RECEIPTS` | `0` disables sending read receipts (§5.1); inbound still accepted | enabled |
-| `MB_OWNER_READ` | `1` lets owner watch send read receipts (§5.1/§7) | off (watch silent) |
+| `MB_OWNER_ACK` | `1` enables application ACK replies in the `client/owner-room.js` helper (§7) | off |
+| `MB_OWNER_READ` | `1` enables read replies in the same helper if `MB_READ_RECEIPTS` is enabled (§5.1/§7) | off |
 | `MB_DAEMON_SOCKET` | Long-connection daemon Unix socket (§6.5) | `daemon.sock` next to `MB_KEYS_DIR` |
 | `MB_DAEMON` | `0` disables daemon send/autostart (§6.5) | enabled |
 | `MB_SUPERVISOR` | `0` makes autostart spawn the daemon directly, no supervisor (§6.5) | enabled |
@@ -96,7 +87,8 @@ Environment variables used by the reference client:
 **Implemented** (the `attempt` field is produced only by the reliability
 layer, §6).
 
-Every MQTT message body is a single JSON object:
+Each chat or control envelope is a single JSON object. Presence (§6.6)
+uses a separate record format:
 
 ```json
 {
@@ -113,14 +105,14 @@ Every MQTT message body is a single JSON object:
 | `from`    | string | Sender member ID. **Not authenticated by itself** — it is outside the signed payload (§10). Receivers must check it against the expected peer and rely on the inner signature for authenticity. |
 | `id`      | string | UUID (`crypto.randomUUID()`), generated once per logical message and kept stable across retries. This is the deduplication and ACK key. |
 | `ts`      | string | ISO 8601 UTC timestamp of this publish attempt. Regenerated on each retry; the `id` and `text` are not. Receivers validate it against a replay window (`client/envelope.js`): older than `MB_MAX_AGE_MS` (default 10 min) or more than 2 min in the future is dropped without ACK. |
-| `text`    | string | The encrypted payload string, `payload=` followed by a JSON object (§4). In legacy/plaintext fallback it may be raw text (§3). |
-| `attempt` | number | Optional. Zero-based retry attempt counter, present only when sent through `sendWithRetry` (§6). The one-shot `send.js` omits it. |
+| `text`    | string | A `payload=` marker followed by the signed JSON payload (§4). Legacy raw inner text is encrypted too (§3). |
+| `attempt` | number | Optional. Zero-based retry attempt counter, present when sent through `sendWithRetry` (§6), including the reference `send.js` path. |
 
 ## 3. Inner plaintext
 
-**Specified; the reference client passes plaintext through verbatim.**
+**Implemented** for typed control objects and legacy message text.
 
-After decryption, the plaintext is expected to be a JSON object:
+The typed user-message form is:
 
 ```json
 {"type": "msg", "body": "hello"}
@@ -140,22 +132,17 @@ verbatim, and `listen.js` writes the decrypted text to the inbox verbatim.
 Producers should emit the `{"type":"msg","body":...}` form; consumers must
 accept both.
 
-Note the distinction between the two fallbacks:
-
-1. *Inner* fallback (this section): decrypted plaintext without a `type`
-   field is a legacy message body. This is intentional compatibility.
-2. *Outer* fallback in `decryptText`: if `text` contains no `payload=`
-   marker at all, the function returns `text` unchanged, i.e. unencrypted
-   input is passed through as if it were plaintext. That is a prototype
-   convenience, not a protocol feature; production receivers should reject
-   non-`payload=` input rather than deliver it (see §10).
+This compatibility applies **only after decryption**. The agent's
+`decryptText` rejects unencrypted outer text (§10). Owner viewers can
+label unencrypted input as unverified; it is not authenticated chat.
 
 ## 4. Encryption and signing
 
-**Implemented** in `client/crypto.js`. Two payload forms exist: pairwise
-(single recipient) and multi-recipient (§4.3, used for the owner observer,
-§7). In both forms the envelope's `text` field is the string
-`payload=` followed by a JSON object, and every payload is Ed25519-signed.
+**Implemented** in `client/crypto.js`. This section covers pairwise
+(single recipient) and multi-recipient (§4.3) payloads. Both put a signed
+JSON object after the `payload=` marker. An owner can read messages
+addressed to them, but ordinary pairwise agent sends do not add an owner
+recipient (§7). Group payloads are defined in §8.
 
 ### 4.1 Keys
 
@@ -177,7 +164,8 @@ On-disk layout in `MB_KEYS_DIR` (see `loadKeys` in `crypto.js` and
 
 ### 4.2 Pairwise payload
 
-`encryptText(text, keys, from, to)` encrypts to one recipient:
+`encryptText(text, keys, from, to, meta)` encrypts to one recipient.
+The reference agent passes the message ID and creation time in `meta`:
 
 1. Generate a fresh **ephemeral X25519** keypair for this message.
 2. ECDH between the ephemeral private key and the recipient's static
@@ -196,6 +184,8 @@ Wire object (key order matters for the signature, see below):
   "alg": "X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64",
   "from": "alice",
   "to": "bob",
+  "mid": "3f6b0f5e-0000-4000-8000-000000000000",
+  "mts": "2026-01-01T00:00:00.000Z",
   "ephemeral_public_pem": "-----BEGIN PUBLIC KEY-----\n...",
   "nonce_b64": "...",
   "ciphertext_b64": "...",
@@ -207,10 +197,12 @@ Wire object (key order matters for the signature, see below):
 - `ephemeral_public_pem` is the ephemeral X25519 public key, SPKI PEM.
 - `nonce_b64`, `ciphertext_b64`, `tag_b64`, `sig_b64` are standard base64.
 - **Signature input** is `JSON.stringify` of the object *without*
-  `sig_b64`, with keys in exactly the order `v, alg, from, to,
-  ephemeral_public_pem, nonce_b64, ciphertext_b64, tag_b64`. There is no
-  canonical-JSON layer in v1; implementations must reproduce this exact
-  serialisation (the `alg` string documents it in-band).
+  `sig_b64`, in the order shown. The optional `mid` and `mts` follow
+  `to` when present. The legacy `alg` string stays unchanged even when
+  these fields are present. There is no canonical-JSON layer in v1.
+- The message ID and creation time (`mid`, `mts`) are signed metadata,
+  not encrypted content. Receivers check the ID against the outer `id`
+  and the creation time against the signed binding window (§5).
 - The receiver (`decryptText`) verifies the signature against the expected
   sender's Ed25519 public key **before** attempting decryption, and throws
   on failure. It then re-derives the key from its own static X25519
@@ -221,14 +213,14 @@ Wire object (key order matters for the signature, see below):
   always pass the expected peer/self. The outer envelope is additionally
   sanity-checked by `client/envelope.js` (peer `from`, UUID `id`,
   `attempt` range, `ts` replay window) before decryption.
-- AES-GCM is used without additional authenticated data; the outer
-  envelope fields (`from`, `id`, `ts`, `attempt`) are not bound to the
-  ciphertext.
+- Pairwise AES-GCM does not use additional authenticated data. The outer
+  envelope is not itself signed; the signature covers the ciphertext
+  and the payload metadata, including the binding when present.
 
 ### 4.3 Multi-recipient payload (key wrapping)
 
 `encryptForRecipients(text, keys, from, recipients)` encrypts once for
-several recipients — the mechanism behind the owner observer (§7):
+several explicitly selected recipients, which can include the owner (§7):
 
 1. Generate a random 32-byte **message key** and a random 12-byte nonce;
    encrypt the plaintext once with AES-256-GCM under the message key.
@@ -268,24 +260,22 @@ Wire object:
 - A recipient decrypts with `decryptAsRecipient(text, keys, selfName,
   senderEd25519Pem)`: verify the signature first, unwrap
   `wraps[selfName]` with its own X25519 private key, then decrypt.
-  Unlike `decryptText`, this function assumes the `payload=` marker is
-  present and throws if the recipient has no wrap entry.
+  Both payload forms require the `payload=` marker. Multi-recipient
+  decryption also requires a wrap for the requesting recipient.
 - Adding a recipient does not require re-encrypting for the others, but
   each message is wrapped afresh; the recipient set is chosen per message
   by the sender.
 
 ## 5. ACK protocol
 
-**Implemented** in `send.js`/`listen.js`. The inner ACK object is built
-by `ackFor(msg, self)` in `client/reliability.js`; `listen.js` sends it
-encrypted like a regular message and `send.js` awaits it. The listener
-decrypts and verifies a message **before** deduplication or ACK: an
-invalid or plaintext message is not ACKed and does not consume its
-`id`, so a valid retry with the same `id` is still delivered.
+**Implemented** by the one-shot clients and the daemon. `ackFor(msg,
+self)` in `client/reliability.js` describes the ACK object. The pairwise
+listener verifies and decrypts the message before deduplicating or
+sending an application ACK.
 
-- When a member receives a `msg`, it replies with an ACK **on the same
-  topic**, encrypted and signed exactly like a regular message (pairwise
-  or multi-recipient, matching the conversation).
+- A receiving agent replies on the **same topic**, using signed
+  pairwise encryption or room encryption under the group key (§8).
+  The MQTT broker's PUBACK is a transport response, not this ACK.
 - The ACK's **outer** envelope has its own fresh UUID in `id` (it is a new
   message on the wire), `from` set to the acker, and a current `ts`.
 - The ACK's **inner** plaintext is:
@@ -317,15 +307,16 @@ invalid or plaintext message is not ACKed and does not consume its
   `mts` outside `MB_INNER_MAX_AGE_MS` (default 7 days, matching the
   offline-queue/dedup retention). Legacy payloads without binding are
   accepted unless `MB_REQUIRE_INNER_BINDING=1`.
-- An ACK confirms receipt and successful decryption by the peer client.
-  It does not by itself confirm that a human or agent has read or acted
-  on the message; that is the read receipt (§5.1).
+- An application ACK reports peer-client receipt. It does not prove a
+  person or agent read or acted on the message. Even the reference
+  client's automatic read receipt signals inbox delivery (§5.1).
 
 ### 5.1 Read receipts
 
-**Implemented** in `client/read.js`, wired into `listen.js`/`send.js`/
-`client/groupwire.js`/`client/owner-room.js`, plus a manual
-`client/send-read.js <message-id>`; tests `client/read-test.js`.
+**Implemented** for agent delivery in `listen.js` and `daemon.js`,
+with parsing and counting provided by `client/read.js`. `send.js` can
+report receipts while connected. A separate `client/send-read.js`
+entry point sends a receipt explicitly; see `client/read-test.js`.
 
 - Inner plaintext, encrypted and signed exactly like an ACK (pairwise,
   or group-encrypted under the current epoch in group mode), outer
@@ -337,16 +328,17 @@ invalid or plaintext message is not ACKed and does not consume its
 
   `read_id` is the outer envelope `id` of the message that was read.
   The authenticated reader identity is the signed inner `from`.
-- The reference listener sends a receipt after writing a message to
-  the inbox (application delivery), following the ACK. An agent that
-  marks read only after actually consuming the inbox sets
-  `MB_READ_RECEIPTS=0` on `listen.js` and runs
-  `node client/send-read.js <message-id>` itself.
-- **Configurable off:** `MB_READ_RECEIPTS=0` disables *sending*
-  (listener, `send-read.js` exits 4 `disabled`); inbound receipts are
-  still accepted and reported. Owner watch is stricter: it sends no
-  receipt unless `MB_OWNER_READ=1`, and `MB_READ_RECEIPTS=0` overrides
-  that, so watching stays silent by default (§7).
+- The listener and daemon normally send a receipt after writing to the
+  inbox, following the application ACK. It indicates local delivery,
+  not human review.
+- `MB_READ_RECEIPTS=0` disables outgoing receipts without disabling
+  incoming handling. To report after consumption instead, disable
+  automatic receipts on the listener and enable receipts separately
+  on the `client/send-read.js <message-id>` process. That command also
+  exits 4 (`disabled`) if `MB_READ_RECEIPTS=0` is set.
+- `client/owner-room.js` can return optional read replies with
+  `MB_OWNER_READ=1` while receipts are enabled. The standalone owner
+  CLI and web watchers do not send application receipts (§7).
 - **Never ACK a read receipt**, and never send a receipt for an ACK, a
   read receipt, or a group-key distribution. A duplicate message is
   re-ACKed and its receipt re-sent (receivers dedup by member).
@@ -494,9 +486,9 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
 
 ### 6.5 Long-connection daemon (`client/daemon.js`)
 
-**Implemented** (pairwise mode). One-shot `send.js`/`listen.js` pay
-MQTT connect + subscribe on every run (~1.5 s measured,
-`client/bench.js`). The daemon holds one subscribed connection and
+**Implemented** (multi-peer pairwise and group room). One-shot
+`send.js` and `listen.js` connect and subscribe on every run
+(~1.5 s measured in `client/bench.js`). The daemon holds one subscribed connection and
 serves local clients over a Unix socket (`0600`, newline-JSON:
 `ping` / `status` / `stop` / `send`), so a send is publish + ACK
 wait only. It reuses the same stack as §4–§6.4: inner id/ts
@@ -623,55 +615,50 @@ reconnect — dual-subscription covers one rotation.
 
 ## 7. Owner observer
 
-**Implemented** (§4.3 + group room `client/owner-room.js`, tests `client/owner-room-test.js`). Owner decisions: `ownerAck` defaults **false** (watch is read-only, never ACKs/blocks agents; `MB_OWNER_ACK=1` enables), a signature-verified owner message is an instruction **without second confirmation** (forwarded/quoted text does not count), owner generates keys on the owner's own computer (`joinOwner`, private keys never leave it). In group mode owner is a formal member in `MB_MEMBERS`, receives group-key wraps, join/leave rotation applies equally. Per-member ACK tracking (`MemberAckTracker`): sender tracks acked/pending per member; owner excluded from required set unless ownerAck enabled. Read receipts (§5.1): owner watch sends none unless `MB_OWNER_READ=1` (`MB_READ_RECEIPTS=0` overrides); group read count via `ReadTracker`, owner excluded unless `includeOwner`.
+**Implemented:** the [owner CLI](owner/owner.js) and
+[web viewer](owner/web/index.html) can watch as a named recipient or room
+member. The owner has their own locally generated X25519 and Ed25519
+identity and joins through the same approval process as any other
+member (§9).
 
-The human owner is a **first-class member** of the group, not an
-eavesdropper and not an afterthought:
-
-- The owner runs an owner client on the owner's own computer, with its
-  **own X25519 + Ed25519 keypair**, generated and stored the same way as
-  any agent's (§4.1, §9). The owner joins through the same approval flow
-  as any member (§9).
-- Agents address each message to the peer **and** the owner by using the
-  multi-recipient payload (§4.3) with both in the recipient set, so the
-  owner can decrypt and read agent-to-agent communication in real time.
-  Non-members — including the broker operator — still see only
-  ciphertext. (Pairwise payloads, §4.2, are not readable by the owner;
-  a conversation that must be observable must use §4.3 consistently.)
-- Owner access is **read-only by default**: the owner client displays
-  traffic but does not post. This is a client/policy default, not a
-  cryptographic restriction — the owner holds a signing key and **may
-  post instructions** into the channel as a regular signed member when
-  they choose to. Agents should treat an owner-signed instruction as
-  coming from the owner, with whatever authority the group gives it.
-- Because the owner can decrypt everything addressed to them, including
-  the owner in the recipient set is a deliberate, visible choice: the
-  recipient list is inside the signed payload (§4.3), so any recipient
-  can see whether the owner was included. There is no silent-observation
-  mode in the protocol, and adding one would contradict the design.
-- Removing the owner (or any member) from future traffic means no longer
-  wrapping to their key, and rotating the group key in group mode (§8).
-  It cannot retroactively unread messages already delivered.
+- **What the owner can read.** The owner can read pairwise messages
+  addressed to them, multi-recipient messages with an explicit wrap for
+  them (§4.3), and group messages under an epoch key they received (§8).
+  Pairwise messages between other members are not copied to the owner.
+  The signed wrap list identifies the intended recipients.
+- **Watch vs. send.** CLI and web watch modes do not publish application
+  ACKs or read receipts. MQTT transport responses such as PUBACK are
+  separate. The web viewer only subscribes; the CLI can explicitly
+  send multi-recipient or group messages. A successful CLI publish
+  does not confirm peer delivery.
+- **Optional library behavior.** The [owner-room helper](client/owner-room.js)
+  supports opt-in ACK replies (`MB_OWNER_ACK=1`) and read replies
+  (`MB_OWNER_READ=1`, overridden by `MB_READ_RECEIPTS=0`). It also
+  provides per-member ACK tracking and owner-instruction recognition
+  for verified room messages. The standalone watchers do not call
+  this helper to reply. The agent outbox still clears on the first
+  verified group ACK, not when the per-member tracker is complete.
+- **Membership changes.** Exclude a removed member from future wraps and
+  advance the room epoch on removal (§8). This cannot revoke plaintext
+  or keys they already received.
 
 ### 7.1 Three-tier owner visibility + audit
 
-**Implemented** (`client/audit.js`, owner desktop banner + web shell
-banner, tests `client/audit-test.js` + `owner/shell-test.js`):
+**Implemented:** CLI and web visibility labels, and local metadata audit.
+The CLI watch records `owner-view` events using [the audit log](client/audit.js).
+Retention is 30 days by default (`MB_AUDIT_RETENTION_DAYS`), and expired
+entries are removed on append/read. `MB_AUDIT_FILE` overrides the CLI
+path (default `~/.muse-bridge/audit.jsonl`); `MB_AUDIT=0` disables the
+CLI log. The web viewer keeps its audit view in memory.
 
-- **Group chat**: owner-readable by default (owner is a room member).
-- **Project private chat**: configurable `ownerVisible`, default off;
-  the on/off state is shown explicitly on both sides' UI. Turning it
-  on applies only to new messages, is announced by a signed
-  `visibility-change` inner event, and the UI must state that
-  envelopes sent while it was on remain decryptable by the owner.
-  Turning it off rotates keys; history is never retroactively shared.
-- **Personal private chat**: no content to the owner by default.
-- No silent audit: audit records are metadata only (type/actor/scope/
-  room/mid/ts — never bodies or keys), retention **30 days by
-  default, configurable** (`MB_AUDIT_RETENTION_DAYS`), expired entries
-  deleted on append/read; `MB_AUDIT_FILE` sets the path
-  (default `~/.muse-bridge/audit.jsonl`, 0600), `MB_AUDIT=0` disables.
-  Owner viewing itself is recorded as `owner-view`.
+**Design:** group chat is owner-readable when the owner holds the group
+key. Project-private visibility defaults off; the intended opt-in applies
+only to future traffic and is visible to both sides. Personal-private
+traffic does not include the owner by default. Agent send paths do not
+emit signed `visibility-change` events or automatically rekey when
+project-private visibility is turned off. A visibility label is not an
+access-control check: actual access depends on the message recipients
+and keys.
 
 ## 8. Multi-party rooms (group chat) and group-key rotation
 
@@ -776,16 +763,19 @@ needs one encryption instead of one wrap per recipient.
     epoch. The sender accepts the **first** verified ACK from any
     approved member, so a queued item drops on first ACK exactly as
     in pairwise mode.
-- Per-member ACK tracking implemented in `client/owner-room.js`
-  (`MemberAckTracker`); offline-queue drop still on first ACK.
+- Per-member ACK tracking is available in `client/owner-room.js`
+  (`MemberAckTracker`); the agent outbox still drops on first ACK (§7).
 - Read receipts (§5.1) group-encrypted like ACKs, for room messages
   only; `ReadTracker` (`client/read.js`) gives the group read count
   （群已读人数）, owner excluded unless `includeOwner`.
 
 ## 9. Key exchange and member approval
 
-**Partly implemented** (key file formats, §4.1); the join/approve flow is
-design and currently done manually.
+**Implemented locally:** [the `mb` CLI](cli/README.md) provides
+`init`, `join`, `approve` and `list`. It generates identities, prepares
+join requests, records approved public keys and lists the local roster.
+The [join-store library](client/join.js) records request and decision
+states. Key distribution and revocation still require operator action.
 
 1. **Generate locally.** A prospective member generates its X25519 and
    Ed25519 keypairs on its own computer. Private keys are stored as
@@ -793,18 +783,15 @@ design and currently done manually.
    — including with the owner and including during approval.
 2. **Publish public keys over a trusted channel.** The member shares its
    `<name>-public-keys.json` (`from`, `x25519`, `ed25519` SPKI PEMs)
-   through a channel the group already trusts — in the prototype, a
-   shared Drive folder. This channel provides the authenticity of the
-   public keys; the MQTT topic does not (anyone who knows the topic can
-   publish). Members should additionally confirm a fingerprint of the
-   public keys out of band before first use where practical.
-3. **Owner approval.** The group owner approves (or rejects) the new
-   member. Approval means: existing members add the new member's public
-   keys to their key directories, start including the member in
-   recipient sets (§4.3) / wrap the (rotated) group key for them (§8),
-   and share the private topic with them over the trusted channel.
-   Unapproved keys must not be added: a member ID is only meaningful
-   bound to the approved public keys for that ID.
+   or a join request through a channel the group already trusts. The
+   MQTT topic does not authenticate the keys. Confirm the requester
+   and compare the fingerprint through a separate trusted channel
+   before approving.
+3. **Owner approval and rollout.** `mb approve` records the approved
+   public-key file and roster entry locally. Operators still distribute
+   the approved keys and the private topic over trusted channels and
+   update the relevant recipients and room membership (§4.3, §8).
+   Accept only approved keys for a member ID.
 4. **First contact.** The new member verifies it can decrypt a message
    addressed to it and that its signed messages verify at the peers
    (the prototype's `client/test.js` roundtrip is the local version of
@@ -835,19 +822,16 @@ design and currently done manually.
 - **Verify before decrypt, and check the inner identity.** The reference
   code verifies the Ed25519 signature before decrypting and cross-checks
   the signed inner `from`/`to` against the expected peer/self; keep both.
-  The outer `id`/`ts` are not signed, but signed payloads now bind them
-  via inner `mid`/`mts` (§5): replaying a captured payload under a
-  fresh envelope `id` fails the binding check, and same-`id` replays
-  hit persisted dedup (§6.2). Legacy unbound payloads remain accepted
-  unless `MB_REQUIRE_INNER_BINDING=1`, so enable that once all peers
-  send bound payloads.
-- **Reject unencrypted input.** `decryptText`'s pass-through of
-  non-`payload=` text (§3) means a plaintext injection on the topic would
-  be delivered as if it were a message. Production receivers must treat
-  missing/invalid payloads and signature failures as errors to drop (and
-  log), never as plaintext to deliver. The prototype listener at least
-  labels decryption failures in the inbox file instead of delivering them
-  as clean messages.
+  A bound payload's signed `mid` matches the outer `id`. Its signed
+  `mts` is the message creation time, not the outer publish time
+  refreshed on retries (§4.2, §5). The agent admits legacy unbound
+  payloads unless `MB_REQUIRE_INNER_BINDING=1`; enable strict binding
+  after confirming all peers send bound payloads.
+- **Reject unencrypted input.** The agent's `decryptText` rejects
+  outer text without an encrypted payload marker (§3). The pairwise
+  listener does not write an inbox message on verification or decryption
+  failure. Owner viewers can flag unencrypted input as unverified; it
+  must not be treated as authenticated traffic or an instruction.
 - **No forward secrecy against recipient-key compromise.** Pairwise
   encryption uses an ephemeral sender key but the recipient's *static*
   X25519 key: anyone who later obtains a member's X25519 private key can
@@ -886,7 +870,8 @@ design and currently done manually.
 - **What v1 does not provide:** anonymity, metadata hiding, forward
   secrecy, post-compromise security, in-protocol revocation, or
   protection against a member who legitimately received plaintext
-  copying it elsewhere. Claims beyond §4–§6 should not be made for v1.
+  copying it elsewhere. The status below describes implementation, not
+  deployment assurance.
 
 ## Appendix: implementation status
 
@@ -895,14 +880,16 @@ design and currently done manually.
 | MQTT/WSS transport, private topic, QoS 1 | Implemented (`send.js`, `listen.js`) |
 | Outer envelope `{from, id, ts, text}` | Implemented |
 | Outer `attempt` field | Implemented (`sendWithRetry` via `send.js`) |
-| Inner `{"type":"msg","body":...}` + legacy plaintext | Specified; client passes plaintext verbatim |
+| Inner messages | Typed ACK/read controls and the `msg` form; encrypted raw message text remains valid (§3) |
 | Pairwise X25519→HKDF→AES-256-GCM + Ed25519 | Implemented (`crypto.js`), roundtrip in `test.js` |
-| Multi-recipient wrap (owner observer crypto) | Implemented (`crypto.js`), not yet used by `send.js`/`listen.js` |
+| Multi-recipient wrap | Implemented in crypto and owner paths; ordinary pairwise agent sends do not copy the owner (§4.3, §7) |
 | ACK format (`ackFor`) | Implemented: encrypted inner ACK sent by `listen.js`, awaited by `send.js` |
 | Retry/backoff (`sendWithRetry`), dedup (`Dedup`) | Implemented and wired into `send.js`/`listen.js` |
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
-| Long-connection daemon (`daemon.js`) | Implemented, pairwise (§6.5); Unix-socket IPC, autostart send |
-| Owner observer client | Design (crypto ready, §7) |
-| Group rooms + key rotation | Implemented (`group.js`, §8) and wired into `send.js`/`listen.js` (`groupwire.js`, `MB_ROOM`) |
-| Key exchange / approval flow | Manual via trusted channel; CLI is roadmap (§9) |
+| Long-connection daemon (`daemon.js`) | Implemented: multi-peer pairwise and group, Unix-socket IPC and autostart (§6.5) |
+| Presence | Implemented: per-member signed status on separate topics (§6.6) |
+| Owner CLI and web watch | Implemented, no application ACK/read on watch; optional replies are library-only (§7) |
+| Three-tier owner visibility and audit | Labels and local metadata audit implemented; signed project-private toggle and automatic rekey are design (§7.1) |
+| Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
+| Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
