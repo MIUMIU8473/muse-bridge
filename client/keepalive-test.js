@@ -4,7 +4,8 @@
 const assert = require('assert');
 const { supervisorConfigFromEnv, restartDelayMs, isDegraded,
   degradedReasonFor, brokerReconnectDelayMs, HealthTracker,
-  StableHealthGate, watchdogDecision } = require('./keepalive');
+  StableHealthGate, watchdogDecision,
+  ipcWatchdogDecision } = require('./keepalive');
 
 let n = 0;
 const check = (name, fn) => { fn(); n++; console.log('ok - ' + name); };
@@ -156,6 +157,17 @@ check('watchdog: stuck attempts fire, real outage does not', () => {
   const s = h.snapshot();
   assert.strictEqual(s.lastReconnectAttemptAt, iso(t0));
   assert.strictEqual(s.lastSubscribeRetryAt, iso(t0 + 5000));
+  // Grace split 定版: attempt-frozen keeps 5 s (asserted above),
+  // IPC-unreachable (hung loop) gets 2 s, only past watchdogMs.
+  assert.strictEqual(ipcWatchdogDecision(null, t0 + 999999, cfg).fire,
+    false);
+  assert.strictEqual(ipcWatchdogDecision(t0, t0 + 89999, cfg).fire,
+    false);
+  const ipc = ipcWatchdogDecision(t0, t0 + 90000, cfg);
+  assert.strictEqual(ipc.fire, true);
+  assert.strictEqual(ipc.graceMs, 2000);
+  assert.strictEqual(ipcWatchdogDecision(t0, t0 + 90000,
+    { ...cfg, watchdogMs: 0 }).fire, false);
 });
 
 console.log(`keepalive-test: ${n} passed`);

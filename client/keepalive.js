@@ -254,7 +254,25 @@ function watchdogDecision(health, nowMs, cfg) {
         : attemptStaleMs + 'ms') };
 }
 
+// IPC-unreachable watchdog decision (pure): health IPC has been
+// unreachable since nullSinceMs (hung event loop). SIGKILL grace
+// is 2 s here — the loop is already dead, unlike the
+// attempt-frozen shape above which keeps 5 s for clean exit.
+function ipcWatchdogDecision(nullSinceMs, nowMs, cfg) {
+  if (!cfg || !(cfg.watchdogMs > 0) || nullSinceMs === null ||
+      nullSinceMs === undefined) {
+    return { fire: false, reason: 'ipc-reachable-or-disabled' };
+  }
+  const unreachableMs = nowMs - nullSinceMs;
+  if (unreachableMs < cfg.watchdogMs) {
+    return { fire: false, reason: 'within-watchdog-window' };
+  }
+  return { fire: true, graceMs: 2000,
+    reason: 'IPC health unreachable for ' + unreachableMs + 'ms' };
+}
+
 module.exports = { BROKER_RECONNECT_STEPS_MS, supervisorConfigFromEnv,
   restartDelayMs, isDegraded, degradedReasonFor,
   brokerReconnectDelayMs, brokerConfigFromEnv,
-  HealthTracker, StableHealthGate, watchdogDecision };
+  HealthTracker, StableHealthGate, watchdogDecision,
+  ipcWatchdogDecision };

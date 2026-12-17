@@ -291,10 +291,10 @@ async function supervise(env = process.env) {
             if (health) healthNullSince = null;
             else if (healthNullSince === null) {
               healthNullSince = Date.now();
-            } else if (Date.now() - healthNullSince >= cfg.watchdogMs) {
-              decision = { fire: true, graceMs: 2000,
-                reason: 'IPC health unreachable for ' +
-                  (Date.now() - healthNullSince) + 'ms' };
+            } else {
+              const ipc = keepalive.ipcWatchdogDecision(
+                healthNullSince, Date.now(), cfg);
+              if (ipc.fire) decision = ipc;
             }
             if (decision.fire) {
               watchdogKillReason = decision.reason;
