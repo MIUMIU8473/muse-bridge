@@ -973,6 +973,27 @@ function serve() {
   });
 }
 
+// Strict CLI send parsing: --group/--rotate must reach the IPC
+// request; an unrecognized flag is an error, never a silent pairwise
+// send to MB_PEER (usage advertised --group before it was parsed).
+const ROTATE_REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
+function parseSendArgs(args) {
+  const out = { autostart: false, group: false, rotate: null };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--autostart') out.autostart = true;
+    else if (a === '--group') out.group = true;
+    else if (a === '--rotate') {
+      const v = args[++i];
+      if (!ROTATE_REASONS.includes(v))
+        throw new Error('--rotate 需要 ' + ROTATE_REASONS.join('|'));
+      out.rotate = v;
+      out.group = true;
+    } else throw new Error('未知参数：' + a);
+  }
+  return out;
+}
+
 async function cli() {
   const cmd = process.argv[2];
   const socketPath = socketPathFromEnv();
@@ -995,12 +1016,20 @@ async function cli() {
     console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
   }
   if (cmd === 'send') {
+    let sendOpts;
+    try { sendOpts = parseSendArgs(process.argv.slice(3)); }
+    catch (e) {
+      console.error('错误：' + e.message +
+        '。用法: daemon.js send [--autostart] [--group] [--rotate ' +
+        ROTATE_REASONS.join('|') + ']');
+      process.exit(1);
+    }
     const body = fs.readFileSync(0, 'utf8');
     if (process.env.MB_DAEMON === '0') {
       console.error('daemon 已禁用（MB_DAEMON=0）'); process.exit(1);
     }
     if (!(await daemonRunning(socketPath))) {
-      if (!process.argv.includes('--autostart')) {
+      if (!sendOpts.autostart) {
         console.error('daemon 未运行（加 --autostart 自动启动）');
         process.exit(1);
       }
@@ -1008,7 +1037,8 @@ async function cli() {
         console.error('daemon 启动失败，见 daemon.log'); process.exit(1);
       }
     }
-    const r = await request(socketPath, { cmd: 'send', body });
+    const r = await request(socketPath, { cmd: 'send', body,
+      group: sendOpts.group, rotate: sendOpts.rotate });
     if (!r || !r.ok) {
       console.error('错误：daemon 发送失败：' + (r && r.error)); process.exit(1);
     }
@@ -1027,4 +1057,4 @@ if (require.main === module) {
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
-  readSupervisorStatus, keepalive };
+  readSupervisorStatus, keepalive, parseSendArgs };

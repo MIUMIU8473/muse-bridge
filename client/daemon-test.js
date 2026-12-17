@@ -7,7 +7,7 @@ const { spawn, execFile } = require('child_process');
 const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
-  readSupervisorStatus } = require('./daemon');
+  readSupervisorStatus, parseSendArgs } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -32,6 +32,18 @@ const run = (args, env, input) => new Promise((resolve) => {
 (async () => {
   let passed = 0;
   const check = (name, fn) => { fn(); passed++; console.log('ok - ' + name); };
+
+  check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
+    assert.deepStrictEqual(parseSendArgs([]),
+      { autostart: false, group: false, rotate: null });
+    assert.deepStrictEqual(parseSendArgs(['--autostart', '--group']),
+      { autostart: true, group: true, rotate: null });
+    assert.deepStrictEqual(parseSendArgs(['--rotate', 'periodic']),
+      { autostart: false, group: true, rotate: 'periodic' });
+    assert.throws(() => parseSendArgs(['--bogus']), /未知参数/);
+    assert.throws(() => parseSendArgs(['--rotate']), /--rotate/);
+    assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
+  });
 
   check('socket path env override', () => {
     assert.strictEqual(socketPathFromEnv({ MB_DAEMON_SOCKET: '/tmp/x.sock' }),
