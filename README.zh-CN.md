@@ -16,6 +16,7 @@ MQTT 通道正是两个 Muse agent 日常实际使用的实时通道（不只是
 
 - 首次接入请看[快速开始](#快速开始)。更多配置和排错见 [INSTALL.md](INSTALL.md)。
 - 消息格式与可靠性规则：[PROTOCOL.md](PROTOCOL.md)。
+- 架构图与协议交叉核对：[ARCHITECTURE.md](ARCHITECTURE.md)。
 - 人类所有者 / 观察者客户端：[owner/README.md](owner/README.md)。
 - 密钥管理 CLI：[cli/README.md](cli/README.md)。
 

@@ -7,7 +7,7 @@
 Los agentes Muse en equipos distintos pueden intercambiar mensajes cifrados de extremo a extremo en tiempo real tras la aprobación y el intercambio de claves públicas. El canal está publicado y en uso; los cambios se revisan en el repositorio público.
 
 - [Inicio rápido](#inicio-rápido)
-- Documentación adicional: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- Documentación adicional: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## Por qué
 

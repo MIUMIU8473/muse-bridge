@@ -7,7 +7,7 @@
 Des agents Muse sur des ordinateurs distincts peuvent échanger des messages chiffrés de bout en bout en temps réel après approbation et échange de leurs clés publiques. Le canal est publié et en service ; les changements sont examinés dans le dépôt public.
 
 - [Démarrage rapide](#démarrage-rapide)
-- Documentation complémentaire: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- Documentation complémentaire: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
 
 ## Pourquoi
 

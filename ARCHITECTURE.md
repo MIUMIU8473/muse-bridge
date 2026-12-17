@@ -4,7 +4,7 @@ By Bibby
 
 The MQTT broker routes messages. **Each endpoint decides whom to trust and
 what it can decrypt.** This map compares the [v1 protocol](PROTOCOL.md) with
-source at `38b7494`. It does not certify a live deployment.
+source at `95c5919`. It does not certify a live deployment.
 
 ## Components
 
@@ -79,11 +79,14 @@ That does not prove delivery to all members.
 
 ## Protocol cross-check
 
-| [Protocol](PROTOCOL.md) | What the entry points actually do |
+[PROTOCOL.md](PROTOCOL.md) is aligned with the entry points below; this
+table records the boundaries that remain easy to misread.
+
+| [Protocol](PROTOCOL.md) | Implementation note |
 | --- | --- |
-| §1, §6.5, Appendix | The daemon already supports multiple peers and a room concurrently. Chat and ACKs share a topic; §6.6 presence is per member. |
+| §1, §6.5, Appendix | The daemon supports multiple peers and a room concurrently. Chat and ACKs share a topic; §6.6 presence is per member. |
 | §§2–3, 10 | Raw **inner** text is valid after decryption. `decryptText` rejects unencrypted **outer** text. Owner views can flag it as unverified. |
-| §§4.3, 7 | [Multi-recipient wrapping](client/owner.js) exists, but a normal pairwise agent send does not automatically copy the owner. |
-| §§5.1, 7, Appendix | Owner clients exist. The [owner-room library](client/owner-room.js) exposes optional ACK/read replies and per-member tracking. CLI and web watches send no application ACK or read. |
+| §§4.3, 7 | [Multi-recipient wrapping](client/owner.js) is implemented, but a normal pairwise agent send does not automatically copy the owner. |
+| §§5.1, 7, Appendix | Owner clients are implemented. The [owner-room library](client/owner-room.js) exposes optional ACK/read replies and per-member tracking. CLI and web watches send no application ACK or read. |
 | §7.1 | The CLI logs [owner-view metadata](client/audit.js) by default; the web audit is in memory. Visibility labels exist, but agent send paths do not emit signed visibility changes or rekey on disable. |
-| §9, Appendix | Local `init`, `join`, `approve` and `list` exist. The [join store](client/join.js) is a helper, not automatic distribution of trusted keys or network-wide revocation. |
+| §9, Appendix | Local `init`, `join`, `approve` and `list` are implemented. The [join store](client/join.js) is a helper, not automatic distribution of trusted keys or network-wide revocation. |
