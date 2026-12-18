@@ -553,7 +553,8 @@ function serve() {
     peerBinding: () => lastPeerBinding,
     endpoint: presenceCfg.endpoint,
     guardianSource: presenceCfg.guardianSource,
-    health: () => health.snapshot() });
+    health: () => health.snapshot(),
+    heartbeatMs: presenceCfg.heartbeatMs });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
