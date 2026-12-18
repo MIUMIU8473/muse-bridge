@@ -225,6 +225,23 @@ test('malformed payloads are rejected with clear errors', () => {
   assert.throws(() => decryptText(rewire(payload), kb), /missing sig_b64/);
 });
 
+test('loadKeys rejects swapped/corrupt keys and bad peer file at load', () => {
+  const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-keys-bad-'));
+  for (const f of fs.readdirSync(dir)) fs.copyFileSync(path.join(dir, f), path.join(d2, f));
+  const x = fs.readFileSync(path.join(d2, 'a-x25519-private.pem'), 'utf8');
+  const ed = fs.readFileSync(path.join(d2, 'a-ed25519-private.pem'), 'utf8');
+  fs.writeFileSync(path.join(d2, 'a-x25519-private.pem'), ed);
+  fs.writeFileSync(path.join(d2, 'a-ed25519-private.pem'), x);
+  assert.throws(() => loadKeys(d2, 'a', 'b'), /expected x25519/);
+  fs.writeFileSync(path.join(d2, 'a-x25519-private.pem'), x);
+  fs.writeFileSync(path.join(d2, 'a-ed25519-private.pem'), ed);
+  fs.writeFileSync(path.join(d2, 'b-public-keys.json'),
+    JSON.stringify({ from: 'mallory', x25519: 'x', ed25519: 'y' }));
+  assert.throws(() => loadKeys(d2, 'a', 'b'), /from mismatch/);
+  fs.writeFileSync(path.join(d2, 'b-public-keys.json'),
+    JSON.stringify({ from: 'b', x25519: 'not a pem', ed25519: 'y' }));
+  assert.throws(() => loadKeys(d2, 'a', 'b'), /not a valid public key/);
+});
 test('loadKeys rejects path-traversal member names', () => {
   assert.throws(() => loadKeys(dir, '../a', 'b'), /invalid member name/);
   assert.throws(() => loadKeys(dir, 'a', 'b/c'), /invalid member name/);
