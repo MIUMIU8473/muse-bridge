@@ -29,11 +29,18 @@ in this agent/VM shell, so a user unit cannot be enabled or started
 from here. This is an environment limitation, not a unit error.
 Options: run the install script from a real login session, or
 `loginctl enable-linger "$USER"` (may need sudo) so the user manager
-runs without a login. Until then, muC keep-online relies on the
-daemon supervisor itself (started via `--autostart`), which is the
-primary guardian; systemd is the second layer that restarts the
-supervisor after reboot/crash. The install script detects the bus
-failure, still installs unit+env, and exits 2 with this explanation.
+runs without a login. The install script detects the bus failure,
+still installs unit+env, and exits 2 with this explanation.
+
+Update 2026-12-18: on Mua's VM the user bus is still unavailable, but
+keep-online no longer relies on the supervisor alone — a systemd
+**system** unit (`muse-bridge.service`, `RestartSec=5`) was installed
+and enabled as the equivalent OS-level guardian. Supervisor+daemon
+double-kill then recovered in 6.59 s (6.09 s on the post-PR-#44
+retest), versus 27.84 s before the unit. Boundary: the system unit
+lives under `/etc`, which may not survive a host/cell replacement;
+that path is untested, so a replaced host must reinstall the unit
+before keep-online is closed again.
 
 ## Required, not optional (measured 2026-12-18)
 
