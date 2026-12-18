@@ -21,14 +21,31 @@ if eval "$PING_CMD" >/dev/null 2>&1; then daemon_ok=1; fi
 
 # A responding socket with a stale heartbeat is a false-alive:
 # never verdict=ok (agreed 2026-12-19).
-hb_age="${MB_HEARTBEAT_AGE_S:-}"
-if [ -z "$hb_age" ]; then
+if [ "${MB_HEARTBEAT_AGE_S+x}" = x ]; then
+  hb_age="$MB_HEARTBEAT_AGE_S"
+else
   state="${MB_SUPERVISOR_STATE:-$HOME/.muse-bridge/daemon-supervisor.json}"
   if [ -f "$state" ]; then
     hb_age=$(( $(date +%s) - $(stat -c %Y "$state" 2>/dev/null || echo 0) ))
   else hb_age=999999; fi
 fi
-echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
+# Heartbeat age is evidence: only a plain non-negative integer
+# (optional leading +, leading zeros allowed) is trusted. Empty,
+# float, spaces, negative, non-numeric or absurdly long values are
+# untrusted and must never verdict=ok. The length guard runs before
+# any arithmetic so huge values cannot overflow back to fresh.
+hb_valid=1
+if ! [[ "$hb_age" =~ ^\+?[0-9]+$ ]]; then hb_valid=0; fi
+hb_digits="${hb_age#+}"
+if [ "${#hb_digits}" -gt 9 ]; then hb_valid=0; fi
+if [ "$hb_valid" = 1 ]; then
+  hb_age=$((10#$hb_digits))
+  echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
+else
+  printf 'unit_present=%s unit_active=%s daemon_responds=%s heartbeat_age_s=%q\n' \
+    "$unit_present" "$unit_active" "$daemon_ok" "$hb_age"
+  echo "verdict=report-human"; exit 20
+fi
 if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ] && [ "$hb_age" -ge 120 ]; then
   echo "verdict=report-human"; exit 20
 fi
