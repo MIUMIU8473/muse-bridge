@@ -36,7 +36,8 @@ pending join approvals, and unacked/unread messages (counted until
 every expected agent has acked/read). Each member row carries its
 data time and freshness — stale (>90 s) or missing data time never
 counts as online — and a guardian source only as measured/reported
-on that machine (`systemd`/`system unit`/`user unit`), otherwise
+on that machine (`systemd-system`/`systemd-user`/`launchd`/
+`windows-service`/`manual`, via presence `guardianSource`), otherwise
 unknown, never inferred. The bar's latest-conclusion line is the
 most recent non-system group message verbatim (time, sender, read
 count, first line; undecryptable placeholders keep their failure
