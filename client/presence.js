@@ -36,6 +36,7 @@ const { checkName } = require('./crypto');
 
 const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
 const ENDPOINTS = ['resident', 'mobile'];
+const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown'];
 const AGENT_STATES = ['ready', 'working', 'blocked'];
 const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
 
@@ -58,6 +59,12 @@ function configFromEnv(env = process.env) {
     suspectMs: int(env.MB_PRESENCE_SUSPECT_MS, DEFAULTS.suspectMs),
     offlineMs: int(env.MB_PRESENCE_OFFLINE_MS, DEFAULTS.offlineMs),
     endpoint: ENDPOINTS.includes(env.MB_ENDPOINT) ? env.MB_ENDPOINT : 'resident',
+    // Explicit deployment config only (e.g. system unit sets
+    // MB_GUARDIAN_SOURCE=systemd-system); never inferred from
+    // supervised/ppid/process name. Illegal env value degrades to
+    // 'unknown' with a warning — a typo must not crash the daemon
+    // (wire payloads with illegal values are still rejected).
+    guardianSource: guardianSourceFromEnv(env),
   };
 }
 
@@ -129,6 +136,24 @@ function normalizeConnId(v) {
   throw new Error('invalid connId');
 }
 
+// Guardian source as measured/configured on that machine. Missing
+// (old peer) = null -> shown unknown; 'unknown' is an explicit
+// report; anything else is rejected, never silently rewritten.
+function guardianSourceFromEnv(env) {
+  const v = env.MB_GUARDIAN_SOURCE || null;
+  if (v === null) return null;
+  if (GUARDIAN_SOURCES.includes(v)) return v;
+  console.error('warning: invalid MB_GUARDIAN_SOURCE=' + v +
+    ', reporting guardianSource=unknown');
+  return 'unknown';
+}
+
+function normalizeGuardianSource(v) {
+  if (v === null || v === undefined) return null;
+  if (GUARDIAN_SOURCES.includes(v)) return v;
+  throw new Error('invalid guardianSource: ' + v);
+}
+
 function normalizeEndpoint(v) {
   if (v === null || v === undefined) return 'resident'; // pre-guardian peers
   if (ENDPOINTS.includes(v)) return v;
@@ -184,6 +209,7 @@ function signPresence(fields, selfEdPem) {
     supervisor: normalizeSupervisor(fields.supervisor),
     peerBinding: normalizePeerBinding(fields.peerBinding),
     endpoint: normalizeEndpoint(fields.endpoint),
+    guardianSource: normalizeGuardianSource(fields.guardianSource),
     health: normalizeHealth(fields.health),
     lwt: !!fields.lwt,
   };
@@ -222,6 +248,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
   if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
   if (p.endpoint !== undefined) normalizeEndpoint(p.endpoint);
+  if (p.guardianSource !== undefined) normalizeGuardianSource(p.guardianSource);
   if (p.health !== undefined) normalizeHealth(p.health);
   const { sig_b64, ...unsigned } = p;
   if (typeof sig_b64 !== 'string' ||
@@ -281,6 +308,8 @@ class PresenceTracker {
         supervisor: prev ? prev.supervisor || null : null,
         peerBinding: prev ? prev.peerBinding ?? null : null,
         endpoint: prev ? prev.endpoint : normalizeEndpoint(p.endpoint),
+        guardianSource: prev ? prev.guardianSource ?? null
+          : normalizeGuardianSource(p.guardianSource),
         health: prev ? prev.health || null : null,
         lwtAt: ts, deadBoot: null });
       return true;
@@ -303,6 +332,7 @@ class PresenceTracker {
       supervisor: normalizeSupervisor(p.supervisor),
       peerBinding: normalizePeerBinding(p.peerBinding),
       endpoint: normalizeEndpoint(p.endpoint),
+      guardianSource: normalizeGuardianSource(p.guardianSource),
       health: normalizeHealth(p.health), lwtAt: null, deadBoot: null });
     return true;
   }
@@ -312,7 +342,7 @@ class PresenceTracker {
       degraded: false, degradedReason: null, endpoint: 'resident',
       health: null, lastSeen: null, queuePending: null, blockedReason: null,
       supervisor: null, supervisorStale: false, supervisorClockSkew: false,
-        peerBinding: null };
+        peerBinding: null, guardianSource: null };
     const age = now - r.lastSeen;
     const endpoint = r.endpoint || 'resident';
     let presence = r.state, suspect = false;
@@ -363,6 +393,7 @@ class PresenceTracker {
       supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
         (clockSkew || !(now - updated <= staleMs)),
       peerBinding: r.peerBinding ?? null,
+      guardianSource: r.guardianSource ?? null,
       epoch: r.epoch };
   }
   snapshot(members, now = Date.now()) {
@@ -372,7 +403,7 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, health }) {
+  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, guardianSource, health }) {
     this.self = checkName(self);
     this.room = room || null;
     this.epoch = epoch || 0;
@@ -387,6 +418,7 @@ class PresencePublisher {
     this.supervisor = supervisor || null;
     this.peerBinding = peerBinding || null;
     this.endpoint = normalizeEndpoint(endpoint);
+    this.guardianSource = normalizeGuardianSource(guardianSource);
     this.health = health || null;
     this.agent = null; // {state, blockedReason, expiresAt}
   }
@@ -418,7 +450,7 @@ class PresencePublisher {
       queuePending: this.queuePending(),
       supervisor: this.supervisor ? this.supervisor(now) : null,
       peerBinding: this.peerBinding ? this.peerBinding() : null,
-      endpoint: this.endpoint,
+      endpoint: this.endpoint, guardianSource: this.guardianSource,
       health: this.health ? this.health() : null },
       this.selfEd);
   }
@@ -427,7 +459,7 @@ class PresencePublisher {
       from: this.self, bootId: this.bootId, connId: this.connId,
       seq: Number.MAX_SAFE_INTEGER, state: 'offline',
       ts: new Date(now).toISOString(), endpoint: this.endpoint,
-      lwt: true }, this.selfEd);
+      guardianSource: this.guardianSource, lwt: true }, this.selfEd);
   }
   offlinePayload(now = Date.now(), supervisorOverride) {
     return signPresence({ room: this.room, epoch: this.epoch,
@@ -436,13 +468,13 @@ class PresencePublisher {
       supervisor: supervisorOverride !== undefined ? supervisorOverride
         : (this.supervisor ? this.supervisor(now) : null),
       peerBinding: this.peerBinding ? this.peerBinding() : null,
-      endpoint: this.endpoint,
+      endpoint: this.endpoint, guardianSource: this.guardianSource,
       health: this.health ? this.health() : null },
       this.selfEd);
   }
 }
 
-module.exports = { PRESENCE_STATES, AGENT_STATES, ENDPOINTS, DEFAULTS,
+module.exports = { PRESENCE_STATES, AGENT_STATES, ENDPOINTS, GUARDIAN_SOURCES, DEFAULTS,
   presenceTopic, configFromEnv, signPresence, parsePresence,
   PresenceTracker, PresencePublisher, normalizeSupervisor, normalizeConnId,
-  normalizePeerBinding, normalizeEndpoint, normalizeHealth };
+  normalizePeerBinding, normalizeEndpoint, normalizeGuardianSource, normalizeHealth };

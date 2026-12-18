@@ -80,6 +80,7 @@ Environment variables used by the reference client:
 | `MB_SUPERVISOR_STABLE_MS` | Sustained brokerConnected+subscribed that resets the consecutive count (§6.5) | `120000` |
 | `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
+| `MB_GUARDIAN_SOURCE` | Explicit guardian source reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`; unset = null (shown unknown), illegal env degrades to unknown with a warning, illegal wire values rejected, never inferred (§6.6) | — |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
 | `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `60000` |
 
@@ -604,7 +605,7 @@ rotation invalidates old presence topics (subscribers dual-subscribe
 current + previous epoch during transition; a current-epoch record
 cuts the old epoch over). Payload is Ed25519-signed JSON in canonical
 field order `{v:1,kind:'presence',room,epoch,from,bootId,connId,seq,state,
-ts,ttlMs,blockedReason,queuePending,supervisor,peerBinding,endpoint,health,lwt,sig_b64}`; `seq` is monotonic
+ts,ttlMs,blockedReason,queuePending,supervisor,peerBinding,endpoint,guardianSource,health,lwt,sig_b64}`; `seq` is monotonic
 within `bootId`, so retained replays and old boots cannot impersonate
 a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
 configurable — phone battery/traffic tuning is a deployment choice,
@@ -639,7 +640,16 @@ plain offline member; `stale` is secondary. Staleness is judged only by
 `updatedAt` (supervisor rewrites the state file every 15 s by
 default, stale past 45 s = 3 cycles); an intentional IPC stop
 carries `intentionalStop` in the signed offline payload and is never
-marked accidental-stale. An `updatedAt` more than 5 s in the future
+marked accidental-stale. `guardianSource`
+(`systemd-system`|`systemd-user`|`launchd`|`windows-service`|`manual`|`unknown`;
+system vs user unit kept distinct — different replacement/linger
+boundaries) is reported only from explicit deployment config
+(`MB_GUARDIAN_SOURCE`, e.g. a system unit sets `systemd-system`);
+missing/old peers are null and shown unknown, an illegal env value
+degrades to `unknown` with a warning (never crashes the daemon),
+illegal wire values are rejected, and it is never inferred from
+`supervised`/ppid/process name. Trackers keep it across LWT. An
+`updatedAt` more than 5 s in the future
 (beyond clock tolerance) is stale + clock-skew, never fresh. The Last Will carries no supervisor summary; trackers
 keep the last known one across LWT.
 Note: the Last Will topic is fixed at connect time, so after an

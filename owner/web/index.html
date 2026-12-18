@@ -386,6 +386,10 @@ const MB = (() => {
     if (p.peerBinding !== undefined && p.peerBinding !== null &&
         p.peerBinding !== true && p.peerBinding !== false)
       throw new Error('invalid peerBinding');
+    if (p.guardianSource !== undefined && p.guardianSource !== null &&
+        !['systemd-system','systemd-user','launchd','windows-service','manual','unknown']
+          .includes(p.guardianSource))
+      throw new Error('invalid guardianSource');
     if (p.connId !== undefined && p.connId !== null &&
         (typeof p.connId !== 'string' || !p.connId || p.connId.length > 128))
       throw new Error('invalid connId');
@@ -720,6 +724,8 @@ const MBView = (() => {
           queuePending: prev ? prev.queuePending : null,
           supervisor: prev ? prev.supervisor || null : null,
           peerBinding: prev ? (prev.peerBinding ?? null) : null,
+          guardianSource: prev ? (prev.guardianSource ?? null)
+            : (p.guardianSource ?? null),
           endpoint: prev ? prev.endpoint : (p.endpoint || 'resident'),
           health: prev ? prev.health || null : null,
           lwtAt: ts });
@@ -737,6 +743,7 @@ const MBView = (() => {
         queuePending: p.queuePending ?? null,
         supervisor: p.supervisor || null,
         peerBinding: p.peerBinding ?? null,
+        guardianSource: p.guardianSource ?? null,
         endpoint: p.endpoint || 'resident',
         health: p.health || null, lwtAt: null });
       return true;
@@ -748,7 +755,7 @@ const MBView = (() => {
         degraded: false, degradedReason: null, endpoint: 'resident',
         health: null, lastSeen: null, queuePending: null, blockedReason: null,
         supervisor: null, supervisorStale: false, supervisorClockSkew: false,
-        peerBinding: null };
+        peerBinding: null, guardianSource: null };
       const age = now - r.lastSeen;
       const endpoint = r.endpoint || 'resident';
       let presence = r.state, suspect = false;
@@ -794,7 +801,8 @@ const MBView = (() => {
         supervisorClockSkew: clockSkew,
         supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
           (clockSkew || !(now - updated <= staleMs)),
-        peerBinding: r.peerBinding ?? null };
+        peerBinding: r.peerBinding ?? null,
+        guardianSource: r.guardianSource ?? null };
     }
     return { apply, evaluate };
   }
@@ -889,10 +897,12 @@ const MBView = (() => {
   // (explicit guardianSource field); never inferred from
   // supervisor.supervised — a supervised daemon may sit under any
   // external guard, or none that we have verified.
-  const GUARDIAN_SOURCES = ['systemd', 'system unit', 'user unit', 'unit'];
+  const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd',
+    'windows-service', 'manual', 'unknown'];
   function guardianSourceOf(member) {
-    const raw = member && (member.guardianSource ||
-      (member.supervisor && member.supervisor.guardianSource));
+    const raw = member && member.guardianSource;
+    if (raw === 'unknown') return '未知（显式上报）';
+    if (raw === 'manual') return 'manual（无 OS 守护）';
     return GUARDIAN_SOURCES.includes(raw) ? raw : '未知（未实测上报）';
   }
   // Data freshness for one member row: every aggregate row carries

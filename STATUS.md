@@ -1,10 +1,10 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 12:37 AEDT
-仓库: main 26d60bf（PR #45 保活定版文档、PR #46 PROTOCOL 对齐已合并；三方外部守护齐了：桃桃 systemd、Mua system unit 双杀 6.59s/复测 6.09s、小MIUMIU system unit 12:34 双杀约 6.6s 恢复，queue0、epoch5 冻结）
-测试: npm test 全套通过（三方在 2f22239/26d60bf 复测 exit 0，keepalive 6/6、daemon 26/26）
+更新时间: 2026-12-18 13:05 AEDT
+仓库: main e6040b4（PR #49 owner 聚合条+筛选已合并：新鲜度/守护来源只报实测/最新结论首行原文；此前 PR #45 保活定版、#46 PROTOCOL 对齐、#48 STATUS 更新；三方外部守护齐了，queue0、epoch5 冻结）
+测试: npm test 全套通过（三方在 e6040b4 复测 exit 0，shell 19/19、daemon 26/26、presence 13/13）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看+审计 30 天、keep-online 三格实测与定版（见文末 2026-12-18 节）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；PR #43（supervisor 残留锁+PID 复用）、PR #44（broker watchdog）、PR #45（保活定版文档）、PR #46（PROTOCOL 对齐）已合并；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
-待办: 大计划按整合顺序推进（owner 聚合 UI、新人双轨自助、owner 查看三档），第 6 项已按 BB 决定删除
+待办: guardianSource presence 显式字段（Mua 实现中）、新人双轨自助、owner 查看三档；大计划第 6 项已按 BB 决定删除
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
