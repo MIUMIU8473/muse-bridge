@@ -40,6 +40,13 @@ try {
     assert.strictEqual(owner.classifyPayload(distEnv.text).kind, 'group-key');
     assert.strictEqual(owner.classifyPayload(msgEnv.text).kind, 'group-msg');
   });
+  check('owner placeholder topic rejected without echoing it', () => {
+    for (const topic of ['replace-with-your-private-group-topic', 'your-private-group-topic']) {
+      assert.throws(() => owner.requireBrokerAndTopic({ broker: 'wss://x', topic }),
+        e => /占位/.test(e.message) && !e.message.includes(topic));
+    }
+    owner.requireBrokerAndTopic({ broker: 'wss://x', topic: 'mb-9f27-secret' });
+  });
   const members = owner.loadMembers(keysDir);
   const ctx = { ownerName: 'owner',
     ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };

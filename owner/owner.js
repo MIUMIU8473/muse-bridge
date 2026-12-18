@@ -28,6 +28,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const nodeCrypto = require('crypto');
+const { topicError } = require('../client/topic');
 
 // ---------------------------------------------------------------- config ---
 
@@ -79,6 +80,13 @@ function requireBrokerAndTopic(cfg) {
   const missing = [];
   if (!cfg.broker) missing.push('MB_BROKER (or "broker" in owner.config.json)');
   if (!cfg.topic) missing.push('MB_TOPIC (or "topic" in owner.config.json)');
+  else if (topicError(cfg.topic)) {
+    // Same placeholder guard as the agent client: owner.config.example.json
+    // and owner/README.md ship copyable placeholder topics; connecting with
+    // one puts the owner on a known public topic. Error never echoes it.
+    throw new Error(topicError(cfg.topic) +
+      ' (or "topic" in owner.config.json; see owner/README.md)');
+  }
   if (missing.length) {
     throw new Error(
       'missing required config: ' + missing.join(', ') +
@@ -667,6 +675,7 @@ if (require.main === module) {
 
 module.exports = {
   loadConfig,
+  requireBrokerAndTopic,
   loadMembers,
   loadOwnerKeys,
   keygen,

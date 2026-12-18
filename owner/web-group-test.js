@@ -55,6 +55,10 @@ const muaPub = JSON.parse(fs.readFileSync(
 path.join(ownerDir, 'mua-public-keys.json'), 'utf8'));
 const members = new Map([['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519}]]);
 
+await check('web placeholder topic matches shared vectors', async () => {
+for (const [topic, placeholder] of require('../client/topic-vectors'))
+assert.strictEqual(MB.isPlaceholderTopic(topic), placeholder, topic);
+});
 await check('no room configured: group msg reported, not decrypted', async () => {
 const r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, null);
 assert.strictEqual(r.status, 'group-unconfigured');
