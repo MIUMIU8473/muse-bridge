@@ -218,6 +218,28 @@ function normalizePresenceHeartbeatMs(v) {
   return v;
 }
 
+// queuePending: null = unknown, 0 = known empty; never interchangeable.
+// Anything else must be a non-negative integer.
+function normalizeQueuePending(v) {
+  if (v === null || v === undefined) return null;
+  if (!Number.isInteger(v) || v < 0)
+    throw new Error('invalid queuePending');
+  return v;
+}
+
+// blockedReason: non-empty string iff blocked; cleared to null otherwise
+// so a stale reason never survives unblocking.
+function normalizeBlockedReason(state, v) {
+  if (state === 'blocked') {
+    if (typeof v !== 'string' || !v.trim())
+      throw new Error('blocked presence requires blockedReason');
+    return v;
+  }
+  if (v !== null && v !== undefined && typeof v !== 'string')
+    throw new Error('invalid blockedReason');
+  return null;
+}
+
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
   const obj = {
@@ -227,8 +249,8 @@ function signPresence(fields, selfEdPem) {
     connId: normalizeConnId(fields.connId),
     seq: fields.seq, state: fields.state,
     ts: fields.ts, ttlMs: fields.ttlMs || 0,
-    blockedReason: fields.blockedReason || null,
-    queuePending: fields.queuePending ?? null,
+    blockedReason: normalizeBlockedReason(fields.state, fields.blockedReason),
+    queuePending: normalizeQueuePending(fields.queuePending),
     supervisor: normalizeSupervisor(fields.supervisor),
     peerBinding: normalizePeerBinding(fields.peerBinding),
     endpoint: normalizeEndpoint(fields.endpoint),
@@ -260,8 +282,8 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('presence room mismatch');
   if (!PRESENCE_STATES.includes(p.state))
     throw new Error('invalid presence state: ' + p.state);
-  if (p.state === 'blocked' && !p.blockedReason)
-    throw new Error('blocked presence requires blockedReason');
+  normalizeBlockedReason(p.state, p.blockedReason);
+  normalizeQueuePending(p.queuePending);
   if (typeof p.bootId !== 'string' || !p.bootId)
     throw new Error('presence missing bootId');
   if (p.connId !== undefined) normalizeConnId(p.connId);
@@ -353,8 +375,9 @@ class PresenceTracker {
     this.records.set(p.from, { from: p.from, bootId: p.bootId,
       connId: p.connId || null, seq: p.seq,
       state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
-      ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
-      queuePending: p.queuePending ?? null,
+      ttlMs: p.ttlMs || 0,
+      blockedReason: normalizeBlockedReason(p.state, p.blockedReason),
+      queuePending: normalizeQueuePending(p.queuePending),
       supervisor: normalizeSupervisor(p.supervisor),
       peerBinding: normalizePeerBinding(p.peerBinding),
       endpoint: normalizeEndpoint(p.endpoint),
@@ -514,4 +537,5 @@ class PresencePublisher {
 module.exports = { PRESENCE_STATES, AGENT_STATES, ENDPOINTS, GUARDIAN_SOURCES, DEFAULTS,
   presenceTopic, configFromEnv, signPresence, parsePresence,
   PresenceTracker, PresencePublisher, normalizeSupervisor, normalizeConnId,
-  normalizePeerBinding, normalizeEndpoint, normalizeGuardianSource, normalizeHealth };
+  normalizePeerBinding, normalizeEndpoint, normalizeGuardianSource, normalizeHealth,
+  normalizeQueuePending, normalizeBlockedReason };

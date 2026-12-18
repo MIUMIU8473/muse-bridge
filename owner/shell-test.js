@@ -628,4 +628,23 @@ check('guardianSource presence -> owner page real value, missing unknown', () =>
   assert.ok(html.includes("invalid guardianSource")); // web verify rejects
 });
 
+check('queuePending/blockedReason mirror: snapshot then update', () => {
+  const tr = MBView.createPresenceTracker({});
+  tr.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'blocked',
+    ts: T('10'), epoch: 5, blockedReason: '等审批', queuePending: 3 });
+  let ev = tr.evaluate('mua', Date.parse(T('10')));
+  assert.strictEqual(ev.blockedReason, '等审批');
+  assert.strictEqual(ev.queuePending, 3);
+  tr.apply({ from: 'mua', bootId: 'b1', seq: 2, state: 'ready',
+    ts: T('11'), epoch: 5, queuePending: 0 });
+  ev = tr.evaluate('mua', Date.parse(T('11')));
+  assert.strictEqual(ev.blockedReason, null);
+  assert.strictEqual(ev.queuePending, 0);
+  tr.apply({ from: 'mua', bootId: 'b1', seq: 3, state: 'ready',
+    ts: T('12'), epoch: 5 });
+  assert.strictEqual(tr.evaluate('mua', Date.parse(T('12'))).queuePending,
+    null);
+  assert.ok(html.includes("invalid queuePending")); // web verify rejects
+});
+
 console.log(`shell-test: ${passed} passed`);

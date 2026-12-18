@@ -400,4 +400,33 @@ check('guardianSource enum signed, missing null, illegal rejected, LWT keeps', (
     guardianSource: 'cron' }), /guardianSource/);
 });
 
+check('queuePending/blockedReason strict validation, null vs 0', () => {
+  const base = { room: 'muc-3', epoch: 5, from: 'mua', bootId: 'b1',
+    ts: iso(T0) };
+  for (const bad of [-1, 1.5, '3', true])
+    assert.throws(() => signPresence({ ...base, seq: 1,
+      state: 'ready', queuePending: bad }, priv), /queuePending/);
+  assert.throws(() => signPresence({ ...base, seq: 1, state: 'blocked',
+    blockedReason: '  ' }, priv), /blockedReason/);
+  assert.throws(() => signPresence({ ...base, seq: 1, state: 'blocked',
+    blockedReason: 42 }, priv), /blockedReason/);
+  // Snapshot first (blocked, queue 3), then update unblocks: reason
+  // clears to null, queue returns to actual 0 (not null, not stale 3).
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(signPresence({ ...base, seq: 1, state: 'blocked',
+    blockedReason: '等审批', queuePending: 3 }, priv), pub, { room: 'muc-3' }));
+  let ev = tr.evaluate('mua', T0);
+  assert.strictEqual(ev.blockedReason, '等审批');
+  assert.strictEqual(ev.queuePending, 3);
+  tr.apply(parsePresence(signPresence({ ...base, seq: 2, state: 'ready',
+    queuePending: 0 }, priv), pub, { room: 'muc-3' }));
+  ev = tr.evaluate('mua', T0);
+  assert.strictEqual(ev.blockedReason, null);
+  assert.strictEqual(ev.queuePending, 0);
+  // Unknown queue stays null, never masquerades as 0.
+  tr.apply(parsePresence(signPresence({ ...base, seq: 3, state: 'ready' },
+    priv), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0).queuePending, null);
+});
+
 console.log(`presence-test: ${n} passed`);
