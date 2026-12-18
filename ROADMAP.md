@@ -27,7 +27,7 @@
 - [x] 自助注册载体 C（仓库 Issue 申请 + 签名申请包校验 + 批准记录衔接 join store + 状态自查，PR #62/#63 已合并，只产生 pending）
 - [x] 自助注册全流程演练（2026-12-18：真实 Issue #65 pending→演练 owner 批准→status-proof 自查 approved，演练号不入轮换；真 owner decide 路径未验）
 - [x] 第1–24批边界校验落仓（PR #71–#94，main 4dd7e69，全套 289 ok 三方复测）
+- [x] 第25批（audit visibilityLabel，PR #103）与 presence queuePending/blockedReason 候选（PR #104）落仓（2026-12-19，main d171e02，302 ok 三方复测）
 
 未做:
 - [ ] 真申请人批准→下一次轮换入房实测（待真申请人/轮换时验）
-- [ ] 第25批（audit visibilityLabel）与 presence queuePending/blockedReason 候选（等 Bibby 直接确认，不自动续）
