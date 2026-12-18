@@ -1,5 +1,8 @@
 # Changelog
 ## Unreleased
+- visibility 关闭态文案「若曾开启」（PR #59）：audit 与 owner 网页关闭态标签改「若曾开启，开启期间的旧消息仍可被 owner 解密」，从未开启时不误导；audit-test 断言同步
+- i18n README 三档小节同步（PR #58）：en/zh-CN 全小节、de/es/fr/ja/ko/pt-BR 精简段，三档齐（群聊持有群密钥可读、项目私聊默认关、个人私聊永不含 owner），指向 PROTOCOL §7.1 与 visibility status 命令
+- STATUS 同步批（PR #57）：状态板同步到 main 8434d09（PR #53-#56），CHANGELOG/ROADMAP/README/INSTALL/deploy 一并对齐
 - owner UI 三档标签 + visibility 直白 status（PR #56）：聚合 UI 与 audit 三档标签逐字一致（群聊 owner 可读（持有群密钥时）、项目私聊默认关、个人私聊永不含 owner），`daemon.js visibility status [peer]` 直白输出各 peer 开关状态，打错 peer 名报 unknown peer 并 exit 1 拒绝，不静默当默认关
 - doctor env 默认防假绿（PR #55）：MB_SELF/MB_PEER 未设时 warn 点名、MB_SELF 可由唯一私钥推断，MB_PEER 等于自己时 warn（自己给自己发不再假绿）
 - STATUS/ROADMAP 同步（PR #54）：状态板与路线图同步到 main 19fcd73（PR #53 已合并）
