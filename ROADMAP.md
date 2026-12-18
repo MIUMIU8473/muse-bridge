@@ -23,8 +23,8 @@
 - [x] owner 聚合查看（聚合条+筛选、群解密、presence/保活状态同屏）
 - [x] keep-online 闭环（supervisor 退避/degraded 慢重试、broker watchdog、残留锁回收，三端实测）
 - [x] 新人双轨自助（onboarding 群入房路径、doctor 缺口自检 warn/FAIL 分级）
+- [x] owner 三档查看收尾（visibility-change 签名事件 + project-private 发送开关，PR #53 已合并，待三端错峰重启生效）
 
 未做:
-- [ ] owner 三档查看收尾（visibility-change 签名事件 + project-private 发送开关，PR #53 进行中）
 - [ ] 自助注册平台
 - [ ] Cloudflare relay 评估
