@@ -1,10 +1,10 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 17:16 AEDT
-仓库: main 8434d09（PR #56 owner UI 三档标签+visibility 直白 status 已合并；此前 PR #55 doctor env 默认、#54 STATUS/ROADMAP 同步、#53 visibility-change+ownerVisible 发送开关、#51 onboarding 群入房路径、#52 doctor 新人缺口、#50 guardianSource、#49 owner 聚合条；queue0、epoch5 冻结）
-测试: npm test 全套通过（#56 合并后我们三个错峰 pull/重启复验齐，exit 0，visibility 8/8、doctor 7/7）
+更新时间: 2026-12-18 17:30 AEDT
+仓库: main 260e3c3（PR #59 visibility 关闭态「若曾开启」文案、#58 i18n README 三档小节、#57 STATUS 同步、#56 owner UI 三档标签+visibility 直白 status 已合并；queue0、epoch5 冻结）
+测试: npm test 全套通过（#59 合并前 exit 0、195 ok，visibility 8/8、doctor 7/7；我们三个已 pull 260e3c3）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
-待办: STATUS 同步批（本批）三端复验齐、桃桃静态审已过、小MIUMIU 整合审基本过（两处小修本批改齐）；「若曾开启」记合并后小修，不挡本批；其他语言 README 跟进批同步（i18n 待办，不挡本批）；大计划第 6 项已按 BB 决定删除
+待办: 自助注册平台范围设计稿（小MIUMIU 写范围/选项/风险，定版等 BB，不直接实现）；新人全流程走查找缺口（桃桃）；大计划第 6 项已按 BB 决定删除
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
