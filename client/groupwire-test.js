@@ -196,6 +196,15 @@ function runClient(script, args, env, input) {
   });
 }
 
+test('openGroup rejects swapped self private keys at load', () => {
+  const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-gw-badkeys-'));
+  for (const f of fs.readdirSync(keysDirs.a))
+    fs.copyFileSync(path.join(keysDirs.a, f), path.join(d2, f));
+  const ed = fs.readFileSync(path.join(d2, 'a-ed25519-private.pem'), 'utf8');
+  fs.writeFileSync(path.join(d2, 'a-x25519-private.pem'), ed);
+  assert.throws(() => openGroup({ MB_ROOM: 'room9', MB_MEMBERS: 'a,b' },
+    { keysDir: d2, self: 'a' }), /expected x25519/);
+});
 test('send.js group mode: distribution+message queued FIFO when broker down', () => {
   const queueFile = path.join(dir, 'group-queue.json');
   const env = {
