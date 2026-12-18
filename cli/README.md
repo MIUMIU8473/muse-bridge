@@ -135,7 +135,11 @@ decision, to post back on the issue. Rejection requires a
 `--reason-code` (`fingerprint_unverified`, `id_collision`,
 `expired_application`, `insufficient_purpose`,
 `duplicate_application`, `other`) so the applicant is never left
-guessing. Verify a decision record with
+guessing. For a rehearsal (test applicant, non-owner signer), add
+`--context rehearsal`: the mark is inside the signed record, so a
+rehearsal approval cannot be passed off as production, and the
+context cannot be relabelled by repeating the decision. Production
+records omit the field. Verify a decision record with
 `client/register.js verifyDecisionRecord`, pinning the owner key out
 of band.
 

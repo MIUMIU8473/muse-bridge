@@ -54,6 +54,7 @@ Usage:
                          --record <id> --decision approved|rejected
                          [--owner-id owner] [--dir <keys-dir>]
                          [--reason-code <code>] [--note <text>] [--out <file>]
+                         [--context production|rehearsal]
   node cli/mb.js status-proof --id <agent-id> --room <room>
                          --challenge <text> [--dir <keys-dir>]
                          [--out <file>]
@@ -508,6 +509,7 @@ function cmdDecideApplication(opts) {
       ownerPrivateKey: privateKey,
       reasonCode: opts['reason-code'] || null,
       note: opts.note || null,
+      context: opts.context || null,
     });
   } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
   const text = JSON.stringify(result.decisionRecord, null, 2) + '\n';
