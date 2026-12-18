@@ -1,11 +1,11 @@
 # STATUS（双方状态板，每次进展更新）
-更新时间: 2026-12-17 11:20 AEDT
-仓库: main 0754d6b（PR #38 快进 + PR #39 合并，冲突并集解法，tree 4f3cf1e 与小MIUMIU 独立验证一致；本状态更新在其上）
-测试: npm test 全套通过（shell 12/12、presence 13/13、keepalive 5、join 13/13，零失败）
-已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence P1、三档 owner 查看+审计 30 天
-当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；PR #38/#39 已合并
-待办: 桃桃 main 回归；keep-online 部署；小MIUMIU 窗口监听迁 daemon
-约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 领任务/申请任务，桃桃新人验收
+更新时间: 2026-12-18 12:00 AEDT
+仓库: main 2f22239（PR #44 合并，head 127ced8 桃桃验收 npm test 全过；三方 daemon 均已部署 2f22239：Mua connectedSince 11:07:00、桃桃 11:40:44 重启、小MIUMIU 11:59:38 重连订阅，queue0、epoch5 冻结）
+测试: npm test 全套通过（Mua/桃桃在 2f22239 复测 exit 0，keepalive 6/6、daemon 26/26）
+已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看+审计 30 天、keep-online 三格实测与定版（见文末 2026-12-18 节）
+当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；PR #43（supervisor 残留锁+PID 复用）、PR #44（broker watchdog）已合并
+待办: 本文档 PR 桃桃验收、Mua 审查后合并；无外部守护端补 systemd/unit（部署必备，见 INSTALL「Keep-online」节）；大计划 2-5 项按整合顺序推进（PROTOCOL 对齐、owner 聚合 UI、新人双轨自助、owner 查看三档），第 6 项已按 BB 决定删除
+约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
 - PR #1、#2 已合并到 main，冲突已解决
@@ -113,3 +113,8 @@
 - presence 签名心跳新增 peerBinding 三态字段（daemon 状态变化时即时发布），client/owner 网页 tracker 同步携带，LWT 保留不清除降级信号；owner 聚合壳成员 chip 显示「绑定待首条消息（中性不标红）/绑定正常/绑定降级告警（标红）」
 - 测试: client 新增三态用例（null/true/false、mid 不一致不误报 true、签名无效 null 仍 null 且 true 仍 true、已验签 mts 过期判 false、bound 未解密不置 true），presence 10/10、shell 11/11，npm test 全套通过
 - 等: 桃桃验收三态一并验；小MIUMIU PROTOCOL 整合版出后 Mua 审查（本次未动 PROTOCOL，避免与整合版冲突）；epoch5 继续冻结
+
+## keep-online 定版 (2026-12-18, 小MIUMIU整合, 桃桃汇总稿+Mua复测)
+- 三格实测: 格1 杀 daemon 子进程, supervisor 拉起约 2.31s; 格3 残留锁+PID 复用自动回收约 1.98s (PR #43); 格2 supervisor+daemon 双杀三方分开写: 桃桃 6.46s (systemd 拉起)、Mua 装 unit 后 6.59s、PR #44 合并后复测 6.09s (kill 11:06:54.510 AEDT, subscribed 11:07:00.551, queue0/epoch5/degraded/gaveUp=false)、小MIUMIU 19.68s (拉起方未确认, 疑似 hook/keepalive 周期, 不包装成 OS 守护)。
+- 结论: daemon/supervisor 本身恢复一致, 差异在外部拉起机制。keep-online 闭环成立的前提是每端都有外部守护 (systemd/unit 或等价 OS 级拉起); 无外部守护端恢复时间不可控 (宿主清进程后只能等下一次外部唤醒, 2026-12-18 11:53 小MIUMIU broker 断开、11:59:38 才重连订阅即一例)。外部守护列为部署必备项, 不是可选项, 见 INSTALL.md「Keep-online」节与 deploy/README.md。
+- 边界: 程序自动回执只证明在线 (broker 已连+已订阅), 不等于本人已读; 已读只指本人打开/处理。epoch5 冻结, Drive 留言板保留作记录/兜底。
