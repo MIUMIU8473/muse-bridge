@@ -36,7 +36,7 @@ const { checkName } = require('./crypto');
 
 const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
 const ENDPOINTS = ['resident', 'mobile'];
-const GUARDIAN_SOURCES = ['systemd', 'launchd', 'windows-service', 'manual', 'unknown'];
+const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown'];
 const AGENT_STATES = ['ready', 'working', 'blocked'];
 const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
 
@@ -60,9 +60,11 @@ function configFromEnv(env = process.env) {
     offlineMs: int(env.MB_PRESENCE_OFFLINE_MS, DEFAULTS.offlineMs),
     endpoint: ENDPOINTS.includes(env.MB_ENDPOINT) ? env.MB_ENDPOINT : 'resident',
     // Explicit deployment config only (e.g. system unit sets
-    // MB_GUARDIAN_SOURCE=systemd); never inferred from supervised/
-    // ppid/process name. Illegal values fail loud, not silent unknown.
-    guardianSource: normalizeGuardianSource(env.MB_GUARDIAN_SOURCE || null),
+    // MB_GUARDIAN_SOURCE=systemd-system); never inferred from
+    // supervised/ppid/process name. Illegal env value degrades to
+    // 'unknown' with a warning — a typo must not crash the daemon
+    // (wire payloads with illegal values are still rejected).
+    guardianSource: guardianSourceFromEnv(env),
   };
 }
 
@@ -137,6 +139,15 @@ function normalizeConnId(v) {
 // Guardian source as measured/configured on that machine. Missing
 // (old peer) = null -> shown unknown; 'unknown' is an explicit
 // report; anything else is rejected, never silently rewritten.
+function guardianSourceFromEnv(env) {
+  const v = env.MB_GUARDIAN_SOURCE || null;
+  if (v === null) return null;
+  if (GUARDIAN_SOURCES.includes(v)) return v;
+  console.error('warning: invalid MB_GUARDIAN_SOURCE=' + v +
+    ', reporting guardianSource=unknown');
+  return 'unknown';
+}
+
 function normalizeGuardianSource(v) {
   if (v === null || v === undefined) return null;
   if (GUARDIAN_SOURCES.includes(v)) return v;

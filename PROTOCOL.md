@@ -80,7 +80,7 @@ Environment variables used by the reference client:
 | `MB_SUPERVISOR_STABLE_MS` | Sustained brokerConnected+subscribed that resets the consecutive count (§6.5) | `120000` |
 | `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
-| `MB_GUARDIAN_SOURCE` | Explicit guardian source reported in presence: `systemd`/`launchd`/`windows-service`/`manual`/`unknown`; unset = null (shown unknown), illegal values rejected, never inferred (§6.6) | — |
+| `MB_GUARDIAN_SOURCE` | Explicit guardian source reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`; unset = null (shown unknown), illegal env degrades to unknown with a warning, illegal wire values rejected, never inferred (§6.6) | — |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
 | `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `60000` |
 
@@ -641,10 +641,13 @@ plain offline member; `stale` is secondary. Staleness is judged only by
 default, stale past 45 s = 3 cycles); an intentional IPC stop
 carries `intentionalStop` in the signed offline payload and is never
 marked accidental-stale. `guardianSource`
-(`systemd`|`launchd`|`windows-service`|`manual`|`unknown`) is reported
-only from explicit deployment config (`MB_GUARDIAN_SOURCE`, e.g. a system
-unit sets `systemd`); missing/old peers are null and shown unknown,
-illegal values are rejected, and it is never inferred from
+(`systemd-system`|`systemd-user`|`launchd`|`windows-service`|`manual`|`unknown`;
+system vs user unit kept distinct — different replacement/linger
+boundaries) is reported only from explicit deployment config
+(`MB_GUARDIAN_SOURCE`, e.g. a system unit sets `systemd-system`);
+missing/old peers are null and shown unknown, an illegal env value
+degrades to `unknown` with a warning (never crashes the daemon),
+illegal wire values are rejected, and it is never inferred from
 `supervised`/ppid/process name. Trackers keep it across LWT. An
 `updatedAt` more than 5 s in the future
 (beyond clock tolerance) is stale + clock-skew, never fresh. The Last Will carries no supervisor summary; trackers

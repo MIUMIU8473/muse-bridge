@@ -502,7 +502,7 @@ check('aggregate freshness: stale/no-data-time never online, guardian measured o
   // fresh + measured guardian
   MBView.setPresence(v, 'miumiu', 'ready',
     { lastSeen: '2026-12-16T05:09:30.000Z', queuePending: 0,
-      guardianSource: 'systemd',
+      guardianSource: 'systemd-system',
       supervisor: { supervised: true, heartbeatMs: 15000,
         updatedAt: '2026-12-16T05:09:30.000Z' } });
   // stale ready (10 min old): suspect, never online; supervised but
@@ -520,7 +520,7 @@ check('aggregate freshness: stale/no-data-time never online, guardian measured o
   const rows = Object.fromEntries(a.members.map((r) => [r.id, r]));
   assert.strictEqual(rows.miumiu.freshness, 'fresh');
   assert.strictEqual(rows.miumiu.dataAt, '2026-12-16T05:09:30.000Z');
-  assert.strictEqual(rows.miumiu.guardianSource, 'systemd');
+  assert.strictEqual(rows.miumiu.guardianSource, 'systemd-system');
   assert.strictEqual(rows.mua.freshness, 'stale');
   assert.strictEqual(rows.mua.effective, 'suspect');
   assert.match(rows.mua.guardianSource, /未知（未实测上报）/);
@@ -575,17 +575,17 @@ check('guardianSource presence -> owner page real value, missing unknown', () =>
   const tr = MBView.createPresenceTracker({});
   tr.apply({ from: 'mua', bootId: 'b1', connId: 'c1', seq: 1,
     state: 'transport-only', ts: T('10'), epoch: 5,
-    guardianSource: 'systemd' });
+    guardianSource: 'systemd-system' });
   let ev = tr.evaluate('mua', Date.parse(T('10')));
-  assert.strictEqual(ev.guardianSource, 'systemd');
+  assert.strictEqual(ev.guardianSource, 'systemd-system');
   const v = MBView.createViewModel({ members: ['mua', 'taotao', 'owner'] });
   MBView.setPresence(v, 'mua', ev.presence, ev);
-  assert.strictEqual(MBView.guardianSourceOf(v.members[0]), 'systemd');
+  assert.strictEqual(MBView.guardianSourceOf(v.members[0]), 'systemd-system');
   // LWT keeps it; old peer without field stays unknown
   tr.apply({ from: 'mua', bootId: 'b1', connId: 'c1', seq: 999,
     state: 'offline', ts: T('11'), epoch: 5, lwt: true });
   assert.strictEqual(tr.evaluate('mua', Date.parse(T('11'))).guardianSource,
-    'systemd');
+    'systemd-system');
   assert.match(MBView.guardianSourceOf(v.members[1]), /未知（未实测上报）/);
   MBView.setPresence(v, 'taotao', 'ready',
     { lastSeen: T('10'), guardianSource: 'manual' });

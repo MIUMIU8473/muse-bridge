@@ -387,7 +387,7 @@ const MB = (() => {
         p.peerBinding !== true && p.peerBinding !== false)
       throw new Error('invalid peerBinding');
     if (p.guardianSource !== undefined && p.guardianSource !== null &&
-        !['systemd','launchd','windows-service','manual','unknown']
+        !['systemd-system','systemd-user','launchd','windows-service','manual','unknown']
           .includes(p.guardianSource))
       throw new Error('invalid guardianSource');
     if (p.connId !== undefined && p.connId !== null &&
@@ -897,8 +897,8 @@ const MBView = (() => {
   // (explicit guardianSource field); never inferred from
   // supervisor.supervised — a supervised daemon may sit under any
   // external guard, or none that we have verified.
-  const GUARDIAN_SOURCES = ['systemd', 'launchd', 'windows-service',
-    'manual', 'unknown'];
+  const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd',
+    'windows-service', 'manual', 'unknown'];
   function guardianSourceOf(member) {
     const raw = member && member.guardianSource;
     if (raw === 'unknown') return '未知（显式上报）';

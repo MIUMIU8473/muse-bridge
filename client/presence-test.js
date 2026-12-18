@@ -337,7 +337,7 @@ check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', 
 });
 
 check('guardianSource enum signed, missing null, illegal rejected, LWT keeps', () => {
-  for (const v of ['systemd', 'launchd', 'windows-service', 'manual', 'unknown', null]) {
+  for (const v of ['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown', null]) {
     const tr = new PresenceTracker({});
     assert.strictEqual(tr.evaluate('mua', T0).guardianSource, null);
     tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
@@ -356,18 +356,22 @@ check('guardianSource enum signed, missing null, illegal rejected, LWT keeps', (
   assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 1,
     state: 'ready', ts: iso(T0), guardianSource: 'system unit' }, priv),
     /guardianSource/);
-  assert.throws(() => configFromEnv({ MB_GUARDIAN_SOURCE: 'pm2' }),
-    /guardianSource/);
+  // illegal env degrades to unknown (warns), never crashes daemon;
+  // illegal wire value above still rejected
+  assert.strictEqual(configFromEnv({ MB_GUARDIAN_SOURCE: 'pm2' }).guardianSource,
+    'unknown');
+  assert.strictEqual(configFromEnv({ MB_GUARDIAN_SOURCE: 'systemd' }).guardianSource,
+    'unknown'); // bare 'systemd' is not in the enum
   assert.strictEqual(configFromEnv({}).guardianSource, null);
   assert.strictEqual(
-    configFromEnv({ MB_GUARDIAN_SOURCE: 'systemd' }).guardianSource, 'systemd');
+    configFromEnv({ MB_GUARDIAN_SOURCE: 'systemd-system' }).guardianSource, 'systemd-system');
   const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
-    selfEd: priv, guardianSource: 'systemd' });
+    selfEd: priv, guardianSource: 'systemd-system' });
   const tr = new PresenceTracker({});
   tr.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
-  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd');
+  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd-system');
   tr.apply(parsePresence(pubr.willPayload(T0 + 500), pub, { room: 'muc-3' }));
-  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd',
+  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd-system',
     'LWT keeps last guardian source');
   assert.throws(() => new PresencePublisher({ self: 'mua', selfEd: priv,
     guardianSource: 'cron' }), /guardianSource/);
