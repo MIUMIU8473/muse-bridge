@@ -110,4 +110,22 @@ check('unset MB_SELF/MB_PEER warn + infer self from sole private key', () => {
   assert.doesNotMatch(r.out, /FAIL key file mua-/);
 });
 
+check('peer==self warns instead of faking green on own public key', () => {
+  const f = fixture();
+  // sole private key is miumiu's: self infers to miumiu while MB_PEER
+  // defaults to miumiu too (taotao's static-review edge, 2026-12-18)
+  fs.rmSync(path.join(f.keys, 'newmuse-x25519-private.pem'));
+  fs.rmSync(path.join(f.keys, 'newmuse-ed25519-private.pem'));
+  const x = c.generateKeyPairSync('x25519');
+  const ed = c.generateKeyPairSync('ed25519');
+  fs.writeFileSync(path.join(f.keys, 'miumiu-x25519-private.pem'),
+    x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(path.join(f.keys, 'miumiu-ed25519-private.pem'),
+    ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const r = run({ ...base(f), MB_SELF: '', MB_PEER: '' });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /推断为 miumiu/);
+  assert.match(r.out, /warn MB_PEER 与自己相同 \(miumiu\)/);
+});
+
 console.log(`doctor-test: ${n} passed`);

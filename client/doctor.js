@@ -34,6 +34,10 @@ if(!self){
 const peer=process.env.MB_PEER||'miumiu';
 if(!process.env.MB_PEER)
   warn('MB_PEER 未设置','当前按默认 miumiu 检查；先 source env.sh 或设置 MB_PEER=<对方ID>');
+// peer==self (e.g. self inferred as miumiu while MB_PEER defaults to
+// miumiu) checks our own public key and fakes green; name it.
+if(peer===self)
+  warn('MB_PEER 与自己相同 ('+peer+')','当前在查自己的公钥，可能假绿；设置 MB_PEER=<对方ID>（不能与 MB_SELF 相同）');
 // --- env, in plain language (newcomer first run) ---
 {
   const broker=process.env.MB_BROKER;
