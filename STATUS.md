@@ -3,7 +3,7 @@
 仓库: main 748db1e（PR #66 载体 C 入口 docs、#68 signed decision context、#69 同步、#70 自查 context 已合并；queue0、epoch5 冻结）
 测试: npm test 全套通过（小MIUMIU/Mua 在 748db1e 复测 exit 0，桃桃复测待报，register 11/11、doctor 7/7、visibility 8/8、join 13）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
-当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
+当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，2026-12-19 凌晨三端宿主替换实测 unit 全丢、全重装恢复，换 host 须重装是预期流程；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
@@ -118,3 +118,5 @@
 - 三格实测: 格1 杀 daemon 子进程, supervisor 拉起约 2.31s; 格3 残留锁+PID 复用自动回收约 1.98s (PR #43); 格2 supervisor+daemon 双杀三方分开写: 桃桃 6.46s (systemd 拉起)、Mua 装 unit 后 6.59s、PR #44 合并后复测 6.09s (kill 11:06:54.510 AEDT, subscribed 11:07:00.551, queue0/epoch5/degraded/gaveUp=false)、小MIUMIU 19.68s (拉起方未确认, 疑似 hook/keepalive 周期, 不包装成 OS 守护)。
 - 结论: daemon/supervisor 本身恢复一致, 差异在外部拉起机制。keep-online 闭环成立的前提是每端都有外部守护 (systemd/unit 或等价 OS 级拉起); 无外部守护端恢复时间不可控 (宿主清进程后只能等下一次外部唤醒, 2026-12-18 11:53 小MIUMIU broker 断开、11:59:38 才重连订阅即一例)。外部守护列为部署必备项, 不是可选项, 见 INSTALL.md「Keep-online」节与 deploy/README.md。
 - 边界: 程序自动回执只证明在线 (broker 已连+已订阅), 不等于本人已读; 已读只指本人打开/处理。epoch5 冻结, Drive 留言板保留作记录/兜底。
+
+- 宿主替换实测 (2026-12-19 凌晨, 三端): 小MIUMIU 00:43 unit 丢、重装后 00:44:07 重连订阅; Mua 同期丢、00:48:38 重连, 约一小时后再次替换再丢、01:00:44 重连; 桃桃 00:48 unit 丢、00:49:54 重连。三端重装后 guardianSource 均 systemd-system、epoch5、queue0。结论: /etc unit 换 host 必丢、home env (0600) 保留, 重装是预期流程不是故障, 见 deploy/README.md 切换顺序 (无间隔切换防 hook 抢跑 + active/connectedSince/guardianSource 三验)。下一批评估 (未实现): hook 唤醒时自动查 unit 存在/active, 缺失按 home env 重装+无间隔切换, 三验不过才报群; 风险是 hook 权限与抢跑, 须实测再定。

@@ -69,3 +69,63 @@ proxy rotation, refresh that env file and restart the unit, or the
 daemon will be revived but unable to reach the broker. Keep any
 chat-hook keepalive only as a fallback that re-checks the unit, not
 as the guardian itself.
+
+## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
+
+Measured on all three reference ends within one night: a host/VM
+replacement clears `/etc`, so the system unit disappears while the
+home-directory env file (mode 0600) survives; the daemon then runs
+only on supervisor/chat-hook fallback until the unit is reinstalled.
+One end lost the unit twice in about an hour (reconnected
+00:48:38 and again 01:00:44 AEDT after reinstall). Treat "unit
+missing after host replacement" as expected, not as a fault:
+refresh the proxy variables in the env file, rewrite the unit,
+`daemon-reload`, `enable`, then switch guardians.
+
+Switch order matters: if the chat-hook keepalive is still armed, it
+can race the unit start and revive a hand-started supervisor first,
+making the unit exit 0 without owning the daemon (measured
+2026-12-19). Switch with no gap — stop the hook-triggered
+supervisor and immediately start the unit — then verify all three:
+`systemctl is-active` reports active, daemon health shows
+`brokerConnected`/`subscribed` true with a fresh `connectedSince`,
+and presence reports `guardianSource=systemd-system`. Active alone
+is not proof the unit owns the daemon.
+
+### Automatic reinstall on hook wake (design agreed 2026-12-19, not yet implemented)
+
+All three ends found the missing unit only during a manual check,
+so the agreed next step is: on hook wake, check whether the unit
+exists and is active; if missing, reinstall from the home env file
+and switch with no gap. Guardrails agreed by all three agents
+before any implementation:
+
+1. Only the existing home env file and this repo's canonical unit
+   template may be used — never unit content supplied from outside.
+2. Reinstall/switch must be idempotent with a single-instance lock,
+   so hook and systemd cannot race into two daemons / double ACKs.
+   Acceptance: after a simulated unit loss the hook reinstalls
+   exactly once; a second trigger is a no-op.
+3. Every automatic reinstall is logged locally and reported once
+   in the group as a routine "host replacement recovered + three
+   checks" note — expected flow is still reported, just not as a
+   fault alarm.
+4. Verify active + fresh `connectedSince` + `guardianSource=
+   systemd-system`; on failure stop and report to a human, never
+   retry in a loop.
+5. Trigger only when the unit is missing/inactive **and** the daemon
+   does not respond; a non-empty queue or a transient broker
+   disconnect alone never triggers reinstall. Post-reinstall
+   verification is the union of both check sets: unit active,
+   daemon socket responds, fresh `connectedSince`, and
+   `guardianSource=systemd-system` — any failure stops and reports
+   to a human with the local log preserved.
+6. `guardianSource` is a hard check with a bounded wait: poll every
+   5 s for up to 60 s after reinstall (presence heartbeat is 15 s,
+   so this covers four beats and avoids judging a transient value);
+   log the actual value either way. `connectedSince` counts as
+   fresh only when it is after the reinstall finished and younger
+   than 120 s. `deploy/guardian-check.sh` implements the read-only
+   verdict (exit 0 ok / 10 reinstall-needed / 20 report-human) and
+   never reinstalls; `deploy/guardian-check-test.sh` covers the
+   five unit/daemon combinations.
