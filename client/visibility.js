@@ -59,7 +59,13 @@ function ownerVisibleFor(state, peer, env = process.env) {
 }
 // Plain-language status for `daemon.js visibility status`: an empty
 // peers object means every peer is at the default (off), never {}.
-function formatVisibilityStatus(peers, onlyPeer) {
+function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
+  // A mistyped peer must error, not print a plausible "已关闭" for a
+  // peer that does not exist (same unknown-peer rule as on/off).
+  if (onlyPeer && Array.isArray(knownPeers) &&
+      !knownPeers.includes(onlyPeer))
+    throw new Error('unknown peer: ' + onlyPeer +
+      '（已知 peer: ' + knownPeers.join(', ') + '）');
   const all = peers && typeof peers === 'object' ? peers : {};
   const names = onlyPeer ? [onlyPeer] : Object.keys(all).sort();
   const lines = ['project-private ownerVisible（默认关，只对开启后的新消息生效）:'];

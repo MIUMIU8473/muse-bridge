@@ -120,6 +120,11 @@ check('status output: empty peers is plain-language default-off, never {}', () =
   assert.match(v.formatVisibilityStatus(
     { miumiu: { ownerVisible: true, updatedAt: 'T', by: 'mua' } }),
     /miumiu: 已开启（owner 可读新消息），更新于 T，由 mua 设置/);
+  // mistyped peer errors instead of a plausible default-off line
+  assert.throws(() => v.formatVisibilityStatus({}, 'miumiuu',
+    ['miumiu', 'taotao']), /unknown peer: miumiuu/);
+  assert.match(v.formatVisibilityStatus({}, 'miumiu',
+    ['miumiu', 'taotao']), /miumiu: 已关闭（默认关/);
 });
 
 console.log(`visibility-test: ${n} passed`);
