@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- docs 同步 + 部署核对 + doctor warn 计数（PR #113/#115–#116，main e75f301）：STATUS/CHANGELOG 同步到 be112b5/305（#113）、DEVELOPMENT 新增合并后 pull 不等于部署、须核 daemon 启动时间/运行版本三端报版本（#115）、doctor 旧共享目录 warn 改走 warn() 汇总不再少算 1 并补回归断言（#116）；全套 npm test exit 0、306 ok 三端对齐
 - INSTALL 补行 + 静默 catch 日志 + audit 日志测试（PR #110–#112/#114，main be112b5）：STATUS/CHANGELOG 同步到 f4db9d1/304（#110）、INSTALL 环境变量表补 MB_UNIT_FILE 行（systemd 声称时 doctor 未设/缺失 warn、不写死 unit 名，#111）、七处 catch(e){} 静默改带上下文日志不带正文（visibility-change audit 三处、群 ack/read 与 pairwise read 重复重发、离线 presence 发布，#112）、daemon-test 补 audit 失败出日志回归格（MB_AUDIT_FILE 指向目录真抛错、断言 stderr 上下文，#114）；全套 npm test exit 0、305 ok 三端对齐
 - setAgent 严格校验 + docs 同步（PR #107–#108，main f4db9d1）：setAgent 空格 blockedReason 设置当场抛错、publishPresence 失败打日志不再无声停发心跳（#108），STATUS/CHANGELOG/ROADMAP 同步到 daa8e1f/303（#107）；全套 npm test exit 0、304 ok
 - doctor warn + docs 同步（PR #105–#106，main daa8e1f）：doctor warn guardian unit 缺失/健康降级（unit 路径只认 MB_UNIT_FILE、不写死 unit 名、未设/不存在只 warn 不升 FAIL、manual 不触发，#105），STATUS/CHANGELOG 同步到 d171e02/302（#106）；全套 npm test exit 0、303 ok 三端对数，open PR 0
