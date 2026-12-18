@@ -1,0 +1,92 @@
+// doctor self-check: newcomer-facing env/keys/daemon/epoch gaps.
+// Spawns doctor.js against throwaway dirs; no broker, no real keys.
+const assert = require('assert'), c = require('crypto');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+
+let n = 0;
+const check = (name, fn) => { fn(); n++; console.log('ok -', name); };
+
+function fixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-doctor-test-'));
+  const keys = path.join(dir, 'keys');
+  fs.mkdirSync(keys);
+  for (const name of ['newmuse', 'miumiu']) {
+    const x = c.generateKeyPairSync('x25519');
+    const ed = c.generateKeyPairSync('ed25519');
+    if (name === 'newmuse') {
+      fs.writeFileSync(path.join(keys, name + '-x25519-private.pem'),
+        x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+      fs.writeFileSync(path.join(keys, name + '-ed25519-private.pem'),
+        ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+    }
+    fs.writeFileSync(path.join(keys, name + '-public-keys.json'), JSON.stringify({
+      from: name,
+      x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+      ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }) }));
+  }
+  return { dir, keys };
+}
+function run(env) {
+  const r = spawnSync(process.execPath,
+    [path.join(__dirname, 'doctor.js')],
+    { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 30000 });
+  return { out: (r.stdout || '') + (r.stderr || ''), status: r.status };
+}
+const base = (f) => ({ MB_TOPIC: 'test-topic', MB_SELF: 'newmuse',
+  MB_PEER: 'miumiu', MB_KEYS_DIR: f.keys,
+  MB_QUEUE_FILE: path.join(f.dir, 'queue.json'),
+  MB_DEDUP_FILE: path.join(f.dir, 'dedup.json'),
+  MB_DAEMON_SOCKET: path.join(f.dir, 'daemon.sock'),
+  MB_ROOM: '', MB_MEMBERS: '', MB_PEERS: '', MB_BROKER: '',
+  MB_GUARDIAN_SOURCE: '', MB_ENDPOINT: '' });
+
+check('clean newcomer setup passes; guardian/daemon are warn not FAIL', () => {
+  const f = fixture();
+  const r = run(base(f));
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn MB_GUARDIAN_SOURCE 未写/);
+  assert.match(r.out, /warn daemon 未跑/);
+  assert.match(r.out, /成员公钥 miumiu 可解析/);
+  assert.match(r.out, /硬检查全部通过/);
+});
+
+check('env hard errors FAIL with plain-language hints', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_BROKER: 'mqtt://nope',
+    MB_ROOM: 'muc-3', MB_MEMBERS: 'miumiu,taotao,owner',
+    MB_ENDPOINT: 'phone', MB_GUARDIAN_SOURCE: 'systemd' });
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL MB_BROKER 格式/);
+  assert.match(r.out, /FAIL MB_MEMBERS 含自己/);
+  assert.match(r.out, /FAIL MB_ENDPOINT 合法/);
+  // bare systemd is illegal enum: warn-degrade, not a hard fail by itself
+  assert.match(r.out, /warn MB_GUARDIAN_SOURCE 非法 \(systemd\)/);
+});
+
+check('missing/corrupt member public keys named, not silent', () => {
+  const f = fixture();
+  fs.writeFileSync(path.join(f.keys, 'taotao-public-keys.json'), '{broken');
+  const r = run({ ...base(f), MB_PEERS: 'miumiu,taotao,ghost' });
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL 成员公钥 taotao 可解析/);
+  assert.match(r.out, /FAIL 成员公钥 ghost/);
+  assert.match(r.out, /请 ghost 把 public-keys\.json 发给你/);
+});
+
+check('group ring mismatch/epoch0 reported in plain language', () => {
+  const f = fixture();
+  let r = run({ ...base(f), MB_ROOM: 'muc-3',
+    MB_MEMBERS: 'newmuse,miumiu,owner' });
+  assert.match(r.out, /warn 群密钥 ring 不存在（epoch 0）/);
+  assert.match(r.out, /FAIL 成员公钥 owner/); // owner key missing, named
+  const { GroupKeyRing } = require('./group');
+  const ring = new GroupKeyRing('other-room');
+  ring.save(path.join(f.keys, 'muc-3-group.json'));
+  r = run({ ...base(f), MB_ROOM: 'muc-3',
+    MB_MEMBERS: 'newmuse,miumiu' });
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL 群 ring 房间一致 \(other-room\)/);
+});
+
+console.log(`doctor-test: ${n} passed`);

@@ -1,14 +1,44 @@
 // muse-bridge self-check: node client/doctor.js
 // Verifies local setup without printing secrets (topic/keys never shown).
 const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto');
-let fail=0;
+let fail=0,warns=0;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
+// warn = does not block self-service onboarding (guardian unset,
+// daemon not started yet); FAIL = hard misconfiguration, exit 1.
+const warn=(n,hint)=>{console.log('warn '+n+'  -> '+hint);warns++};
 ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新版本（见 INSTALL.md）');
 for(const dep of ['mqtt','https-proxy-agent']){
   try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
 }
 ok('MB_TOPIC set',!!process.env.MB_TOPIC,'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
 const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+// --- env, in plain language (newcomer first run) ---
+{
+  const broker=process.env.MB_BROKER;
+  if(!broker)warn('MB_BROKER 未设置','将用默认 broker；自建/指定 broker 时设置 MB_BROKER=wss://…/mqtt');
+  else ok('MB_BROKER 格式',/^wss?:\/\//.test(broker),'MB_BROKER 应为 ws:// 或 wss:// 地址，当前值不是');
+  const nameOk=(n)=>/^[A-Za-z0-9_-]+$/.test(n||'');
+  ok('MB_SELF 名字合法 ('+self+')',nameOk(self),'成员名只能用字母/数字/下划线/连字符');
+  ok('MB_PEER 名字合法 ('+peer+')',nameOk(peer),'成员名只能用字母/数字/下划线/连字符');
+  const peers=(process.env.MB_PEERS||'').split(',').map(x=>x.trim()).filter(Boolean);
+  if(peers.length)ok('MB_PEERS 名字合法 ('+peers.join(',')+')',peers.every(nameOk),'MB_PEERS 逗号分隔，每项只能用字母/数字/下划线/连字符');
+  if(process.env.MB_ENDPOINT&&!['resident','mobile'].includes(process.env.MB_ENDPOINT))
+    ok('MB_ENDPOINT 合法',false,'MB_ENDPOINT 只能是 resident 或 mobile，当前='+process.env.MB_ENDPOINT);
+  const gs=process.env.MB_GUARDIAN_SOURCE;
+  if(!gs)warn('MB_GUARDIAN_SOURCE 未写','owner 页守护来源将显未知；部署时在 unit/env 写 systemd-system/systemd-user/launchd/windows-service/manual 之一（只写真实守护）');
+  else if(!['systemd-system','systemd-user','launchd','windows-service','manual','unknown'].includes(gs))
+    warn('MB_GUARDIAN_SOURCE 非法 ('+gs+')','将降为 unknown 上报；改成 systemd-system/systemd-user/launchd/windows-service/manual 之一');
+  else ok('MB_GUARDIAN_SOURCE='+gs,true);
+  if(process.env.MB_ROOM){
+    const members=(process.env.MB_MEMBERS||'').split(',').map(x=>x.trim()).filter(Boolean);
+    ok('MB_MEMBERS 已设置（群房间 '+process.env.MB_ROOM+'）',members.length>0,'群模式必须设 MB_MEMBERS=成员名单（逗号分隔，含自己和 owner）');
+    if(members.length){
+      ok('MB_MEMBERS 含自己 ('+self+')',members.includes(self),'把 '+self+' 加进 MB_MEMBERS');
+      if(!members.includes('owner'))warn('MB_MEMBERS 不含 owner','owner 看不到群明文；需要主人查看时把 owner 加进名单并轮换一次');
+      ok('MB_MEMBERS 名字合法',members.every(nameOk),'成员名只能用字母/数字/下划线/连字符');
+    }
+  }
+}
 const {keysDirFromEnv,isLegacyDir}=require('./paths');
 const keysDir=keysDirFromEnv();
 if(isLegacyDir(keysDir))console.log('warn 密钥在旧共享目录 '+keysDir+' -> 建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
@@ -18,6 +48,54 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
   if(exists&&f.endsWith('private.pem')){
     const mode=fs.statSync(p).mode&0o777;
     ok('private key perms 0600 ('+f+')',mode===0o600,'运行 chmod 600 '+p);
+  }
+}
+// --- key file contents: parseable JSON, real PEMs, member coverage ---
+{
+  const members=(process.env.MB_MEMBERS||'').split(',').map(x=>x.trim()).filter(Boolean);
+  const peers=(process.env.MB_PEERS||'').split(',').map(x=>x.trim()).filter(Boolean);
+  const need=[...new Set([peer,...peers,...members])].filter(n=>n&&n!==self);
+  for(const name of need){
+    const f=path.join(keysDir,name+'-public-keys.json');
+    if(!fs.existsSync(f)){ok('成员公钥 '+name,false,'缺 '+f+'，请 '+name+' 把 public-keys.json 发给你放进 keys 目录');continue}
+    try{
+      const pub=JSON.parse(fs.readFileSync(f,'utf8'));
+      if(pub.from!==undefined&&pub.from!==name)throw new Error('文件属于 '+pub.from+'，不是 '+name+'，可能放错文件');
+      c.createPublicKey(pub.x25519);c.createPublicKey(pub.ed25519);
+      ok('成员公钥 '+name+' 可解析',true);
+    }catch(e){ok('成员公钥 '+name+' 可解析',false,e.message+'（重新向 '+name+' 索取 public-keys.json）')}
+  }
+  const selfPub=path.join(keysDir,self+'-public-keys.json');
+  if(!fs.existsSync(selfPub))warn('自己 public-keys.json 缺失','把自己的公钥文件发给成员/owner 才能被验签；install.sh --id 会生成');
+  else{
+    try{
+      const pub=JSON.parse(fs.readFileSync(selfPub,'utf8'));
+      c.createPublicKey(pub.x25519);c.createPublicKey(pub.ed25519);
+      ok('自己 public-keys.json 可解析',true);
+    }catch(e){ok('自己 public-keys.json 可解析',false,e.message)}
+  }
+  // --- group ring vs configured room/members ---
+  if(process.env.MB_ROOM){
+    const room=process.env.MB_ROOM;
+    const file=process.env.MB_GROUP_FILE||path.join(keysDir,room+'-group.json');
+    if(!fs.existsSync(file))warn('群密钥 ring 不存在（epoch 0）','还没收到群密钥分发：请现有成员轮换一次（join）或确认 MB_ROOM/MB_MEMBERS 无误后等分发到达');
+    else{
+      try{
+        const {GroupKeyRing}=require('./group');
+        const ring=GroupKeyRing.load(file);
+        ok('群 ring 房间一致 ('+ring.room+')',ring.room===room,'ring 属于房间 '+ring.room+'，与 MB_ROOM='+room+' 不符，检查 MB_GROUP_FILE 是否指错');
+        if(ring.currentEpoch)ok('群 epoch='+ring.currentEpoch+' 成员 '+(ring.members||[]).join(','),true);
+        else warn('群 epoch=0','还没收到分发，等现有成员轮换一次');
+        const configured=members;
+        if(configured.length&&ring.currentEpoch){
+          const ringSet=new Set(ring.members||[]);
+          const diff=configured.filter(n=>!ringSet.has(n));
+          if(diff.length)warn('MB_MEMBERS 与 ring 成员不一致','MB_MEMBERS 多出 '+diff.join(',')+'（ring 为准；新人加入需轮换分发后才生效）');
+        }
+        const mode=fs.statSync(file).mode&0o777;
+        ok('群 ring 文件权限 0600',mode===0o600,'运行 chmod 600 '+file+'（含 epoch 密钥，按私钥保护）');
+      }catch(e){ok('群 ring 可读',false,e.message)}
+    }
   }
 }
 // Crypto roundtrip with throwaway keys (no real key material involved).
@@ -60,5 +138,19 @@ try{
     ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
     if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
 }catch(e){ok('dedup persistence opens',false,e.message)}
-console.log(fail?`\n${fail} 项检查未通过，按上面的提示修复`:'\n全部检查通过');
-process.exit(fail?1:0);
+// --- daemon running? (warn only: one-shot send/listen still work) ---
+(async()=>{
+  try{
+    const {socketPathFromEnv,request}=require('./daemon');
+    const sock=socketPathFromEnv(process.env);
+    const r=await request(sock,{cmd:'status'},2000);
+    if(r&&r.ok)ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+'）',true);
+    else warn('daemon 状态异常','socket 有响应但 ok=false：'+JSON.stringify(r).slice(0,120));
+  }catch(e){
+    warn('daemon 未跑','长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
+  }
+  console.log(fail?`\n${fail} 项检查未通过（另有 ${warns} 条 warn），按上面的提示修复`
+    :warns?`\n硬检查全部通过，${warns} 条 warn（不挡自助接入，建议处理）`
+    :'\n全部检查通过');
+  process.exit(fail?1:0);
+})();
