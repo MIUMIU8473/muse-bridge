@@ -129,7 +129,7 @@
   <span id="status">未连接</span>
 </div>
 
-<div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
+<div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
 <h2 style="font-size:16px">聚合（阻塞与待办一眼看）</h2>
 <div id="aggregate" aria-label="聚合状态"><span class="note">暂无成员数据（连接后显示在线/疑似/离线、队列、blocked/degraded/supervisor 异常、待审批、未ack/未读；无数据不误报在线）。</span></div>
 <h2 style="font-size:16px">成员</h2>
@@ -423,7 +423,7 @@ const MBView = (() => {
     if (scope === 'group') return '群聊 · owner 可读（持有群密钥时）';
     if (scope === 'project-private') return ownerVisible
       ? '项目私聊 · ownerVisible 已开启（只对开启后的新消息生效，owner 可读；关闭后开启期间的消息仍可被 owner 解密）'
-      : '项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；开启期间的旧消息仍可被 owner 解密）';
+      : '项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）';
     if (scope === 'personal-private') return '个人私聊 · 永不含 owner（owner 不可读）';
     throw new Error('unknown visibility scope: ' + scope);
   }
