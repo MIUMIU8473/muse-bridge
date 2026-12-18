@@ -24,6 +24,7 @@
 - [x] keep-online 闭环（supervisor 退避/degraded 慢重试、broker watchdog、残留锁回收，三端实测）
 - [x] 新人双轨自助（onboarding 群入房路径、doctor 缺口自检 warn/FAIL 分级）
 - [x] owner 三档查看收尾（visibility-change 签名事件 + project-private 发送开关 + UI 三档标签，PR #53/#56 已合并）
+- [x] 自助注册载体 C（仓库 Issue 申请 + 签名申请包校验 + 批准记录衔接 join store + 状态自查，PR #62/#63 已合并，只产生 pending）
 
 未做:
-- [ ] 自助注册平台
+- [ ] 自助注册真实申请人全流程演练（Issue 申请→批准→下一次轮换入房）
