@@ -58,11 +58,18 @@ const run = (args, env, input) => new Promise((resolve) => {
   genKeys(keysDir, 'mua');
   fs.writeFileSync(path.join(keysDir, 'miumiu-public-keys.json'),
     JSON.stringify(genKeys(root, 'peer')));
+  fs.writeFileSync(path.join(keysDir, 'owner-public-keys.json'),
+    JSON.stringify(genKeys(root, 'owner')));
   const env = { ...process.env,
     MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
     MB_KEYS_DIR: keysDir, MB_INBOX: path.join(root, 'inbox'),
     MB_BROKER: 'wss://127.0.0.1:9/mqtt', HTTPS_PROXY: '',
     MB_DAEMON_SOCKET: path.join(root, 'daemon.sock'),
+    // Audit file pointing at a directory: record() throws, so the
+    // visibility-change audit failure must surface in daemon stderr
+    // (regression: it used to be swallowed by catch(e){}).
+    MB_AUDIT_FILE: root,
+    MB_VISIBILITY_FILE: path.join(root, 'visibility.json'),
     MB_BROKER_RECONNECT_UNIT_MS: '50' };
   delete env.MB_ROOM;
 
@@ -117,6 +124,17 @@ const run = (args, env, input) => new Promise((resolve) => {
     });
     const bad = await request(env.MB_DAEMON_SOCKET, { cmd: 'nope' }, 5000);
     check('unknown cmd rejected', () => assert.strictEqual(bad.ok, false));
+    const vis = await request(env.MB_DAEMON_SOCKET,
+      { cmd: 'visibility', peer: 'miumiu', ownerVisible: true }, 15000);
+    for (let i = 0; i < 30 &&
+      !daemonErr.includes('visibility-change 审计记录失败'); i++)
+      await new Promise(r => setTimeout(r, 100));
+    check('visibility-change audit failure is logged, not silent', () => {
+      assert.ok(daemonErr.includes(
+        'visibility-change 审计记录失败 (audit, actor=mua ' +
+        'scope=project-private peer=miumiu)'), daemonErr);
+      assert.strictEqual(vis.ownerVisible, true);
+    });
     const stopped = await run(['stop'], env);
     check('stop accepted', () => assert.strictEqual(stopped.code, 0));
     await new Promise(r => daemon.on('exit', r));
@@ -132,7 +150,8 @@ const run = (args, env, input) => new Promise((resolve) => {
         await new Promise(r => setTimeout(r, 100));
       const status3 = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
       check('queue persists across daemon restart', () => {
-        assert.strictEqual(status3.queueRemaining, 1);
+        // hello + the queued visibility-change event above
+        assert.strictEqual(status3.queueRemaining, 2);
         const q = fs.readFileSync(path.join(root, 'outbox-queue.json'), 'utf8');
         assert.ok(q.includes('payload=') && !q.includes('hello daemon'));
       });
