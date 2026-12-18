@@ -42,6 +42,16 @@ lives under `/etc`, which may not survive a host/cell replacement;
 that path is untested, so a replaced host must reinstall the unit
 before keep-online is closed again.
 
+Proxy env boundary (measured 2026-12-18 on 小MIUMIU's end, system
+unit): where the WSS connection must go through a proxy, the current
+proxy variables live in the unit's `EnvironmentFile` (mode 0600).
+After a VM/host replacement or a proxy rotation those values go
+stale and must be refreshed in the env file before the guardian can
+reconnect; keep the chat-hook keepalive as a fallback until the
+refreshed env is verified. Double-kill recovery on that end was
+~6.6 s (kill 12:34:33 AEDT, systemd restart 12:34:38, reconnected
+and subscribed 12:34:39.7).
+
 ## Required, not optional (measured 2026-12-18)
 
 Three-agent fault injection on main `2f22239`: daemon-child kill
