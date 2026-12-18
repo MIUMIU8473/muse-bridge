@@ -164,4 +164,23 @@ check('systemd guardian claimed but unit missing warns, not FAIL', () => {
   assert.doesNotMatch(r4.out, /guardian unit 文件不存在|MB_UNIT_FILE 未设置/);
 });
 
+check('legacy shared keys dir warn is counted in the summary', () => {
+  const f = fixture();
+  // isLegacyDir keys off os.homedir() ($HOME): stage the fixture keys
+  // under $HOME/workspace/muse-bridge-shared/keys to trigger it.
+  const legacy = path.join(f.dir, 'workspace', 'muse-bridge-shared', 'keys');
+  fs.mkdirSync(legacy, { recursive: true });
+  for (const name of fs.readdirSync(f.keys))
+    fs.copyFileSync(path.join(f.keys, name), path.join(legacy, name));
+  const r = run({ ...base(f), HOME: f.dir, MB_KEYS_DIR: legacy });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn 密钥在旧共享目录/);
+  // every printed warn line must be in the summary count (doctor.js:95
+  // used to console.log directly and undercount by 1, 2026-12-19)
+  const printed = r.out.split('\n').filter(l => l.startsWith('warn ')).length;
+  const m = r.out.match(/硬检查全部通过，(\d+) 条 warn/);
+  assert.ok(m, r.out);
+  assert.strictEqual(Number(m[1]), printed, r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
