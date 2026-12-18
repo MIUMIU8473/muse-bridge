@@ -13,7 +13,11 @@ set -u
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
 SYSTEMCTL="${MB_SYSTEMCTL:-systemctl}"
 UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
-PING_CMD="${MB_DAEMON_PING:-node client/daemon.js ping}"
+# Default ping must be an absolute repo path: hooks/timers may run
+# with cwd=/ (measured 2026-12-19, relative path made a healthy
+# daemon look dead and verdict report-human).
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+PING_CMD="${MB_DAEMON_PING:-node $REPO/client/daemon.js ping}"
 
 unit_present=0; unit_active=0; daemon_ok=0
 [ -f "$UNIT_FILE" ] && unit_present=1

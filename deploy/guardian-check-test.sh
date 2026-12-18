@@ -2,6 +2,7 @@
 # Four-combination test for guardian-check.sh using fakes.
 set -u
 cd "$(dirname "$0")/.."
+REPO_ROOT="$PWD"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 touch "$TMP/unit.service"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/systemctl-ok"
@@ -42,5 +43,14 @@ run_age "heartbeat 120 stale"     "120"                  20 report-human
 run_age "heartbeat octal 008"     "008"                  0  ok
 run_age "heartbeat octal 009"     "009"                  0  ok
 run_age "heartbeat octal +008"    "+008"                 0  ok
+# cwd=/ must not break the default ping (relative-path regression):
+# fake node in PATH succeeds only if handed an absolute daemon path.
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\ncase "$1" in /*/client/daemon.js) [ "$2" = ping ] ;; *) exit 1 ;; esac\n' > "$TMP/bin/node"
+chmod +x "$TMP/bin/node"
+out="$(cd / && PATH="$TMP/bin:$PATH" MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_HEARTBEAT_AGE_S=5 "$REPO_ROOT/deploy/guardian-check.sh")"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q "verdict=ok"; then
+  echo "ok - default ping absolute from cwd=/"; pass=$((pass+1))
+else echo "FAIL - default ping cwd=/ code=$code out=$out"; fail=$((fail+1)); fi
 echo "guardian-check-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
