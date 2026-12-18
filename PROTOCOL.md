@@ -568,7 +568,10 @@ file prevents duplicate supervisors, and a daemon not started by
 the supervisor is not adopted. A stale lock whose recorded PID is
 dead or has been reused by an unrelated live process is reclaimed
 automatically instead of blocking startup (measured ~1.98 s,
-2026-12-18); only a lock held by a live supervisor blocks.
+2026-12-18); only a lock held by a live supervisor blocks. The
+holder check verifies `/proc/<pid>/cmdline` on Linux; without
+`/proc` (e.g. macOS) it falls back to PID liveness alone, so a
+reused PID can still block there.
 `status` reports `supervised` and
 `lastPeerBinding` (whether
 the peer's last signed payload carried `mid`/`mts`), which is the
