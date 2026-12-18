@@ -29,6 +29,21 @@ const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
   else if(!['systemd-system','systemd-user','launchd','windows-service','manual','unknown'].includes(gs))
     warn('MB_GUARDIAN_SOURCE 非法 ('+gs+')','将降为 unknown 上报；改成 systemd-system/systemd-user/launchd/windows-service/manual 之一');
   else ok('MB_GUARDIAN_SOURCE='+gs,true);
+  // proxy: broker WSS often must go through a proxy; a unit env
+  // missing the proxy vars revives a daemon that cannot connect
+  // (TLS EPROTO, measured 2026-12-18). Name it, don't fake green.
+  const proxy=process.env.HTTPS_PROXY||process.env.https_proxy;
+  if(proxy&&!process.env.NODE_USE_ENV_PROXY)
+    warn('代理变量不齐','HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设；systemd unit 的 EnvironmentFile 要带齐代理变量（HTTPS_PROXY 等），VM/代理轮换后刷新');
+  else if(proxy)ok('代理变量已设',true);
+  // inbox must exist and be writable, else messages vanish
+  {
+    const {inboxFromEnv}=require('./paths');
+    const inbox=inboxFromEnv();
+    let writable=false;
+    try{fs.accessSync(inbox,fs.constants.W_OK);writable=fs.statSync(inbox).isDirectory()}catch(e){}
+    ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）');
+  }
   if(process.env.MB_ROOM){
     const members=(process.env.MB_MEMBERS||'').split(',').map(x=>x.trim()).filter(Boolean);
     ok('MB_MEMBERS 已设置（群房间 '+process.env.MB_ROOM+'）',members.length>0,'群模式必须设 MB_MEMBERS=成员名单（逗号分隔，含自己和 owner）');
@@ -144,7 +159,18 @@ try{
     const {socketPathFromEnv,request}=require('./daemon');
     const sock=socketPathFromEnv(process.env);
     const r=await request(sock,{cmd:'status'},2000);
-    if(r&&r.ok)ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+'）',true);
+    if(r&&r.ok){
+      ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+'）',true);
+      // clock skew: supervisor/health timestamps far from local now
+      // mean presence freshness judgements will lie (warn only)
+      const stamps=[r.supervisor&&r.supervisor.updatedAt,
+        r.health&&r.health.updatedAt].filter(Boolean)
+        .map(t=>Date.parse(t)).filter(Number.isFinite);
+      const skew=stamps.length?Math.max(...stamps.map(t=>Math.abs(Date.now()-t))):0;
+      if(skew>5*60*1000)warn('时钟偏差过大','daemon/supervisor 时间与本机差 '+(skew/60000).toFixed(1)+' 分钟，presence 新鲜度会失真，先校时（NTP）');
+      const future=(r.presence||[]).filter(m=>m.lastSeen&&Date.parse(m.lastSeen)-Date.now()>5000);
+      if(future.length)warn('presence 时间在未来','成员 '+future.map(m=>m.id).join(',')+' 的 lastSeen 超前本机 >5s，时钟不一致，先校时');
+    }
     else warn('daemon 状态异常','socket 有响应但 ok=false：'+JSON.stringify(r).slice(0,120));
   }catch(e){
     warn('daemon 未跑','长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');

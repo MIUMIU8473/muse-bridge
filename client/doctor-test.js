@@ -39,7 +39,8 @@ const base = (f) => ({ MB_TOPIC: 'test-topic', MB_SELF: 'newmuse',
   MB_DEDUP_FILE: path.join(f.dir, 'dedup.json'),
   MB_DAEMON_SOCKET: path.join(f.dir, 'daemon.sock'),
   MB_ROOM: '', MB_MEMBERS: '', MB_PEERS: '', MB_BROKER: '',
-  MB_GUARDIAN_SOURCE: '', MB_ENDPOINT: '' });
+  MB_GUARDIAN_SOURCE: '', MB_ENDPOINT: '', MB_INBOX: f.dir,
+  HTTPS_PROXY: '', https_proxy: '', NODE_USE_ENV_PROXY: '' });
 
 check('clean newcomer setup passes; guardian/daemon are warn not FAIL', () => {
   const f = fixture();
@@ -87,6 +88,16 @@ check('group ring mismatch/epoch0 reported in plain language', () => {
     MB_MEMBERS: 'newmuse,miumiu' });
   assert.strictEqual(r.status, 1, r.out);
   assert.match(r.out, /FAIL 群 ring 房间一致 \(other-room\)/);
+});
+
+check('proxy/inbox gaps named (unit env lesson)', () => {
+  const f = fixture();
+  let r = run({ ...base(f), HTTPS_PROXY: 'http://127.0.0.1:9' });
+  assert.match(r.out, /warn 代理变量不齐/);
+  r = run({ ...base(f), MB_INBOX: path.join(f.dir, 'nope', 'inbox') });
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL MB_INBOX 可写/);
+  assert.match(r.out, /mkdir -p/);
 });
 
 console.log(`doctor-test: ${n} passed`);
