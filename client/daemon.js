@@ -538,8 +538,20 @@ function serve() {
   // lastAckAt/lastPresenceAt, disconnectedSince/reconnectAttempts/
   // degradedReason, wall+monotonic. `connected` (legacy status/send
   // gate) is exactly brokerConnected && subscribed.
+  // Seed cumulative disconnect counters from the supervisor state
+  // file (written every heartbeat with the health snapshot), so
+  // observability counts survive daemon restarts. Bad/missing
+  // values seed 0; never trust non-integer or negative counts.
+  let healthSeed = {};
+  try {
+    const st = JSON.parse(fs.readFileSync(
+      supervisorPaths(socketPath).state, 'utf8'));
+    if (st && st.health) healthSeed = {
+      disconnectCount: st.health.disconnectCount,
+      totalOutageMs: st.health.totalOutageMs };
+  } catch (e) {}
   const health = new keepalive.HealthTracker(
-    { endpoint: presenceCfg.endpoint });
+    { endpoint: presenceCfg.endpoint, ...healthSeed });
   const syncConnected = () => { connected = health.healthy; };
   const presenceMembers = [...new Set([...peers,
     ...(group ? (groupwire.approvedMembers(group) || []) : [])])]
@@ -645,7 +657,8 @@ function serve() {
     if (shuttingDown || reconnectTimer) return;
     const attempt = health.reconnectAttempts + 1;
     const delayMs = keepalive.brokerReconnectDelayMs(attempt, brokerCfg);
-    console.error('[daemon] broker 断开，' + delayMs + 'ms 后第 ' + attempt +
+    console.error(new Date().toISOString() +
+      ' [daemon] broker 断开，' + delayMs + 'ms 后第 ' + attempt +
       ' 次重连（独立退避，不计 crash-loop）');
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -681,7 +694,10 @@ function serve() {
       }
       subscribeAttempts = 0;
       health.onSubscribed(); syncConnected();
-      console.error('[daemon] 已连接并订阅 ' + new Date().toISOString());
+      console.error(new Date().toISOString() +
+        ' [daemon] 已连接并订阅 disconnectCount=' +
+        health.disconnectCount + ' totalOutageMs=' +
+        health.totalOutageMs);
       if (presenceCfg.enabled) {
         for (const t of refreshPresenceTopics())
           client.subscribe(t, { qos: 1 });
@@ -697,7 +713,8 @@ function serve() {
   const onBrokerDown = (err) => {
     const was = health.brokerConnected || health.subscribed;
     health.onDisconnected(err); syncConnected();
-    if (was) console.error('[daemon] broker 已断开 disconnectedSince=' +
+    if (was) console.error(new Date().toISOString() +
+      ' [daemon] broker 已断开 disconnectedSince=' +
       health.snapshot().disconnectedSince);
     scheduleBrokerReconnect();
   };

@@ -90,6 +90,33 @@ check('health split: connected != subscribed, degraded reasons, clocks', () => {
   assert.strictEqual(h.snapshot().disconnectedSince, since);
 });
 
+check('health cumulative disconnectCount/totalOutageMs with seed', () => {
+  let t = 2000000;
+  // Seeded from supervisor state; startup before first subscribe is
+  // not counted as an outage, repeated down events count once.
+  const h = new HealthTracker({ now: () => t, mono: () => 0,
+    disconnectCount: 7, totalOutageMs: 12345 });
+  t += 4000; h.onSubscribed();
+  let s = h.snapshot();
+  assert.strictEqual(s.disconnectCount, 7);
+  assert.strictEqual(s.totalOutageMs, 12345);
+  t += 1000; h.onDisconnected();
+  t += 500; h.onDisconnected(); // repeat: no double count
+  s = h.snapshot();
+  assert.strictEqual(s.disconnectCount, 8);
+  assert.strictEqual(s.totalOutageMs, 12345); // until recovery
+  t += 2500; h.onSubscribed();
+  s = h.snapshot();
+  assert.strictEqual(s.disconnectCount, 8);
+  assert.strictEqual(s.totalOutageMs, 12345 + 3000);
+  assert.strictEqual(s.lastOutageMs, 3000);
+  // Bad seeds fall back to 0, never negative/non-integer counts.
+  const bad = new HealthTracker({ disconnectCount: -1,
+    totalOutageMs: 1.5 });
+  assert.strictEqual(bad.snapshot().disconnectCount, 0);
+  assert.strictEqual(bad.snapshot().totalOutageMs, 0);
+});
+
 check('stable gate: 120s brokerConnected+subscribed, monotonic, once', () => {
   let mono = 0;
   const gate = new StableHealthGate(120000, () => mono);
