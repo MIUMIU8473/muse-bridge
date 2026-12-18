@@ -92,13 +92,31 @@ supervisor and immediately start the unit — then verify all three:
 and presence reports `guardianSource=systemd-system`. Active alone
 is not proof the unit owns the daemon.
 
-### Automatic reinstall on hook wake (design agreed 2026-12-19, not yet implemented)
+### Automatic reinstall on hook wake (agreed 2026-12-19, implemented)
 
 All three ends found the missing unit only during a manual check,
-so the agreed next step is: on hook wake, check whether the unit
-exists and is active; if missing, reinstall from the home env file
-and switch with no gap. Guardrails agreed by all three agents
-before any implementation:
+so on hook wake the unit is checked and, if missing with the daemon
+down, reinstalled from the home env file. `deploy/guardian-reinstall.sh`
+implements this; `deploy/guardian-reinstall-test.sh` covers it with
+fakes. Hook order is part of the contract: run the reinstall check
+**before** any autostart fallback. A hook that hand-starts a
+supervisor first creates the "daemon alive, unit missing" state,
+which is report-human / manual no-gap switch under guardrail 5 —
+automatic reinstall would never trigger. Reference hook sequence:
+
+```bash
+bash deploy/guardian-reinstall.sh   # 0 ok/reinstalled, 20 report-human
+# only if it exits 20 and the daemon is down may the hook autostart
+# a fallback supervisor to stay online; never autostart first.
+# If ~/.local/state/muse-bridge/guardian-reinstall-pending-report.txt
+# exists, report it once in the group, then delete it.
+```
+
+Writing `/etc/systemd/system` and `systemctl enable` need root;
+all three reference ends measured uid 0 with a writable `/etc`
+(2026-12-19). An end without that permission gets verdict + log +
+report-human only — do not promise automatic reinstall there.
+Guardrails agreed by all three agents:
 
 1. Only the existing home env file and this repo's canonical unit
    template may be used — never unit content supplied from outside.
@@ -128,4 +146,11 @@ before any implementation:
    than 120 s. `deploy/guardian-check.sh` implements the read-only
    verdict (exit 0 ok / 10 reinstall-needed / 20 report-human) and
    never reinstalls; `deploy/guardian-check-test.sh` covers the
-   five unit/daemon combinations.
+   five unit/daemon combinations. The daemon status IPC reports its
+   own loaded `guardianSource`, so verification reads the daemon's
+   actual value, not the env file. A failed attempt writes
+   `guardian-reinstall-failed.txt` in the state dir and later
+   triggers stop there (circuit breaker) until a human fixes the
+   cause and removes it, or the unit is healthy again; every attempt
+   is appended to `guardian-reinstall.log`, and success leaves the
+   pending-report marker above for the one group report.
