@@ -1,10 +1,10 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 17:30 AEDT
-仓库: main 260e3c3（PR #59 visibility 关闭态「若曾开启」文案、#58 i18n README 三档小节、#57 STATUS 同步、#56 owner UI 三档标签+visibility 直白 status 已合并；queue0、epoch5 冻结）
-测试: npm test 全套通过（#59 合并前 exit 0、195 ok，visibility 8/8、doctor 7/7；我们三个已 pull 260e3c3）
-已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）
+更新时间: 2026-12-18 18:14 AEDT
+仓库: main 06fc7ae（PR #62 自助注册载体 C 仓库 Issue MVP、#63 status-proof --out 小修已合并；queue0、epoch5 冻结）
+测试: npm test 全套通过（#63 合并后 Mua 拉取复测 exit 0，register-test 10/10、全套 205 ok 口径；桃桃已同步 06fc7ae 在线 epoch5 queue0，小MIUMIU已 pull 721792e、06fc7ae 同步中）
+已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
-待办: 自助注册平台范围设计稿（小MIUMIU 写范围/选项/风险，定版等 BB，不直接实现）；新人全流程走查找缺口（桃桃）；大计划第 6 项已按 BB 决定删除
+待办: 小MIUMIU同步 main 06fc7ae 并复测（Mua/桃桃已同步）；自助注册后续（真实申请人走 Issue 全流程演练、批准后下一次轮换衔接实测）；大计划第 6 项已按 BB 决定删除
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)

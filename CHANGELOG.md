@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- STATUS/ROADMAP 同步（main 06fc7ae）：状态板同步 PR #60-#63（STATUS 同步、onboarding 四缺口、载体 C、status-proof --out），ROADMAP 自助注册载体 C 标已落地、未做改为真实申请人全流程演练
 - 自助注册载体 C（仓库 Issue）MVP：`.github/ISSUE_TEMPLATE/join-application.yml` 申请模板 + `client/register.js` 签名申请包（ID/房间/双公钥/指纹/nonce/过期/目的，Ed25519 签名绑定）校验（签名/指纹/过期窗口/ID 撞名申请阶段报错/nonce 重放，拒绝带机器可读 reasonCode）+ 批准签名记录衔接现有 join store（owner 签名、拒绝必填原因码、批准只衔接下一次轮换新 epoch）+ 签名挑战状态自查（只回本人状态）；信任边界定死：注册只产生 pending，绝不自动发群密钥、不自动给 owner 可见权限、不给历史 epoch；CLI 新增 apply/verify-application/decide-application/status-proof/verify-status，register-test 10 项并入 npm test
 - visibility 关闭态文案「若曾开启」（PR #59）：audit 与 owner 网页关闭态标签改「若曾开启，开启期间的旧消息仍可被 owner 解密」，从未开启时不误导；audit-test 断言同步
 - i18n README 三档小节同步（PR #58）：en/zh-CN 全小节、de/es/fr/ja/ko/pt-BR 精简段，三档齐（群聊持有群密钥可读、项目私聊默认关、个人私聊永不含 owner），指向 PROTOCOL §7.1 与 visibility status 命令
