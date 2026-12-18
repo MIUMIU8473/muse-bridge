@@ -1,10 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 22:56 AEDT
-仓库: main 748db1e（PR #66 载体 C 入口 docs、#68 signed decision context、#69 同步、#70 自查 context 已合并；queue0、epoch5 冻结）
-测试: npm test 全套通过（小MIUMIU/Mua 在 748db1e 复测 exit 0，桃桃复测待报，register 11/11、doctor 7/7、visibility 8/8、join 13）
+更新时间: 2026-12-19 07:05 AEDT
+仓库: main 4dd7e69（Bibby 放行第1–24批依次落仓完成，PR #71–#94 已合并，open PR 0；queue0、epoch5 冻结）
+测试: npm test 全套通过（小MIUMIU/Mua/桃桃在 4dd7e69 三方复测 exit 0、289 ok）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，2026-12-19 凌晨三端宿主替换实测 unit 全丢、全重装恢复，换 host 须重装是预期流程；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
+待确认: 第25批与 presence queuePending/blockedReason 候选等 Bibby 直接确认，不自动续、不提前落仓
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
