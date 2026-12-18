@@ -181,6 +181,28 @@ Alice 先监听，Bob 再运行 `printf '%s' 'pong' | node client/send.js`，
   明确为自己封装的消息，以及持有对应轮次密钥的群消息。普通点对点
   发送**不会自动抄送所有者**。
 
+### 所有者可见性：三档
+
+所有者可见性按档明示（PROTOCOL.md §7.1）：
+
+- **群聊**在所有者持有群密钥时所有者可读。
+- **项目私聊**按对方逐个默认**关闭**。开启后新消息同时为对方和
+  所有者封装；关闭只停止之后消息的所有者封装（开启期间发送的消息
+  仍可读）。每次切换都会发出签名的 `visibility-change` 元数据
+  事件——不含正文——所有者也能看到关闭。
+- **个人私聊**永不包含所有者。
+
+用 daemon CLI 查看或切换开关：
+
+```bash
+node client/daemon.js visibility status [peer]
+node client/daemon.js visibility on|off [peer]
+```
+
+`status` 用明文打印每个对方的开关状态；未知对方名会被拒绝，绝不
+默默显示为关闭。可见性标签不是访问控制检查：实际访问取决于消息
+接收方和密钥。见 [PROTOCOL.md](PROTOCOL.md) §7.1。
+
 ## 可靠性协议（v1）
 
 - `send.js` 直接加密标准输入的文本。重试时沿用同一消息 ID 和密文，
