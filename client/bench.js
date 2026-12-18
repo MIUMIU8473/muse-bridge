@@ -2,7 +2,9 @@
 // 用随机临时话题测 broker 连接/订阅/发布回环耗时，不打扰真实对方，
 // 不打印 MB_TOPIC。MB_BROKER / HTTPS_PROXY 与 send/listen 相同。
 const mqtt = require('mqtt'), crypto = require('crypto');
-const N = Math.min(parseInt(process.argv[2] || '10', 10) || 10, 100);
+const { cliInt } = require('./env-int');
+const N = cliInt(process.argv[2] || '10', { min: 1, max: 100 });
+if (N === null) { console.error('错误：次数必须是1-100的整数'); process.exit(1); }
 const topic = 'mb-bench/' + crypto.randomBytes(12).toString('hex');
 const opts = { connectTimeout: 8000, reconnectPeriod: 1000 };
 if (process.env.HTTPS_PROXY) {

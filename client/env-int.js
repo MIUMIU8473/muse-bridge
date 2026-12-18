@@ -27,4 +27,12 @@ function envInt(env, name, fallback, opts = {}) {
   if (!Number.isSafeInteger(n) || n < min || n > max) { warn(); return fallback; }
   return n;
 }
-module.exports = { envInt };
+// Strict CLI integer: returns null on anything but a plain
+// non-negative integer literal within [min, max].
+function cliInt(raw, opts = {}) {
+  const min = opts.min ?? 0, max = opts.max ?? 2147483647;
+  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+}
+module.exports = { envInt, cliInt };
