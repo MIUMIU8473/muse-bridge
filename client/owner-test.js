@@ -78,6 +78,16 @@ try {
   assert.deepStrictEqual(viewMessage(sent, {keysDir: dir}), {from: 'owner', text: 'owner instruction'});
   console.log('owner send OK (both peers + owner decrypt)');
 
+  // Swapped owner private keys / mislabelled sender public file rejected.
+  const edPem = fs.readFileSync(path.join(dir, 'owner-ed25519-private.pem'), 'utf8');
+  const xPem = fs.readFileSync(path.join(dir, 'owner-x25519-private.pem'), 'utf8');
+  fs.writeFileSync(path.join(dir, 'owner-x25519-private.pem'), edPem);
+  assert.throws(() => joinOwner({keysDir: dir}), /expected x25519/);
+  fs.writeFileSync(path.join(dir, 'owner-x25519-private.pem'), xPem);
+  const muaPub = pub('mua');
+  fs.writeFileSync(path.join(dir, 'mua-public-keys.json'),
+    JSON.stringify({ ...muaPub, from: 'mallory' }));
+  assert.throws(() => viewMessage(wire, {keysDir: dir, sender: 'mua'}), /from mismatch/);
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});

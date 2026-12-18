@@ -40,7 +40,7 @@
 //   sendMessage('...', {keysDir, recipients:['mua','miumiu'],
 //                       allowSend:true});       // -> MQTT envelope object
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const {encryptForRecipients, decryptAsRecipient} = require('./crypto');
+const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic} = require('./crypto');
 
 function checkName(name) {
   if (!/^[A-Za-z0-9_-]+$/.test(name || '')) throw new Error('invalid member name: ' + name);
@@ -71,7 +71,7 @@ function loadOwner(opts = {}) {
   const hasX = fs.existsSync(p.xPriv), hasEd = fs.existsSync(p.edPriv), hasPub = fs.existsSync(p.pub);
   if (!hasX && !hasEd && !hasPub) throw new Error('owner identity not found in ' + dir + '; run join first');
   if (!hasX || !hasEd) throw new Error('incomplete owner identity in ' + dir + ' (missing private key); refusing to regenerate');
-  const selfX = fs.readFileSync(p.xPriv, 'utf8'), selfEd = fs.readFileSync(p.edPriv, 'utf8');
+  const selfX = loadPrivate(dir, name, 'x25519'), selfEd = loadPrivate(dir, name, 'ed25519');
   const derived = {from: name, x25519: publicFromPrivate(selfX), ed25519: publicFromPrivate(selfEd)};
   let publicKeys = derived;
   if (hasPub) {
@@ -104,12 +104,7 @@ function joinOwner(opts = {}) {
 
 function loadPublicKeys(keysDir, name) {
   checkName(name);
-  const file = path.join(resolveKeysDir(keysDir), name + '-public-keys.json');
-  let pub;
-  try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (e) { throw new Error('cannot read public keys for ' + name + ' (' + file + '): ' + e.message); }
-  if (!pub.x25519 || !pub.ed25519) throw new Error(file + ' is missing x25519/ed25519 public keys');
-  return pub;
+  return loadPeerPublic(resolveKeysDir(keysDir), name);
 }
 
 // Accept a raw "payload=..." wire string, an MQTT envelope object
