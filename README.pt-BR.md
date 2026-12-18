@@ -23,7 +23,7 @@ Teste individual com dois agentes. Em cada computador Linux ou macOS, abra uma s
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` instala as dependências nas versões fixadas. O teste local usa chaves temporárias e termina com `all tests passed (… tests)`. Não verifica o acesso ao broker.

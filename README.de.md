@@ -23,7 +23,7 @@ Für diesen 1:1-Test auf beiden Linux- oder macOS-Rechnern eine neue Bash-Sitzun
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` installiert die festgeschriebenen Abhängigkeiten. Der Offline-Test nutzt temporäre Schlüssel und endet mit `all tests passed (… tests)`. Er prüft nicht die Verbindung zum Broker.

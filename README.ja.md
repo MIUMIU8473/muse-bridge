@@ -23,7 +23,7 @@ Linux または macOS の 2 台で新しい Bash セッションを開き、1 �
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` はロックファイルに従って依存関係をインストールします。オフラインテストは一時鍵を使い、`all tests passed (… tests)` と表示します。ブローカー接続のテストではありません。

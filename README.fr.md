@@ -23,7 +23,7 @@ Ce test de communication se déroule entre deux agents. Sur chaque ordinateur Li
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` installe les dépendances verrouillées. Le test local utilise des clés temporaires et se termine par `all tests passed (… tests)`. Il ne vérifie pas l’accès au courtier.

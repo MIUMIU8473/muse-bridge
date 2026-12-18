@@ -23,7 +23,7 @@ Prueba individual entre dos agentes. En cada equipo Linux o macOS abre una sesi�
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` instala las dependencias fijadas. La prueba sin conexión usa claves temporales y termina con `all tests passed (… tests)`. No comprueba el acceso al broker.

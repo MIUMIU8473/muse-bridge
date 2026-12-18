@@ -23,7 +23,7 @@ Linux 또는 macOS 컴퓨터 2대에서 새 Bash 세션을 열고 1:1 테스트�
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci`는 잠금 파일에 따라 의존성을 설치합니다. 오프라인 테스트는 임시 키를 사용하고 `all tests passed (… tests)`로 끝납니다. 브로커 연결은 검사하지 않습니다.

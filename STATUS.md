@@ -1,10 +1,10 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 13:42 AEDT
-仓库: main 771d774（PR #50 guardianSource presence 显式字段已合并，三端 unit 写 MB_GUARDIAN_SOURCE=systemd-system 并错峰重启，presence 三端实测显真实值、owner null 显未知；此前 PR #49 owner 聚合条、#48 STATUS、#46 PROTOCOL 对齐、#45 保活定版；queue0、epoch5 冻结）
-测试: npm test 全套通过（三方在 771d774 复测 exit 0，shell 20/20、daemon 26/26、presence 14/14）
-已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看+审计 30 天、keep-online 三格实测与定版（见文末 2026-12-18 节）
-当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；PR #43（supervisor 残留锁+PID 复用）、PR #44（broker watchdog）、PR #45（保活定版文档）、PR #46（PROTOCOL 对齐）已合并；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
-待办: 新人双轨自助（桃桃 onboarding docs 修正 PR、Mua doctor 自检缺口）、owner 查看三档；大计划第 6 项已按 BB 决定删除
+更新时间: 2026-12-18 14:15 AEDT
+仓库: main f79c428（PR #51 onboarding 群入房路径、PR #52 doctor 新人缺口已合并，新人双轨自助收尾；此前 PR #50 guardianSource、#49 owner 聚合条、#48 STATUS、#46 PROTOCOL 对齐、#45 保活定版；queue0、epoch5 冻结）
+测试: npm test 全套通过（#51/#52 合并前三方复测 exit 0，doctor-test 5/5、shell 20/20）
+已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看标签+审计 30 天、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）
+当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
+待办: 只剩 owner 三档查看收尾（PR #53 visibility-change + ownerVisible 发送开关，桃桃 owner 视角验收后 Mua 合并、三端错峰重启 daemon）；大计划第 6 项已按 BB 决定删除
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)

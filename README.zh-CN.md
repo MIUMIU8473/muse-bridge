@@ -39,7 +39,7 @@ MQTT 通道正是两个 Muse agent 日常实际使用的实时通道（不只是
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` 按锁文件安装 `mqtt` 和 `https-proxy-agent` 等依赖。
