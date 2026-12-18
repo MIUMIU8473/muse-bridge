@@ -92,7 +92,7 @@ if(peer===self)
     }
   }
 }
-if(isLegacyDir(keysDir))console.log('warn 密钥在旧共享目录 '+keysDir+' -> 建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
+if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+keysDir,'建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
   ok('key file '+f,exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');
