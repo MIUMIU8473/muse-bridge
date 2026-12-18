@@ -10,7 +10,7 @@ const { OfflineQueue } = require('./queue');
 const { loadKeys, encryptText } = require('./crypto');
 const {
   AckTracker, flushQueue, enqueueMessage, openQueue, queueEnabled,
-  queueFileFromEnv, nextFlushDelayMs, makePublish,
+  queueFileFromEnv, nextFlushDelayMs, makePublish, makeSameErrorLogger,
 } = require('./outbox');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-outbox-'));
@@ -270,6 +270,24 @@ test('send.js: MB_QUEUE=0 keeps pre-v0.2 behaviour (exit 1, no queue file)', () 
   const r = runClient('send.js', [], { ...deadBrokerEnv, MB_QUEUE: '0', MB_QUEUE_FILE: queueFile }, 'hi');
   assert.equal(r.status, 1, r.stderr);
   assert.ok(!fs.existsSync(queueFile));
+});
+
+test('makeSameErrorLogger: same poll error logs once, change/reset re-logs', () => {
+  const lines = [];
+  const report = makeSameErrorLogger('queue poll: ', (s) => lines.push(s));
+  // Persistent failure across poll ticks: one line, no spam.
+  assert.equal(report(new Error('queue file corrupt')), true);
+  assert.equal(report(new Error('queue file corrupt')), false);
+  assert.equal(report(new Error('queue file corrupt')), false);
+  assert.deepEqual(lines, ['queue poll: queue file corrupt']);
+  // Changed message logs again; repeats of it are suppressed.
+  assert.equal(report(new Error('permission denied')), true);
+  assert.equal(report(new Error('permission denied')), false);
+  assert.equal(lines.length, 2);
+  // After a successful poll (reset), recurrence logs anew.
+  report.reset();
+  assert.equal(report(new Error('permission denied')), true);
+  assert.equal(lines.length, 3);
 });
 
 test('listen.js: broker unreachable -> exit 3, queued item untouched', () => {
