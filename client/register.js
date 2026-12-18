@@ -334,6 +334,10 @@ function decisionSigningBytes(d) {
     applicationPackageHash: d.applicationPackageHash,
     decision: d.decision, reasonCode: d.reasonCode,
     decidedBy: d.decidedBy, decidedAt: d.decidedAt,
+    // Omitted for production so pre-context records keep verifying
+    // byte-for-byte; present (and signed) for rehearsals, so a
+    // rehearsal approval can never be passed off as production.
+    ...(d.context ? { context: d.context } : {}),
     signerPublicKey: d.signerPublicKey, grants: d.grants,
   }));
 }
@@ -372,8 +376,13 @@ function decideApplication(store, recordId, decision, opts) {
       'decision must be signed with the owner Ed25519 private key');
   const signerPublicKey = crypto.createPublicKey(signer)
     .export({ type: 'spki', format: 'pem' });
+  if (o.context !== undefined && o.context !== null &&
+      !['production', 'rehearsal'].includes(o.context))
+    throw codedError('malformed_package',
+      'context must be production|rehearsal');
   const { record, changed } = store.decide(recordId, decision, {
     decidedBy: 'owner', note: o.note || null,
+    context: o.context || null,
     now: o.now ? new Date(o.now) : undefined,
     override: o.override,
     reasonCode: decision === 'rejected' ? reasonCode : null,
@@ -385,7 +394,10 @@ function decideApplication(store, recordId, decision, opts) {
     applicationPackageHash:
       (record.application && record.application.packageHash) || null,
     decision, reasonCode, decidedBy: 'owner',
-    decidedAt: record.decidedAt, signerPublicKey,
+    decidedAt: record.decidedAt,
+    ...(record.decisionContext === 'rehearsal'
+      ? { context: 'rehearsal' } : {}),
+    signerPublicKey,
     grants: decision === 'approved'
       ? { groupKey: 'next-rotation-only', ownerVisibility: false,
           historicalEpochs: false }
@@ -406,7 +418,9 @@ function verifyDecisionRecord(d, opts) {
   if (!d || typeof d !== 'object' || d.type !== DECISION_TYPE || d.v !== 1 ||
       !['approved', 'rejected'].includes(d.decision) ||
       !DECISION_REASON_CODES.includes(d.reasonCode) ||
-      d.decidedBy !== 'owner')
+      d.decidedBy !== 'owner' ||
+      (d.context !== undefined &&
+        !['production', 'rehearsal'].includes(d.context)))
     return fail('malformed_package', 'not a v1 owner decision record');
   const signerPublicKey = normalizePublicKey(d.signerPublicKey, 'ed25519');
   if (!signerPublicKey)
@@ -436,6 +450,7 @@ function verifyDecisionRecord(d, opts) {
   if (!ok)
     return fail('invalid_signature', 'decision signature does not verify');
   return { ok: true, decision: d.decision, reasonCode: d.reasonCode,
+           context: d.context || 'production',
            candidateId: d.candidateId, room: d.room,
            fingerprint: d.fingerprint, decidedAt: d.decidedAt,
            grants: d.grants };

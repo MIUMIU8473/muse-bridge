@@ -184,6 +184,48 @@ check('owner approval: signed record, next-rotation only, idempotent', () => {
     /cannot flip/);
 });
 
+check('decision context: rehearsal is signed, production omitted', () => {
+  const s = createJoinStore();
+  const { record } = register.submitApplication(s, apply(alice));
+  const { decisionRecord } = register.decideApplication(
+    s, record.id, 'approved',
+    { ownerPrivateKey: owner.privateKey, context: 'rehearsal' });
+  assert.strictEqual(decisionRecord.context, 'rehearsal');
+  const v = register.verifyDecisionRecord(decisionRecord,
+    { expectedSignerPublicKey: owner.publicKeys.ed25519 });
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.context, 'rehearsal');
+  // Stripping the rehearsal mark breaks the signature: a rehearsal
+  // approval cannot be passed off as a production approval.
+  const stripped = { ...decisionRecord };
+  delete stripped.context;
+  assert.strictEqual(register.verifyDecisionRecord(stripped).reasonCode,
+    'invalid_signature');
+  assert.strictEqual(register.verifyDecisionRecord(
+    { ...decisionRecord, context: 'bogus' }).ok, false);
+  // Repeat decide is idempotent, but relabelling context is refused.
+  const again = register.decideApplication(s, record.id, 'approved',
+    { ownerPrivateKey: owner.privateKey, context: 'rehearsal' });
+  assert.strictEqual(again.decisionRecord.signature,
+    decisionRecord.signature);
+  assert.throws(() => register.decideApplication(s, record.id,
+    'approved', { ownerPrivateKey: owner.privateKey,
+                  context: 'production' }), /context cannot flip/);
+  assert.throws(() => register.decideApplication(createJoinStore(),
+    record.id, 'approved',
+    { ownerPrivateKey: owner.privateKey, context: 'bogus' }),
+    /context must be/);
+  // Production records carry no context field (pre-context records
+  // keep verifying byte-for-byte) and verify as production.
+  const s2 = createJoinStore();
+  const r2 = register.submitApplication(s2, apply(alice)).record;
+  const prod = register.decideApplication(s2, r2.id, 'approved',
+    { ownerPrivateKey: owner.privateKey }).decisionRecord;
+  assert.strictEqual('context' in prod, false);
+  assert.strictEqual(register.verifyDecisionRecord(prod).context,
+    'production');
+});
+
 check('rejection needs a reason code the applicant can query', () => {
   const s = createJoinStore();
   const pkg = apply(alice);

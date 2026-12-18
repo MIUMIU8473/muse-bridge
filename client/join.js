@@ -369,14 +369,25 @@ function createJoinStore(opts) {
       throw new Error('decision must be approved|rejected');
     if ((d.decidedBy || 'owner') !== 'owner')
       throw new Error('only owner may decide a join request');
+    if (d.context !== undefined && d.context !== null &&
+        !['production', 'rehearsal'].includes(d.context))
+      throw new Error('context must be production|rehearsal');
     const record = records.find((r) => r.id === id);
     if (!record) throw new Error('unknown join request: ' + id);
     if (record.status !== 'pending') {
       // 'joined' already passed approval; repeating approve is a
       // no-op, trying to reject afterwards is a flip.
       if (record.status === decision ||
-          (record.status === 'joined' && decision === 'approved'))
+          (record.status === 'joined' && decision === 'approved')) {
+        // Decision context (production vs rehearsal) is part of the
+        // final decision: a repeat call may not relabel it.
+        if (d.context && (record.decisionContext || 'production') !==
+            d.context)
+          throw new Error('join request already decided as ' +
+            (record.decisionContext || 'production') +
+            '; context cannot flip');
         return { record, changed: false };
+      }
       throw new Error('join request already ' + record.status +
         '; final decision cannot flip');
     }
@@ -418,6 +429,7 @@ function createJoinStore(opts) {
     }
     record.decidedBy = 'owner';
     record.decidedAt = ts;
+    record.decisionContext = d.context || 'production';
     record.decisionNote = d.note ? String(d.note).slice(0, 200) : null;
     record.decisionReasonCode = reasonCode;
     record.fingerprintCheckAtDecision = checkAtDecision;
