@@ -382,8 +382,12 @@ const MB = (() => {
     if ((p.room || null) !== (room || null)) throw new Error('presence room mismatch');
     if (!['offline','transport-only','ready','working','blocked'].includes(p.state))
       throw new Error('invalid presence state');
-    if (p.state === 'blocked' && !p.blockedReason)
+    if (p.state === 'blocked' &&
+        (typeof p.blockedReason !== 'string' || !p.blockedReason.trim()))
       throw new Error('blocked presence requires blockedReason');
+    if (p.queuePending !== undefined && p.queuePending !== null &&
+        (!Number.isInteger(p.queuePending) || p.queuePending < 0))
+      throw new Error('invalid queuePending');
     if (p.peerBinding !== undefined && p.peerBinding !== null &&
         p.peerBinding !== true && p.peerBinding !== false)
       throw new Error('invalid peerBinding');
@@ -770,7 +774,8 @@ const MBView = (() => {
       records.set(p.from, { from: p.from, bootId: p.bootId,
         connId: p.connId || null, seq: p.seq,
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
-        ttlMs: p.ttlMs || 0, blockedReason: p.blockedReason || null,
+        ttlMs: p.ttlMs || 0,
+        blockedReason: p.state === 'blocked' ? p.blockedReason : null,
         queuePending: p.queuePending ?? null,
         supervisor: p.supervisor || null,
         peerBinding: p.peerBinding ?? null,
