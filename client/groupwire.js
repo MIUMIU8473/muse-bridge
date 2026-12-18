@@ -59,9 +59,10 @@ function parseMembers(v) {
 
 function loadSelfKeys(keysDir, self) {
   checkName(self);
+  const { loadPrivate } = require('./crypto');
   return {
-    selfX: fs.readFileSync(path.join(keysDir, self + '-x25519-private.pem'), 'utf8'),
-    selfEd: fs.readFileSync(path.join(keysDir, self + '-ed25519-private.pem'), 'utf8'),
+    selfX: loadPrivate(keysDir, self, 'x25519'),
+    selfEd: loadPrivate(keysDir, self, 'ed25519'),
   };
 }
 
@@ -89,6 +90,14 @@ function loadPublicKeys(ctx, name) {
     throw new Error(file + ' 缺少 x25519/ed25519 公钥');
   if (pub.from !== undefined && pub.from !== name)
     throw new Error(file + ' 属于 ' + pub.from + '，不是 ' + name);
+  for (const kind of ['x25519', 'ed25519']) {
+    let key;
+    try { key = c.createPublicKey(pub[kind]); } catch (e) {
+      throw new Error(file + ' ' + kind + ' 不是合法公钥 PEM');
+    }
+    if (key.asymmetricKeyType !== kind)
+      throw new Error(file + ' ' + kind + ' 装的是 ' + key.asymmetricKeyType + ' 钥匙');
+  }
   return pub;
 }
 

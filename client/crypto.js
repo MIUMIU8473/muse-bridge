@@ -165,7 +165,7 @@ function decryptText(text,keys,opts={}){
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
 }
-module.exports={ALG,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,peersFromEnv,keysForPeer,encryptText,decryptText};
+module.exports={ALG,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,loadPrivate,peersFromEnv,keysForPeer,encryptText,decryptText};
 // --- owner observer / multi-recipient (v1) ---
 // Random message key encrypts plaintext once; key is wrapped per recipient
 // (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own
