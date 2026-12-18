@@ -39,7 +39,7 @@ const base = (f) => ({ MB_TOPIC: 'test-topic', MB_SELF: 'newmuse',
   MB_DEDUP_FILE: path.join(f.dir, 'dedup.json'),
   MB_DAEMON_SOCKET: path.join(f.dir, 'daemon.sock'),
   MB_ROOM: '', MB_MEMBERS: '', MB_PEERS: '', MB_BROKER: '',
-  MB_GUARDIAN_SOURCE: '', MB_ENDPOINT: '', MB_INBOX: f.dir,
+  MB_GUARDIAN_SOURCE: '', MB_UNIT_FILE: '', MB_ENDPOINT: '', MB_INBOX: f.dir,
   HTTPS_PROXY: '', https_proxy: '', NODE_USE_ENV_PROXY: '' });
 
 check('clean newcomer setup passes; guardian/daemon are warn not FAIL', () => {
@@ -142,21 +142,26 @@ check('peer==self warns instead of faking green on own public key', () => {
 
 check('systemd guardian claimed but unit missing warns, not FAIL', () => {
   const f = fixture();
-  const missing = path.join(f.dir, 'no-such.service');
+  // unit names differ per end: path comes from MB_UNIT_FILE only
+  const missing = path.join(f.dir, 'muc-daemon.service');
   const r = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system',
-    MB_GUARDIAN_UNIT: missing });
+    MB_UNIT_FILE: missing });
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /warn guardian unit 文件不存在/);
-  const unit = path.join(f.dir, 'muse-bridge.service');
-  fs.writeFileSync(unit, '[Unit]\n');
+  assert.match(r.out, /muc-daemon\.service/);
+  fs.writeFileSync(missing, '[Unit]\n');
   const r2 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-user',
-    MB_GUARDIAN_UNIT: unit });
+    MB_UNIT_FILE: missing });
   assert.strictEqual(r2.status, 0, r2.out);
   assert.doesNotMatch(r2.out, /guardian unit 文件不存在/);
+  // systemd claimed but MB_UNIT_FILE unset: warn, cannot verify
+  const r3 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system' });
+  assert.strictEqual(r3.status, 0, r3.out);
+  assert.match(r3.out, /warn MB_UNIT_FILE 未设置/);
   // manual guardian never triggers the unit check
-  const r3 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'manual',
-    MB_GUARDIAN_UNIT: missing });
-  assert.doesNotMatch(r3.out, /guardian unit 文件不存在/);
+  const r4 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'manual',
+    MB_UNIT_FILE: path.join(f.dir, 'no-such.service') });
+  assert.doesNotMatch(r4.out, /guardian unit 文件不存在|MB_UNIT_FILE 未设置/);
 });
 
 console.log(`doctor-test: ${n} passed`);

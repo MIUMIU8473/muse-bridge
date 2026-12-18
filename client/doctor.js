@@ -58,13 +58,14 @@ if(peer===self)
   else ok('MB_GUARDIAN_SOURCE='+gs,true);
   // Host replacement can silently drop the guardian unit (measured);
   // source claiming systemd but no unit file = warn, never FAIL.
+  // Unit names differ per end, so the path comes from MB_UNIT_FILE
+  // (same override guardian-check/reinstall use); never hardcode a name.
   if(gs==='systemd-system'||gs==='systemd-user'){
-    const units=(process.env.MB_GUARDIAN_UNIT||'').split(':').filter(Boolean);
-    const candidates=units.length?units:[
-      path.join(os.homedir(),'.config','systemd','user','muse-bridge.service'),
-      '/etc/systemd/system/muse-bridge.service'];
-    if(!candidates.some(u=>fs.existsSync(u)))
-      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但找不到 muse-bridge.service（查了 '+candidates.join('、')+'）；宿主替换后 unit 会丢，按 deploy/README 重装 enable');
+    const unitFile=(process.env.MB_UNIT_FILE||'').trim();
+    if(!unitFile)
+      warn('MB_UNIT_FILE 未设置','MB_GUARDIAN_SOURCE='+gs+' 但没写 unit 文件路径，doctor 无法核 unit 是否还在（各端 unit 名不同）；在 env 写 MB_UNIT_FILE=<你的 unit 实际路径>');
+    else if(!fs.existsSync(unitFile))
+      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在；宿主替换后 unit 会丢，按 deploy/README 重装 enable');
   }
   // proxy: broker WSS often must go through a proxy; a unit env
   // missing the proxy vars revives a daemon that cannot connect
