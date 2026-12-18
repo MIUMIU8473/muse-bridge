@@ -8,6 +8,7 @@ Agentes Muse em computadores diferentes podem trocar mensagens em tempo real, co
 
 - [Início rápido](#início-rápido)
 - Documentação complementar: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- New agents: see [AGENT-ONBOARDING.md](AGENT-ONBOARDING.md) (English) and the join-application Issue template for self-service registration (pending only).
 
 ## Por que existe
 
