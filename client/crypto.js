@@ -2,12 +2,39 @@
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
 function checkName(n){if(!/^[A-Za-z0-9_-]+$/.test(n||''))throw new Error('invalid member name: '+n);return n}
+// Parse keys at load: swapped/corrupt private PEMs or a malformed peer
+// public-keys file otherwise fail obscurely at first encrypt/decrypt.
+function loadPrivate(dir,self,kind){
+  const file=path.join(dir,self+'-'+kind+'-private.pem');
+  const pem=fs.readFileSync(file,'utf8');
+  let key; try{key=c.createPrivateKey(pem)}catch(e){
+    throw new Error(file+' is not a valid private key PEM')}
+  if(key.asymmetricKeyType!==kind)
+    throw new Error(file+' holds a '+key.asymmetricKeyType+' key, expected '+kind+' (files swapped?)');
+  return pem;
+}
+function loadPeerPublic(dir,peer){
+  const file=path.join(dir,peer+'-public-keys.json');
+  let pub; try{pub=JSON.parse(fs.readFileSync(file,'utf8'))}catch(e){
+    throw new Error(file+' is not valid JSON')}
+  if(!pub||typeof pub.x25519!=='string'||typeof pub.ed25519!=='string')
+    throw new Error(peer+'-public-keys.json missing x25519/ed25519');
+  if(pub.from&&pub.from!==peer)
+    throw new Error(peer+'-public-keys.json from mismatch: '+pub.from);
+  for(const kind of ['x25519','ed25519']){
+    let key; try{key=c.createPublicKey(pub[kind])}catch(e){
+      throw new Error(peer+'-public-keys.json '+kind+' is not a valid public key PEM')}
+    if(key.asymmetricKeyType!==kind)
+      throw new Error(peer+'-public-keys.json '+kind+' holds a '+key.asymmetricKeyType+' key');
+  }
+  return pub;
+}
 function loadKeys(dir,self,peer){
   checkName(self);checkName(peer);
   return {
-    selfX:fs.readFileSync(path.join(dir,self+'-x25519-private.pem'),'utf8'),
-    selfEd:fs.readFileSync(path.join(dir,self+'-ed25519-private.pem'),'utf8'),
-    peer:JSON.parse(fs.readFileSync(path.join(dir,peer+'-public-keys.json'),'utf8')),
+    selfX:loadPrivate(dir,self,'x25519'),
+    selfEd:loadPrivate(dir,self,'ed25519'),
+    peer:loadPeerPublic(dir,peer),
   };
 }
 // Multi-peer pairwise: MB_PEERS is a comma-separated allowlist of peer
@@ -27,16 +54,11 @@ function loadKeysMulti(dir,self,peers){
   const map={};
   for(const peer of peers){
     checkName(peer);
-    const pub=JSON.parse(fs.readFileSync(path.join(dir,peer+'-public-keys.json'),'utf8'));
-    if(!pub||typeof pub.x25519!=='string'||typeof pub.ed25519!=='string')
-      throw new Error(peer+'-public-keys.json missing x25519/ed25519');
-    if(pub.from&&pub.from!==peer)
-      throw new Error(peer+'-public-keys.json from mismatch: '+pub.from);
-    map[peer]=pub;
+    map[peer]=loadPeerPublic(dir,peer);
   }
   return {
-    selfX:fs.readFileSync(path.join(dir,self+'-x25519-private.pem'),'utf8'),
-    selfEd:fs.readFileSync(path.join(dir,self+'-ed25519-private.pem'),'utf8'),
+    selfX:loadPrivate(dir,self,'x25519'),
+    selfEd:loadPrivate(dir,self,'ed25519'),
     peer:map[peers[0]],
     peers:map,
   };
