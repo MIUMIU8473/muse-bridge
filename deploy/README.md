@@ -120,3 +120,12 @@ before any implementation:
    daemon socket responds, fresh `connectedSince`, and
    `guardianSource=systemd-system` — any failure stops and reports
    to a human with the local log preserved.
+6. `guardianSource` is a hard check with a bounded wait: poll every
+   5 s for up to 60 s after reinstall (presence heartbeat is 15 s,
+   so this covers four beats and avoids judging a transient value);
+   log the actual value either way. `connectedSince` counts as
+   fresh only when it is after the reinstall finished and younger
+   than 120 s. `deploy/guardian-check.sh` implements the read-only
+   verdict (exit 0 ok / 10 reinstall-needed / 20 report-human) and
+   never reinstalls; `deploy/guardian-check-test.sh` covers the
+   five unit/daemon combinations.

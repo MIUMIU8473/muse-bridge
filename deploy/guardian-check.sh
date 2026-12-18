@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Read-only guardian verdict for hook wake-up (design agreed
+# 2026-12-19; this script never reinstalls anything).
+# Trigger rule: reinstall is only *considered* when the unit is
+# missing/inactive AND the daemon does not respond. A non-empty
+# queue or transient broker disconnect never triggers.
+# Exit: 0 ok | 10 reinstall-needed | 20 report-human | 2 usage/env
+# Overrides for tests: MB_UNIT_FILE, MB_SYSTEMCTL, MB_DAEMON_PING.
+set -u
+UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
+SYSTEMCTL="${MB_SYSTEMCTL:-systemctl}"
+PING_CMD="${MB_DAEMON_PING:-node client/daemon.js ping}"
+
+unit_present=0; unit_active=0; daemon_ok=0
+[ -f "$UNIT_FILE" ] && unit_present=1
+if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet muse-bridge.service 2>/dev/null; then
+  unit_active=1
+fi
+if eval "$PING_CMD" >/dev/null 2>&1; then daemon_ok=1; fi
+
+echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok"
+if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ]; then
+  echo "verdict=ok"; exit 0
+fi
+if [ "$unit_active" = 0 ] && [ "$daemon_ok" = 0 ]; then
+  echo "verdict=reinstall-needed"; exit 10
+fi
+# Unit fine but daemon dead (systemd should revive; do not race it),
+# or daemon alive without unit (hook fallback owns it; a switch is
+# needed, not a blind reinstall that could double-start).
+echo "verdict=report-human"; exit 20
