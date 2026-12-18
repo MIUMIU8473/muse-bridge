@@ -429,4 +429,17 @@ check('queuePending/blockedReason strict validation, null vs 0', () => {
   assert.strictEqual(tr.evaluate('mua', T0).queuePending, null);
 });
 
+check('setAgent rejects whitespace blockedReason at set time', () => {
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
+    selfEd: priv });
+  pubr.setAgent('working', { ttlMs: 60000 }, T0);
+  // Same trim caliber as signPresence: throw now, not in payload(),
+  // and a failed set must not clobber the live agent state.
+  assert.throws(() => pubr.setAgent('blocked', { blockedReason: '  ' }, T0),
+    /blockedReason/);
+  assert.throws(() => pubr.setAgent('blocked', { blockedReason: 42 }, T0),
+    /blockedReason/);
+  assert.strictEqual(JSON.parse(pubr.payload(T0 + 1000)).state, 'working');
+});
+
 console.log(`presence-test: ${n} passed`);
