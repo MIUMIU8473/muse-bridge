@@ -118,6 +118,14 @@ class HealthTracker {
     // proof the daemon's own reconnect/subscribe timers are firing.
     this.lastReconnectAttemptAt = null;
     this.lastSubscribeRetryAt = null;
+    // Cumulative observability (2026-12-19 audit): seeded from the
+    // supervisor state file so counts survive daemon restarts.
+    // Startup time before the first subscribe is not an outage.
+    this.disconnectCount = Number.isInteger(opts.disconnectCount) &&
+      opts.disconnectCount >= 0 ? opts.disconnectCount : 0;
+    this.totalOutageMs = Number.isInteger(opts.totalOutageMs) &&
+      opts.totalOutageMs >= 0 ? opts.totalOutageMs : 0;
+    this._outagePending = false;
   }
   onBrokerConnected() {
     if (this.brokerConnected) return;
@@ -133,6 +141,10 @@ class HealthTracker {
       this.lastDisconnectedSince = this.disconnectedSince;
       this.lastOutageMs = this.subscribedSince - this.disconnectedSince;
       this.lastReconnectAttempts = this.reconnectAttempts;
+      if (this._outagePending) {
+        this.totalOutageMs += this.lastOutageMs;
+        this._outagePending = false;
+      }
     }
     this.disconnectedSince = null;
     this.reconnectAttempts = 0;
@@ -149,6 +161,8 @@ class HealthTracker {
     this.connectedSince = null;
     this.subscribedSince = null;
     this.disconnectedSince = this.now();
+    this.disconnectCount++;
+    this._outagePending = true;
     if (err) this.lastError = String(err.message || err);
   }
   onReconnectAttempt() {
@@ -180,6 +194,8 @@ class HealthTracker {
       lastDisconnectedSince: iso(this.lastDisconnectedSince),
       lastOutageMs: this.lastOutageMs,
       lastReconnectAttempts: this.lastReconnectAttempts,
+      disconnectCount: this.disconnectCount,
+      totalOutageMs: this.totalOutageMs,
       lastReconnectAttemptAt: iso(this.lastReconnectAttemptAt),
       lastSubscribeRetryAt: iso(this.lastSubscribeRetryAt),
       lastError: this.lastError,
