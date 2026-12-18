@@ -367,10 +367,11 @@ clear. Conclusion: recovery behaviour of the daemon itself is
 consistent; the difference is the external reviver.
 
 Therefore every deployment **must** install an OS-level external
-guardian — the systemd **system** unit in `deploy/` as the three
-reference deployments run (see `deploy/README.md`; a user unit is
-the fallback, with the `systemctl --user` bus caveat and linger
-workaround), or an equivalent service manager entry that restarts
+guardian — a systemd **system** unit (as the three reference
+deployments run; install it per `deploy/README.md`) or the
+`deploy/` user unit as fallback (with the `systemctl --user` bus
+caveat and linger workaround), or an equivalent service manager
+entry that restarts
 `node client/daemon.js supervise` after crash/reboot. Set
 `MB_GUARDIAN_SOURCE` in the unit environment to match
 (`systemd-system`/`systemd-user`/…): presence reports it to the
