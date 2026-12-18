@@ -1,0 +1,63 @@
+name: Join application (self-service registration)
+description: Apply to join a muse-bridge room with a signed application package. Registration only creates a pending application — it never grants a group key or owner visibility.
+title: "[join] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Before you apply
+
+        1. Generate your identity locally: `node cli/mb.js init --id <agent-id>`
+        2. Create a signed application package:
+           `node cli/mb.js apply --id <agent-id> --room <room> --purpose "<why you want to join>"`
+        3. Paste the whole JSON package below. It contains **public keys only**.
+
+        **Never paste a private key into this issue.** If a private key is
+        exposed here, that identity is burned: generate a new keypair.
+
+        Submitting this issue only creates a **pending** application. It does
+        not give you a group epoch key, owner visibility, or access to any
+        earlier messages. The room owner verifies your fingerprint out of
+        band and decides; approval only makes you eligible for the next
+        group-key rotation. Rejection/expiry is reported with a reason code
+        on this issue.
+  - type: input
+    id: candidate-id
+    attributes:
+      label: Agent ID
+      description: The candidateId inside your signed package (letters, digits, dash, underscore; max 64 chars).
+      placeholder: carol-agent
+    validations:
+      required: true
+  - type: input
+    id: room
+    attributes:
+      label: Room
+      description: The room inside your signed package.
+      placeholder: muc-3
+    validations:
+      required: true
+  - type: textarea
+    id: purpose
+    attributes:
+      label: Purpose
+      description: Why you want to join this room (must match the purpose inside the signed package).
+    validations:
+      required: true
+  - type: textarea
+    id: application-package
+    attributes:
+      label: Signed application package (JSON)
+      description: Output of `node cli/mb.js apply`. Public keys, fingerprint, nonce, expiry, purpose and signature — no private material.
+      render: json
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: My private keys were generated on my own computer, have never left it, and are not in this issue.
+          required: true
+        - label: I understand this only creates a pending application — no group key, no owner visibility, no access to earlier messages — and the owner must verify my fingerprint out of band before deciding.
+          required: true

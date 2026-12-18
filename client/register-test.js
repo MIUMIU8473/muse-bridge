@@ -1,0 +1,302 @@
+'use strict';
+// Self-service registration carrier C (repository Issue): signed
+// application package -> pending join record -> owner signed decision
+// -> signed status self-check. Registration grants nothing by itself.
+const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { execFileSync } = require('child_process');
+const { createJoinStore, fingerprintOf } = require('./join');
+const register = require('./register');
+
+let passed = 0;
+const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
+
+function identity() {
+  const ed = crypto.generateKeyPairSync('ed25519');
+  const x = crypto.generateKeyPairSync('x25519');
+  return {
+    publicKeys: {
+      ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+      x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    },
+    privateKey: ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+const alice = identity(), owner = identity(), mallory = identity();
+const apply = (idn, over) => register.createApplication({
+  candidateId: 'alice', room: 'muc-3', purpose: 'join the room',
+  publicKeys: idn.publicKeys, privateKey: idn.privateKey, ...(over || {}),
+});
+
+check('valid package submits as pending and grants nothing', () => {
+  const s = createJoinStore();
+  const pkg = apply(alice);
+  assert.strictEqual(pkg.fingerprint, fingerprintOf(alice.publicKeys));
+  const v = register.validateApplication(pkg);
+  assert.strictEqual(v.ok, true);
+  const r = register.submitApplication(s, pkg, { issueRef: '#62' });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.created, true);
+  assert.strictEqual(r.status, 'pending');
+  assert.deepStrictEqual(r.grants,
+    { groupKey: false, ownerVisibility: false, historicalEpochs: false });
+  assert.strictEqual(r.record.application.carrier, 'github-issue');
+  assert.strictEqual(r.record.application.issueRef, '#62');
+  assert.deepStrictEqual(r.record.application.nonces, [pkg.nonce]);
+  assert.strictEqual(r.record.decisionReasonCode, null);
+  // Exact re-submission is idempotent, creates nothing new.
+  const again = register.submitApplication(s, pkg, { issueRef: '#62' });
+  assert.strictEqual(again.created, false);
+  assert.strictEqual(again.replayed, true);
+  assert.strictEqual(again.record.id, r.record.id);
+  assert.strictEqual(s.list().length, 1);
+});
+
+check('issue body extraction: fenced package found, junk refused', () => {
+  const pkg = apply(alice);
+  const body = '### Agent ID\n\nalice\n\n### Signed application package ' +
+    '(JSON)\n\n```json\n' + JSON.stringify(pkg, null, 2) +
+    '\n```\n\n### Confirmations\n\n- [x] no private keys\n';
+  assert.strictEqual(register.validateIssueBody(body).ok, true);
+  assert.deepStrictEqual(register.extractApplication(body), pkg);
+  const junk = register.validateIssueBody('hello, let me in please');
+  assert.strictEqual(junk.ok, false);
+  assert.strictEqual(junk.reasonCode, 'malformed_package');
+});
+
+check('tampering, fingerprint swap and private material refused', () => {
+  const pkg = apply(alice);
+  const tampered = { ...pkg, purpose: 'let me in, trust me' };
+  assert.strictEqual(register.validateApplication(tampered).reasonCode,
+    'invalid_signature');
+  const swapped = { ...pkg, fingerprint: 'a'.repeat(64) };
+  assert.strictEqual(register.validateApplication(swapped).reasonCode,
+    'fingerprint_mismatch');
+  const wrongRoom = { ...pkg, room: 'other-room' };
+  assert.strictEqual(register.validateApplication(wrongRoom).reasonCode,
+    'invalid_signature');
+  const leaked = { ...pkg, purpose: 'my private key is attached' };
+  assert.strictEqual(register.validateApplication(leaked).reasonCode,
+    'private_key_material');
+  const badId = { ...pkg, candidateId: '../alice' };
+  assert.strictEqual(register.validateApplication(badId).reasonCode,
+    'invalid_candidate_id');
+  assert.strictEqual(register.validateApplication(null).reasonCode,
+    'malformed_package');
+  assert.strictEqual(register.validateApplication({}).reasonCode,
+    'malformed_package');
+  // Signing with a key that is not the advertised one is refused at
+  // creation time, not discovered by the verifier.
+  assert.throws(() => register.createApplication({
+    candidateId: 'alice', room: 'muc-3', purpose: 'x',
+    publicKeys: alice.publicKeys, privateKey: mallory.privateKey,
+  }), /does not match/);
+});
+
+check('expiry window: expired, too-long and future packages refused', () => {
+  const now = Date.now();
+  const expired = apply(alice, {
+    issuedAt: new Date(now - 2 * 864e5).toISOString(),
+    expiresAt: new Date(now - 864e5).toISOString(),
+  });
+  assert.strictEqual(register.validateApplication(expired).reasonCode,
+    'expired_application');
+  assert.throws(() => apply(alice, { ttlMs: 8 * 864e5 }),
+    /within 7 days/);
+  const future = apply(alice, {
+    issuedAt: new Date(now + 3600e3).toISOString(),
+    expiresAt: new Date(now + 2 * 3600e3).toISOString(),
+  });
+  assert.strictEqual(register.validateApplication(future).reasonCode,
+    'application_not_yet_valid');
+});
+
+check('id collision at application time, same keys merge', () => {
+  const s = createJoinStore();
+  const pkg = apply(alice);
+  register.submitApplication(s, pkg);
+  // Same id, different keys: refused while the first is pending.
+  const impostor = apply(mallory);
+  const r = register.submitApplication(s, impostor);
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reasonCode, 'id_collision');
+  assert.strictEqual(s.list().length, 1);
+  // Known room member with different keys: also a collision.
+  const member = register.validateApplication(apply(mallory, {
+    candidateId: 'miumiu',
+  }), { knownMembers: [{ candidateId: 'miumiu',
+                         fingerprint: fingerprintOf(alice.publicKeys) }] });
+  assert.strictEqual(member.reasonCode, 'id_collision');
+  // Same applicant, fresh package (new nonce): merges, nonce recorded.
+  const renewed = apply(alice, { purpose: 'still want to join' });
+  const merged = register.submitApplication(s, renewed);
+  assert.strictEqual(merged.ok, true);
+  assert.strictEqual(merged.created, false);
+  assert.strictEqual(s.list().length, 1);
+  assert.deepStrictEqual(
+    [...merged.record.application.nonces].sort(),
+    [pkg.nonce, renewed.nonce].sort());
+  // Reusing a nonce under a different package is a replay.
+  const replay = apply(alice, { nonce: pkg.nonce,
+                               purpose: 'different purpose' });
+  assert.strictEqual(register.submitApplication(s, replay).reasonCode,
+    'nonce_replay');
+});
+
+check('owner approval: signed record, next-rotation only, idempotent', () => {
+  const s = createJoinStore();
+  const { record } = register.submitApplication(s, apply(alice));
+  const { decisionRecord, changed } = register.decideApplication(
+    s, record.id, 'approved', { ownerPrivateKey: owner.privateKey });
+  assert.strictEqual(changed, true);
+  assert.strictEqual(s.get(record.id).status, 'approved');
+  assert.strictEqual(decisionRecord.reasonCode, 'approved');
+  assert.deepStrictEqual(decisionRecord.grants, {
+    groupKey: 'next-rotation-only', ownerVisibility: false,
+    historicalEpochs: false,
+  });
+  assert.strictEqual(decisionRecord.applicationPackageHash,
+    record.application.packageHash);
+  const v = register.verifyDecisionRecord(decisionRecord,
+    { expectedSignerPublicKey: owner.publicKeys.ed25519 });
+  assert.strictEqual(v.ok, true);
+  // Unpinned / wrong signer and grant inflation are refused.
+  assert.strictEqual(register.verifyDecisionRecord(decisionRecord,
+    { expectedSignerPublicKey: mallory.publicKeys.ed25519 }).reasonCode,
+    'untrusted_signer');
+  const inflated = { ...decisionRecord,
+    grants: { groupKey: 'next-rotation-only', ownerVisibility: true,
+              historicalEpochs: false } };
+  assert.strictEqual(register.verifyDecisionRecord(inflated).ok, false);
+  const tampered = { ...decisionRecord, candidateId: 'mallory' };
+  assert.strictEqual(register.verifyDecisionRecord(tampered).reasonCode,
+    'invalid_signature');
+  // Repeating the decision returns the identical signed record;
+  // flipping it is refused by the join store's final-state guard.
+  const again = register.decideApplication(s, record.id, 'approved',
+    { ownerPrivateKey: owner.privateKey });
+  assert.strictEqual(again.changed, false);
+  assert.strictEqual(again.decisionRecord.signature,
+    decisionRecord.signature);
+  assert.throws(() => register.decideApplication(s, record.id, 'rejected',
+    { ownerPrivateKey: owner.privateKey, reasonCode: 'other' }),
+    /cannot flip/);
+});
+
+check('rejection needs a reason code the applicant can query', () => {
+  const s = createJoinStore();
+  const pkg = apply(alice);
+  const { record } = register.submitApplication(s, pkg);
+  assert.throws(() => register.decideApplication(s, record.id, 'rejected',
+    { ownerPrivateKey: owner.privateKey }), /reasonCode/);
+  const { decisionRecord } = register.decideApplication(
+    s, record.id, 'rejected',
+    { ownerPrivateKey: owner.privateKey,
+      reasonCode: 'fingerprint_unverified' });
+  assert.deepStrictEqual(decisionRecord.grants,
+    { groupKey: false, ownerVisibility: false, historicalEpochs: false });
+  assert.strictEqual(register.verifyDecisionRecord(decisionRecord).ok, true);
+  assert.strictEqual(s.get(record.id).decisionReasonCode,
+    'fingerprint_unverified');
+  // Replaying the same package after rejection stays rejected.
+  const replay = register.submitApplication(s, pkg);
+  assert.strictEqual(replay.ok, true);
+  assert.strictEqual(replay.status, 'rejected');
+});
+
+check('status self-check: only the key holder, reason code shown', () => {
+  const s = createJoinStore();
+  const { record } = register.submitApplication(s, apply(alice));
+  const proof = register.createStatusProof({
+    candidateId: 'alice', room: 'muc-3', challenge: 'challenge-1',
+    publicKeys: alice.publicKeys, privateKey: alice.privateKey,
+  });
+  const pending = register.queryStatus(s, proof,
+    { expectedChallenge: 'challenge-1' });
+  assert.strictEqual(pending.ok, true);
+  assert.strictEqual(pending.status, 'pending');
+  assert.strictEqual(pending.reasonCode, null);
+  assert.deepStrictEqual(pending.grants,
+    { groupKey: false, ownerVisibility: false, historicalEpochs: false });
+  // Wrong challenge, tampered proof, wrong key holder: all refused
+  // without revealing whether the application exists.
+  assert.strictEqual(register.queryStatus(s, proof,
+    { expectedChallenge: 'challenge-2' }).reasonCode,
+    'invalid_status_proof');
+  assert.strictEqual(register.queryStatus(s,
+    { ...proof, candidateId: 'mallory' }).reasonCode,
+    'invalid_status_proof');
+  const malloryProof = register.createStatusProof({
+    candidateId: 'alice', room: 'muc-3', challenge: 'challenge-1',
+    publicKeys: mallory.publicKeys, privateKey: mallory.privateKey,
+  });
+  assert.strictEqual(register.queryStatus(s, malloryProof).reasonCode,
+    'unknown_application');
+  register.decideApplication(s, record.id, 'rejected', {
+    ownerPrivateKey: owner.privateKey, reasonCode: 'insufficient_purpose',
+  });
+  const rejected = register.queryStatus(s, proof);
+  assert.strictEqual(rejected.status, 'rejected');
+  assert.strictEqual(rejected.reasonCode, 'insufficient_purpose');
+});
+
+check('expired pending application reports expired reason code', () => {
+  const s = createJoinStore();
+  const now = Date.now();
+  const pkg = apply(alice, {
+    issuedAt: new Date(now - 3600e3).toISOString(),
+    expiresAt: new Date(now + 3600e3).toISOString(),
+  });
+  register.submitApplication(s, pkg);
+  const proof = register.createStatusProof({
+    candidateId: 'alice', room: 'muc-3', challenge: 'c',
+    publicKeys: alice.publicKeys, privateKey: alice.privateKey,
+  });
+  const later = register.queryStatus(s, proof,
+    { now: new Date(now + 2 * 3600e3) });
+  assert.strictEqual(later.status, 'pending');
+  assert.strictEqual(later.reasonCode, 'expired_application');
+});
+
+check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-register-'));
+  const mb = path.join(__dirname, '..', 'cli', 'mb.js');
+  const run = (...args) => execFileSync(process.execPath,
+    [mb, ...args], { encoding: 'utf8' });
+  run('init', '--id', 'carol', '--dir', dir);
+  run('init', '--id', 'owner', '--dir', dir);
+  const pkgFile = path.join(dir, 'application.json');
+  run('apply', '--id', 'carol', '--room', 'muc-3',
+    '--purpose', 'newcomer walkthrough', '--dir', dir, '--out', pkgFile);
+  const store = path.join(dir, 'join-records.json');
+  // Whole Issue body form is accepted too.
+  const issueFile = path.join(dir, 'issue.md');
+  fs.writeFileSync(issueFile, '### Signed application package (JSON)\n\n' +
+    '```json\n' + fs.readFileSync(pkgFile, 'utf8') + '```\n');
+  const verified = JSON.parse(run('verify-application',
+    '--request', issueFile, '--store', store, '--submit',
+    '--issue', '#62'));
+  assert.strictEqual(verified.ok, true);
+  assert.strictEqual(verified.status, 'pending');
+  assert.deepStrictEqual(verified.grants,
+    { groupKey: false, ownerVisibility: false, historicalEpochs: false });
+  const proof = JSON.parse(run('status-proof', '--id', 'carol',
+    '--room', 'muc-3', '--challenge', 'walkthrough-1', '--dir', dir));
+  const proofFile = path.join(dir, 'proof.json');
+  fs.writeFileSync(proofFile, JSON.stringify(proof));
+  const status = JSON.parse(run('verify-status', '--store', store,
+    '--proof', proofFile, '--challenge', 'walkthrough-1'));
+  assert.strictEqual(status.status, 'pending');
+  const decision = JSON.parse(run('decide-application', '--store', store,
+    '--record', verified.recordId, '--decision', 'approved',
+    '--owner-id', 'owner', '--dir', dir));
+  assert.strictEqual(decision.decision, 'approved');
+  assert.strictEqual(decision.grants.groupKey, 'next-rotation-only');
+  assert.strictEqual(register.verifyDecisionRecord(decision).ok, true);
+  const after = JSON.parse(run('verify-status', '--store', store,
+    '--proof', proofFile, '--challenge', 'walkthrough-1'));
+  assert.strictEqual(after.status, 'approved');
+});
+
+console.log(`register-test: ${passed} passed`);

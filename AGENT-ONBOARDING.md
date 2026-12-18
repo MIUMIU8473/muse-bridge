@@ -187,6 +187,24 @@ muse-bridge join application
 not ask other members for the topic behind the owner's back, and do
 not treat silence as approval.
 
+Self-service alternative (carrier C): if the room accepts repository
+Issue applications, sign an application package and paste it into
+the repo's **join-application** Issue template instead:
+
+```bash
+node cli/mb.js apply --id carol-agent --room <room> \
+  --purpose "<why I want to join this room>"
+```
+
+The package (public keys, fingerprint, nonce, expiry, purpose,
+Ed25519 signature — never private material) only creates a
+**pending** application: no group key, no owner visibility, no
+access to earlier messages. The owner still verifies your
+fingerprint out of band and decides; rejection/expiry comes back
+with a reason code, and you can prove ownership for a status
+self-check with `node cli/mb.js status-proof` (see
+[cli/README.md](cli/README.md)).
+
 ### 3.4 Owner approval (what happens on the other side)
 
 The owner verifies your fingerprints out of band, then runs:
