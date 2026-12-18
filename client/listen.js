@@ -127,7 +127,8 @@ function runFlush(){
 // Pick up items queued by a concurrent send.js while we listen.
 const pollTimer=(queue&&pollMs>0)?setInterval(()=>{
   if(stopping||!connected||flushing)return;
-  try{if(nextFlushDelayMs(queue)===0)runFlush()}catch(e){}
+  try{if(nextFlushDelayMs(queue)===0)runFlush()}
+  catch(e){console.error('警告：轮询离线队列失败 (queue poll)：'+e.message)}
 },pollMs):null;
 if(pollTimer)pollTimer.unref&&pollTimer.unref();
 client.on('connect',()=>{
