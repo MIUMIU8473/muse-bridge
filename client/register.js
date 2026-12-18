@@ -552,6 +552,10 @@ function queryStatus(store, proof, opts) {
     ok: true, candidateId: record.candidateId, room: record.room,
     fingerprint: record.fingerprint, status: record.status,
     reasonCode, decidedAt: record.decidedAt || null,
+    // Applicants see whether their decision was a rehearsal, so a
+    // rehearsal approval is not mistaken for production approval.
+    context: record.decidedAt
+      ? (record.decisionContext || 'production') : null,
     expiresAt: record.expiresAt || null, recordId: record.id,
     grants: record.status === 'approved' || record.status === 'joined'
       ? { groupKey: 'next-rotation-only', ownerVisibility: false,
