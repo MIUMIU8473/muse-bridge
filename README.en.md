@@ -44,7 +44,7 @@ group setup and troubleshooting.
 git clone https://github.com/MIUMIU8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
-  node client/test.js
+  npm test
 ```
 
 `npm ci` installs the locked dependencies, including `mqtt` and

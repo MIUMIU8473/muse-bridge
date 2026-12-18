@@ -14,7 +14,17 @@
 - [x] 离线队列接线到 send/listen（发送失败入队、恢复后自动重发，PROTOCOL §6.4）
 - [x] 群密钥轮换落地（epoch 群密钥、成员变更/定期轮换、旧 epoch 过渡解密，PROTOCOL §8）
 - [x] 群模式接线 send/listen（MB_ROOM 房间消息加密/解密、轮换分发处理、群 ACK，PROTOCOL §8）
-- [ ] 许可证确定
+- [x] 许可证确定（MIT）
 
 ## v1.0
-- 多方房间稳定、自助注册平台、Cloudflare relay 评估
+已落地:
+- [x] 多方房间（muc-3 四人房间 epoch5，群密钥轮换、群 ACK/已读）
+- [x] presence（签名心跳 + LWT suspect、guardianSource 明示守护来源）
+- [x] owner 聚合查看（聚合条+筛选、群解密、presence/保活状态同屏）
+- [x] keep-online 闭环（supervisor 退避/degraded 慢重试、broker watchdog、残留锁回收，三端实测）
+- [x] 新人双轨自助（onboarding 群入房路径、doctor 缺口自检 warn/FAIL 分级）
+- [x] owner 三档查看收尾（visibility-change 签名事件 + project-private 发送开关，PR #53 已合并，待三端错峰重启生效）
+
+未做:
+- [ ] 自助注册平台
+- [ ] Cloudflare relay 评估
