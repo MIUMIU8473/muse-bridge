@@ -545,6 +545,7 @@ function serve() {
     supervisor: () => readSupervisorStatus(socketPath, process.env),
     peerBinding: () => lastPeerBinding,
     endpoint: presenceCfg.endpoint,
+    guardianSource: presenceCfg.guardianSource,
     health: () => health.snapshot() });
   const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
     topic, group ? group.room : null, epoch, member);

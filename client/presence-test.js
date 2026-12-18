@@ -246,7 +246,7 @@ check('same boot older ts + higher seq rejected, lastSeen never regresses', () =
 check('config defaults 45s heartbeat, env overrides, disable switch', () => {
   assert.deepStrictEqual(configFromEnv({}),
     { enabled: true, heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000,
-      endpoint: 'resident' });
+      endpoint: 'resident', guardianSource: null });
   assert.strictEqual(configFromEnv({ MB_ENDPOINT: 'mobile' }).endpoint, 'mobile');
   assert.strictEqual(configFromEnv({ MB_ENDPOINT: 'bogus' }).endpoint, 'resident');
   assert.strictEqual(configFromEnv({ MB_PRESENCE: '0' }).enabled, false);
@@ -334,6 +334,43 @@ check('peerBinding tri-state signed, tracked, LWT-preserved, invalid rejected', 
     'LWT must not clear the downgrade signal');
   binding = true;
   assert.strictEqual(JSON.parse(pubr.payload(T0 + 1000)).peerBinding, true);
+});
+
+check('guardianSource enum signed, missing null, illegal rejected, LWT keeps', () => {
+  for (const v of ['systemd', 'launchd', 'windows-service', 'manual', 'unknown', null]) {
+    const tr = new PresenceTracker({});
+    assert.strictEqual(tr.evaluate('mua', T0).guardianSource, null);
+    tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5,
+      from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
+      ts: iso(T0), guardianSource: v }, priv), pub, { room: 'muc-3' }));
+    assert.strictEqual(tr.evaluate('mua', T0).guardianSource, v);
+  }
+  // old peer: field absent entirely still parses, shows null/unknown
+  const old = JSON.parse(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'transport-only', ts: iso(T0) }, priv));
+  delete old.guardianSource; delete old.sig_b64;
+  old.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(old)), priv).toString('base64');
+  const trOld = new PresenceTracker({});
+  trOld.apply(parsePresence(JSON.stringify(old), pub, { room: 'muc-3' }));
+  assert.strictEqual(trOld.evaluate('mua', T0).guardianSource, null);
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 1,
+    state: 'ready', ts: iso(T0), guardianSource: 'system unit' }, priv),
+    /guardianSource/);
+  assert.throws(() => configFromEnv({ MB_GUARDIAN_SOURCE: 'pm2' }),
+    /guardianSource/);
+  assert.strictEqual(configFromEnv({}).guardianSource, null);
+  assert.strictEqual(
+    configFromEnv({ MB_GUARDIAN_SOURCE: 'systemd' }).guardianSource, 'systemd');
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
+    selfEd: priv, guardianSource: 'systemd' });
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(pubr.payload(T0), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd');
+  tr.apply(parsePresence(pubr.willPayload(T0 + 500), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0).guardianSource, 'systemd',
+    'LWT keeps last guardian source');
+  assert.throws(() => new PresencePublisher({ self: 'mua', selfEd: priv,
+    guardianSource: 'cron' }), /guardianSource/);
 });
 
 console.log(`presence-test: ${n} passed`);
