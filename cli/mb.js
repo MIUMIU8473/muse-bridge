@@ -56,6 +56,7 @@ Usage:
                          [--reason-code <code>] [--note <text>] [--out <file>]
   node cli/mb.js status-proof --id <agent-id> --room <room>
                          --challenge <text> [--dir <keys-dir>]
+                         [--out <file>]
   node cli/mb.js verify-status --store <join-records.json>
                          --proof <file|-> [--challenge <text>]
 
@@ -525,12 +526,18 @@ function cmdStatusProof(opts) {
   if (!opts.room) fail('--room is required');
   if (!opts.challenge) fail('--challenge is required');
   const { keys, privateKey } = ownKeys(opts, id);
+  let proof;
   try {
-    console.log(JSON.stringify(register.createStatusProof({
+    proof = register.createStatusProof({
       candidateId: id, room: opts.room, challenge: opts.challenge,
       publicKeys: keys, privateKey,
-    }), null, 2));
+    });
   } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
+  const text = JSON.stringify(proof, null, 2) + '\n';
+  if (opts.out) {
+    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    console.log('signed status proof written to ' + opts.out);
+  } else process.stdout.write(text);
 }
 
 function cmdVerifyStatus(opts) {
