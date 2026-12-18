@@ -127,4 +127,12 @@ check('status output: empty peers is plain-language default-off, never {}', () =
     ['miumiu', 'taotao']), /miumiu: 已关闭（默认关/);
 });
 
+check('non-boolean ownerVisible never turns visibility on', () => {
+  for (const bad of ['false', '0', 1, 'true', {}])
+    assert.strictEqual(v.ownerVisibleFor(
+      { peers: { miumiu: { ownerVisible: bad } } }, 'miumiu', {}), false);
+  assert.strictEqual(v.ownerVisibleFor(
+    { peers: { miumiu: { ownerVisible: true } } }, 'miumiu', {}), true);
+});
+
 console.log(`visibility-test: ${n} passed`);
