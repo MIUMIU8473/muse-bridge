@@ -153,7 +153,15 @@ function loadOwnerKeys(keysDir, ownerName) {
         'Run `node owner/owner.js keygen` first (see owner/README.md).' + hint
       );
     }
-    return fs.readFileSync(file, 'utf8');
+    const pem = fs.readFileSync(file, 'utf8');
+    const kind = suffix.startsWith('x25519') ? 'x25519' : 'ed25519';
+    let key;
+    try { key = nodeCrypto.createPrivateKey(pem); } catch (e) {
+      throw new Error(`${file} is not a valid private key PEM`);
+    }
+    if (key.asymmetricKeyType !== kind)
+      throw new Error(`${file} holds a ${key.asymmetricKeyType} key, expected ${kind} (files swapped?)`);
+    return pem;
   };
   return {
     selfX: read('x25519-private.pem', 'X25519 private'),
@@ -177,11 +185,20 @@ function loadMembers(keysDir) {
     } catch (e) {
       throw new Error(`cannot parse ${file}: ${e.message}`);
     }
-    if (typeof parsed.x25519 !== 'string' || typeof parsed.ed25519 !== 'string') {
+    if (!parsed || typeof parsed.x25519 !== 'string' || typeof parsed.ed25519 !== 'string') {
       throw new Error(`${file} must contain "x25519" and "ed25519" PEM strings`);
     }
-    const name = typeof parsed.from === 'string' && parsed.from ? parsed.from : m[1];
-    members.set(name, { x25519: parsed.x25519, ed25519: parsed.ed25519 });
+    if (parsed.from && parsed.from !== m[1])
+      throw new Error(`${file} from mismatch: ${parsed.from}`);
+    for (const kind of ['x25519', 'ed25519']) {
+      let key;
+      try { key = nodeCrypto.createPublicKey(parsed[kind]); } catch (e) {
+        throw new Error(`${file} ${kind} is not a valid public key PEM`);
+      }
+      if (key.asymmetricKeyType !== kind)
+        throw new Error(`${file} ${kind} holds a ${key.asymmetricKeyType} key`);
+    }
+    members.set(m[1], { x25519: parsed.x25519, ed25519: parsed.ed25519 });
   }
   return members;
 }

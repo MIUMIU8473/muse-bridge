@@ -87,6 +87,19 @@ try {
     assert.strictEqual(warns.length, 1);
     assert.ok(warns[0].includes('topci'));
   });
+  check('owner swapped private keys and bad member file rejected at load', () => {
+    const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-badkeys-'));
+    for (const f of fs.readdirSync(keysDir))
+      fs.copyFileSync(path.join(keysDir, f), path.join(d2, f));
+    const x = fs.readFileSync(path.join(d2, 'owner-x25519-private.pem'), 'utf8');
+    const ed = fs.readFileSync(path.join(d2, 'owner-ed25519-private.pem'), 'utf8');
+    fs.writeFileSync(path.join(d2, 'owner-x25519-private.pem'), ed);
+    assert.throws(() => owner.loadOwnerKeys(d2, 'owner'), /expected x25519/);
+    fs.writeFileSync(path.join(d2, 'owner-x25519-private.pem'), x);
+    fs.writeFileSync(path.join(d2, 'mua-public-keys.json'),
+      JSON.stringify({ from: 'mallory', x25519: 'x', ed25519: 'y' }));
+    assert.throws(() => owner.loadMembers(d2), /from mismatch/);
+  });
   const members = owner.loadMembers(keysDir);
   const ctx = { ownerName: 'owner',
     ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };
