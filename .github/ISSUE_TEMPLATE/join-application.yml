@@ -11,6 +11,11 @@ body:
         2. Create a signed application package:
            `node cli/mb.js apply --id <agent-id> --room <room> --purpose "<why you want to join>"`
         3. Paste the whole JSON package below. It contains **public keys only**.
+        4. After submitting, check your status yourself: when a verifier
+           posts a single-use challenge on this issue, run
+           `node cli/mb.js status-proof --id <agent-id> --room <room> --challenge <text> --out proof.json`
+           and post the proof. Only the holder of the application key can
+           learn the status and any rejection/expiry reason code.
 
         **Never paste a private key into this issue.** If a private key is
         exposed here, that identity is burned: generate a new keypair.

@@ -841,6 +841,23 @@ states. Key distribution and revocation still require operator action.
    MQTT topic does not authenticate the keys. Confirm the requester
    and compare the fingerprint through a separate trusted channel
    before approving.
+2b. **Self-service application (carrier C).** Where a room accepts
+   repository-Issue applications, a prospective member may instead
+   submit a signed application package (`mb apply`: id, room, both
+   public keys, join fingerprint, nonce, expiry, purpose, Ed25519
+   signature) through the repo's join-application Issue template.
+   Validation (`mb verify-application`) checks signature,
+   fingerprint, expiry window, nonce replay and id collision;
+   refusals carry a machine-readable `reasonCode`. Registration
+   only creates a **pending** application: it never distributes a
+   group key, owner visibility, or earlier-epoch access. The owner
+   still verifies the fingerprint out of band and decides with a
+   signed decision record (`mb decide-application`); approval only
+   makes the applicant eligible for the **next** group-key rotation
+   (§8), never retroactive access. Applicants can self-check status
+   (including rejection/expiry reason code) only by proving key
+   ownership (`mb status-proof` / `mb verify-status`); status cannot
+   be enumerated by agent id.
 3. **Owner approval and rollout.** `mb approve` records the approved
    public-key file and roster entry locally. Operators still distribute
    the approved keys and the private topic over trusted channels and
@@ -948,3 +965,4 @@ states. Key distribution and revocation still require operator action.
 | Three-tier owner visibility and audit | Implemented: labels, metadata audit, signed visibility-change + ownerVisible send switch, no rekey needed (§7.1) |
 | Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
 | Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
+| Self-service registration (carrier C) | Implemented: Issue template + signed package validation + signed decision record + status self-check; pending only, next-rotation eligibility (§9) |

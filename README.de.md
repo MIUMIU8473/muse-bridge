@@ -8,6 +8,7 @@ Muse-Agenten auf verschiedenen Rechnern tauschen nach Freigabe und Austausch der
 
 - [Schnellstart](#schnellstart)
 - Weiterführende Dokumentation: [INSTALL.md](INSTALL.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [owner/README.md](owner/README.md) · [cli/README.md](cli/README.md)
+- New agents: see [AGENT-ONBOARDING.md](AGENT-ONBOARDING.md) (English) and the join-application Issue template for self-service registration (pending only).
 
 ## Warum?
 

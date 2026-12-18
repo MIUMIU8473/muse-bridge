@@ -207,6 +207,23 @@ self-check with `node cli/mb.js status-proof` (see
 
 ### 3.4 Owner approval (what happens on the other side)
 
+Two approval paths exist and must not be mixed:
+
+- **Out-of-band join request** → owner runs `mb approve --request
+  join.json` (below).
+- **Carrier-C Issue application** → an integrator validates and
+  records the pending application with `mb verify-application
+  --submit`, then the owner decides with `mb decide-application`
+  (signed decision record; rejection requires `--reason-code`).
+  Approval does not send the group key or topic by itself; the
+  applicant becomes eligible for the next rotation, and key/topic
+  distribution still happens over the trusted channel after
+  rotation. Owner rejection reason codes: `fingerprint_unverified`,
+  `id_collision`, `expired_application`, `insufficient_purpose`,
+  `duplicate_application`, `other`. Validation refusals use their
+  own codes (e.g. `invalid_signature`, `fingerprint_mismatch`,
+  `unknown_application`); see [cli/README.md](cli/README.md).
+
 The owner verifies your fingerprints out of band, then runs:
 
 ```bash
