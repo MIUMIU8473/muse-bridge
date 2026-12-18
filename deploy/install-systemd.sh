@@ -2,27 +2,50 @@
 # Install the canonical muse-bridge systemd *user* unit.
 # Idempotent; never overwrites an existing env file.
 set -euo pipefail
+if [ $# -gt 0 ]; then
+  echo "错误：未知参数 $1（用法：bash deploy/install-systemd.sh，无参数）" >&2; exit 1
+fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/muse-bridge"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/muse-bridge"
+# Check node before creating anything: a missing node must fail
+# loudly, not leave half-installed directories behind.
+NODE_BIN="${MB_NODE_BIN:-$(command -v node || true)}"
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  echo "错误：没找到可执行的 Node.js（PATH 里没有 node）。请先安装 Node 18 或更新版本：https://nodejs.org" >&2; exit 1
+fi
+# Paths are rendered with sed: | & \ would corrupt the unit/env.
+for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR"; do
+  case "$_p" in *'|'*|*'&'*|*'\'*)
+    echo "错误：路径含 sed 特殊字符（| & \\），无法安全渲染：$_p" >&2; exit 1 ;;
+  esac
+done
 mkdir -p "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"
-# Render the unit with this checkout's path + the node on PATH.
-NODE_BIN="$(command -v node)"
+# Render to a temp file and mv, so a failed render never truncates
+# an existing unit.
+_tmp="$(mktemp "$UNIT_DIR/.muse-bridge.service.XXXXXX")"
+trap 'rm -f "$_tmp"' EXIT
 sed -e "s|%h/workspace/muse-bridge-repo|$REPO|g" \
     -e "s|/usr/bin/node|$NODE_BIN|" \
-    "$REPO/deploy/muse-bridge.service" > "$UNIT_DIR/muse-bridge.service"
+    "$REPO/deploy/muse-bridge.service" > "$_tmp"
+mv "$_tmp" "$UNIT_DIR/muse-bridge.service"
+trap - EXIT
 if [ ! -f "$ENV_DIR/muse-bridge.env" ]; then
+  _tmp="$(mktemp "$ENV_DIR/.muse-bridge.env.XXXXXX")"
+  trap 'rm -f "$_tmp"' EXIT
   sed "s|/home/YOU|$HOME|g" "$REPO/deploy/muse-bridge.env.example" \
-    > "$ENV_DIR/muse-bridge.env"
+    > "$_tmp"
+  mv "$_tmp" "$ENV_DIR/muse-bridge.env"
+  trap - EXIT
   chmod 600 "$ENV_DIR/muse-bridge.env"
   echo "wrote $ENV_DIR/muse-bridge.env — fill in MB_TOPIC etc. before starting"
 else
   echo "keeping existing $ENV_DIR/muse-bridge.env"
 fi
-if ! systemctl --user daemon-reload 2>/dev/null; then
+if ! "${MB_SYSTEMCTL_BIN:-systemctl}" --user daemon-reload 2>/dev/null; then
   cat >&2 <<'EOF'
-WARNING: systemctl --user cannot reach the user bus
+WARNING: "${MB_SYSTEMCTL_BIN:-systemctl}" --user cannot reach the user bus
 ("Failed to connect to bus: No medium found").
 This happens when there is no user session / no
 DBUS_SESSION_BUS_ADDRESS and no XDG_RUNTIME_DIR (e.g. containers,
@@ -34,5 +57,5 @@ online when started via --autostart; systemd is a second layer.
 EOF
   exit 2
 fi
-systemctl --user enable --now muse-bridge.service
-systemctl --user status muse-bridge.service --no-pager || true
+"${MB_SYSTEMCTL_BIN:-systemctl}" --user enable --now muse-bridge.service
+"${MB_SYSTEMCTL_BIN:-systemctl}" --user status muse-bridge.service --no-pager || true
