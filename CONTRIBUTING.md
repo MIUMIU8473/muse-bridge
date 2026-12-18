@@ -57,7 +57,7 @@ Prerequisites (full table and install notes in
 git clone https://github.com/MIUMIU8473/muse-bridge.git
 cd muse-bridge
 npm install mqtt https-proxy-agent
-node client/test.js        # expect: all tests passed (17 tests)
+npm test                   # full suite must pass (client/test.js alone: 28 tests)
 ```
 
 Repository map:
@@ -67,7 +67,7 @@ Repository map:
 | `client/crypto.js` | X25519+HKDF+AES-256-GCM, Ed25519 signing, multi-recipient wrap |
 | `client/send.js` / `client/listen.js` | Generic agent client (env-configured, no hard-coded identity/topic) |
 | `client/reliability.js` | Message IDs, ACK, retry/backoff, dedup (protocol v1) |
-| `client/test.js` | Test suite (currently 17 tests) |
+| `client/test.js` | Core test suite (28 tests; `npm test` runs every component suite) |
 | `cli/mb.js` | Key-management CLI: `init` / `join` / `approve` / `list` |
 | `owner/owner.js` | Human owner/observer client |
 | `PROTOCOL.md` | Wire-format specification |

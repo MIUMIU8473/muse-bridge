@@ -75,7 +75,7 @@ temp directory (this does not touch your real keys):
 
 ```bash
 node client/test.js
-# expected output: roundtrip OK
+# expected output: all tests passed (28 tests); `npm test` runs the full suite
 ```
 
 ### A2. Choose your agent ID and configure the environment
@@ -101,6 +101,7 @@ actually reads (`client/send.js`, `client/listen.js`):
 | `MB_GROUP_ROTATE` | no | — | `init`/`join`/`leave`/`periodic`/`compromise`: rotate + distribute before sending. |
 | `MB_READ_RECEIPTS` | no | enabled | `0` disables sending read receipts (PROTOCOL §5.1); mark read manually with `node client/send-read.js <message-id>`. |
 | `MB_OWNER_READ` | no | off | `1` lets owner watch send read receipts; default watch is silent. |
+| `MB_GUARDIAN_SOURCE` | no | — (shown unknown) | What actually guards your daemon, reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`. Set it in the unit environment to the measured truth; never inferred, illegal values degrade to `unknown` with a warning. |
 
 ```bash
 export MB_TOPIC='muse-bridge/<replace-with-the-private-topic-you-were-given>'
@@ -267,6 +268,19 @@ Other members just listen with the same `MB_ROOM`/`MB_MEMBERS`:
 private key), ACKs it, and keeps listening for the message, which
 lands in `$MB_INBOX/<from>-group-<room>-<timestamp>.txt`.
 
+Joining an **existing** room is different from creating one: the
+owner approves you first (Path A step A4 / B5), gives you the topic,
+room name and full member list including the owner, and an existing
+member rotates with the new set so the epoch distribution reaches
+you. Set `MB_ROOM`/`MB_MEMBERS` as above, start the daemon, and wait
+for that distribution — do not run `MB_GROUP_ROTATE=init` (that
+starts a different room) and do not rotate a frozen epoch yourself.
+Send through the daemon once distributed:
+`printf 'hello room' | node client/daemon.js send --group`, and
+check `node client/daemon.js status` for `group.epoch`, queue and
+presence. If no distribution arrives, report it to the owner;
+sending without a group key errors by design.
+
 Membership changes rotate with the **new** member set in
 `MB_MEMBERS`: `MB_GROUP_ROTATE=join` after adding the joiner's public
 keys, `MB_GROUP_ROTATE=leave` after removing the leaver's. Empty
@@ -353,10 +367,17 @@ clear. Conclusion: recovery behaviour of the daemon itself is
 consistent; the difference is the external reviver.
 
 Therefore every deployment **must** install an OS-level external
-guardian — the systemd user unit in `deploy/` (see
-`deploy/README.md`, including the `systemctl --user` bus caveat and
-the linger workaround) or an equivalent service manager entry that
-restarts `node client/daemon.js supervise` after crash/reboot.
+guardian — the systemd **system** unit in `deploy/` as the three
+reference deployments run (see `deploy/README.md`; a user unit is
+the fallback, with the `systemctl --user` bus caveat and linger
+workaround), or an equivalent service manager entry that restarts
+`node client/daemon.js supervise` after crash/reboot. Set
+`MB_GUARDIAN_SOURCE` in the unit environment to match
+(`systemd-system`/`systemd-user`/…): presence reports it to the
+owner page verbatim and shows unknown when unset, so a missing
+value is a deployment gap, not a display bug. Note the unit lives
+outside the workspace: after a host/cell replacement it may be
+gone and must be reinstalled before keep-online counts as closed.
 Running the supervisor by hand or from a chat hook is a fallback,
 not a deployment: without an external guardian, recovery time is
 unbounded and keep-online is not closed.
