@@ -20,6 +20,7 @@
 // MB_GROUP_AUTO_ROTATE (group mode, see client/groupwire.js)
 const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
 const {loadKeysMulti,peersFromEnv,keysForPeer,encryptText}=require('./crypto');
+const visibility=require('./visibility');
 const {sendWithRetry}=require('./reliability');
 const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
@@ -57,8 +58,19 @@ try{
       console.error('[群模式] 房间 '+group.room+' 轮换到 epoch '+prepared.epoch+'，先分发新群密钥');
   }else{
     const mid=crypto.randomUUID();
+    const scope=visibility.normalizeScope(process.env.MB_SCOPE);
+    const visState=visibility.loadVisibilityState(
+      visibility.visibilityFileFromEnv());
+    const ownerVisible=visibility.ownerVisibleFor(visState,peer);
+    if(scope==='project-private'&&ownerVisible&&!keys.peers.owner){
+      // load owner public key on demand; encryptPrivateMessage
+      // fails loud if it is missing (no silent downgrade)
+      try{keys.peers.owner=JSON.parse(fs.readFileSync(
+        require('path').join(keysDir,'owner-public-keys.json'),'utf8'))}catch(e){}
+    }
     items=[{id:mid,from:self,to:peer,
-      text:encryptText(input,keysForPeer(keys,peer),self,peer,{id:mid,ts:new Date().toISOString()})}];
+      text:visibility.encryptPrivateMessage({body:input,scope,peer,
+        ownerVisible,keys,self,meta:{id:mid,ts:new Date().toISOString()}})}];
   }
 }catch(e){console.error('错误：加密/轮换失败：'+e.message);process.exit(1)}
 const mainId=items[items.length-1].id;

@@ -237,7 +237,8 @@ function decodeInner(plain) {
     if (d && typeof d === 'object' && typeof d.type === 'string') {
       if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
       if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
-      return { type: d.type, body: typeof d.body === 'string' ? d.body : plain };
+      return { type: d.type, body: typeof d.body === 'string' ? d.body : plain,
+               scope: d.scope || null, ownerVisible: d.ownerVisible };
     }
   } catch { /* fall through: plain body */ }
   return { type: 'msg', body: plain };

@@ -694,14 +694,25 @@ entries are removed on append/read. `MB_AUDIT_FILE` overrides the CLI
 path (default `~/.muse-bridge/audit.jsonl`); `MB_AUDIT=0` disables the
 CLI log. The web viewer keeps its audit view in memory.
 
-**Design:** group chat is owner-readable when the owner holds the group
-key. Project-private visibility defaults off; the intended opt-in applies
-only to future traffic and is visible to both sides. Personal-private
-traffic does not include the owner by default. Agent send paths do not
-emit signed `visibility-change` events or automatically rekey when
-project-private visibility is turned off. A visibility label is not an
-access-control check: actual access depends on the message recipients
-and keys.
+Group chat is owner-readable when the owner holds the group key.
+Project-private visibility defaults **off** (per-peer state in
+`MB_VISIBILITY_FILE`, default `~/.muse-bridge/visibility.json`;
+`MB_OWNER_VISIBLE=1/0` overrides per send, `MB_SCOPE` selects
+`project-private` (default) or `personal-private`). ON: the message is
+multi-recipient encrypted (§4.3) to peer + owner with inner
+`{type:'msg',body,scope,ownerVisible:true}`; OFF (and always for
+personal-private): pairwise (§4.2) to the peer only. Pairwise/multi
+payloads use per-message ephemeral keys, so turning off needs no
+rekey — stopping the owner wrap is the mechanism, and messages sent
+while ON remain owner-readable; toggling affects future traffic only.
+Toggling (`daemon.js visibility on|off [peer]`) emits a signed
+`visibility-change` inner event `{type,scope:'project-private',
+ownerVisible,peer,ts}` always wrapped for peer + owner (metadata only,
+no body, so the owner sees the closing too); receivers persist the
+per-peer switch and both sides audit the metadata. ON without the
+owner public key fails loud, never silently downgrades. A visibility
+label is not an access-control check: actual access depends on the
+message recipients and keys.
 
 ## 8. Multi-party rooms (group chat) and group-key rotation
 
@@ -934,6 +945,6 @@ states. Key distribution and revocation still require operator action.
 | Keep-online / external guardian | Implemented and measured 2026-12-18: supervisor restart, broker watchdog, stale-lock reclaim; OS-level external guardian required per deployment (§6.5, INSTALL.md) |
 | Presence | Implemented: per-member signed status on separate topics (§6.6) |
 | Owner CLI and web watch | Implemented, no application ACK/read on watch; optional replies are library-only (§7) |
-| Three-tier owner visibility and audit | Labels and local metadata audit implemented; signed project-private toggle and automatic rekey are design (§7.1) |
+| Three-tier owner visibility and audit | Implemented: labels, metadata audit, signed visibility-change + ownerVisible send switch, no rekey needed (§7.1) |
 | Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
 | Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
