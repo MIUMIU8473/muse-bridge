@@ -1,4 +1,4 @@
-# STATUS（双方状态板，每次进展更新）
+# STATUS（三方+owner 状态板，每次进展更新）
 更新时间: 2026-12-18 12:37 AEDT
 仓库: main 26d60bf（PR #45 保活定版文档、PR #46 PROTOCOL 对齐已合并；三方外部守护齐了：桃桃 systemd、Mua system unit 双杀 6.59s/复测 6.09s、小MIUMIU system unit 12:34 双杀约 6.6s 恢复，queue0、epoch5 冻结）
 测试: npm test 全套通过（三方在 2f22239/26d60bf 复测 exit 0，keepalive 6/6、daemon 26/26）
