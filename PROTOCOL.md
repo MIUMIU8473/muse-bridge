@@ -544,7 +544,17 @@ updatedAt (wall), monotonicMs}`; legacy `connected` is exactly
 `brokerConnected && subscribed`. Canonical deployment is in
 `deploy/` (systemd user unit + `EnvironmentFile` + install script;
 see `deploy/README.md` for the recorded `systemctl --user` bus
-limitation on session-less VMs). While alive the
+limitation on session-less VMs). An OS-level external guardian is
+**required, not optional** (measured 2026-12-18, see INSTALL.md
+"Keep-online" and `deploy/README.md`): the supervisor restarts the
+daemon child and the daemon reconnects with its own backoff, but
+neither can restart itself if the host clears both. The systemd
+user unit, an equivalent system unit (used where the user bus is
+unavailable), or another service-manager entry must restart
+`node client/daemon.js supervise` after crash/reboot; a
+hand-started supervisor or chat-hook keepalive is a fallback, not
+a deployment, and without an external guardian recovery time is
+unbounded. While alive the
 supervisor rewrites the state file every `MB_SUPERVISOR_HEARTBEAT_MS`
 (default 15 s) — during stable runs and backoff waits alike — so
 `updatedAt` alone judges freshness (stale past 3 cycles, 45 s
@@ -555,7 +565,14 @@ healthy value. An IPC `stop`
 (`ipc-stop`, or `supervisor-signal` for a signalled supervisor), and
 is never restarted or shown as accidental-stale; a supervisor lock
 file prevents duplicate supervisors, and a daemon not started by
-the supervisor is not adopted. `status` reports `supervised` and
+the supervisor is not adopted. A stale lock whose recorded PID is
+dead or has been reused by an unrelated live process is reclaimed
+automatically instead of blocking startup (measured ~1.98 s,
+2026-12-18); only a lock held by a live supervisor blocks. The
+holder check verifies `/proc/<pid>/cmdline` on Linux; without
+`/proc` (e.g. macOS) it falls back to PID liveness alone, so a
+reused PID can still block there.
+`status` reports `supervised` and
 `lastPeerBinding` (whether
 the peer's last signed payload carried `mid`/`mts`), which is the
 signal that forcing `MB_REQUIRE_INNER_BINDING=1` is safe. Group
@@ -904,6 +921,7 @@ states. Key distribution and revocation still require operator action.
 | Envelope validation + replay window (`envelope.js`), inner from/to check | Implemented and wired into `send.js`/`listen.js` |
 | Offline queue (`queue.js`, `outbox.js`) | Implemented and wired into `send.js`/`listen.js` (§6.4) |
 | Long-connection daemon (`daemon.js`) | Implemented: multi-peer pairwise and group, Unix-socket IPC and autostart (§6.5) |
+| Keep-online / external guardian | Implemented and measured 2026-12-18: supervisor restart, broker watchdog, stale-lock reclaim; OS-level external guardian required per deployment (§6.5, INSTALL.md) |
 | Presence | Implemented: per-member signed status on separate topics (§6.6) |
 | Owner CLI and web watch | Implemented, no application ACK/read on watch; optional replies are library-only (§7) |
 | Three-tier owner visibility and audit | Labels and local metadata audit implemented; signed project-private toggle and automatic rekey are design (§7.1) |
