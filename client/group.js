@@ -112,17 +112,42 @@ class GroupKeyRing {
   static fromJSON(obj) {
     if (!obj || obj.v !== 1) throw new Error('unsupported group ring version');
     const ring = new GroupKeyRing(obj.room, { keepEpochs: obj.keepEpochs });
-    for (const [e, b64] of Object.entries(obj.keys || {})) {
+    if (!obj.keys || typeof obj.keys !== 'object' || Array.isArray(obj.keys))
+      throw new Error('stored ring keys must be an object');
+    for (const [e, b64] of Object.entries(obj.keys)) {
+      // Canonical positive-integer epoch only: 'abc'->NaN, '1.5', '-1'
+      // used to load as unusable keys instead of naming corruption.
+      if (!/^[1-9][0-9]*$/.test(e) || !Number.isSafeInteger(Number(e)))
+        throw new Error('stored ring has invalid epoch key');
+      if (typeof b64 !== 'string')
+        throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
       const key = Buffer.from(b64, 'base64');
       if (key.length !== 32) throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
       ring.keys.set(Number(e), key);
     }
-    ring.currentEpoch = obj.currentEpoch || 0;
+    if (!Number.isSafeInteger(obj.currentEpoch) || obj.currentEpoch < 0)
+      throw new Error('stored ring currentEpoch must be a non-negative integer');
+    ring.currentEpoch = obj.currentEpoch;
+    if (obj.members !== undefined && !Array.isArray(obj.members))
+      throw new Error('stored ring members must be an array');
     ring.members = Array.isArray(obj.members) ? obj.members.map(checkName) : [];
-    ring.lastRotatedAt = obj.lastRotatedAt || 0;
-    ring.messagesSinceRotation = obj.messagesSinceRotation || 0;
+    for (const f of ['lastRotatedAt', 'messagesSinceRotation']) {
+      const v = obj[f] ?? 0;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0)
+        throw new Error('stored ring ' + f + ' must be a non-negative number');
+      ring[f] = v;
+    }
     if (ring.currentEpoch && !ring.keys.has(ring.currentEpoch))
       throw new Error('stored ring is missing its current epoch key');
+    // Internal consistency: future epochs, keys below the keep window,
+    // or keys/members with no current epoch mean a corrupt/hand-edited
+    // ring; loading them would bypass install-time pruning.
+    const floor = ring.currentEpoch - ring.keepEpochs + 1;
+    for (const e of ring.keys.keys())
+      if (e > ring.currentEpoch || e < floor)
+        throw new Error('stored ring has epoch outside current window');
+    if (!ring.currentEpoch && ring.members.length)
+      throw new Error('stored ring has members but no current epoch');
     return ring;
   }
   // Persist with private-key hygiene: dir 0700, file 0600, atomic rename.
@@ -135,7 +160,14 @@ class GroupKeyRing {
     fs.chmodSync(file, 0o600);
   }
   static load(file) {
-    return GroupKeyRing.fromJSON(JSON.parse(fs.readFileSync(file, 'utf8')));
+    try {
+      return GroupKeyRing.fromJSON(JSON.parse(fs.readFileSync(file, 'utf8')));
+    } catch (e) {
+      // Name the file and recovery path; never echo key material, and
+      // never delete/overwrite/reset a corrupt ring automatically.
+      throw new Error('cannot load group ring ' + file + ': ' + e.message +
+        ' (restore from backup or ask a peer to re-distribute; file left untouched)');
+    }
   }
 }
 

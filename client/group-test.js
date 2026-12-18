@@ -171,6 +171,33 @@ test('persistence: save/load roundtrip, 0600, transition keys survive restart', 
   }
 });
 
+test('persistence: corrupt ring fields rejected clearly', () => {
+  const k = Buffer.alloc(32).toString('base64');
+  const base = { v: 1, room: 'room1', keys: { 1: k }, currentEpoch: 1, members: ['a'] };
+  assert.equal(GroupKeyRing.fromJSON(base).currentEpoch, 1);
+  for (const bad of [
+    { ...base, keys: { abc: k }, currentEpoch: 0 },
+    { ...base, keys: { '1.5': k }, currentEpoch: 1 },
+    { ...base, keys: { '-1': k }, currentEpoch: 0 },
+    { ...base, currentEpoch: '1' }, { ...base, currentEpoch: 1.5 },
+    { ...base, members: 'a' }, { ...base, lastRotatedAt: 'x' },
+    { ...base, messagesSinceRotation: -1 }, { ...base, keys: [] },
+  ]) assert.throws(() => GroupKeyRing.fromJSON(bad), /stored ring|invalid/);
+  for (const bad of [
+    { ...base, keys: { '05': k } }, { ...base, keys: { 1: k, 2: k } },
+    { ...base, keys: { 1: k }, currentEpoch: 0 },
+    { ...base, keys: {}, currentEpoch: 0, members: ['a'] },
+  ]) assert.throws(() => GroupKeyRing.fromJSON(bad), /stored ring/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-ring-bad-'));
+  const file = path.join(dir, 'room1-group.json');
+  const corrupt = JSON.stringify({ ...base, keys: { abc: k }, currentEpoch: 0 });
+  fs.writeFileSync(file, corrupt);
+  assert.throws(() => GroupKeyRing.load(file),
+    e => e.message.includes(file) && !e.message.includes(k) &&
+      /re-distribute/.test(e.message));
+  assert.equal(fs.readFileSync(file, 'utf8'), corrupt);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
