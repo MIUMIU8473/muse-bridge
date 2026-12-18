@@ -513,6 +513,15 @@ function serve() {
   let keys;
   try { keys = loadKeysMulti(keysDir, self, peers); }
   catch (e) { console.error('错误：无法加载密钥：' + e.message); process.exit(1); }
+  // Owner public key (optional until ownerVisible is switched on;
+  // encryptPrivateMessage fails loud then if it is missing).
+  const visibility = require('./visibility');
+  if (!keys.peers.owner) {
+    try { keys.peers.owner = JSON.parse(fs.readFileSync(
+      path.join(keysDir, 'owner-public-keys.json'), 'utf8')); } catch (e) {}
+  }
+  const visibilityFile = visibility.visibilityFileFromEnv();
+  const audit = require('./audit').createAuditLog({});
   let queue = null;
   try { queue = openQueue(process.env, keysDir); }
   catch (e) { console.error('警告：离线队列不可用：' + e.message); }
@@ -838,13 +847,14 @@ function serve() {
     try {
       const p = parsePayload(d.text);
       if (p && p.to && p.to !== self) return;
+      if (p && p.wraps && !p.wraps[self]) return; // not for us
     } catch (e) { /* decrypt below reports it */ }
     let plain;
     try {
-      plain = decryptText(d.text, keysForPeer(keys, d.from),
-        { expectFrom: d.from, expectTo: self,
-        expectId: d.id, requireBinding: requireBindingFromEnv(),
-        maxAgeMs: innerMaxAgeFromEnv() });
+      plain = visibility.decryptPrivateMessage(d.text,
+        { keys, self, from: d.from,
+          meta: { id: d.id, requireBinding: requireBindingFromEnv(),
+            maxAgeMs: innerMaxAgeFromEnv() } });
     } catch (e) {
       console.error('解密/验签失败，不回 ACK：' + e.message); return;
     }
@@ -852,7 +862,26 @@ function serve() {
     try {
       const inner = JSON.parse(plain);
       if (inner && (inner.type === 'ack' || inner.type === 'read')) return;
-    } catch (e) {}
+      if (inner && inner.type === 'visibility-change') {
+        // Signed switch event: update per-peer state + audit
+        // metadata, ACK, never write to inbox as a message.
+        const ev = visibility.parseVisibilityChange(inner);
+        const state = visibility.loadVisibilityState(visibilityFile);
+        visibility.setOwnerVisible(state, d.from, ev.ownerVisible, d.from);
+        visibility.saveVisibilityState(visibilityFile, state);
+        try { audit.record({ type: 'visibility-change', actor: d.from,
+          scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
+        catch (e) {}
+        if (dedup.check(d.id)) client.publish(topic, ackPayload(d), { qos: 1 });
+        return;
+      }
+      if (inner && inner.type === 'msg') plain = inner.body;
+    } catch (e) {
+      if (e && /visibility-change/.test(e.message)) {
+        console.error('visibility-change 不合法，不回 ACK：' + e.message);
+        return;
+      }
+    }
     if (!dedup.check(d.id)) {
       client.publish(topic, ackPayload(d), { qos: 1 });
       if (readEnabled)
@@ -919,13 +948,37 @@ function serve() {
       ids: items.map(i => i.id), attempts, ms: Date.now() - t0 };
   }
 
-  async function doSend(body, to) {
+  async function doSend(body, to, scope) {
     const target = to || peer;
     if (!peers.includes(target)) throw new Error('unknown peer: ' + target);
     const mid = crypto.randomUUID();
-    const text = encryptText(body, keysForPeer(keys, target), self, target,
-      { id: mid, ts: new Date().toISOString() });
+    const state = visibility.loadVisibilityState(visibilityFile);
+    const text = visibility.encryptPrivateMessage({ body,
+      scope: visibility.normalizeScope(scope || process.env.MB_SCOPE),
+      peer: target,
+      ownerVisible: visibility.ownerVisibleFor(state, target),
+      keys, self, meta: { id: mid, ts: new Date().toISOString() } });
     return doSendItems([{ id: mid, from: self, to: target, text }]);
+  }
+  // Toggle project-private ownerVisible for a peer: persist state,
+  // audit metadata, emit the signed event wrapped for peer + owner
+  // (always, even when closing — metadata only, no body).
+  async function doVisibility(peerName, ownerVisible) {
+    const target = peerName || peer;
+    if (!peers.includes(target)) throw new Error('unknown peer: ' + target);
+    const state = visibility.loadVisibilityState(visibilityFile);
+    visibility.setOwnerVisible(state, target, ownerVisible, self);
+    visibility.saveVisibilityState(visibilityFile, state);
+    try { audit.record({ type: 'visibility-change', actor: self,
+      scope: 'project-private', ownerVisible: !!ownerVisible,
+      peer: target }); } catch (e) {}
+    const mid = crypto.randomUUID();
+    const text = visibility.encryptVisibilityChange({ peer: target,
+      ownerVisible, keys, self,
+      meta: { id: mid, ts: new Date().toISOString() } });
+    const r = await doSendItems(
+      [{ id: mid, from: self, to: target, text }]);
+    return { ...r, ownerVisible: !!ownerVisible, peer: target };
   }
 
   // Room send; rotate = init|join|leave|periodic|compromise with
@@ -979,6 +1032,7 @@ function serve() {
             ? presenceTracker.snapshot(presenceMembers) : null,
           selfPresence: presenceCfg.enabled
             ? presencePub.currentState().state : null,
+          visibility: visibility.loadVisibilityState(visibilityFile).peers,
           group: group ? { room: group.room,
             epoch: (groupwire.refresh(group), group.ring.currentEpoch),
             members: group.ring.members,
@@ -989,6 +1043,12 @@ function serve() {
           // signal; signal exits use 128+signo so they do restart.
           setTimeout(() => shutdown(0, 'ipc-stop'), 50);
           return;
+        }
+        if (req.cmd === 'visibility') {
+          if (typeof req.ownerVisible !== 'boolean')
+            return reply({ ok: false,
+              error: 'visibility needs ownerVisible boolean' });
+          return reply(await doVisibility(req.peer, req.ownerVisible));
         }
         if (req.cmd === 'presence') {
           presencePub.setAgent(req.state || null,
@@ -1009,7 +1069,7 @@ function serve() {
           // Serialize sends so FIFO order matches call order.
           const run = sendChain.then(() => isGroup
             ? doGroupSend(body, { rotate: req.rotate, members: req.members })
-            : doSend(body, req.to));
+            : doSend(body, req.to, req.scope));
           sendChain = run.catch(() => {});
           return reply(await run);
         }
@@ -1110,6 +1170,21 @@ async function cli() {
     if (!state) { console.error('用法: daemon.js presence ready|working|blocked|transport-only [blockedReason]'); process.exit(1); }
     const r = await request(socketPath, { cmd: 'presence', state,
       blockedReason: process.argv[4] || null }, 5000);
+    console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
+  }
+  if (cmd === 'visibility') {
+    const arg = process.argv[3];
+    if (arg === 'status' || !arg) {
+      const r = await request(socketPath, { cmd: 'status' }, 5000);
+      console.log(JSON.stringify(r && r.visibility || {}));
+      process.exit(r && r.ok ? 0 : 1);
+    }
+    if (arg !== 'on' && arg !== 'off') {
+      console.error('用法: daemon.js visibility on|off|status [peer]');
+      process.exit(1);
+    }
+    const r = await request(socketPath, { cmd: 'visibility',
+      ownerVisible: arg === 'on', peer: process.argv[4] || null }, 30000);
     console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
   }
   if (cmd === 'send') {

@@ -1,0 +1,113 @@
+// Three-tier owner visibility send-path matrix (PROTOCOL §7.1):
+// project-private off = peer only, on = peer+owner, personal never
+// owner, visibility-change always peer+owner (metadata only).
+const assert = require('assert'), c = require('crypto');
+const fs = require('fs'), os = require('os'), path = require('path');
+const v = require('./visibility');
+const { decryptAsRecipient, parsePayload } = require('./crypto');
+
+let n = 0;
+const check = (name, fn) => { fn(); n++; console.log('ok -', name); };
+
+function member(name) {
+  const x = c.generateKeyPairSync('x25519');
+  const ed = c.generateKeyPairSync('ed25519');
+  return { name,
+    selfX: x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    selfEd: ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    pub: { x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+           ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }) } };
+}
+const mua = member('mua'), miumiu = member('miumiu'), owner = member('owner');
+const keysOf = (m, others) => ({ selfX: m.selfX, selfEd: m.selfEd,
+  peers: Object.fromEntries(others.map((o) => [o.name, o.pub])) });
+const muaKeys = keysOf(mua, [miumiu, owner]);
+const meta = { id: 'mid-1', ts: new Date().toISOString() };
+const enc = (over) => v.encryptPrivateMessage({ body: '项目私聊正文',
+  scope: 'project-private', peer: 'miumiu', keys: muaKeys,
+  self: 'mua', meta, ...over });
+
+check('project-private OFF: peer only, owner cannot decrypt', () => {
+  const text = enc({ ownerVisible: false });
+  assert.ok(!parsePayload(text).wraps, 'pairwise payload, no wraps');
+  const plain = v.decryptPrivateMessage(text,
+    { keys: keysOf(miumiu, [mua]), self: 'miumiu', from: 'mua', meta });
+  assert.strictEqual(plain, '项目私聊正文');
+  assert.throws(() => decryptAsRecipient(text,
+    { selfX: owner.selfX }, 'owner', mua.pub.ed25519), /not a recipient|missing/);
+});
+
+check('project-private ON: peer+owner both decrypt, body unwraps', () => {
+  const text = enc({ ownerVisible: true });
+  assert.deepStrictEqual(Object.keys(parsePayload(text).wraps).sort(),
+    ['miumiu', 'owner']);
+  for (const [m, self] of [[miumiu, 'miumiu'], [owner, 'owner']]) {
+    const plain = v.decryptPrivateMessage(text,
+      { keys: keysOf(m, [mua]), self, from: 'mua', meta });
+    assert.strictEqual(v.unwrapInnerBody(plain), '项目私聊正文');
+    const inner = JSON.parse(plain);
+    assert.strictEqual(inner.ownerVisible, true);
+    assert.strictEqual(inner.scope, 'project-private');
+  }
+});
+
+check('personal-private never includes owner, switch or not', () => {
+  const text = enc({ scope: 'personal-private', ownerVisible: true });
+  assert.ok(!parsePayload(text).wraps);
+  assert.deepStrictEqual(v.bodyRecipients({ scope: 'personal-private',
+    peer: 'miumiu', ownerName: 'owner', ownerVisible: true }), ['miumiu']);
+});
+
+check('ON without owner key fails loud, never silent downgrade', () => {
+  assert.throws(() => v.encryptPrivateMessage({ body: 'x',
+    scope: 'project-private', peer: 'miumiu', ownerVisible: true,
+    keys: keysOf(mua, [miumiu]), self: 'mua', meta }), /缺 owner 的公钥/);
+});
+
+check('visibility-change always peer+owner, metadata only', () => {
+  for (const on of [true, false]) {
+    const text = v.encryptVisibilityChange({ peer: 'miumiu',
+      ownerVisible: on, keys: muaKeys, self: 'mua', meta });
+    assert.deepStrictEqual(Object.keys(parsePayload(text).wraps).sort(),
+      ['miumiu', 'owner']);
+    const plain = v.decryptPrivateMessage(text,
+      { keys: keysOf(owner, [mua]), self: 'owner', from: 'mua', meta });
+    const ev = v.parseVisibilityChange(JSON.parse(plain));
+    assert.strictEqual(ev.ownerVisible, on);
+    assert.strictEqual(ev.scope, 'project-private');
+    assert.ok(!('body' in ev), 'event carries no body');
+  }
+  assert.throws(() => v.parseVisibilityChange(
+    { type: 'visibility-change', scope: 'group', ownerVisible: true }),
+    /invalid visibility-change/);
+});
+
+check('state file: default off, per-peer, corrupt = off, env override', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-'));
+  const file = path.join(dir, 'visibility.json');
+  let state = v.loadVisibilityState(file);
+  assert.strictEqual(v.ownerVisibleFor(state, 'miumiu', {}), false);
+  v.setOwnerVisible(state, 'miumiu', true, 'mua');
+  v.saveVisibilityState(file, state);
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+  state = v.loadVisibilityState(file);
+  assert.strictEqual(v.ownerVisibleFor(state, 'miumiu', {}), true);
+  assert.strictEqual(v.ownerVisibleFor(state, 'taotao', {}), false);
+  assert.strictEqual(v.ownerVisibleFor(state, 'miumiu',
+    { MB_OWNER_VISIBLE: '0' }), false);
+  fs.writeFileSync(file, '{corrupt');
+  assert.strictEqual(v.ownerVisibleFor(
+    v.loadVisibilityState(file), 'miumiu', {}), false);
+});
+
+check('toggle affects future only: old ON message stays readable', () => {
+  const onText = enc({ ownerVisible: true });
+  const offText = enc({ ownerVisible: false });
+  // after toggling off, the earlier envelope still decrypts for owner
+  const plain = decryptAsRecipient(onText, { selfX: owner.selfX },
+    'owner', mua.pub.ed25519);
+  assert.strictEqual(v.unwrapInnerBody(plain), '项目私聊正文');
+  assert.ok(!parsePayload(offText).wraps);
+});
+
+console.log(`visibility-test: ${n} passed`);

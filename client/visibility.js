@@ -1,0 +1,167 @@
+'use strict';
+// Three-tier owner visibility, send-path enforcement (PROTOCOL §7.1).
+//
+//   group            owner-readable via group key (groupwire, not here)
+//   project-private  ownerVisible switch, default OFF. ON: message is
+//                    multi-recipient encrypted to peer + owner.
+//                    OFF: pairwise to the peer only — stopping the
+//                    owner wrap is the whole mechanism; pairwise /
+//                    multi payloads use per-message ephemeral keys,
+//                    so there is no shared key to rekey. Messages
+//                    sent while ON stay owner-readable forever;
+//                    toggling only affects future messages.
+//   personal-private never includes the owner, switch or not.
+//
+// visibility-change events are ALWAYS wrapped for peer + owner (they
+// carry only scope/switch/time metadata, no body) so the owner sees
+// both the opening and the closing; body traffic follows the switch.
+const fs = require('fs'), os = require('os'), path = require('path');
+const { encryptText, decryptText, encryptForRecipients,
+  decryptAsRecipient, parsePayload, checkName } = require('./crypto');
+
+const SCOPES = ['group', 'project-private', 'personal-private'];
+
+function normalizeScope(v) {
+  const scope = v || 'project-private';
+  if (!SCOPES.includes(scope)) throw new Error('invalid scope: ' + v);
+  return scope;
+}
+
+function visibilityFileFromEnv(env = process.env) {
+  return env.MB_VISIBILITY_FILE ||
+    path.join(os.homedir(), '.muse-bridge', 'visibility.json');
+}
+
+// State: {peers:{<peer>:{ownerVisible,updatedAt,by}}} — per-peer
+// project-private switch. Missing/corrupt file = all off (default),
+// never silently on.
+function loadVisibilityState(file) {
+  try {
+    const d = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (d && typeof d === 'object' && d.peers &&
+        typeof d.peers === 'object') return { peers: { ...d.peers } };
+  } catch (e) { if (e.code !== 'ENOENT') { /* corrupt: default off */ } }
+  return { peers: {} };
+}
+function saveVisibilityState(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
+    { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  try { fs.chmodSync(file, 0o600); } catch {}
+}
+function ownerVisibleFor(state, peer, env = process.env) {
+  if (env.MB_OWNER_VISIBLE === '1') return true;
+  if (env.MB_OWNER_VISIBLE === '0') return false;
+  const rec = state && state.peers && state.peers[peer];
+  return !!(rec && rec.ownerVisible);
+}
+function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now()) {
+  checkName(peer);
+  state.peers[peer] = { ownerVisible: !!ownerVisible,
+    updatedAt: new Date(now).toISOString(), by: by || null };
+  return state.peers[peer];
+}
+
+// Who gets a wrap for body traffic. Personal-private never includes
+// the owner; project-private only when the switch is on.
+function bodyRecipients({ scope, peer, ownerName, ownerVisible }) {
+  const s = normalizeScope(scope);
+  if (s === 'project-private' && ownerVisible && ownerName &&
+      ownerName !== peer) return [peer, ownerName];
+  return [peer];
+}
+
+function buildVisibilityChange({ scope, ownerVisible, peer, ts }) {
+  const s = normalizeScope(scope);
+  if (s !== 'project-private')
+    throw new Error('visibility-change only applies to project-private');
+  return { type: 'visibility-change', scope: s,
+    ownerVisible: !!ownerVisible, peer: peer || null,
+    ts: ts || new Date().toISOString() };
+}
+function parseVisibilityChange(inner) {
+  if (!inner || inner.type !== 'visibility-change') return null;
+  if (inner.scope !== 'project-private' ||
+      typeof inner.ownerVisible !== 'boolean')
+    throw new Error('invalid visibility-change event');
+  return inner;
+}
+
+// Encrypt one private (non-group) message honouring the switch.
+// keys: {selfX,selfEd,peers:{name:{x25519,ed25519}}} (loadKeysMulti
+// shape) plus owner public keys in keys.peers[ownerName] when on.
+// Fails loud when ON but the owner key is missing — never silently
+// downgrades to peer-only while claiming owner-visible, and never
+// silently adds the owner when off.
+function encryptPrivateMessage({ body, scope, peer, ownerName = 'owner',
+    ownerVisible, keys, self, meta }) {
+  const s = normalizeScope(scope);
+  const recipients = bodyRecipients(
+    { scope: s, peer, ownerName, ownerVisible });
+  if (recipients.length === 1) {
+    // Off / personal: plain pairwise, byte-compatible with before.
+    const { keysForPeer } = require('./crypto');
+    return encryptText(body, keysForPeer(keys, peer), self, peer, meta);
+  }
+  const wraps = {};
+  for (const name of recipients) {
+    const pub = keys.peers && keys.peers[name];
+    if (!pub || !pub.x25519)
+      throw new Error('ownerVisible 已开启但缺 ' + name +
+        ' 的公钥（' + name + '-public-keys.json），拒绝静默降级发送');
+    wraps[name] = pub.x25519;
+  }
+  const inner = JSON.stringify({ type: 'msg', body, scope: s,
+    ownerVisible: true });
+  return encryptForRecipients(inner, keys, self, wraps, meta);
+}
+
+// Visibility-change event: always peer + owner wraps (metadata only).
+function encryptVisibilityChange({ peer, ownerName = 'owner',
+    ownerVisible, keys, self, meta, ts }) {
+  const inner = JSON.stringify(buildVisibilityChange(
+    { scope: 'project-private', ownerVisible, peer, ts }));
+  const wraps = {};
+  for (const name of [peer, ownerName]) {
+    const pub = keys.peers && keys.peers[name];
+    if (!pub || !pub.x25519)
+      throw new Error('visibility-change 缺 ' + name + ' 的公钥，无法发出');
+    wraps[name] = pub.x25519;
+  }
+  return encryptForRecipients(inner, keys, self, wraps, meta);
+}
+
+// Decrypt a private message addressed to self: pairwise or
+// multi-recipient (owner-visible). Returns the plaintext string.
+function decryptPrivateMessage(text, { keys, self, from, meta }) {
+  const payload = parsePayload(text);
+  const opts = { expectFrom: from, expectId: meta && meta.id,
+    requireBinding: meta && meta.requireBinding,
+    maxAgeMs: meta && meta.maxAgeMs };
+  if (payload.wraps) {
+    const sender = keys.peers && keys.peers[from];
+    if (!sender) throw new Error('unknown sender: ' + from);
+    return decryptAsRecipient(text, keys, self, sender.ed25519, opts);
+  }
+  const { keysForPeer } = require('./crypto');
+  return decryptText(text, keysForPeer(keys, from),
+    { ...opts, expectTo: self });
+}
+
+// Unwrap an inner JSON msg envelope to its body; plain text passes
+// through (backward compatibility with pre-visibility senders).
+function unwrapInnerBody(plain) {
+  try {
+    const d = JSON.parse(plain);
+    if (d && d.type === 'msg' && typeof d.body === 'string') return d.body;
+  } catch {}
+  return plain;
+}
+
+module.exports = { SCOPES, normalizeScope, visibilityFileFromEnv,
+  loadVisibilityState, saveVisibilityState, ownerVisibleFor,
+  setOwnerVisible, bodyRecipients, buildVisibilityChange,
+  parseVisibilityChange, encryptPrivateMessage,
+  encryptVisibilityChange, decryptPrivateMessage, unwrapInnerBody };

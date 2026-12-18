@@ -319,7 +319,8 @@ const MB = (() => {
         if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
         if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
         if (d.type === 'read') return { type: 'read', readId: d.read_id || null };
-        return { type: d.type, body: typeof d.body === 'string' ? d.body : plain };
+        return { type: d.type, body: typeof d.body === 'string' ? d.body : plain,
+                 scope: d.scope || null, ownerVisible: d.ownerVisible };
       }
     } catch { /* plain body */ }
     return { type: 'msg', body: plain };

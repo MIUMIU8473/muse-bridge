@@ -25,6 +25,7 @@
 // by the ACK timeout) so a just-ACKed item is removed, not resent.
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
 const {loadKeysMulti,peersFromEnv,keysForPeer,decryptText,encryptText}=require('./crypto');
+const visibility=require('./visibility');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
 const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
@@ -149,11 +150,25 @@ client.on('message',(t,m)=>{
   if(bad){console.error('丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
   if(group)return handleGroup(d);
-  let plain; try{plain=decryptText(d.text,keysForPeer(keys,d.from),{expectFrom:d.from,expectTo:self,
-    expectId:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()})}
+  let plain; try{plain=visibility.decryptPrivateMessage(d.text,{keys,self,from:d.from,
+    meta:{id:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()}})}
   catch(e){console.error('解密/验签失败，不回 ACK：'+e.message);return}
   try{const inner=JSON.parse(plain);
-    if(inner&&(inner.type==='ack'||inner.type==='read'))return}catch(e){}
+    if(inner&&(inner.type==='ack'||inner.type==='read'))return;
+    if(inner&&inner.type==='visibility-change'){
+      const ev=visibility.parseVisibilityChange(inner);
+      const file=visibility.visibilityFileFromEnv();
+      const state=visibility.loadVisibilityState(file);
+      visibility.setOwnerVisible(state,d.from,ev.ownerVisible,d.from);
+      visibility.saveVisibilityState(file,state);
+      try{require('./audit').createAuditLog({}).record(
+        {type:'visibility-change',actor:d.from,scope:ev.scope,
+         ownerVisible:ev.ownerVisible,mid:d.id})}catch(e){}
+      if(dedup.check(d.id))client.publish(topic,ackPayload(d),{qos:1});
+      return;
+    }
+    if(inner&&inner.type==='msg')plain=inner.body;
+  }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK：'+e.message);return}}
   if(!dedup.check(d.id)){
     client.publish(topic,ackPayload(d),{qos:1});
     if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
