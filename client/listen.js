@@ -163,7 +163,9 @@ client.on('message',(t,m)=>{
       visibility.saveVisibilityState(file,state);
       try{require('./audit').createAuditLog({}).record(
         {type:'visibility-change',actor:d.from,scope:ev.scope,
-         ownerVisible:ev.ownerVisible,mid:d.id})}catch(e){}
+         ownerVisible:ev.ownerVisible,mid:d.id})}
+      catch(e){console.error('警告：visibility-change 审计记录失败 (audit, actor='+
+        d.from+' scope='+ev.scope+' mid='+d.id+')：'+e.message)}
       if(dedup.check(d.id))client.publish(topic,ackPayload(d),{qos:1});
       return;
     }
