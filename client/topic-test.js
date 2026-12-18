@@ -5,4 +5,8 @@ t('placeholder replace-with rejected', () => assert.ok(topicError('replace-with-
 t('placeholder angle brackets rejected', () => assert.ok(topicError('<your-topic>')));
 t('real topic accepted', () => assert.strictEqual(topicError('mb-9f27-secret'), null));
 t('missing topic rejected', () => assert.ok(topicError('')));
+t('placeholder change-me rejected', () => assert.ok(topicError('mb-change-me-please')));
+t('placeholder your-topic rejected', () => assert.ok(topicError('your-topic-here')));
+t('placeholder example segment rejected', () => assert.ok(topicError('example-topic-123')));
+t('similar real topic accepted', () => assert.strictEqual(topicError('mb-exampleton-9f27'), null));
 console.log(`topic-test: ${n} passed`);
