@@ -58,7 +58,9 @@ function ownerVisibleFor(state, peer, env = process.env) {
   if (raw === '0') return false;
   if (raw !== undefined && raw !== '') envBool(env, 'MB_OWNER_VISIBLE', false); // warns, falls back to state
   const rec = state && state.peers && state.peers[peer];
-  return !!(rec && rec.ownerVisible);
+  // Strict boolean only: a hand-edited "false"/"0"/1 must never turn
+  // owner visibility ON by truthiness (privacy fail-open).
+  return !!(rec && rec.ownerVisible === true);
 }
 // Plain-language status for `daemon.js visibility status`: an empty
 // peers object means every peer is at the default (off), never {}.
@@ -76,7 +78,7 @@ function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
     lines.push('  各 peer 默认关（无已记录的开启）');
   for (const name of names) {
     const rec = all[name];
-    lines.push('  ' + name + ': ' + (rec && rec.ownerVisible
+    lines.push('  ' + name + ': ' + (rec && rec.ownerVisible === true
       ? '已开启（owner 可读新消息）' : '已关闭（默认关，owner 不可读新消息）') +
       (rec && rec.updatedAt ? '，更新于 ' + rec.updatedAt : '') +
       (rec && rec.by ? '，由 ' + rec.by + ' 设置' : ''));
