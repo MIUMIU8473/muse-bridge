@@ -573,6 +573,10 @@ const MBView = (() => {
       if (rec && ownerDecision && !finalStatus) {
         rec.status = ev.inner.decision; rec.decidedBy = ev.from;
         rec.decidedAt = ev.ts || null;
+        // A rehearsal decision must never look like production in
+        // the owner view (signed context, client/register.js).
+        rec.decisionContext = ev.inner.context ||
+          jr.decisionContext || 'production';
       }
       const tracks = rec && rec.tracks && rec.tracks.length
         ? rec.tracks.join('+') : '?';
@@ -597,6 +601,8 @@ const MBView = (() => {
                   : ownerDecision
                     ? '新人加入已' +
                       (ev.inner.decision === 'approved' ? '批准' : '拒绝') +
+                      ((ev.inner.context || jr.decisionContext) ===
+                        'rehearsal' ? '（演练，非正式批准）' : '') +
                       ': ' + who
                     : '新人加入决定已忽略（非 owner: ' + ev.from + '）: ' +
                       who };
@@ -842,7 +848,8 @@ const MBView = (() => {
     const ov = r.fingerprintCheckOverride;
     return (r.status === 'pending' ? '待审批' :
       r.status === 'approved' ? '已批准' :
-      r.status === 'joined' ? '已加入' : '已拒绝') + ' · ' +
+      r.status === 'joined' ? '已加入' : '已拒绝') +
+      (r.decisionContext === 'rehearsal' ? '（演练）' : '') + ' · ' +
       r.candidateId + '（' + (r.tracks || []).join('+') +
       (r.invitedBy ? '，邀请人 ' + r.invitedBy : '') + '，指纹 ' +
       String(r.fingerprint || '').slice(0, 12) + '…' +

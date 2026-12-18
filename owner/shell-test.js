@@ -354,6 +354,21 @@ check('shell mirror merges fingerprintCheckOverride; label shows reason', () => 
   assert.match(MBView.joinLabel(rec), /BB当面核对过/);
 });
 
+check('shell mirror shows rehearsal decision context, not production', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  const base = { id: 'join-rh', candidateId: 'rhmuse', room: 'muc-3',
+    fingerprint: 'd'.repeat(64), tracks: ['apply'], status: 'pending' };
+  MBView.ingest(v, { from: 'rhmuse', id: 'r1', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: base } });
+  MBView.ingest(v, { from: 'owner', id: 'r2', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+      context: 'rehearsal', request: { id: 'join-rh' } } });
+  const rec = MBView.snapshot(v).joinRequests[0];
+  assert.strictEqual(rec.decisionContext, 'rehearsal');
+  assert.match(v.messages[v.messages.length - 1].body, /演练，非正式批准/);
+  assert.match(MBView.joinLabel(rec), /已批准（演练）/);
+});
+
 check('aggregate bar: suspect never online, owner excluded, queue known-only', () => {
   const v = MBView.createViewModel(
     { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
