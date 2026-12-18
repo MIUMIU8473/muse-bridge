@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { envInt } = require('./env-int');
+const { envInt, cliInt, envBool } = require('./env-int');
 const { maxAgeFromEnv, innerMaxAgeFromEnv, DEFAULT_MAX_AGE_MS, DEFAULT_INNER_MAX_AGE_MS } = require('./envelope');
 let pass = 0;
 const t = (name, fn) => { fn(); console.log('ok - ' + name); pass++; };
@@ -24,4 +24,10 @@ t('innerMaxAge 0abc keeps window', () =>
 t('maxAge literal 0 still disables', () =>
   assert.strictEqual(maxAgeFromEnv({ MB_MAX_AGE_MS: '0' }), 0));
 t('envInt timer max itself ok', () => assert.strictEqual(envInt({ X: '2147483647' }, 'X', 7), 2147483647));
+t('cliInt valid', () => assert.strictEqual(cliInt('42', { min: 1, max: 100 }), 42));
+t('cliInt junk null', () => assert.strictEqual(cliInt('10abc', { min: 1, max: 100 }), null));
+t('cliInt out of range null', () => assert.strictEqual(cliInt('101', { min: 1, max: 100 }), null));
+t('envBool false stays default-on with warning', () => assert.strictEqual(envBool({ X: 'false' }, 'X', true), true));
+t('envBool literal 0 off', () => assert.strictEqual(envBool({ X: '0' }, 'X', true), false));
+t('envBool true stays default-off', () => assert.strictEqual(envBool({ X: 'true' }, 'X', false), false));
 console.log(`env-int-test: ${pass} passed`);

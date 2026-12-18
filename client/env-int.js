@@ -27,4 +27,27 @@ function envInt(env, name, fallback, opts = {}) {
   if (!Number.isSafeInteger(n) || n < min || n > max) { warn(); return fallback; }
   return n;
 }
-module.exports = { envInt };
+// Strict CLI integer: returns null on anything but a plain
+// non-negative integer literal within [min, max].
+function cliInt(raw, opts = {}) {
+  const min = opts.min ?? 0, max = opts.max ?? 2147483647;
+  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+}
+// Boolean env: only literal "1"/"0" count. Anything else keeps the
+// documented default (semantics unchanged) but warns once, so
+// MB_GROUP_AUTO_ROTATE=false no longer silently stays enabled.
+function envBool(env, name, defaultValue) {
+  const raw = env ? env[name] : undefined;
+  if (raw === undefined || raw === '') return defaultValue;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  const key = name + '=' + String(raw);
+  if (!warned.has(key)) {
+    warned.add(key);
+    console.error(`[env] ${name}=${JSON.stringify(String(raw))} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
+  }
+  return defaultValue;
+}
+module.exports = { envInt, cliInt, envBool };

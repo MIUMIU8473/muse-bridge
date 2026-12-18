@@ -16,6 +16,7 @@
 // carry only scope/switch/time metadata, no body) so the owner sees
 // both the opening and the closing; body traffic follows the switch.
 const fs = require('fs'), os = require('os'), path = require('path');
+const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
 
@@ -52,8 +53,10 @@ function saveVisibilityState(file, state) {
   try { fs.chmodSync(file, 0o600); } catch {}
 }
 function ownerVisibleFor(state, peer, env = process.env) {
-  if (env.MB_OWNER_VISIBLE === '1') return true;
-  if (env.MB_OWNER_VISIBLE === '0') return false;
+  const raw = env.MB_OWNER_VISIBLE;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  if (raw !== undefined && raw !== '') envBool(env, 'MB_OWNER_VISIBLE', false); // warns, falls back to state
   const rec = state && state.peers && state.peers[peer];
   return !!(rec && rec.ownerVisible);
 }

@@ -235,7 +235,10 @@ async function main(argv) {
     console.log('share only this public-keys file with the agents: ' + o.publicKeysPath);
     console.log(JSON.stringify(o.publicKeys, null, 2));
   } else if (cmd === 'view' && flags.listen) {
-    watch({...opts, seconds: flags.seconds ? parseInt(flags.seconds, 10) : undefined});
+    const { cliInt } = require('./env-int');
+    const seconds = flags.seconds === undefined ? undefined : cliInt(flags.seconds, { min: 1, max: 86400 });
+    if (seconds === null) throw new Error('--seconds must be an integer 1-86400');
+    watch({ ...opts, seconds });
   } else if (cmd === 'view') {
     const v = viewMessage(fs.readFileSync(0, 'utf8'), {...opts, sender: flags.sender});
     console.log('[' + v.from + '] ' + v.text);

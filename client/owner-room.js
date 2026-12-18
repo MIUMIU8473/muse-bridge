@@ -12,6 +12,7 @@
 // global MB_READ_RECEIPTS=0 still overrides. Group read count via
 // ReadTracker (read.js), owner excluded unless includeOwner.
 const c = require('crypto');
+const { envBool } = require('./env-int');
 const { openGroup, prepareGroupSend, handleGroupEnvelope, groupAckText, groupReadText } = require('./groupwire');
 const { joinOwner } = require('./owner');
 const { ReadTracker, readReceiptsEnabled } = require('./read');
@@ -41,9 +42,9 @@ function openOwnerRoom(env = process.env, opts = {}) {
   const readReceipts = readReceiptsEnabled(env);
   return {
     name, keysDir, identity, ctx,
-    ownerAck: opts.ownerAck === true || env.MB_OWNER_ACK === '1',
+    ownerAck: opts.ownerAck === true || envBool(env, 'MB_OWNER_ACK', false),
     readReceipts,
-    ownerRead: readReceipts && (opts.ownerRead === true || env.MB_OWNER_READ === '1'),
+    ownerRead: readReceipts && (opts.ownerRead === true || envBool(env, 'MB_OWNER_READ', false)),
   };
 }
 

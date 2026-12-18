@@ -3,7 +3,7 @@
 // filters only; authenticity comes from the signed inner payload
 // (crypto.js decryptText with expectFrom/expectTo). A message that
 // fails here is dropped without ACK and does not consume its id.
-const { envInt } = require('./env-int');
+const { envInt, envBool } = require('./env-int');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Default replay window: retries regenerate ts, so a live message is
 // never legitimately older than this. 0 disables the age check (e.g.
@@ -53,7 +53,7 @@ function ackTsFresh(ts, opts = {}) {
   return true;
 }
 function requireBindingFromEnv(env = process.env) {
-  return env.MB_REQUIRE_INNER_BINDING === '1';
+  return envBool(env, 'MB_REQUIRE_INNER_BINDING', false);
 }
 function maxAgeFromEnv(env = process.env) {
   return envInt(env, 'MB_MAX_AGE_MS', DEFAULT_MAX_AGE_MS, { max: Infinity });

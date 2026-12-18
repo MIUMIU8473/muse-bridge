@@ -20,7 +20,7 @@
 // is dead-lettered (kept on disk, see queue.js deadLetters()).
 const path = require('path');
 const { OfflineQueue } = require('./queue');
-const { envInt } = require('./env-int');
+const { envInt, envBool } = require('./env-int');
 const { sendWithRetry } = require('./reliability');
 const { decryptText, keysForPeer } = require('./crypto');
 const { parseReadInner } = require('./read');
@@ -36,7 +36,7 @@ function positiveInt(env, name, fallback) {
   return envInt(env, name, fallback, { min: 1 });
 }
 
-function queueEnabled(env = process.env) { return env.MB_QUEUE !== '0'; }
+function queueEnabled(env = process.env) { return envBool(env, 'MB_QUEUE', true); }
 
 function queueFileFromEnv(env = process.env, keysDir) {
   if (env.MB_QUEUE_FILE) return env.MB_QUEUE_FILE;

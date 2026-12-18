@@ -38,6 +38,7 @@
 // MB_READ_RECEIPTS=0 disables sending; ReadTracker (read.js) counts
 // distinct members who read a message (群已读人数).
 const c = require('crypto'), fs = require('fs'), path = require('path');
+const { envBool } = require('./env-int');
 const { innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
   requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
@@ -119,7 +120,7 @@ function openGroup(env, { keysDir, self }) {
   return {
     room, self, keysDir, file, ring, selfX, selfEd,
     configuredMembers, rotate,
-    autoRotate: env.MB_GROUP_AUTO_ROTATE !== '0',
+    autoRotate: envBool(env, 'MB_GROUP_AUTO_ROTATE', true),
   };
 }
 
