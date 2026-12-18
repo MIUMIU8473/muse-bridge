@@ -5,6 +5,7 @@
 // pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
 // itself an auditable event (owner-view), as are visibility changes.
 const fs = require('fs');
+const { envBool } = require('./env-int');
 const os = require('os');
 const path = require('path');
 
@@ -41,7 +42,7 @@ function defaultAuditFile(env = process.env) {
 function createAuditLog(opts = {}) {
   const env = opts.env || process.env;
   const enabled = opts.enabled !== undefined ? !!opts.enabled
-    : env.MB_AUDIT !== '0';
+    : envBool(env, 'MB_AUDIT', true);
   const retentionDays = parseRetentionDays(
     opts.retentionDays !== undefined ? opts.retentionDays
       : env.MB_AUDIT_RETENTION_DAYS);

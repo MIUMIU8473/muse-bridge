@@ -35,4 +35,19 @@ function cliInt(raw, opts = {}) {
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
-module.exports = { envInt, cliInt };
+// Boolean env: only literal "1"/"0" count. Anything else keeps the
+// documented default (semantics unchanged) but warns once, so
+// MB_GROUP_AUTO_ROTATE=false no longer silently stays enabled.
+function envBool(env, name, defaultValue) {
+  const raw = env ? env[name] : undefined;
+  if (raw === undefined || raw === '') return defaultValue;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  const key = name + '=' + String(raw);
+  if (!warned.has(key)) {
+    warned.add(key);
+    console.error(`[env] ${name}=${JSON.stringify(String(raw))} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
+  }
+  return defaultValue;
+}
+module.exports = { envInt, cliInt, envBool };

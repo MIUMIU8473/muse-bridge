@@ -33,7 +33,7 @@
 // with no connId on either side keep the old ts rule.
 const c = require('crypto');
 const { checkName } = require('./crypto');
-const { envInt } = require('./env-int');
+const { envInt, envBool } = require('./env-int');
 
 const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
 const ENDPOINTS = ['resident', 'mobile'];
@@ -52,7 +52,7 @@ function presenceTopic(baseTopic, room, epoch, member) {
 function configFromEnv(env = process.env) {
   const int = (name, d) => envInt(env, name, d, { min: 1 });
   return {
-    enabled: env.MB_PRESENCE !== '0',
+    enabled: envBool(env, 'MB_PRESENCE', true),
     heartbeatMs: int('MB_PRESENCE_HEARTBEAT_MS', DEFAULTS.heartbeatMs),
     suspectMs: int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs),
     offlineMs: int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs),

@@ -19,11 +19,12 @@
 // Group read count: ReadTracker counts distinct approved members who
 // read a given message id (owner excluded unless includeOwner).
 const crypto = require('crypto');
+const { envBool } = require('./env-int');
 const { encryptText } = require('./crypto');
 const { ackTsFresh, maxAgeFromEnv } = require('./envelope');
 
 function readReceiptsEnabled(env = process.env) {
-  return env.MB_READ_RECEIPTS !== '0';
+  return envBool(env, 'MB_READ_RECEIPTS', true);
 }
 
 // Inner read-receipt object. msg may be an envelope or a bare id.
