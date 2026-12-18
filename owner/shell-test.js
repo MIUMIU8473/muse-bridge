@@ -367,6 +367,17 @@ check('shell mirror shows rehearsal decision context, not production', () => {
   assert.strictEqual(rec.decisionContext, 'rehearsal');
   assert.match(v.messages[v.messages.length - 1].body, /演练，非正式批准/);
   assert.match(MBView.joinLabel(rec), /已批准（演练）/);
+  // Production / legacy (no context field) must not be mislabelled.
+  const v2 = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  MBView.ingest(v2, { from: 'rhmuse', id: 'r3', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: { ...base, id: 'join-pr' } } });
+  MBView.ingest(v2, { from: 'owner', id: 'r4', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+      request: { id: 'join-pr' } } });
+  const rec2 = MBView.snapshot(v2).joinRequests[0];
+  assert.strictEqual(rec2.decisionContext, 'production');
+  assert.doesNotMatch(MBView.joinLabel(rec2), /演练/);
+  assert.doesNotMatch(v2.messages[v2.messages.length - 1].body, /演练/);
 });
 
 check('aggregate bar: suspect never online, owner excluded, queue known-only', () => {
