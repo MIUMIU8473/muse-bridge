@@ -27,7 +27,22 @@ heartbeats verified per member, five states
 `offline/transport-only/ready/working/blocked` (`blocked` requires a
 reason), 90 s silence = suspect (yellow), 180 s = offline with
 `lastSeen`; transport evidence alone never impersonates the agent
-being ready.
+being ready. Above the member bar, a top aggregate bar (pure
+view-model derivation, no protocol change) shows online/suspect/
+offline counts (suspect is never counted online, owner and pending
+join candidates excluded), total queue (unknown queues reported,
+never faked as 0), blocked/degraded/supervisor anomalies by name,
+pending join approvals, and unacked/unread messages (counted until
+every expected agent has acked/read). Each member row carries its
+data time and freshness — stale (>90 s) or missing data time never
+counts as online — and a guardian source only as measured/reported
+on that machine (`systemd`/`system unit`/`user unit`), otherwise
+unknown, never inferred. The bar's latest-conclusion line is the
+most recent non-system group message verbatim (time, sender, read
+count, first line; undecryptable placeholders keep their failure
+category), not a summary. Messages can be filtered by member and
+by kind (`msg`/`ack`/`read`/`system`/`undecryptable`), with explicit
+empty states; the layout wraps on narrow phone screens.
 
 Group rooms (groupwire, PROTOCOL §8): set `MB_ROOM` + `MB_MEMBERS`
 (including `owner`) and watch also applies group-key distributions
