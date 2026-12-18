@@ -56,6 +56,16 @@ if(peer===self)
   else if(!['systemd-system','systemd-user','launchd','windows-service','manual','unknown'].includes(gs))
     warn('MB_GUARDIAN_SOURCE 非法 ('+gs+')','将降为 unknown 上报；改成 systemd-system/systemd-user/launchd/windows-service/manual 之一');
   else ok('MB_GUARDIAN_SOURCE='+gs,true);
+  // Host replacement can silently drop the guardian unit (measured);
+  // source claiming systemd but no unit file = warn, never FAIL.
+  if(gs==='systemd-system'||gs==='systemd-user'){
+    const units=(process.env.MB_GUARDIAN_UNIT||'').split(':').filter(Boolean);
+    const candidates=units.length?units:[
+      path.join(os.homedir(),'.config','systemd','user','muse-bridge.service'),
+      '/etc/systemd/system/muse-bridge.service'];
+    if(!candidates.some(u=>fs.existsSync(u)))
+      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但找不到 muse-bridge.service（查了 '+candidates.join('、')+'）；宿主替换后 unit 会丢，按 deploy/README 重装 enable');
+  }
   // proxy: broker WSS often must go through a proxy; a unit env
   // missing the proxy vars revives a daemon that cannot connect
   // (TLS EPROTO, measured 2026-12-18). Name it, don't fake green.
@@ -182,7 +192,9 @@ try{
     const sock=socketPathFromEnv(process.env);
     const r=await request(sock,{cmd:'status'},2000);
     if(r&&r.ok){
-      ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+'）',true);
+      ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
+      if(r.health&&r.health.degradedReason)
+        warn('daemon health degraded','degradedReason='+r.health.degradedReason+'；查 daemon 日志/broker 连接，恢复后本 warn 自动消失');
       // clock skew: supervisor/health timestamps far from local now
       // mean presence freshness judgements will lie (warn only)
       const stamps=[r.supervisor&&r.supervisor.updatedAt,

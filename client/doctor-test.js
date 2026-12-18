@@ -140,4 +140,23 @@ check('peer==self warns instead of faking green on own public key', () => {
   assert.match(r.out, /warn MB_PEER 与自己相同 \(miumiu\)/);
 });
 
+check('systemd guardian claimed but unit missing warns, not FAIL', () => {
+  const f = fixture();
+  const missing = path.join(f.dir, 'no-such.service');
+  const r = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system',
+    MB_GUARDIAN_UNIT: missing });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn guardian unit 文件不存在/);
+  const unit = path.join(f.dir, 'muse-bridge.service');
+  fs.writeFileSync(unit, '[Unit]\n');
+  const r2 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-user',
+    MB_GUARDIAN_UNIT: unit });
+  assert.strictEqual(r2.status, 0, r2.out);
+  assert.doesNotMatch(r2.out, /guardian unit 文件不存在/);
+  // manual guardian never triggers the unit check
+  const r3 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'manual',
+    MB_GUARDIAN_UNIT: missing });
+  assert.doesNotMatch(r3.out, /guardian unit 文件不存在/);
+});
+
 console.log(`doctor-test: ${n} passed`);
