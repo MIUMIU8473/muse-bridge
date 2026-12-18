@@ -12,7 +12,7 @@ if (process.env.HTTPS_PROXY) {
   opts.wsOptions = { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) };
 }
 const t0 = Date.now();
-const client = mqtt.connect(process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
+const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env), opts);
 const rtts = [];
 let sent = 0;
 function send() {

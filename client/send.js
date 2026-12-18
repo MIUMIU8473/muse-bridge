@@ -95,7 +95,7 @@ try{
 if(group){try{groupwire.save(group)}catch(e){console.error('警告：保存群密钥状态失败：'+e.message)}}
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
-const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
+const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),opts);
 let readTracker=null;
 const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onAck:()=>logT('收到 ACK'),
   onRead:(readId,from)=>{

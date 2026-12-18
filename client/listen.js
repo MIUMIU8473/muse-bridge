@@ -84,7 +84,7 @@ const dedup=new Dedup(1000,process.env.MB_DEDUP==='0'?{}:
   {file:process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json')});
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
-const client=mqtt.connect(process.env.MB_BROKER||'wss://broker.emqx.io:8084/mqtt',opts);
+const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),opts);
 const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onRead:onReadReceipt,
   extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);

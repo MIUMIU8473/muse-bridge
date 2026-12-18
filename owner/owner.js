@@ -29,6 +29,7 @@ const os = require('os');
 const path = require('path');
 const nodeCrypto = require('crypto');
 const { topicError } = require('../client/topic');
+const { brokerError } = require('../client/broker');
 
 // ---------------------------------------------------------------- config ---
 
@@ -112,6 +113,8 @@ function requireBrokerAndTopic(cfg) {
     }
   }
   if (!cfg.broker) missing.push('MB_BROKER (or "broker" in owner.config.json)');
+  else if (brokerError(cfg.broker))
+    throw new Error(brokerError(cfg.broker) + ' (or "broker" in owner.config.json)');
   if (!cfg.topic) missing.push('MB_TOPIC (or "topic" in owner.config.json)');
   else if (topicError(cfg.topic)) {
     // Same placeholder guard as the agent client: owner.config.example.json

@@ -51,7 +51,7 @@ if (process.env.HTTPS_PROXY) {
   const { HttpsProxyAgent } = require('https-proxy-agent');
   opts.wsOptions = { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) };
 }
-const client = mqtt.connect(process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
+const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env), opts);
 const timer = setTimeout(() => {
   console.error('错误：连接 broker 超时，已读回执未发送');
   try { client.end(true); } catch (e) {}
