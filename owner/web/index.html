@@ -409,9 +409,18 @@ const MB = (() => {
       /(^|-)change-me(-|$)/.test(joined) ||
       /(^|-)your(-[a-z0-9]+)*-topic(-|$)/.test(joined);
   }
+  function isPlaceholderBroker(broker) {
+    if (typeof broker !== 'string') return false;
+    if (/<[^>]*>/.test(broker) || /(^|[^a-z])replace-with([^a-z]|$)/i.test(broker))
+      return true;
+    let host;
+    try { host = new URL(broker).hostname.toLowerCase(); } catch { return false; }
+    return ['example.com', 'example.org', 'example.net']
+      .some((d) => host === d || host.endsWith('.' + d));
+  }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
            decryptForOwner, decodeInner, createGroupState,
-           presenceTopic, verifyPresence, isPlaceholderTopic };
+           presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
 })();
 /* MB-CRYPTO-END */
 
@@ -1406,6 +1415,7 @@ async function collectInputs() {
   const topic = $('topic').value.trim();
   const ownerName = $('ownerName').value.trim() || 'owner';
   if (!/^wss?:\/\//.test(broker)) throw new Error('broker 必须是 ws:// 或 wss:// 地址');
+  if (MB.isPlaceholderBroker(broker)) throw new Error('broker 还是文档占位值，请换成真实 broker 地址');
   if (!topic) throw new Error('请填写 topic');
   if (MB.isPlaceholderTopic(topic)) throw new Error('topic 还是文档占位值，请换成你自己的私密话题');
   let privPem = $('privText').value.trim();

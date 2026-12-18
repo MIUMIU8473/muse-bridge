@@ -583,7 +583,7 @@ function serve() {
     opts.wsOptions = { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) };
   }
   const client = mqtt.connect(
-    process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', opts);
+    require('./broker').resolveBrokerOrExit(process.env), opts);
   let groupReadTracker = null;
   const groupReadIds = new Set();
   const tracker = new AckTracker({ keys, self, peer, peers,

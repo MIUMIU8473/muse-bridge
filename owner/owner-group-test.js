@@ -46,6 +46,8 @@ try {
         e => /占位/.test(e.message) && !e.message.includes(topic));
     }
     owner.requireBrokerAndTopic({ broker: 'wss://x', topic: 'mb-9f27-secret' });
+    assert.throws(() => owner.requireBrokerAndTopic(
+      { broker: 'wss://broker.example.com:8084/mqtt', topic: 'mb-9f27-secret' }), /占位/);
   });
   check('owner config non-string/blank broker/topic rejected clearly', () => {
     for (const cfg of [{ broker: 123, topic: 'mb-x-secret' },

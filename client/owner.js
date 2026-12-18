@@ -173,7 +173,7 @@ function publishMessage(envelope, opts = {}) {
     connOpts.wsOptions = {agent: new HttpsProxyAgent(process.env.HTTPS_PROXY)};
   }
   return new Promise((resolve, reject) => {
-    const client = mqtt.connect(opts.broker || process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', connOpts);
+    const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
     const timer = setTimeout(() => { client.end(true); reject(new Error('publish timed out')); }, 20000);
     client.on('connect', () => client.publish(topic, JSON.stringify(envelope), {qos: 1}, err => {
       clearTimeout(timer); client.end(true); err ? reject(err) : resolve(envelope);
@@ -193,7 +193,7 @@ function watch(opts = {}) {
     const {HttpsProxyAgent} = require('https-proxy-agent');
     connOpts.wsOptions = {agent: new HttpsProxyAgent(process.env.HTTPS_PROXY)};
   }
-  const client = mqtt.connect(opts.broker || process.env.MB_BROKER || 'wss://broker.emqx.io:8084/mqtt', connOpts);
+  const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
   client.on('connect', () => client.subscribe(topic, {qos: 1}));
   client.on('message', (t, m) => {
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }

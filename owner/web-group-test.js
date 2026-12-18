@@ -8,7 +8,7 @@ const groupwire = require('../client/groupwire');
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
 const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
-const sandbox = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console};
+const sandbox = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console, URL};
 vm.createContext(sandbox);
 vm.runInContext(m[1] + '\n;globalThis.__MB = MB;', sandbox);
 const MB = sandbox.__MB;
@@ -58,6 +58,8 @@ const members = new Map([['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed2551
 await check('web placeholder topic matches shared vectors', async () => {
 for (const [topic, placeholder] of require('../client/topic-vectors'))
 assert.strictEqual(MB.isPlaceholderTopic(topic), placeholder, topic);
+for (const [broker, ph] of require('../client/broker-vectors'))
+assert.strictEqual(MB.isPlaceholderBroker(broker), ph, broker);
 });
 await check('no room configured: group msg reported, not decrypted', async () => {
 const r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, null);
