@@ -2,7 +2,7 @@
 // No test framework: Node built-in assert only. Exits non-zero on any failure.
 const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const { loadKeys, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate } = require('./crypto');
+const { loadKeys, loadOwnerPublic, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
 const { validateEnvelope, ackTsFresh } = require('./envelope');
 const { keysDirFromEnv, inboxFromEnv, isLegacyDir } = require('./paths');
@@ -241,6 +241,16 @@ test('loadKeys rejects swapped/corrupt keys and bad peer file at load', () => {
   fs.writeFileSync(path.join(d2, 'b-public-keys.json'),
     JSON.stringify({ from: 'b', x25519: 'not a pem', ed25519: 'y' }));
   assert.throws(() => loadKeys(d2, 'a', 'b'), /not a valid public key/);
+});
+test('loadOwnerPublic: missing null, swapped/invalid owner file rejected', () => {
+  const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-pub-'));
+  assert.strictEqual(loadOwnerPublic(d2), null);
+  fs.writeFileSync(path.join(d2, 'owner-public-keys.json'),
+    JSON.stringify({ from: 'mallory', ...pub.c }));
+  assert.throws(() => loadOwnerPublic(d2), /from mismatch/);
+  fs.writeFileSync(path.join(d2, 'owner-public-keys.json'),
+    JSON.stringify({ from: 'owner', ...pub.owner }));
+  assert.strictEqual(loadOwnerPublic(d2).from, 'owner');
 });
 test('loadKeys rejects path-traversal member names', () => {
   assert.throws(() => loadKeys(dir, '../a', 'b'), /invalid member name/);

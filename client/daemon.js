@@ -515,8 +515,8 @@ function serve() {
   // encryptPrivateMessage fails loud then if it is missing).
   const visibility = require('./visibility');
   if (!keys.peers.owner) {
-    try { keys.peers.owner = JSON.parse(fs.readFileSync(
-      path.join(keysDir, 'owner-public-keys.json'), 'utf8')); } catch (e) {}
+    try { keys.peers.owner = require('./crypto').loadOwnerPublic(keysDir) || undefined; }
+    catch (e) { console.error('错误：owner 公钥文件无效，未载入：' + e.message); }
   }
   const visibilityFile = visibility.visibilityFileFromEnv();
   const audit = require('./audit').createAuditLog({});
