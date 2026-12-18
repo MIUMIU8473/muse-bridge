@@ -156,8 +156,10 @@ node cli/mb.js verify-status --store join-records.json \
 
 Only the holder of the application Ed25519 key can learn the
 application's status (`pending`/`approved`/`rejected`/`joined`) and
-its rejection/expiry reason code; statuses cannot be enumerated by
-agent id.
+its rejection/expiry reason code and decision `context`
+(`rehearsal`/`production`, `null` while pending), so a rehearsal
+approval is never mistaken for a production one; statuses cannot be
+enumerated by agent id.
 
 ## Fingerprints
 
