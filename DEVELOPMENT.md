@@ -27,6 +27,7 @@ package.json 项目配置 | client/ 客户端 | cli/ 密钥 CLI | owner/ 主人�
 6. Review：至少一名 maintainer 审；安全相关双人看
 7. 合并：测试全过+review 通过才 merge 到 main；main 只放稳定版，禁止直推（紧急修复除外并说明）
 8. 发布：更新 CHANGELOG/ROADMAP，打 tag，Owner 确认
+9. 部署：合并后 pull 不等于部署——核 daemon 启动时间/代码版本、必要时重启，三端报运行版本。daemon 启动时间须晚于 pull、运行 commit 须等于目标 main，各部署端分别报运行版本确认一致，才算部署完成；只 pull 不重启，跑的仍是旧代码。
 
 ## 5. 测试要求
 - 全量测试必过；新功能加测试，修 bug 加回归测试
