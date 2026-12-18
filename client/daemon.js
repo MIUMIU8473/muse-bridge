@@ -769,9 +769,11 @@ function serve() {
   function handleGroup(d) {
     const peek = groupwire.peekGroupPayload(d.text);
     if (dedup.has(d.id)) {
-      try { client.publish(topic, groupAckPayload(d), { qos: 1 }); } catch (e) {}
+      try { client.publish(topic, groupAckPayload(d), { qos: 1 }); }
+      catch (e) { console.error('警告：发送群 ACK 失败 (group ack, duplicate)：' + e.message); }
       if (readEnabled && peek && peek.kind === 'group-msg')
-        try { client.publish(topic, groupReadPayload(d), { qos: 1 }); } catch (e) {}
+        try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
+        catch (e) { console.error('警告：发送群已读回执失败 (group read, duplicate)：' + e.message); }
       return;
     }
     let r;
@@ -889,7 +891,8 @@ function serve() {
         visibility.saveVisibilityState(visibilityFile, state);
         try { audit.record({ type: 'visibility-change', actor: d.from,
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
-        catch (e) {}
+        catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
+          d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')：' + e.message); }
         if (dedup.check(d.id)) client.publish(topic, ackPayload(d), { qos: 1 });
         return;
       }
@@ -903,7 +906,8 @@ function serve() {
     if (!dedup.check(d.id)) {
       client.publish(topic, ackPayload(d), { qos: 1 });
       if (readEnabled)
-        try { client.publish(topic, readPayload(d), { qos: 1 }); } catch (e) {}
+        try { client.publish(topic, readPayload(d), { qos: 1 }); }
+        catch (e) { console.error('警告：发送已读回执失败 (pairwise read, duplicate)：' + e.message); }
       return;
     }
     writeInbox(d.from, plain, null);
@@ -989,7 +993,9 @@ function serve() {
     visibility.saveVisibilityState(visibilityFile, state);
     try { audit.record({ type: 'visibility-change', actor: self,
       scope: 'project-private', ownerVisible: !!ownerVisible,
-      peer: target }); } catch (e) {}
+      peer: target }); }
+    catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
+      self + ' scope=project-private peer=' + target + ')：' + e.message); }
     const mid = crypto.randomUUID();
     const text = visibility.encryptVisibilityChange({ peer: target,
       ownerVisible, keys, self,
@@ -1117,7 +1123,8 @@ function serve() {
             intentionalStop: true, stopReason: 'ipc-stop' } : undefined;
       try { client.publish(presenceTopicFor(self, presencePub.epoch),
         presencePub.offlinePayload(Date.now(), supOverride),
-        { qos: 1, retain: true }); } catch (e) {}
+        { qos: 1, retain: true }); }
+      catch (e) { console.error('警告：发送离线 presence 失败 (offline presence)：' + e.message); }
     }
     try { server.close(); } catch (e) {}
     try { fs.unlinkSync(socketPath); } catch (e) {}
