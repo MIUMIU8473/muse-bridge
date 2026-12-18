@@ -17,8 +17,8 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
 fi
 # Paths are rendered with sed: | & \ would corrupt the unit/env.
 for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"; do
-  case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*)
-    echo "错误：路径含特殊字符（| & \\ % 空格），无法安全渲染：$_p" >&2; exit 1 ;;
+  case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*|*'"'*|*';'*|*$'\n'*|*$'\r'*|*$'\t'*)
+    echo "错误：路径含特殊字符（| & \\ % 空格 引号 分号 控制字符），无法安全渲染：$_p" >&2; exit 1 ;;
   esac
 done
 mkdir -p "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"

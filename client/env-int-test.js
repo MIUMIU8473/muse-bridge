@@ -23,4 +23,5 @@ t('innerMaxAge 0abc keeps window', () =>
   assert.strictEqual(innerMaxAgeFromEnv({ MB_INNER_MAX_AGE_MS: '0abc' }), DEFAULT_INNER_MAX_AGE_MS));
 t('maxAge literal 0 still disables', () =>
   assert.strictEqual(maxAgeFromEnv({ MB_MAX_AGE_MS: '0' }), 0));
+t('envInt timer max itself ok', () => assert.strictEqual(envInt({ X: '2147483647' }, 'X', 7), 2147483647));
 console.log(`env-int-test: ${pass} passed`);

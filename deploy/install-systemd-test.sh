@@ -29,5 +29,7 @@ if grep -q "EnvironmentFile=$TMP/cfg/muse-bridge/muse-bridge.env" "$TMP/cfg/syst
 else echo "FAIL - XDG render"; fail=$((fail+1)); fi
 bad "install-systemd percent path" XDG_CONFIG_HOME="$TMP/a%b"
 bad "install-systemd space path" XDG_CONFIG_HOME="$TMP/a b"
+bad "install-systemd semicolon path" XDG_CONFIG_HOME="$TMP/a;b"
+bad "install-systemd quote path" XDG_CONFIG_HOME="$TMP/a\"b"
 echo "install-systemd-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
