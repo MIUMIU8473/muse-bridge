@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- hook 自动重装 + 断连观测（PR #96–#100，main b53bd08）：docs 同步（#96）、guardian-reinstall 自动重装 system unit（flock、仅 guardian-check exit10 触发、unit 名参数化、三查含 guardianSource 实测、失败熔断，#97）三端部署判定优先、guardian-check 默认 ping 绝对路径（#98）、health 累计 disconnectCount/totalOutageMs 跨重启种子恢复+日志 ISO 时间戳（#99）、STATUS 同步（#100）；全套 npm test exit 0、300 ok 三方对数，open PR 0
 - 第1–24批落仓完成（PR #71–#94，main 4dd7e69；STATUS 同步 PR #95 合并点 7658818）：guardian/install/env/CLI/presence/topic/broker/密钥载入/visibility 等边界校验逐批落仓、逐批桃桃独立复测+小MIUMIU整合定合并，全套 npm test exit 0、289 ok 三方对数，open PR 0。第25批（audit visibilityLabel）与 presence queuePending/blockedReason 候选等 Bibby 直接确认，不自动续
 - 状态自查透出 decision context（PR #70，main 748db1e）：`verify-status` 回 context（rehearsal/production，pending 为 null），申请人能分清演练/正式批准；pending context=null 断言钉死，register-test 11 项
 - STATUS/ROADMAP 同步（PR #69，main 8efb0f3）：状态板与路线图同步演练完成与 #66/#68，测试行按两端实数写不夸大三端
