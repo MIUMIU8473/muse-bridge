@@ -65,8 +65,7 @@ try{
     if(scope==='project-private'&&ownerVisible&&!keys.peers.owner){
       // load owner public key on demand; encryptPrivateMessage
       // fails loud if it is missing (no silent downgrade)
-      try{keys.peers.owner=JSON.parse(fs.readFileSync(
-        require('path').join(keysDir,'owner-public-keys.json'),'utf8'))}catch(e){}
+      keys.peers.owner=require('./crypto').loadOwnerPublic(keysDir)||undefined;
     }
     items=[{id:mid,from:self,to:peer,
       text:visibility.encryptPrivateMessage({body:input,scope,peer,

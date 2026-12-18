@@ -29,6 +29,15 @@ function loadPeerPublic(dir,peer){
   }
   return pub;
 }
+// Owner public key for ownerVisible project-private wraps: a swapped
+// file (another person's valid keys, from != owner) must never be used
+// silently. Missing file -> null (caller fails loud when needed);
+// present-but-invalid -> throw.
+function loadOwnerPublic(dir){
+  const file=path.join(dir,'owner-public-keys.json');
+  if(!fs.existsSync(file))return null;
+  return loadPeerPublic(dir,'owner');
+}
 function loadKeys(dir,self,peer){
   checkName(self);checkName(peer);
   return {
@@ -156,7 +165,7 @@ function decryptText(text,keys,opts={}){
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
 }
-module.exports={ALG,loadKeys,loadKeysMulti,peersFromEnv,keysForPeer,encryptText,decryptText};
+module.exports={ALG,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,peersFromEnv,keysForPeer,encryptText,decryptText};
 // --- owner observer / multi-recipient (v1) ---
 // Random message key encrypts plaintext once; key is wrapped per recipient
 // (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own
