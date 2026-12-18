@@ -73,6 +73,18 @@ check('missing/corrupt member public keys named, not silent', () => {
   assert.match(r.out, /FAIL 成员公钥 taotao 可解析/);
   assert.match(r.out, /FAIL 成员公钥 ghost/);
   assert.match(r.out, /请 ghost 把 public-keys\.json 发给你/);
+  const good = JSON.parse(fs.readFileSync(path.join(f.keys, 'miumiu-public-keys.json'), 'utf8'));
+  fs.writeFileSync(path.join(f.keys, 'taotao-public-keys.json'),
+    JSON.stringify({ from: 'taotao', x25519: good.ed25519, ed25519: good.x25519 }));
+  const r2 = run({ ...base(f), MB_PEERS: 'miumiu,taotao' });
+  assert.strictEqual(r2.status, 1, r2.out);
+  assert.match(r2.out, /FAIL 成员公钥 taotao 可解析/);
+  const selfGood = JSON.parse(fs.readFileSync(path.join(f.keys, 'newmuse-public-keys.json'), 'utf8'));
+  fs.writeFileSync(path.join(f.keys, 'newmuse-public-keys.json'),
+    JSON.stringify({ from: 'newmuse', x25519: selfGood.ed25519, ed25519: selfGood.x25519 }));
+  const r3 = run(base(f));
+  assert.strictEqual(r3.status, 1, r3.out);
+  assert.match(r3.out, /FAIL 自己 public-keys\.json 可解析/);
 });
 
 check('group ring mismatch/epoch0 reported in plain language', () => {

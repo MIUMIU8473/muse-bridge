@@ -99,9 +99,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     const f=path.join(keysDir,name+'-public-keys.json');
     if(!fs.existsSync(f)){ok('成员公钥 '+name,false,'缺 '+f+'，请 '+name+' 把 public-keys.json 发给你放进 keys 目录');continue}
     try{
-      const pub=JSON.parse(fs.readFileSync(f,'utf8'));
-      if(pub.from!==undefined&&pub.from!==name)throw new Error('文件属于 '+pub.from+'，不是 '+name+'，可能放错文件');
-      c.createPublicKey(pub.x25519);c.createPublicKey(pub.ed25519);
+      require('./crypto').loadPeerPublic(keysDir,name);
       ok('成员公钥 '+name+' 可解析',true);
     }catch(e){ok('成员公钥 '+name+' 可解析',false,e.message+'（重新向 '+name+' 索取 public-keys.json）')}
   }
@@ -109,8 +107,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
   if(!fs.existsSync(selfPub))warn('自己 public-keys.json 缺失','把自己的公钥文件发给成员/owner 才能被验签；install.sh --id 会生成');
   else{
     try{
-      const pub=JSON.parse(fs.readFileSync(selfPub,'utf8'));
-      c.createPublicKey(pub.x25519);c.createPublicKey(pub.ed25519);
+      require('./crypto').loadPeerPublic(keysDir,self);
       ok('自己 public-keys.json 可解析',true);
     }catch(e){ok('自己 public-keys.json 可解析',false,e.message)}
   }
