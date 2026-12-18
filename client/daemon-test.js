@@ -224,6 +224,9 @@ const run = (args, env, input) => new Promise((resolve) => {
       consecutiveRestarts: 5, gaveUp: true,
       lastExit: { at: '2026-12-16T04:00:00.000Z', code: 1, signal: null, uptimeMs: 10 },
       intentionalStop: false, stopReason: null,
+      watchdogRestarts: 2,
+      lastWatchdog: { at: '2026-12-16T04:30:00.000Z',
+        reason: 'unhealthy 95000ms', childPid: 222 },
       config: { heartbeatMs: 15000 },
       updatedAt: '2026-12-16T04:00:00.000Z' }));
     const st = readSupervisorStatus(sock, { MB_SUPERVISED: '1' }, now);
@@ -234,6 +237,9 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.lastExit.code, 1);
     assert.strictEqual(st.updatedAt, '2026-12-16T04:00:00.000Z');
     assert.strictEqual(st.heartbeatMs, 15000);
+    assert.strictEqual(st.watchdogRestarts, 2);
+    assert.strictEqual(st.lastWatchdog.reason, 'unhealthy 95000ms');
+    assert.ok(!('childPid' in st.lastWatchdog));
     assert.ok(!('checkedAt' in st)); // reader must not freshen freshness
     assert.ok(!('supervisorPid' in st) && !('childPid' in st));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -395,6 +401,58 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(badExited.code, 0, badErr);
     assert.ok(!fs.existsSync(badEnv.MB_SUPERVISOR_LOCK));
   });
+  // Watchdog: broker unreachable AND recovery attempts frozen
+  // (reconnect unit stretched so no attempt ever fires) — the
+  // supervisor must restart the alive-but-stuck daemon, record it
+  // as a watchdog restart, and NOT count it toward crash-loop.
+  const wdEnv = { ...senv,
+    MB_DAEMON_SOCKET: path.join(root2, 'wd.sock'),
+    MB_QUEUE_FILE: path.join(root2, 'wd-queue.json'),
+    MB_DEDUP_FILE: path.join(root2, 'wd-dedup.json'),
+    MB_BROKER_RECONNECT_UNIT_MS: '60000',
+    MB_SUPERVISOR_WATCHDOG_MS: '2500',
+    MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '1000',
+    MB_SUPERVISOR_HEALTH_POLL_MS: '100',
+    MB_SUPERVISOR_STATE: path.join(root2, 'wd-supervisor.json'),
+    MB_SUPERVISOR_LOCK: path.join(root2, 'wd-supervisor.lock') };
+  const wdSup = spawn(process.execPath,
+    [path.join(__dirname, 'daemon.js'), 'supervise'], { env: wdEnv });
+  let wdErr = '';
+  wdSup.stderr.on('data', d => { wdErr += d; });
+  const wdState = () => JSON.parse(
+    fs.readFileSync(wdEnv.MB_SUPERVISOR_STATE, 'utf8'));
+  try {
+    assert.ok(await waitFor(() => daemonRunning(wdEnv.MB_DAEMON_SOCKET)),
+      'watchdog-test daemon up: ' + wdErr);
+    const wdFirstPid = wdState().childPid;
+    assert.ok(await waitFor(() => {
+      try { const st = wdState();
+        return st.watchdogRestarts >= 1 && st.childPid &&
+          st.childPid !== wdFirstPid; }
+      catch (e) { return false; }
+    }, 12000), 'watchdog restarts stuck daemon: ' + wdErr);
+    check('watchdog restart recorded, not crash-loop', () => {
+      const st = wdState();
+      assert.ok(st.watchdogRestarts >= 1);
+      assert.ok(st.lastWatchdog && /no recovery attempt/.test(
+        st.lastWatchdog.reason), JSON.stringify(st.lastWatchdog));
+      assert.strictEqual(st.consecutiveRestarts, 0);
+      assert.strictEqual(st.degraded, false);
+      assert.ok(wdErr.includes('watchdog'), wdErr);
+    });
+    const wdExit = new Promise(r => wdSup.on('exit', c => r(c)));
+    // The watchdog may restart the daemon again before the stop
+    // lands; retry until a live daemon accepts it.
+    assert.ok(await waitFor(async () => {
+      try {
+        await request(wdEnv.MB_DAEMON_SOCKET, { cmd: 'stop' }, 1000);
+        return true;
+      } catch (e) { return false; }
+    }, 8000), 'watchdog-test daemon accepts stop: ' + wdErr);
+    assert.strictEqual(await wdExit, 0, wdErr);
+  } finally {
+    try { wdSup.kill('SIGKILL'); } catch (e) {}
+  }
   fs.rmSync(root2, { recursive: true, force: true });
 
   console.log(`daemon-test: ${passed} passed`);

@@ -41,6 +41,15 @@ function supervisorConfigFromEnv(env = process.env) {
     // can be judged from updatedAt alone. 15s write, 45s stale = 3
     // cycles of slack against a missed write / clock jitter.
     heartbeatMs: int(env.MB_SUPERVISOR_HEARTBEAT_MS, 15000),
+    // Broker watchdog: restart a daemon that has been unhealthy
+    // (not brokerConnected+subscribed) for watchdogMs AND whose
+    // recovery attempts have stopped advancing for
+    // watchdogAttemptStaleMs — the timer-frozen / alive-but-stuck
+    // case. A real broker outage keeps attempts advancing (ladder
+    // cap 30 s), so it never triggers a restart. 0 disables.
+    watchdogMs: int(env.MB_SUPERVISOR_WATCHDOG_MS, 90000),
+    watchdogAttemptStaleMs: int(
+      env.MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS, 60000),
   };
 }
 
@@ -108,6 +117,10 @@ class HealthTracker {
     this.lastDisconnectedSince = null;
     this.lastOutageMs = null;
     this.lastReconnectAttempts = 0;
+    // Recovery-attempt timestamps for the supervisor watchdog:
+    // proof the daemon's own reconnect/subscribe timers are firing.
+    this.lastReconnectAttemptAt = null;
+    this.lastSubscribeRetryAt = null;
   }
   onBrokerConnected() {
     if (this.brokerConnected) return;
@@ -141,7 +154,11 @@ class HealthTracker {
     this.disconnectedSince = this.now();
     if (err) this.lastError = String(err.message || err);
   }
-  onReconnectAttempt() { this.reconnectAttempts++; }
+  onReconnectAttempt() {
+    this.reconnectAttempts++;
+    this.lastReconnectAttemptAt = this.now();
+  }
+  onSubscribeRetry() { this.lastSubscribeRetryAt = this.now(); }
   onAck() { this.lastAckAt = this.now(); }
   onPresencePublished() { this.lastPresenceAt = this.now(); }
   get healthy() { return this.brokerConnected && this.subscribed; }
@@ -166,6 +183,8 @@ class HealthTracker {
       lastDisconnectedSince: iso(this.lastDisconnectedSince),
       lastOutageMs: this.lastOutageMs,
       lastReconnectAttempts: this.lastReconnectAttempts,
+      lastReconnectAttemptAt: iso(this.lastReconnectAttemptAt),
+      lastSubscribeRetryAt: iso(this.lastSubscribeRetryAt),
       lastError: this.lastError,
       updatedAt: new Date(this.now()).toISOString(),
       monotonicMs: this.mono(),
@@ -200,7 +219,60 @@ class StableHealthGate {
   }
 }
 
+// Supervisor watchdog decision (pure): fire only when the daemon
+// has been unhealthy for watchdogMs AND no recovery attempt
+// (broker reconnect or subscribe retry) has fired for
+// watchdogAttemptStaleMs. Healthy, recently-unhealthy, attempts
+// still advancing (real broker outage), disabled (watchdogMs 0),
+// or missing health all return fire:false — a null health is the
+// supervisor's separate IPC-unreachable tracking, not this check.
+function watchdogDecision(health, nowMs, cfg) {
+  const no = (reason) => ({ fire: false, reason });
+  if (!cfg || !(cfg.watchdogMs > 0)) return no('disabled');
+  if (!health) return no('no-health');
+  if (health.brokerConnected && health.subscribed) return no('healthy');
+  const since = Date.parse(health.disconnectedSince || '');
+  if (!Number.isFinite(since)) return no('no-disconnected-since');
+  const unhealthyMs = nowMs - since;
+  if (unhealthyMs < cfg.watchdogMs) return no('within-watchdog-window');
+  const attempts = [health.lastReconnectAttemptAt,
+    health.lastSubscribeRetryAt]
+    .map((t) => Date.parse(t || ''))
+    .filter(Number.isFinite);
+  const lastAttempt = attempts.length ? Math.max(...attempts) : null;
+  const attemptStaleMs = lastAttempt === null
+    ? Infinity : nowMs - lastAttempt;
+  if (attemptStaleMs < cfg.watchdogAttemptStaleMs) {
+    return no('recovery-attempts-advancing');
+  }
+  // Attempt-frozen: process may still be alive, give SIGTERM a
+  // full 5 s to exit cleanly before SIGKILL (IPC-unreachable,
+  // decided supervisor-side, uses 2 s — the loop is already dead).
+  return { fire: true, graceMs: 5000,
+    reason: 'unhealthy ' + unhealthyMs + 'ms with no recovery ' +
+      'attempt for ' + (lastAttempt === null ? 'ever (none recorded)'
+        : attemptStaleMs + 'ms') };
+}
+
+// IPC-unreachable watchdog decision (pure): health IPC has been
+// unreachable since nullSinceMs (hung event loop). SIGKILL grace
+// is 2 s here — the loop is already dead, unlike the
+// attempt-frozen shape above which keeps 5 s for clean exit.
+function ipcWatchdogDecision(nullSinceMs, nowMs, cfg) {
+  if (!cfg || !(cfg.watchdogMs > 0) || nullSinceMs === null ||
+      nullSinceMs === undefined) {
+    return { fire: false, reason: 'ipc-reachable-or-disabled' };
+  }
+  const unreachableMs = nowMs - nullSinceMs;
+  if (unreachableMs < cfg.watchdogMs) {
+    return { fire: false, reason: 'within-watchdog-window' };
+  }
+  return { fire: true, graceMs: 2000,
+    reason: 'IPC health unreachable for ' + unreachableMs + 'ms' };
+}
+
 module.exports = { BROKER_RECONNECT_STEPS_MS, supervisorConfigFromEnv,
   restartDelayMs, isDegraded, degradedReasonFor,
   brokerReconnectDelayMs, brokerConfigFromEnv,
-  HealthTracker, StableHealthGate };
+  HealthTracker, StableHealthGate, watchdogDecision,
+  ipcWatchdogDecision };

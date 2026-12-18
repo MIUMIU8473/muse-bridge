@@ -81,6 +81,7 @@ Environment variables used by the reference client:
 | `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
+| `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `60000` |
 
 ## 2. Outer envelope
 
@@ -519,11 +520,26 @@ does not clear it. Broker disconnect is a separate failure domain:
 the daemon stays alive and reconnects itself on a 1/2/5/10/20/30 s
 (cap 30 s) ±20%-jitter ladder (`MB_BROKER_RECONNECT_UNIT_MS`
 scales it), and a long broker outage never increments the
-supervisor crash-loop counter. `status`/`ping` report split
+supervisor crash-loop counter. The one exception is a stuck
+daemon: if health has been unhealthy (not `brokerConnected` +
+`subscribed`) for `MB_SUPERVISOR_WATCHDOG_MS` (default 90 s) and
+no recovery attempt (broker reconnect or subscribe retry, stamped
+in health as `lastReconnectAttemptAt`/`lastSubscribeRetryAt`) has
+fired for `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` (default
+60 s — above the worst real-outage attempt gap: 30 s ladder cap
+×1.2 jitter + 8 s connect timeout ≈ 44 s) — or IPC health is unreachable that long — the supervisor
+restarts the daemon (SIGTERM, then SIGKILL after a grace of
+5 s for attempt-frozen, 2 s for IPC-unreachable whose event loop
+is already dead) and records
+`watchdogRestarts`/`lastWatchdog`; this is supervisor-initiated
+recovery, never counted toward crash-loop degraded. A real broker
+outage keeps attempts advancing on the ≤30 s ladder, so the
+watchdog stays silent and the daemon rides its own reconnect. `status`/`ping` report split
 `health {brokerConnected, subscribed (true only after SUBACK),
 endpoint, connectedSince, subscribedSince, disconnectedSince,
 reconnectAttempts, lastAckAt, lastPresenceAt, degradedReason,
 lastDisconnectedSince, lastOutageMs, lastReconnectAttempts,
+lastReconnectAttemptAt, lastSubscribeRetryAt,
 updatedAt (wall), monotonicMs}`; legacy `connected` is exactly
 `brokerConnected && subscribed`. Canonical deployment is in
 `deploy/` (systemd user unit + `EnvironmentFile` + install script;
