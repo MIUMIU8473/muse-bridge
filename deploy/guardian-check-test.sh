@@ -39,5 +39,8 @@ run_age "heartbeat leading zeros" "007"                  0  ok
 run_age "heartbeat zero"          "0"                    0  ok
 run_age "heartbeat 119 fresh"     "119"                  0  ok
 run_age "heartbeat 120 stale"     "120"                  20 report-human
+run_age "heartbeat octal 008"     "008"                  0  ok
+run_age "heartbeat octal 009"     "009"                  0  ok
+run_age "heartbeat octal +008"    "+008"                 0  ok
 echo "guardian-check-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
