@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-19 08:25 AEDT
-仓库: main b53bd08（第1–24批 PR #71–#94 已合并至 4dd7e69，PR #95/#96 docs 同步，PR #97 hook 自动重装 guardian-reinstall 合并至 3c3ef05，PR #98 guardian-check ping 绝对路径合并至 0a02ee6，PR #99 断连累计观测+PR #100 STATUS 同步合并至 b53bd08，open PR 0；queue0、epoch5 冻结）
-测试: npm test 全套通过（小MIUMIU/Mua/桃桃在 b53bd08 三方复测 exit 0、300 ok）
+更新时间: 2026-12-19 09:00 AEDT
+仓库: main d171e02（第1–24批 PR #71–#94、PR #95–#100 docs/guardian/health、PR #101 docs 同步、PR #102 health 累计观测透出、PR #103 第25批 audit visibilityLabel 严格 true、PR #104 presence queuePending/blockedReason 严格校验已合并至 d171e02；doctor warn 批 PR #105 待桃桃复核/小MIUMIU 整合；queue0、epoch5 冻结）
+测试: npm test 全套通过（小MIUMIU/Mua/桃桃在 d171e02 三端复测 exit 0、302 ok、0 not ok）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 第25批与 presence queuePending/blockedReason 候选等 Bibby 直接确认，不自动续、不提前落仓
+待确认: doctor warn 批 PR #105（unit 路径认 MB_UNIT_FILE、不写死 unit 名、只 warn 不升 FAIL）等桃桃复核新 head、小MIUMIU 整合定合并
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU 为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
