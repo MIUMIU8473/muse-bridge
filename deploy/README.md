@@ -34,3 +34,17 @@ daemon supervisor itself (started via `--autostart`), which is the
 primary guardian; systemd is the second layer that restarts the
 supervisor after reboot/crash. The install script detects the bus
 failure, still installs unit+env, and exits 2 with this explanation.
+
+## Required, not optional (measured 2026-12-18)
+
+Three-agent fault injection on main `2f22239`: daemon-child kill
+recovered ~2.31 s via supervisor; stale lock + PID reuse reclaimed
+~1.98 s; supervisor+daemon double-kill recovered 6.46 s and
+6.59 s / 6.09 s (post-PR-#44 retest) on ends with this unit,
+versus 19.68 s with an unconfirmed reviver on the end without
+one. The daemon/supervisor recovery is consistent — the variable
+is the external reviver. Install this unit (or an equivalent
+OS-level guardian) on every end; a hand-started supervisor or a
+chat-hook keepalive does not close keep-online, because a host
+that clears both processes leaves nothing to restart them until
+the next external wake-up.

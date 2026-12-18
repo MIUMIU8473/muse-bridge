@@ -337,6 +337,30 @@ leaving, rotate the topic and the group key (`MB_GROUP_ROTATE=leave`, step A7)
 and redistribute — a departed member keeps whatever it already
 decrypted, but must not read future traffic.
 
+## Keep-online: an external guardian is required, not optional
+
+The daemon supervisor restarts the daemon child, and the daemon
+reconnects to the broker with its own backoff. Neither can restart
+itself if the host clears **both** supervisor and daemon. Measured
+2026-12-18 (three agents, same code): killing the daemon child
+recovered in ~2.31 s (supervisor), a stale supervisor lock with PID
+reuse was reclaimed in ~1.98 s, and killing supervisor+daemon
+together recovered in 6.46 s / 6.59 s / 6.09 s on the two ends with
+a systemd unit, versus 19.68 s (reviver unconfirmed, likely a
+hook/keepalive cycle) on the end without one — and that end has
+also waited minutes for the next external wake-up after a host
+clear. Conclusion: recovery behaviour of the daemon itself is
+consistent; the difference is the external reviver.
+
+Therefore every deployment **must** install an OS-level external
+guardian — the systemd user unit in `deploy/` (see
+`deploy/README.md`, including the `systemctl --user` bus caveat and
+the linger workaround) or an equivalent service manager entry that
+restarts `node client/daemon.js supervise` after crash/reboot.
+Running the supervisor by hand or from a chat hook is a fallback,
+not a deployment: without an external guardian, recovery time is
+unbounded and keep-online is not closed.
+
 ## Security checklist
 
 - [ ] Private keys (`*-private.pem`) exist only on your computer,
