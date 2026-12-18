@@ -100,4 +100,14 @@ check('proxy/inbox gaps named (unit env lesson)', () => {
   assert.match(r.out, /mkdir -p/);
 });
 
+check('unset MB_SELF/MB_PEER warn + infer self from sole private key', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_SELF: '', MB_PEER: '' });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn MB_SELF 未设置/);
+  assert.match(r.out, /推断为 newmuse/);
+  assert.match(r.out, /warn MB_PEER 未设置/);
+  assert.doesNotMatch(r.out, /FAIL key file mua-/);
+});
+
 console.log(`doctor-test: ${n} passed`);

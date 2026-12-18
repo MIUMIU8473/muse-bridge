@@ -11,7 +11,29 @@ for(const dep of ['mqtt','https-proxy-agent']){
   try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
 }
 ok('MB_TOPIC set',!!process.env.MB_TOPIC,'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
-const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+// Unset MB_SELF/MB_PEER used to silently default to mua/miumiu, so a
+// member who forgot to load env.sh saw FAILs for someone else's keys
+// (measured 2026-12-18). Warn loudly; when MB_SELF is unset and the
+// keys dir holds exactly one private key, infer self from it instead
+// of guessing mua.
+const {keysDirFromEnv,isLegacyDir}=require('./paths');
+const keysDir=keysDirFromEnv();
+let self=process.env.MB_SELF;
+if(!self){
+  let inferred=[];
+  try{inferred=fs.readdirSync(keysDir)
+    .map(f=>(f.match(/^(.+)-x25519-private\.pem$/)||[])[1]).filter(Boolean)}catch(e){}
+  if(inferred.length===1){
+    self=inferred[0];
+    warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+self+'；正式运行先 source env.sh 或设置 MB_SELF='+self);
+  }else{
+    self='mua';
+    warn('MB_SELF 未设置','当前按默认 mua 检查，可能误报；先 source env.sh 或设置 MB_SELF=<你的ID> 再跑');
+  }
+}
+const peer=process.env.MB_PEER||'miumiu';
+if(!process.env.MB_PEER)
+  warn('MB_PEER 未设置','当前按默认 miumiu 检查；先 source env.sh 或设置 MB_PEER=<对方ID>');
 // --- env, in plain language (newcomer first run) ---
 {
   const broker=process.env.MB_BROKER;
@@ -54,8 +76,6 @@ const self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
     }
   }
 }
-const {keysDirFromEnv,isLegacyDir}=require('./paths');
-const keysDir=keysDirFromEnv();
 if(isLegacyDir(keysDir))console.log('warn 密钥在旧共享目录 '+keysDir+' -> 建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
