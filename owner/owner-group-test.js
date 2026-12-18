@@ -47,6 +47,21 @@ try {
     }
     owner.requireBrokerAndTopic({ broker: 'wss://x', topic: 'mb-9f27-secret' });
   });
+  check('owner config non-string/blank broker/topic rejected clearly', () => {
+    for (const cfg of [{ broker: 123, topic: 'mb-x-secret' },
+      { broker: 'wss://x', topic: 123 }, { broker: 'wss://x', topic: ['a'] },
+      { broker: '  ', topic: 'mb-x-secret' }, { broker: 'wss://x', topic: '  ' }])
+      assert.throws(() => owner.requireBrokerAndTopic(cfg), /must be a string|missing/);
+    const warns = []; const origWarn = console.warn;
+    console.warn = m => warns.push(m);
+    try {
+      const cfg = { broker: ' wss://x ', topic: ' mb-x-secret ' };
+      owner.requireBrokerAndTopic(cfg);
+      assert.deepStrictEqual(cfg, { broker: 'wss://x', topic: 'mb-x-secret' });
+    } finally { console.warn = origWarn; }
+    assert.strictEqual(warns.length, 2);
+    assert.ok(warns.every(w => !w.includes('mb-x-secret')));
+  });
   const members = owner.loadMembers(keysDir);
   const ctx = { ownerName: 'owner',
     ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };

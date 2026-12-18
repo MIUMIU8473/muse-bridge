@@ -78,6 +78,18 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
 
 function requireBrokerAndTopic(cfg) {
   const missing = [];
+  // Config-file values can be any JSON type; a numeric/array broker or
+  // topic used to pass here and crash obscurely inside mqtt/subscribe.
+  for (const [key, label] of [['broker', 'MB_BROKER'], ['topic', 'MB_TOPIC']]) {
+    if (cfg[key] != null && typeof cfg[key] !== 'string')
+      throw new Error(`${label} must be a string (check owner.config.json)`);
+    if (typeof cfg[key] === 'string' && cfg[key] !== cfg[key].trim()) {
+      // Copy-paste padding is common: trim and warn once per load,
+      // field name only, never the value (topic is a shared secret).
+      console.warn(`warning: ${label} had leading/trailing whitespace; trimmed`);
+      cfg[key] = cfg[key].trim();
+    }
+  }
   if (!cfg.broker) missing.push('MB_BROKER (or "broker" in owner.config.json)');
   if (!cfg.topic) missing.push('MB_TOPIC (or "topic" in owner.config.json)');
   else if (topicError(cfg.topic)) {
