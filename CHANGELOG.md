@@ -1,9 +1,10 @@
 # Changelog
 ## Unreleased
+- setAgent 严格校验 + docs 同步（PR #107–#108，main f4db9d1）：setAgent 空格 blockedReason 设置当场抛错、publishPresence 失败打日志不再无声停发心跳（#108），STATUS/CHANGELOG/ROADMAP 同步到 daa8e1f/303（#107）；全套 npm test exit 0、304 ok
 - doctor warn + docs 同步（PR #105–#106，main daa8e1f）：doctor warn guardian unit 缺失/健康降级（unit 路径只认 MB_UNIT_FILE、不写死 unit 名、未设/不存在只 warn 不升 FAIL、manual 不触发，#105），STATUS/CHANGELOG 同步到 d171e02/302（#106）；全套 npm test exit 0、303 ok 三端对数，open PR 0
 - 第25批 + presence 严格校验落仓（PR #101–#104，main d171e02）：docs 同步（#101）、health 累计 disconnectCount/totalOutageMs 透出 presence/owner（#102）、audit visibilityLabel 要求 ownerVisible===true 才标已开启（#103，第25批）、presence queuePending 非负整数/null + blocked 必须非空 blockedReason + 解除清 null（client 与 owner/web 镜像同改，#104）；全套 npm test exit 0、302 ok 三端对数
 - hook 自动重装 + 断连观测（PR #96–#100，main b53bd08）：docs 同步（#96）、guardian-reinstall 自动重装 system unit（flock、仅 guardian-check exit10 触发、unit 名参数化、三查含 guardianSource 实测、失败熔断，#97）三端部署判定优先、guardian-check 默认 ping 绝对路径（#98）、health 累计 disconnectCount/totalOutageMs 跨重启种子恢复+日志 ISO 时间戳（#99）、STATUS 同步（#100）；全套 npm test exit 0、300 ok 三方对数，open PR 0
-- 第1–24批落仓完成（PR #71–#94，main 4dd7e69；STATUS 同步 PR #95 合并点 7658818）：guardian/install/env/CLI/presence/topic/broker/密钥载入/visibility 等边界校验逐批落仓、逐批桃桃独立复测+小MIUMIU整合定合并，全套 npm test exit 0、289 ok 三方对数，open PR 0。第25批（audit visibilityLabel）与 presence queuePending/blockedReason 候选等 Bibby 直接确认，不自动续
+- 第1–24批落仓完成（PR #71–#94，main 4dd7e69；STATUS 同步 PR #95 合并点 7658818）：guardian/install/env/CLI/presence/topic/broker/密钥载入/visibility 等边界校验逐批落仓、逐批桃桃独立复测+小MIUMIU整合定合并，全套 npm test exit 0、289 ok 三方对数，open PR 0
 - 状态自查透出 decision context（PR #70，main 748db1e）：`verify-status` 回 context（rehearsal/production，pending 为 null），申请人能分清演练/正式批准；pending context=null 断言钉死，register-test 11 项
 - STATUS/ROADMAP 同步（PR #69，main 8efb0f3）：状态板与路线图同步演练完成与 #66/#68，测试行按两端实数写不夸大三端
 - signed decision context（PR #68）：decide 可带 `--context rehearsal`，演练标记进签名决定记录（去标记即验签失败、不能冒充 production），production 省略字段保旧记录兼容，context 存 join record 不可翻案；register-test 11 项
