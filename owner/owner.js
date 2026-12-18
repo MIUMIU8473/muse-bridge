@@ -61,6 +61,12 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
   // Config-file values can be any JSON type; validate string fields here
   // so a numeric members/room/keysDir fails clearly (field name only,
   // never the value) instead of obscurely at .split/path use sites.
+  const known = ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'members',
+    'auditRetentionDays', 'auditFile'];
+  const unknown = Object.keys(file).filter(k => !known.includes(k));
+  if (unknown.length)
+    console.warn('warning: owner.config.json unknown key(s) ignored: ' +
+      unknown.join(', ') + ' (typo? known: ' + known.join(', ') + ')');
   for (const key of ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'auditFile'])
     if (file[key] != null && typeof file[key] !== 'string')
       throw new Error(`owner.config.json: "${key}" must be a string`);

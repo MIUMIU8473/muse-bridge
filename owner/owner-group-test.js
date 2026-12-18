@@ -75,6 +75,16 @@ try {
     write({ members: 'mua,owner' });
     assert.strictEqual(owner.loadConfig({}, dir).members, 'mua,owner');
   });
+  check('owner config unknown keys warned by name, known silent', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-cfg2-'));
+    fs.writeFileSync(path.join(dir, 'owner.config.json'),
+      JSON.stringify({ topci: 'x', broker: 'wss://x' }));
+    const warns = []; const origWarn = console.warn;
+    console.warn = m => warns.push(m);
+    try { owner.loadConfig({}, dir); } finally { console.warn = origWarn; }
+    assert.strictEqual(warns.length, 1);
+    assert.ok(warns[0].includes('topci'));
+  });
   const members = owner.loadMembers(keysDir);
   const ctx = { ownerName: 'owner',
     ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };
