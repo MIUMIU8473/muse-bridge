@@ -110,4 +110,16 @@ check('toggle affects future only: old ON message stays readable', () => {
   assert.ok(!parsePayload(offText).wraps);
 });
 
+check('status output: empty peers is plain-language default-off, never {}', () => {
+  const empty = v.formatVisibilityStatus({});
+  assert.match(empty, /各 peer 默认关/);
+  assert.match(empty, /personal-private: 永不含 owner/);
+  assert.ok(!empty.includes('{}'));
+  assert.match(v.formatVisibilityStatus({}, 'miumiu'),
+    /miumiu: 已关闭（默认关/);
+  assert.match(v.formatVisibilityStatus(
+    { miumiu: { ownerVisible: true, updatedAt: 'T', by: 'mua' } }),
+    /miumiu: 已开启（owner 可读新消息），更新于 T，由 mua 设置/);
+});
+
 console.log(`visibility-test: ${n} passed`);

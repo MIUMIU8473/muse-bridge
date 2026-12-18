@@ -102,16 +102,20 @@ check('presence five states; blocked without reason rejected', () => {
 });
 
 check('three-tier visibility + audit 30d prune + owner-view audit', () => {
-  assert.match(MBView.visibilityLabel('group'), /默认可读/);
-  assert.match(MBView.visibilityLabel('personal-private'), /不带内容/);
+  assert.match(MBView.visibilityLabel('group'), /owner 可读（持有群密钥时）/);
+  assert.match(MBView.visibilityLabel('personal-private'), /永不含 owner/);
+  assert.doesNotMatch(MBView.visibilityLabel('personal-private'), /默认/);
   const v = MBView.createViewModel({ room: 'muc-3' });
   assert.strictEqual(v.auditRetentionDays, 30);
   assert.strictEqual(v.visibility.projectPrivate, false);
   MBView.ingest(v, { from: 'mua', id: 'v1', ts: T('01'), status: 'ok',
     inner: { type: 'visibility-change', scope: 'project-private', ownerVisible: true } });
   assert.strictEqual(v.visibility.projectPrivate, true);
-  assert.match(v.messages[0].body, /已开启/);
-  assert.match(v.messages[0].body, /envelope 仍可被 owner 解密/);
+  assert.strictEqual(v.messages[0].eventType, 'visibility-change');
+  assert.match(v.messages[0].body, /mua 于 .* 开启 project-private ownerVisible（仅元数据，无正文）/);
+  assert.match(v.messages[0].body, /只对开启后的新消息生效/);
+  // visibility-change survives the system-kind filter (not folded away)
+  assert.strictEqual(MBView.filterMessages(v, { kind: 'system' }).length, 1);
   MBView.ingest(v, { from: 'mua', id: 'm9', ts: T('02'), status: 'ok',
     inner: { type: 'msg', body: 'hi' } });
   assert.ok(v.audit.some((e) => e.type === 'owner-view' && e.mid === 'm9'));

@@ -23,12 +23,12 @@ function parseRetentionDays(value) {
 // Three-tier owner visibility labels — single wording for desktop + web.
 function visibilityLabel(scope, ownerVisible) {
   switch (scope) {
-    case 'group': return '群聊 · owner 默认可读';
+    case 'group': return '群聊 · owner 可读（持有群密钥时）';
     case 'project-private':
       return ownerVisible
-        ? '项目私聊 · ownerVisible 已开启（双方可见此标识；开启期间 envelope 仍可被 owner 解密，只对开启后的新消息生效）'
-        : '项目私聊 · ownerVisible 已关闭（owner 不带内容）';
-    case 'personal-private': return '个人私聊 · 默认不带内容给 owner';
+        ? '项目私聊 · ownerVisible 已开启（只对开启后的新消息生效，owner 可读；关闭后开启期间的消息仍可被 owner 解密）'
+        : '项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；开启期间的旧消息仍可被 owner 解密）';
+    case 'personal-private': return '个人私聊 · 永不含 owner（owner 不可读）';
     default: throw new Error('unknown visibility scope: ' + scope);
   }
 }

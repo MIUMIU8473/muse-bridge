@@ -1176,7 +1176,8 @@ async function cli() {
     const arg = process.argv[3];
     if (arg === 'status' || !arg) {
       const r = await request(socketPath, { cmd: 'status' }, 5000);
-      console.log(JSON.stringify(r && r.visibility || {}));
+      console.log(require('./visibility').formatVisibilityStatus(
+        r && r.visibility, process.argv[4] || null));
       process.exit(r && r.ok ? 0 : 1);
     }
     if (arg !== 'on' && arg !== 'off') {
