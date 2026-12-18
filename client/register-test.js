@@ -234,6 +234,11 @@ check('decision context: rehearsal is signed, production omitted', () => {
   assert.strictEqual(st.context, 'rehearsal');
   const stProd = register.queryStatus(s2, proof);
   assert.strictEqual(stProd.context, 'production');
+  const s3 = createJoinStore();
+  register.submitApplication(s3, apply(alice));
+  const stPending = register.queryStatus(s3, proof);
+  assert.strictEqual(stPending.status, 'pending');
+  assert.strictEqual(stPending.context, null);
 });
 
 check('rejection needs a reason code the applicant can query', () => {
