@@ -315,4 +315,15 @@ check('concurrent writers on one file lose no records', () => {
   assert.strictEqual(createJoinStore({ file }).list().length, 100);
 });
 
+check('corrupt join records file rejected clearly, left untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-bad-'));
+  const file = path.join(dir, 'join-records.json');
+  for (const bad of ['{broken', JSON.stringify({ records: 'x' }),
+    JSON.stringify({ records: [42] }), JSON.stringify([])]) {
+    fs.writeFileSync(file, bad);
+    assert.throws(() => createJoinStore({ file }), /join records/);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), bad);
+  }
+});
+
 console.log(`join-test: ${passed} passed`);
