@@ -5,15 +5,26 @@
 // field minimum) falls back to the default with a warning naming
 // the field and the raw value. Unset means default, no warning.
 // Literal "0" keeps its documented per-field meaning.
+const warned = new Set();
 function envInt(env, name, fallback, opts = {}) {
   const min = opts.min ?? 0;
+  // Timer fields must stay within setTimeout's 32-bit range or Node
+  // overflows them to 1ms; non-timer fields pass max: Infinity.
+  const max = opts.max ?? 2147483647;
   const raw = env ? env[name] : undefined;
-  if (raw === undefined) return fallback;
-  const warn = () => console.error(
-    `[env] ${name}=${JSON.stringify(String(raw))} 不是合法非负整数，回退默认 ${fallback}`);
-  if (!/^[0-9]+$/.test(String(raw))) { warn(); return fallback; }
+  if (raw === undefined || raw === '') return fallback; // unset
+  const warn = () => {
+    const key = name + '=' + String(raw);
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.error(
+      `[env] ${name}=${JSON.stringify(String(raw))} 不是合法非负整数，回退默认 ${fallback}`);
+  };
+  // "00"/"007" are not the literal "0": disabling a safety window
+  // requires the exact string, anything else fails closed.
+  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) { warn(); return fallback; }
   const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < min) { warn(); return fallback; }
+  if (!Number.isSafeInteger(n) || n < min || n > max) { warn(); return fallback; }
   return n;
 }
 module.exports = { envInt };

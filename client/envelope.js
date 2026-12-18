@@ -38,7 +38,7 @@ function validateEnvelope(d, opts = {}) {
 // inside it. MB_INNER_MAX_AGE_MS, 0 disables.
 const DEFAULT_INNER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 function innerMaxAgeFromEnv(env = process.env) {
-  return envInt(env, 'MB_INNER_MAX_AGE_MS', DEFAULT_INNER_MAX_AGE_MS);
+  return envInt(env, 'MB_INNER_MAX_AGE_MS', DEFAULT_INNER_MAX_AGE_MS, { max: Infinity });
 }
 // ACK inner ts freshness: an ACK is generated on receipt and never
 // queued, so it must be recent (same window as the envelope).
@@ -56,7 +56,7 @@ function requireBindingFromEnv(env = process.env) {
   return env.MB_REQUIRE_INNER_BINDING === '1';
 }
 function maxAgeFromEnv(env = process.env) {
-  return envInt(env, 'MB_MAX_AGE_MS', DEFAULT_MAX_AGE_MS);
+  return envInt(env, 'MB_MAX_AGE_MS', DEFAULT_MAX_AGE_MS, { max: Infinity });
 }
 
 module.exports = { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,

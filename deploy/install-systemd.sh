@@ -16,9 +16,9 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
   echo "错误：没找到可执行的 Node.js（PATH 里没有 node）。请先安装 Node 18 或更新版本：https://nodejs.org" >&2; exit 1
 fi
 # Paths are rendered with sed: | & \ would corrupt the unit/env.
-for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR"; do
-  case "$_p" in *'|'*|*'&'*|*'\'*)
-    echo "错误：路径含 sed 特殊字符（| & \\），无法安全渲染：$_p" >&2; exit 1 ;;
+for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"; do
+  case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*)
+    echo "错误：路径含特殊字符（| & \\ % 空格），无法安全渲染：$_p" >&2; exit 1 ;;
   esac
 done
 mkdir -p "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"
@@ -28,6 +28,8 @@ _tmp="$(mktemp "$UNIT_DIR/.muse-bridge.service.XXXXXX")"
 trap 'rm -f "$_tmp"' EXIT
 sed -e "s|%h/workspace/muse-bridge-repo|$REPO|g" \
     -e "s|/usr/bin/node|$NODE_BIN|" \
+    -e "s|__MB_ENV_FILE__|$ENV_DIR/muse-bridge.env|" \
+    -e "s|__MB_STATE_DIR__|$STATE_DIR|g" \
     "$REPO/deploy/muse-bridge.service" > "$_tmp"
 mv "$_tmp" "$UNIT_DIR/muse-bridge.service"
 trap - EXIT

@@ -11,7 +11,7 @@ Wants=network-online.target
 Type=simple
 # EnvironmentFile holds MB_* (topic secret, keys dir, peers, room).
 # Keep it 0600; never commit a filled copy.
-EnvironmentFile=%h/.config/muse-bridge/muse-bridge.env
+EnvironmentFile=__MB_ENV_FILE__
 # Adjust the repo path if not ~/workspace/muse-bridge-repo.
 WorkingDirectory=%h/workspace/muse-bridge-repo
 ExecStart=/usr/bin/node %h/workspace/muse-bridge-repo/client/daemon.js supervise
@@ -22,8 +22,8 @@ RestartSec=5
 # supervisor process itself dying.
 StartLimitIntervalSec=300
 StartLimitBurst=10
-StandardOutput=append:%h/.local/state/muse-bridge/daemon.log
-StandardError=append:%h/.local/state/muse-bridge/daemon.log
+StandardOutput=append:__MB_STATE_DIR__/daemon.log
+StandardError=append:__MB_STATE_DIR__/daemon.log
 
 [Install]
 WantedBy=default.target
