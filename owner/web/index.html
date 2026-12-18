@@ -1255,6 +1255,8 @@ function renderShell() {
     viewModel.audit.length + ' 条';
   const bar = $('members');
   bar.innerHTML = '';
+  const aggRows = new Map(MBView.aggregate(viewModel).members
+    .map((r) => [r.id, r]));
   for (const m of viewModel.members) {
     const chip = document.createElement('span');
     chip.className = 'member';
@@ -1272,14 +1274,17 @@ function renderShell() {
       : m.supervisor.gaveUp ? 'gave-up'
       : m.supervisor.supervised ? 'supervised' : 'none';
     chip.dataset.supervisorStale = m.supervisorStale ? '1' : '0';
-    const row = MBView.aggregate(viewModel).members
-      .find((r) => r.id === m.id);
-    if (m.lastSeen) text += ' · 数据 ' + fmtTs(m.lastSeen) +
-      (row ? '（' + (row.freshness === 'fresh' ? '新鲜' :
-        row.freshness === 'stale' ? '过期，不计在线' :
-        row.freshness === 'clock-skew' ? '时钟异常' : '新鲜度未知') + '）' : '');
-    else text += ' · 数据时间未知（不计在线）';
-    text += ' · 守护 ' + MBView.guardianSourceOf(m);
+    if (m.role === 'owner') {
+      text += ' · owner（不计入聚合）';
+    } else {
+      const row = aggRows.get(m.id);
+      if (m.lastSeen) text += ' · 数据 ' + fmtTs(m.lastSeen) +
+        (row ? '（' + (row.freshness === 'fresh' ? '新鲜' :
+          row.freshness === 'stale' ? '过期，不计在线' :
+          row.freshness === 'clock-skew' ? '时钟异常' : '新鲜度未知') + '）' : '');
+      else text += ' · 数据时间未知（不计在线）';
+      text += ' · 守护 ' + MBView.guardianSourceOf(m);
+    }
     chip.textContent = text;
     bar.appendChild(chip);
   }
