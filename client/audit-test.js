@@ -25,6 +25,7 @@ check('retention default 30 days, configurable, invalid rejected', () => {
 check('three-tier visibility labels', () => {
   assert.match(visibilityLabel('group'), /owner 可读（持有群密钥时）/);
   assert.match(visibilityLabel('project-private', true), /已开启/);
+  assert.match(visibilityLabel('project-private', 'false'), /已关闭/);
   assert.match(visibilityLabel('project-private', true), /只对开启后的新消息生效/);
   assert.match(visibilityLabel('project-private', true), /仍可被 owner 解密/);
   assert.match(visibilityLabel('project-private', false), /已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密/);

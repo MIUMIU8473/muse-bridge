@@ -31,7 +31,7 @@ function visibilityLabel(scope, ownerVisible) {
   switch (scope) {
     case 'group': return '群聊 · owner 可读（持有群密钥时）';
     case 'project-private':
-      return ownerVisible
+      return ownerVisible === true
         ? '项目私聊 · ownerVisible 已开启（只对开启后的新消息生效，owner 可读；关闭后开启期间的消息仍可被 owner 解密）'
         : '项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）';
     case 'personal-private': return '个人私聊 · 永不含 owner（owner 不可读）';
