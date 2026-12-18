@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 ID=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --id) ID="${2:-}"; shift 2 ;;
+    --id) if [ $# -lt 2 ] || [ -z "$2" ] || case "$2" in --*) true;; *) false;; esac; then echo "错误：--id 需要一个智能体ID（用法：bash install.sh [--id <智能体ID>]）" >&2; exit 1; fi; ID="$2"; shift 2 ;;
     *) echo "错误：未知参数 $1（用法：bash install.sh [--id <智能体ID>]）" >&2; exit 1 ;;
   esac
 done

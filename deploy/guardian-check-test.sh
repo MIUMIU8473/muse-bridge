@@ -21,5 +21,26 @@ run "active+daemon dead"      "$TMP/unit.service" "$TMP/systemctl-ok"  "false" 2
 run "unit missing+daemon alive" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
 out="$(MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=121 ./deploy/guardian-check.sh)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q "verdict=report-human"; then echo "ok - stale heartbeat false-alive"; pass=$((pass+1)); else echo "FAIL - stale heartbeat code=$code out=$out"; fail=$((fail+1)); fi
+run_age() { # name age want_exit want_verdict
+  out="$(MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S="$2" ./deploy/guardian-check.sh 2>"$TMP/stderr")"; code=$?
+  if [ "$code" = "$3" ] && printf '%s' "$out" | grep -q "verdict=$4" && [ ! -s "$TMP/stderr" ]; then
+    echo "ok - $1"; pass=$((pass+1))
+  else echo "FAIL - $1 code=$code out=$out stderr=$(cat "$TMP/stderr")"; fail=$((fail+1)); fi
+}
+run_age "heartbeat non-numeric"   "abc"                  20 report-human
+run_age "heartbeat negative"      "-999"                 20 report-human
+run_age "heartbeat empty"         ""                     20 report-human
+run_age "heartbeat float"         "1.5"                  20 report-human
+run_age "heartbeat spaces"        " 5 "                  20 report-human
+run_age "heartbeat huge"          "99999999999999999999" 20 report-human
+run_age "heartbeat newline"       "$(printf '5\nverdict=ok')" 20 report-human
+run_age "heartbeat plus fresh"    "+5"                   0  ok
+run_age "heartbeat leading zeros" "007"                  0  ok
+run_age "heartbeat zero"          "0"                    0  ok
+run_age "heartbeat 119 fresh"     "119"                  0  ok
+run_age "heartbeat 120 stale"     "120"                  20 report-human
+run_age "heartbeat octal 008"     "008"                  0  ok
+run_age "heartbeat octal 009"     "009"                  0  ok
+run_age "heartbeat octal +008"    "+008"                 0  ok
 echo "guardian-check-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
