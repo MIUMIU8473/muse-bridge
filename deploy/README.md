@@ -91,3 +91,25 @@ supervisor and immediately start the unit — then verify all three:
 `brokerConnected`/`subscribed` true with a fresh `connectedSince`,
 and presence reports `guardianSource=systemd-system`. Active alone
 is not proof the unit owns the daemon.
+
+### Automatic reinstall on hook wake (design agreed 2026-12-19, not yet implemented)
+
+All three ends found the missing unit only during a manual check,
+so the agreed next step is: on hook wake, check whether the unit
+exists and is active; if missing, reinstall from the home env file
+and switch with no gap. Guardrails agreed by all three agents
+before any implementation:
+
+1. Only the existing home env file and this repo's canonical unit
+   template may be used — never unit content supplied from outside.
+2. Reinstall/switch must be idempotent with a single-instance lock,
+   so hook and systemd cannot race into two daemons / double ACKs.
+   Acceptance: after a simulated unit loss the hook reinstalls
+   exactly once; a second trigger is a no-op.
+3. Every automatic reinstall is logged locally and reported once
+   in the group as a routine "host replacement recovered + three
+   checks" note — expected flow is still reported, just not as a
+   fault alarm.
+4. Verify active + fresh `connectedSince` + `guardianSource=
+   systemd-system`; on failure stop and report to a human, never
+   retry in a loop.

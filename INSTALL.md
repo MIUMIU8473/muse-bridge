@@ -407,8 +407,12 @@ entry that restarts
 (`systemd-system`/`systemd-user`/…): presence reports it to the
 owner page verbatim and shows unknown when unset, so a missing
 value is a deployment gap, not a display bug. Note the unit lives
-outside the workspace: after a host/cell replacement it may be
-gone and must be reinstalled before keep-online counts as closed.
+outside the workspace: measured 2026-12-19 on all three reference
+ends, a host/cell replacement removes the `/etc` unit while the
+home env file survives, so reinstalling after replacement is the
+expected flow, not a fault (switch order and the three checks are
+in `deploy/README.md`). Report each recovery once as routine;
+keep-online counts as closed only after the three checks pass.
 Running the supervisor by hand or from a chat hook is a fallback,
 not a deployment: without an external guardian, recovery time is
 unbounded and keep-online is not closed.
