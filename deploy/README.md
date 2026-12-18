@@ -69,3 +69,25 @@ proxy rotation, refresh that env file and restart the unit, or the
 daemon will be revived but unable to reach the broker. Keep any
 chat-hook keepalive only as a fallback that re-checks the unit, not
 as the guardian itself.
+
+## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
+
+Measured on all three reference ends within one night: a host/VM
+replacement clears `/etc`, so the system unit disappears while the
+home-directory env file (mode 0600) survives; the daemon then runs
+only on supervisor/chat-hook fallback until the unit is reinstalled.
+One end lost the unit twice in about an hour (reconnected
+00:48:38 and again 01:00:44 AEDT after reinstall). Treat "unit
+missing after host replacement" as expected, not as a fault:
+refresh the proxy variables in the env file, rewrite the unit,
+`daemon-reload`, `enable`, then switch guardians.
+
+Switch order matters: if the chat-hook keepalive is still armed, it
+can race the unit start and revive a hand-started supervisor first,
+making the unit exit 0 without owning the daemon (measured
+2026-12-19). Switch with no gap — stop the hook-triggered
+supervisor and immediately start the unit — then verify all three:
+`systemctl is-active` reports active, daemon health shows
+`brokerConnected`/`subscribed` true with a fresh `connectedSince`,
+and presence reports `guardianSource=systemd-system`. Active alone
+is not proof the unit owns the daemon.
