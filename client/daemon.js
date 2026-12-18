@@ -1024,6 +1024,10 @@ function serve() {
           health: health.snapshot(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
           supervised: process.env.MB_SUPERVISED === '1',
+          // Self-reported guardian source as loaded at boot, so a
+          // local reinstall check verifies the daemon's actual
+          // value instead of re-reading the env file.
+          guardianSource: presenceCfg.guardianSource,
           supervisor: readSupervisorStatus(socketPath),
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
