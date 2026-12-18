@@ -397,9 +397,21 @@ const MB = (() => {
     await verifySignature(p, senderEd25519Pem);
     return p;
   }
+  // Mirror of client/topic.js isPlaceholderTopic: reject documentation
+  // placeholder topics copied verbatim (known public topic).
+  function isPlaceholderTopic(topic) {
+    if (typeof topic !== 'string') return false;
+    if (/<[^>]*>/.test(topic)) return true;
+    const segments = topic.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const joined = segments.join('-');
+    return /(^|-)replace-with(-|$)/.test(joined) ||
+      segments.some((w) => ['changeme', 'placeholder', 'example'].includes(w)) ||
+      /(^|-)change-me(-|$)/.test(joined) ||
+      /(^|-)your(-[a-z0-9]+)*-topic(-|$)/.test(joined);
+  }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
            decryptForOwner, decodeInner, createGroupState,
-           presenceTopic, verifyPresence };
+           presenceTopic, verifyPresence, isPlaceholderTopic };
 })();
 /* MB-CRYPTO-END */
 
@@ -1395,6 +1407,7 @@ async function collectInputs() {
   const ownerName = $('ownerName').value.trim() || 'owner';
   if (!/^wss?:\/\//.test(broker)) throw new Error('broker 必须是 ws:// 或 wss:// 地址');
   if (!topic) throw new Error('请填写 topic');
+  if (MB.isPlaceholderTopic(topic)) throw new Error('topic 还是文档占位值，请换成你自己的私密话题');
   let privPem = $('privText').value.trim();
   if (!privPem && $('privFile').files[0]) privPem = (await readFileText($('privFile').files[0])).trim();
   if (!privPem) throw new Error('请导入或粘贴主人 X25519 私钥 PEM');

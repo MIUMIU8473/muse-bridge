@@ -8,7 +8,7 @@ function isPlaceholderTopic(topic) {
   return /(^|-)replace-with(-|$)/.test(joined) ||
     segments.some(w => ['changeme', 'placeholder', 'example'].includes(w)) ||
     /(^|-)change-me(-|$)/.test(joined) ||
-    /(^|-)your-topic(-|$)/.test(joined);
+    /(^|-)your(-[a-z0-9]+)*-topic(-|$)/.test(joined);
 }
 function topicError(topic) {
   if (!topic) return '未设置 MB_TOPIC（私密话题）';
