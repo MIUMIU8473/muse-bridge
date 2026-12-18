@@ -8,7 +8,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node client/test.js && node client/queue-test.js && node client/outbox-test.js && node client/owner-test.js && node client/group-test.js && node client/groupwire-test.js && node client/owner-room-test.js && node client/read-test.js && node client/keepalive-test.js && node client/daemon-test.js && node client/multi-peer-test.js && node owner/owner-group-test.js && node owner/web-group-test.js && node owner/shell-test.js && node client/presence-test.js && node client/audit-test.js && node client/join-test.js && node client/register-test.js && node client/doctor-test.js && node client/visibility-test.js && bash deploy/guardian-check-test.sh",
+    "test": "node client/test.js && node client/queue-test.js && node client/outbox-test.js && node client/owner-test.js && node client/group-test.js && node client/groupwire-test.js && node client/owner-room-test.js && node client/read-test.js && node client/keepalive-test.js && node client/daemon-test.js && node client/multi-peer-test.js && node owner/owner-group-test.js && node owner/web-group-test.js && node owner/shell-test.js && node client/presence-test.js && node client/audit-test.js && node client/join-test.js && node client/register-test.js && node client/doctor-test.js && node client/visibility-test.js && bash deploy/guardian-check-test.sh && bash deploy/install-args-test.sh",
     "doctor": "node client/doctor.js",
     "setup": "bash install.sh",
     "bench": "node client/bench.js",
