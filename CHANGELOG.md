@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- signed decision context（PR #68）：decide 可带 `--context rehearsal`，演练标记进签名决定记录（去标记即验签失败、不能冒充 production），production 省略字段保旧记录兼容，context 存 join record 不可翻案；register-test 11 项
 - 载体 C 入口 docs + STATUS 同步（PR #64/#66，main d03b69a）：PROTOCOL §9 2b 载体 C + 附录行、ARCHITECTURE 交叉表、onboarding §3.4 两条批准路径与 reasonCode 分写、Issue 模板 status-proof 自查步、README 八语入口行、INSTALL 申请入口；STATUS 头同步 c831d2f
 - 自助注册演练完成（2026-12-18）：段1本地负向 4 条通过（未批准 grants 全 false、批准只衔接下一次轮换、拒绝自查 reasonCode 不外露、篡改/过期带码拒绝）；段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭，演练号不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验
 - STATUS/ROADMAP 同步（main 06fc7ae）：状态板同步 PR #60-#63（STATUS 同步、onboarding 四缺口、载体 C、status-proof --out），ROADMAP 自助注册载体 C 标已落地、未做改为真实申请人全流程演练
