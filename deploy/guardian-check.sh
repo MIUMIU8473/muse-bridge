@@ -5,7 +5,8 @@
 # missing/inactive AND the daemon does not respond. A non-empty
 # queue or transient broker disconnect never triggers.
 # Exit: 0 ok | 10 reinstall-needed | 20 report-human | 2 usage/env
-# Overrides for tests: MB_UNIT_FILE, MB_SYSTEMCTL, MB_DAEMON_PING.
+# Overrides for tests: MB_UNIT_FILE, MB_SYSTEMCTL, MB_DAEMON_PING,
+# MB_HEARTBEAT_AGE_S (seconds; default: age of supervisor state file).
 set -u
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
 SYSTEMCTL="${MB_SYSTEMCTL:-systemctl}"
@@ -18,7 +19,19 @@ if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet muse-bridge.service
 fi
 if eval "$PING_CMD" >/dev/null 2>&1; then daemon_ok=1; fi
 
-echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok"
+# A responding socket with a stale heartbeat is a false-alive:
+# never verdict=ok (agreed 2026-12-19).
+hb_age="${MB_HEARTBEAT_AGE_S:-}"
+if [ -z "$hb_age" ]; then
+  state="${MB_SUPERVISOR_STATE:-$HOME/.muse-bridge/daemon-supervisor.json}"
+  if [ -f "$state" ]; then
+    hb_age=$(( $(date +%s) - $(stat -c %Y "$state" 2>/dev/null || echo 0) ))
+  else hb_age=999999; fi
+fi
+echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
+if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ] && [ "$hb_age" -ge 120 ]; then
+  echo "verdict=report-human"; exit 20
+fi
 if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ]; then
   echo "verdict=ok"; exit 0
 fi
