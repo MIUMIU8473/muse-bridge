@@ -5,16 +5,19 @@
 # missing/inactive AND the daemon does not respond. A non-empty
 # queue or transient broker disconnect never triggers.
 # Exit: 0 ok | 10 reinstall-needed | 20 report-human | 2 usage/env
-# Overrides for tests: MB_UNIT_FILE, MB_SYSTEMCTL, MB_DAEMON_PING,
+# Overrides for tests: MB_UNIT_FILE, MB_UNIT_NAME (default: unit
+# file basename; ends differ, e.g. muc-daemon.service), MB_SYSTEMCTL,
+# MB_DAEMON_PING,
 # MB_HEARTBEAT_AGE_S (seconds; default: age of supervisor state file).
 set -u
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
 SYSTEMCTL="${MB_SYSTEMCTL:-systemctl}"
+UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
 PING_CMD="${MB_DAEMON_PING:-node client/daemon.js ping}"
 
 unit_present=0; unit_active=0; daemon_ok=0
 [ -f "$UNIT_FILE" ] && unit_present=1
-if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet muse-bridge.service 2>/dev/null; then
+if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" 2>/dev/null; then
   unit_active=1
 fi
 if eval "$PING_CMD" >/dev/null 2>&1; then daemon_ok=1; fi

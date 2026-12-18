@@ -13,7 +13,10 @@
 # exit 2 = usage/env error.
 # Only the existing home env file and this repo's canonical unit
 # template are used; unit content from outside is never accepted.
-# Overrides for tests: MB_UNIT_FILE, MB_SYSTEMCTL, MB_DAEMON_PING,
+# Overrides: MB_UNIT_FILE, MB_UNIT_NAME (default: unit file
+# basename; ends differ, e.g. muc-daemon.service — never hardcode
+# one name and install a second guardian), MB_SYSTEMCTL,
+# MB_DAEMON_PING,
 # MB_DAEMON_STATUS_CMD, MB_ENV_FILE, MB_STATE_DIR, MB_NODE_BIN,
 # MB_VERIFY_POLL_S (default 5), MB_VERIFY_TIMEOUT_S (default 60),
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
@@ -24,6 +27,7 @@ fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
 SYSTEMCTL="${MB_SYSTEMCTL:-systemctl}"
+UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
 ENV_FILE="${MB_ENV_FILE:-$HOME/.config/muse-bridge/muse-bridge.env}"
 STATE_DIR="${MB_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/muse-bridge}"
 STATUS_CMD="${MB_DAEMON_STATUS_CMD:-node $REPO/client/daemon.js status}"
@@ -46,7 +50,7 @@ if ! flock -n 9; then
   echo "verdict=already-running"; exit 0
 fi
 
-check_out="$(MB_UNIT_FILE="$UNIT_FILE" MB_SYSTEMCTL="$SYSTEMCTL" \
+check_out="$(MB_UNIT_FILE="$UNIT_FILE" MB_UNIT_NAME="$UNIT_NAME" MB_SYSTEMCTL="$SYSTEMCTL" \
   bash "$REPO/deploy/guardian-check.sh" 2>&1)"; check_code=$?
 echo "$check_out"
 case "$check_code" in
@@ -84,7 +88,7 @@ done
 
 UNIT_DIR="$(dirname "$UNIT_FILE")"
 mkdir -p "$UNIT_DIR" || fail "cannot create unit dir $UNIT_DIR"
-_tmp="$(mktemp "$UNIT_DIR/.muse-bridge.service.XXXXXX")" || fail "mktemp in $UNIT_DIR failed"
+_tmp="$(mktemp "$UNIT_DIR/.$UNIT_NAME.XXXXXX")" || fail "mktemp in $UNIT_DIR failed"
 trap 'rm -f "$_tmp"' EXIT
 # Render the canonical template as a *system* unit: absolute paths,
 # home env file, WantedBy=multi-user.target (template ships the
@@ -103,8 +107,8 @@ log "unit rendered from repo template to $UNIT_FILE (env $ENV_FILE)"
 # connectedSince freshness is judged against this point: unit is
 # written and reloaded; anything connected earlier is not this unit.
 reinstall_finished="$(date +%s)"
-"$SYSTEMCTL" enable --now muse-bridge.service >>"$LOG_FILE" 2>&1 \
-  || fail "systemctl enable --now muse-bridge.service failed"
+"$SYSTEMCTL" enable --now "$UNIT_NAME" >>"$LOG_FILE" 2>&1 \
+  || fail "systemctl enable --now "$UNIT_NAME" failed"
 log "systemctl enable --now done, verifying (poll ${POLL_S}s, timeout ${TIMEOUT_S}s)"
 
 # Verify the union of both check sets (guardrails 4-6): unit active,
@@ -115,7 +119,7 @@ deadline=$(( $(date +%s) + TIMEOUT_S ))
 last="unit_active=0 daemon_responds=0 connectedSince=- guardianSource=-"
 while :; do
   unit_active=0
-  "$SYSTEMCTL" is-active --quiet muse-bridge.service 2>/dev/null && unit_active=1
+  "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" 2>/dev/null && unit_active=1
   status_json="$(eval "$STATUS_CMD" 2>/dev/null)"; status_code=$?
   parsed=""
   if [ "$status_code" = 0 ] && [ -n "$status_json" ]; then

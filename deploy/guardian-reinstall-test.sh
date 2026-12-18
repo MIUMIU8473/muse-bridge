@@ -21,7 +21,7 @@ case "\$1" in
   is-active) [ -f "$TMP/active" ] ;;
   daemon-reload) exit 0 ;;
   enable)
-    echo x >> "$TMP/enable-count"
+    echo x >> "$TMP/enable-count"; echo "\$@" >> "$TMP/enable-args"
     [ -f "$TMP/enable-fails" ] && exit 1
     touch "$TMP/active"; exit 0 ;;
   *) exit 0 ;;
@@ -119,6 +119,23 @@ out="$(run_reinstall)"; code=$?
 if [ "$code" = 20 ] && [ ! -f "$TMP/unitdir/muse-bridge.service" ]; then
   ok "missing home env refuses reinstall"
 else bad "missing home env" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 7. Custom unit name (e.g. muc-daemon.service): derived from the
+# unit file basename, never installs a second muse-bridge guardian.
+setup
+out="$(MB_UNIT_FILE="$TMP/unitdir/muc-daemon.service" \
+  MB_SYSTEMCTL="$TMP/systemctl" MB_DAEMON_PING="$TMP/ping" \
+  MB_DAEMON_STATUS_CMD="$TMP/status" MB_ENV_FILE="$TMP/env" \
+  MB_STATE_DIR="$TMP/state" MB_HEARTBEAT_AGE_S=5 \
+  MB_VERIFY_POLL_S=0 MB_VERIFY_TIMEOUT_S=2 \
+  bash deploy/guardian-reinstall.sh 2>&1)"; code=$?
+if [ "$code" = 0 ] && grep -q 'muc-daemon.service' "$TMP/enable-args" \
+   && ! grep -q 'muse-bridge.service' "$TMP/enable-args" \
+   && [ -f "$TMP/unitdir/muc-daemon.service" ] \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ]; then
+  ok "custom unit name muc-daemon.service, no second guardian"
+else bad "custom unit name" "code=$code out=$out args=$(cat "$TMP/enable-args" 2>/dev/null)"; fi
 rm -rf "$TMP"
 
 echo "guardian-reinstall-test: $pass passed, $fail failed"
