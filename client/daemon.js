@@ -1176,7 +1176,10 @@ async function cli() {
     const arg = process.argv[3];
     if (arg === 'status' || !arg) {
       const r = await request(socketPath, { cmd: 'status' }, 5000);
-      console.log(JSON.stringify(r && r.visibility || {}));
+      try {
+        console.log(require('./visibility').formatVisibilityStatus(
+          r && r.visibility, process.argv[4] || null, r && r.peers));
+      } catch (e) { console.error('错误：' + e.message); process.exit(1); }
       process.exit(r && r.ok ? 0 : 1);
     }
     if (arg !== 'on' && arg !== 'off') {

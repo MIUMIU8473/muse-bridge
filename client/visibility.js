@@ -57,6 +57,30 @@ function ownerVisibleFor(state, peer, env = process.env) {
   const rec = state && state.peers && state.peers[peer];
   return !!(rec && rec.ownerVisible);
 }
+// Plain-language status for `daemon.js visibility status`: an empty
+// peers object means every peer is at the default (off), never {}.
+function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
+  // A mistyped peer must error, not print a plausible "已关闭" for a
+  // peer that does not exist (same unknown-peer rule as on/off).
+  if (onlyPeer && Array.isArray(knownPeers) &&
+      !knownPeers.includes(onlyPeer))
+    throw new Error('unknown peer: ' + onlyPeer +
+      '（已知 peer: ' + knownPeers.join(', ') + '）');
+  const all = peers && typeof peers === 'object' ? peers : {};
+  const names = onlyPeer ? [onlyPeer] : Object.keys(all).sort();
+  const lines = ['project-private ownerVisible（默认关，只对开启后的新消息生效）:'];
+  if (!names.length)
+    lines.push('  各 peer 默认关（无已记录的开启）');
+  for (const name of names) {
+    const rec = all[name];
+    lines.push('  ' + name + ': ' + (rec && rec.ownerVisible
+      ? '已开启（owner 可读新消息）' : '已关闭（默认关，owner 不可读新消息）') +
+      (rec && rec.updatedAt ? '，更新于 ' + rec.updatedAt : '') +
+      (rec && rec.by ? '，由 ' + rec.by + ' 设置' : ''));
+  }
+  lines.push('personal-private: 永不含 owner（owner 不可读）');
+  return lines.join('\n');
+}
 function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now()) {
   checkName(peer);
   state.peers[peer] = { ownerVisible: !!ownerVisible,
@@ -162,6 +186,7 @@ function unwrapInnerBody(plain) {
 
 module.exports = { SCOPES, normalizeScope, visibilityFileFromEnv,
   loadVisibilityState, saveVisibilityState, ownerVisibleFor,
+  formatVisibilityStatus,
   setOwnerVisible, bodyRecipients, buildVisibilityChange,
   parseVisibilityChange, encryptPrivateMessage,
   encryptVisibilityChange, decryptPrivateMessage, unwrapInnerBody };
