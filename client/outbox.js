@@ -20,6 +20,7 @@
 // is dead-lettered (kept on disk, see queue.js deadLetters()).
 const path = require('path');
 const { OfflineQueue } = require('./queue');
+const { envInt } = require('./env-int');
 const { sendWithRetry } = require('./reliability');
 const { decryptText, keysForPeer } = require('./crypto');
 const { parseReadInner } = require('./read');
@@ -31,9 +32,8 @@ const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
 // item is dead-lettered instead of retried.
 const DEFAULT_MAX_RETRIES = 100;
 
-function positiveInt(v, fallback) {
-  const n = parseInt(v || '', 10);
-  return Number.isInteger(n) && n >= 1 ? n : fallback;
+function positiveInt(env, name, fallback) {
+  return envInt(env, name, fallback, { min: 1 });
 }
 
 function queueEnabled(env = process.env) { return env.MB_QUEUE !== '0'; }
@@ -50,8 +50,8 @@ function queueFileFromEnv(env = process.env, keysDir) {
 function openQueue(env = process.env, keysDir) {
   if (!queueEnabled(env)) return null;
   return new OfflineQueue(queueFileFromEnv(env, keysDir), {
-    max: positiveInt(env.MB_QUEUE_MAX, 1000),
-    maxRetries: positiveInt(env.MB_QUEUE_MAX_RETRIES, DEFAULT_MAX_RETRIES),
+    max: positiveInt(env, 'MB_QUEUE_MAX', 1000),
+    maxRetries: positiveInt(env, 'MB_QUEUE_MAX_RETRIES', DEFAULT_MAX_RETRIES),
   });
 }
 

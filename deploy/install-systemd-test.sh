@@ -22,5 +22,14 @@ out="$(XDG_CONFIG_HOME="$TMP/cfg" XDG_STATE_HOME="$TMP/state" MB_SYSTEMCTL_BIN="
 if [ "$code" = 0 ] && [ -f "$TMP/cfg/systemd/user/muse-bridge.service" ] && [ -f "$TMP/cfg/muse-bridge/muse-bridge.env" ]; then
   echo "ok - install-systemd happy path renders unit+env"; pass=$((pass+1))
 else echo "FAIL - happy path code=$code out=$out"; fail=$((fail+1)); fi
+if grep -q '__MB_' "$TMP/cfg/systemd/user/muse-bridge.service"; then echo "FAIL - placeholder residue"; fail=$((fail+1));
+else echo "ok - install-systemd no placeholder residue"; pass=$((pass+1)); fi
+if grep -q "EnvironmentFile=$TMP/cfg/muse-bridge/muse-bridge.env" "$TMP/cfg/systemd/user/muse-bridge.service" && grep -q "append:$TMP/state/muse-bridge/daemon.log" "$TMP/cfg/systemd/user/muse-bridge.service"; then
+  echo "ok - install-systemd XDG env/state rendered"; pass=$((pass+1))
+else echo "FAIL - XDG render"; fail=$((fail+1)); fi
+bad "install-systemd percent path" XDG_CONFIG_HOME="$TMP/a%b"
+bad "install-systemd space path" XDG_CONFIG_HOME="$TMP/a b"
+bad "install-systemd semicolon path" XDG_CONFIG_HOME="$TMP/a;b"
+bad "install-systemd quote path" XDG_CONFIG_HOME="$TMP/a\"b"
 echo "install-systemd-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]

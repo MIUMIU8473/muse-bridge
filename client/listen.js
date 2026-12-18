@@ -33,7 +33,7 @@ const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs}=require('./
 const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
-const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>=0?n:d};
+const {envInt:strictEnvInt}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 // Multi-peer pairwise: MB_PEERS allowlist (verify by sender,
 // ACK/read back to sender); MB_PEER is the default peer.
@@ -41,9 +41,9 @@ let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'
 if(!peers.includes(peer))peers.unshift(peer);
 const keysDir=keysDirFromEnv();
 const inbox=inboxFromEnv();
-const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000)||6000;
-const flushBudgetMs=envInt(process.env.MB_QUEUE_FLUSH_MS,30000);
-const pollMs=envInt(process.env.MB_QUEUE_POLL_MS,5000);
+const ackTimeoutMs=envInt('MB_ACK_TIMEOUT_MS',6000,1);
+const flushBudgetMs=envInt('MB_QUEUE_FLUSH_MS',30000);
+const pollMs=envInt('MB_QUEUE_POLL_MS',5000);
 if(!topic){console.error('错误：未设置 MB_TOPIC（私密话题）。见 INSTALL.md，或运行 node client/doctor.js 自检');process.exit(1)}
 let group=null;
 try{group=groupwire.openGroup(process.env,{keysDir,self})}

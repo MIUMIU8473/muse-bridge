@@ -28,14 +28,14 @@ const {ReadTracker}=require('./read');
 const {keysDirFromEnv}=require('./paths');
 const t0=Date.now(),timing=process.env.MB_TIMING==='1';
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
-const envInt=(v,d)=>{const n=parseInt(v||'',10);return Number.isFinite(n)&&n>0?n:d};
+const {envInt:strictEnvInt}=require('./env-int');const envInt=(name,d)=>strictEnvInt(process.env,name,d,{min:1});
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
 if(!peers.includes(peer))peers.unshift(peer);
 const keysDir=keysDirFromEnv();
-const ackTimeoutMs=envInt(process.env.MB_ACK_TIMEOUT_MS,6000);
-const connectTimeoutMs=envInt(process.env.MB_CONNECT_TIMEOUT_MS,10000);
-const flushBudgetMs=envInt(process.env.MB_QUEUE_FLUSH_MS,30000);
+const ackTimeoutMs=envInt('MB_ACK_TIMEOUT_MS',6000);
+const connectTimeoutMs=envInt('MB_CONNECT_TIMEOUT_MS',10000);
+const flushBudgetMs=envInt('MB_QUEUE_FLUSH_MS',30000);
 if(!topic){console.error('错误：未设置 MB_TOPIC（私密话题）。见 INSTALL.md，或运行 node client/doctor.js 自检');process.exit(1)}
 let group=null;
 try{group=groupwire.openGroup(process.env,{keysDir,self})}

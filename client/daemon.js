@@ -488,10 +488,8 @@ function serve() {
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker } = require('./read');
   const groupwire = require('./groupwire');
   const presenceLib = require('./presence');
-  const envInt = (v, d) => {
-    const n = parseInt(v || '', 10);
-    return Number.isFinite(n) && n >= 0 ? n : d;
-  };
+  const { envInt: strictEnvInt } = require('./env-int');
+  const envInt = (name, d, min = 0) => strictEnvInt(process.env, name, d, { min });
   const topic = process.env.MB_TOPIC;
   const self = process.env.MB_SELF || 'mua';
   const peer = process.env.MB_PEER || 'miumiu';
@@ -507,9 +505,9 @@ function serve() {
   try { group = groupwire.openGroup(process.env, { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const inbox = inboxFromEnv();
-  const ackTimeoutMs = envInt(process.env.MB_ACK_TIMEOUT_MS, 6000) || 6000;
-  const flushBudgetMs = envInt(process.env.MB_QUEUE_FLUSH_MS, 30000);
-  const pollMs = envInt(process.env.MB_QUEUE_POLL_MS, 5000);
+  const ackTimeoutMs = envInt('MB_ACK_TIMEOUT_MS', 6000, 1);
+  const flushBudgetMs = envInt('MB_QUEUE_FLUSH_MS', 30000);
+  const pollMs = envInt('MB_QUEUE_POLL_MS', 5000);
   let keys;
   try { keys = loadKeysMulti(keysDir, self, peers); }
   catch (e) { console.error('错误：无法加载密钥：' + e.message); process.exit(1); }
