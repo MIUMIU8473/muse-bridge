@@ -253,7 +253,7 @@ check('config defaults 45s heartbeat, env overrides, disable switch', () => {
   assert.strictEqual(configFromEnv({ MB_PRESENCE_HEARTBEAT_MS: '30000' }).heartbeatMs, 30000);
 });
 
-check('supervisor summary signed, stale by updatedAt only (45s=3x15s)', () => {
+check('supervisor stale = presence interval + 3x sup heartbeat (90s default)', () => {
   const sup = { supervised: true, consecutiveRestarts: 2, totalRestarts: 7,
     gaveUp: false, lastExit: { at: iso(T0 - 3600000), code: null, signal: 'SIGKILL' },
     heartbeatMs: 15000, updatedAt: iso(T0) };
@@ -265,9 +265,23 @@ check('supervisor summary signed, stale by updatedAt only (45s=3x15s)', () => {
   assert.strictEqual(ev.supervisor.consecutiveRestarts, 2);
   assert.strictEqual(ev.supervisor.totalRestarts, 7);
   assert.strictEqual(ev.supervisorStale, false); // updatedAt fresh
-  assert.strictEqual(tr.evaluate('mua', T0 + 45000).supervisorStale, false);
-  ev = tr.evaluate('mua', T0 + 45001);
-  assert.strictEqual(ev.supervisorStale, true); // updatedAt past 45s
+  // Normal cycle tail: updatedAt sampled 15s before publish, seen
+  // just before next publish -> age ~60s, must NOT flip stale.
+  assert.strictEqual(tr.evaluate('mua', T0 + 60000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', T0 + 90000).supervisorStale, false);
+  ev = tr.evaluate('mua', T0 + 90001);
+  assert.strictEqual(ev.supervisorStale, true); // frozen past 90s
+  // Custom intervals follow the formula: 10s presence + 3x5s sup.
+  const trC = new PresenceTracker({});
+  trC.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b2', seq: 1, state: 'transport-only', ts: iso(T0),
+    presenceHeartbeatMs: 10000,
+    supervisor: { ...sup, heartbeatMs: 5000 } }, priv), pub, { room: 'muc-3' }));
+  assert.strictEqual(trC.evaluate('mua', T0 + 25000).supervisorStale, false);
+  assert.strictEqual(trC.evaluate('mua', T0 + 25001).supervisorStale, true);
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 2,
+    state: 'ready', ts: iso(T0), presenceHeartbeatMs: 99999999 }, priv),
+    /presenceHeartbeatMs/);
   // intentional (IPC) stop: distinct, never accidental-stale
   const tr3 = new PresenceTracker({});
   tr3.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',

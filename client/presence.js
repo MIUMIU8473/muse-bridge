@@ -193,6 +193,16 @@ function normalizeHealth(h) {
     monotonicMs: Number.isFinite(h.monotonicMs) ? Math.round(h.monotonicMs) : null };
 }
 
+// Presence publish interval carried in the payload so receivers can
+// judge supervisor staleness against the real cadence. Clamped:
+// an absurd value must not mask a truly stale supervisor forever.
+function normalizePresenceHeartbeatMs(v) {
+  if (v === undefined || v === null) return DEFAULTS.heartbeatMs;
+  if (!Number.isInteger(v) || v < 1000 || v > 300000)
+    throw new Error('invalid presenceHeartbeatMs');
+  return v;
+}
+
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
   const obj = {
@@ -209,6 +219,7 @@ function signPresence(fields, selfEdPem) {
     endpoint: normalizeEndpoint(fields.endpoint),
     guardianSource: normalizeGuardianSource(fields.guardianSource),
     health: normalizeHealth(fields.health),
+    presenceHeartbeatMs: normalizePresenceHeartbeatMs(fields.presenceHeartbeatMs),
     lwt: !!fields.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
@@ -248,6 +259,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if (p.endpoint !== undefined) normalizeEndpoint(p.endpoint);
   if (p.guardianSource !== undefined) normalizeGuardianSource(p.guardianSource);
   if (p.health !== undefined) normalizeHealth(p.health);
+  if (p.presenceHeartbeatMs !== undefined) normalizePresenceHeartbeatMs(p.presenceHeartbeatMs);
   const { sig_b64, ...unsigned } = p;
   if (typeof sig_b64 !== 'string' ||
       Buffer.from(sig_b64, 'base64').length !== 64 ||
@@ -309,6 +321,7 @@ class PresenceTracker {
         guardianSource: prev ? prev.guardianSource ?? null
           : normalizeGuardianSource(p.guardianSource),
         health: prev ? prev.health || null : null,
+        presenceHeartbeatMs: prev ? prev.presenceHeartbeatMs : undefined,
         lwtAt: ts, deadBoot: null });
       return true;
     }
@@ -331,7 +344,8 @@ class PresenceTracker {
       peerBinding: normalizePeerBinding(p.peerBinding),
       endpoint: normalizeEndpoint(p.endpoint),
       guardianSource: normalizeGuardianSource(p.guardianSource),
-      health: normalizeHealth(p.health), lwtAt: null, deadBoot: null });
+      health: normalizeHealth(p.health),
+      presenceHeartbeatMs: p.presenceHeartbeatMs, lwtAt: null, deadBoot: null });
     return true;
   }
   evaluate(member, now = Date.now()) {
@@ -376,7 +390,14 @@ class PresenceTracker {
     // distinct, never stale. Degraded (crash-loop slow-retry) is the
     // main state in the UI, stale secondary; gaveUp is legacy only.
     const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
-    const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
+    // updatedAt is sampled at publish time (already up to one sup
+    // heartbeat old) and only refreshed every presence interval, so
+    // its normal age reaches presenceHeartbeatMs + sup heartbeat.
+    // Stale threshold: presence interval + 3 sup heartbeats
+    // (default 45s + 45s = 90s, aligned with suspectMs). Old peers
+    // without the field fall back to the default interval.
+    const staleMs = normalizePresenceHeartbeatMs(r.presenceHeartbeatMs) +
+      3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
     // A future updatedAt beyond clock tolerance (5s) must not mask
     // staleness: flag stale + clock skew instead of looking fresh
     // until wall-clock catches up.
@@ -401,7 +422,7 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, guardianSource, health }) {
+  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, guardianSource, health, heartbeatMs }) {
     this.self = checkName(self);
     this.room = room || null;
     this.epoch = epoch || 0;
@@ -418,6 +439,7 @@ class PresencePublisher {
     this.endpoint = normalizeEndpoint(endpoint);
     this.guardianSource = normalizeGuardianSource(guardianSource);
     this.health = health || null;
+    this.heartbeatMs = normalizePresenceHeartbeatMs(heartbeatMs);
     this.agent = null; // {state, blockedReason, expiresAt}
   }
   // Rotate the connection generation. Call BEFORE willPayload() for
@@ -449,7 +471,8 @@ class PresencePublisher {
       supervisor: this.supervisor ? this.supervisor(now) : null,
       peerBinding: this.peerBinding ? this.peerBinding() : null,
       endpoint: this.endpoint, guardianSource: this.guardianSource,
-      health: this.health ? this.health() : null },
+      health: this.health ? this.health() : null,
+      presenceHeartbeatMs: this.heartbeatMs },
       this.selfEd);
   }
   willPayload(now = Date.now()) {
@@ -467,7 +490,8 @@ class PresencePublisher {
         : (this.supervisor ? this.supervisor(now) : null),
       peerBinding: this.peerBinding ? this.peerBinding() : null,
       endpoint: this.endpoint, guardianSource: this.guardianSource,
-      health: this.health ? this.health() : null },
+      health: this.health ? this.health() : null,
+      presenceHeartbeatMs: this.heartbeatMs },
       this.selfEd);
   }
 }
