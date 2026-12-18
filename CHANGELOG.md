@@ -1,6 +1,6 @@
 # Changelog
 ## Unreleased
-- owner UI 三档标签 + visibility 直白 status（PR #56）：聚合 UI 与 audit 三档标签逐字一致（群聊 owner 默认可读、项目私聊默认关、个人私聊永不含 owner），`daemon.js visibility status [peer]` 直白输出各 peer 开关状态，打错 peer 名报 unknown peer 并 exit 1 拒绝，不静默当默认关
+- owner UI 三档标签 + visibility 直白 status（PR #56）：聚合 UI 与 audit 三档标签逐字一致（群聊 owner 可读（持有群密钥时）、项目私聊默认关、个人私聊永不含 owner），`daemon.js visibility status [peer]` 直白输出各 peer 开关状态，打错 peer 名报 unknown peer 并 exit 1 拒绝，不静默当默认关
 - doctor env 默认防假绿（PR #55）：MB_SELF/MB_PEER 未设时 warn 点名、MB_SELF 可由唯一私钥推断，MB_PEER 等于自己时 warn（自己给自己发不再假绿）
 - STATUS/ROADMAP 同步（PR #54）：状态板与路线图同步到 main 19fcd73（PR #53 已合并）
 - visibility-change + ownerVisible 发送开关（PR #53）：三档查看落到发送路径——项目私聊默认关、按 peer 开启后新消息才 wrap 给 peer+owner，开关发签名 visibility-change 元数据事件（不带正文，关闭 owner 也可见），个人私聊永不含 owner，开启缺 owner 公钥大声失败不静默降级
