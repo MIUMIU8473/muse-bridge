@@ -1,7 +1,7 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-18 22:12 AEDT
-仓库: main c831d2f（PR #64 docs 同步已合并；queue0、epoch5 冻结）
-测试: npm test 全套通过（三端在 c831d2f 复测 exit 0，register 10/10、doctor 7/7、visibility 8/8、join 13）
+更新时间: 2026-12-18 22:36 AEDT
+仓库: main f13cc84（PR #66 载体 C 入口 docs、#68 signed decision context 已合并；queue0、epoch5 冻结）
+测试: npm test 全套通过（小MIUMIU/Mua 在 f13cc84 复测 exit 0，register 11/11、doctor 7/7、visibility 8/8、join 13）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护闭环（system unit 位于 /etc，跨 host/cell 替换未测，替换后须重装）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
