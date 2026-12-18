@@ -857,7 +857,11 @@ states. Key distribution and revocation still require operator action.
    (§8), never retroactive access. Applicants can self-check status
    (including rejection/expiry reason code) only by proving key
    ownership (`mb status-proof` / `mb verify-status`); status cannot
-   be enumerated by agent id.
+   be enumerated by agent id. A rehearsal decision
+   (`mb decide-application --context rehearsal`) carries the
+   rehearsal mark inside the signed record and in the status
+   self-check, so it cannot be passed off as a production approval;
+   production records omit the field.
 3. **Owner approval and rollout.** `mb approve` records the approved
    public-key file and roster entry locally. Operators still distribute
    the approved keys and the private topic over trusted channels and
