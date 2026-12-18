@@ -350,4 +350,225 @@ check('shell mirror merges fingerprintCheckOverride; label shows reason', () => 
   assert.match(MBView.joinLabel(rec), /BB当面核对过/);
 });
 
+check('aggregate bar: suspect never online, owner excluded, queue known-only', () => {
+  const v = MBView.createViewModel(
+    { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  MBView.setPresence(v, 'miumiu', 'ready', { queuePending: 2, lastSeen: T('09'),
+    supervisor: { supervised: true, consecutiveRestarts: 0,
+      totalRestarts: 1, gaveUp: false, lastExit: null,
+      heartbeatMs: 15000, updatedAt: T('01') } });
+  // Suspect + blocked + degraded: counts as suspect, never online,
+  // but still listed under blocked/degraded anomalies.
+  MBView.setPresence(v, 'mua', 'blocked',
+    { blockedReason: '等审批', suspect: true, degraded: true, lastSeen: T('09'),
+      degradedReason: 'lwt-received', queuePending: 3,
+      supervisor: { supervised: true, degraded: true,
+        degradedReason: 'crash-loop', consecutiveRestarts: 6,
+        totalRestarts: 9, gaveUp: false, lastExit: null,
+        heartbeatMs: 15000, updatedAt: T('01') },
+      supervisorStale: true });
+  MBView.setPresence(v, 'taotao', 'offline', { queuePending: 99, lastSeen: T('09'),
+    supervisor: { supervised: false } });
+  const a = MBView.aggregate(v, { now: Date.parse(T('10')) });
+  assert.strictEqual(a.agentCount, 3); // owner excluded
+  assert.strictEqual(a.online, 1);
+  assert.strictEqual(a.suspect, 1);
+  assert.strictEqual(a.offline, 1);
+  assert.strictEqual(a.unknown, 0);
+  assert.strictEqual(a.online + a.suspect + a.offline + a.unknown, 3);
+  assert.strictEqual(a.queueTotal, 5); // offline queue not summed
+  assert.strictEqual(a.queueUnknown, 0);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(a.blocked)),
+    [{ id: 'mua', reason: '等审批', suspect: true }]);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(a.degraded)),
+    [{ id: 'mua', reason: 'lwt-received' }]);
+  // mua: degraded+stale; taotao: no-guard. miumiu clean.
+  assert.strictEqual(a.supervisorAnomalyCount, 2);
+  const muaAnomaly = a.supervisorAnomalies.find((x) => x.id === 'mua');
+  assert.deepStrictEqual([...muaAnomaly.kinds], ['degraded', 'stale']);
+  assert.deepStrictEqual(
+    [...a.supervisorAnomalies.find((x) => x.id === 'taotao').kinds],
+    ['no-guard']);
+  assert.strictEqual(a.supervisorUnknown, 0);
+  assert.match(MBView.aggregateLabel(v, { now: Date.parse(T('10')) }),
+    /在线 1 · 疑似 1 · 离线 1 · 队列 5 · blocked 1（mua）/);
+  assert.match(MBView.aggregateLabel(v, { now: Date.parse(T('10')) }), /supervisor 异常 2（mua:degraded\+stale,taotao:no-guard）/);
+  // snapshot carries the same pure derivation
+  assert.strictEqual(MBView.snapshot(v).aggregate.agentCount, 3);
+});
+
+check('aggregate empty/unknown: no fake online, no fake queue zero', () => {
+  const empty = MBView.createViewModel({});
+  const a0 = MBView.aggregate(empty);
+  assert.strictEqual(a0.agentCount, 0);
+  assert.strictEqual(a0.online, 0);
+  assert.match(MBView.aggregateLabel(empty), /暂无成员数据.*不误报在线/);
+  const v = MBView.createViewModel({ members: ['mua', 'owner'] });
+  const a = MBView.aggregate(v); // presence unknown, queue unknown
+  assert.strictEqual(a.unknown, 1);
+  assert.strictEqual(a.online, 0);
+  assert.strictEqual(a.queueTotal, 0);
+  assert.strictEqual(a.queueUnknown, 1);
+  assert.strictEqual(a.supervisorAnomalyCount, 0); // unknown != anomaly
+  assert.strictEqual(a.supervisorUnknown, 1);
+  assert.match(MBView.aggregateLabel(v), /未知 1 · 队列 0（另 1 人未知）/);
+  // intentional stop is not a supervisor anomaly
+  MBView.setPresence(v, 'mua', 'offline',
+    { supervisor: { supervised: true, intentionalStop: true,
+        stopReason: 'ipc-stop', consecutiveRestarts: 0,
+        totalRestarts: 1, gaveUp: false, lastExit: null,
+        heartbeatMs: 15000, updatedAt: T('01') },
+      supervisorStale: true, supervisorClockSkew: true });
+  assert.strictEqual(MBView.aggregate(v).supervisorAnomalyCount, 0);
+});
+
+check('aggregate pending joins + unacked/unread until all expected arrive', () => {
+  const v = MBView.createViewModel(
+    { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'miumiu', id: 'm1', ts: T('01'), status: 'ok',
+    inner: { type: 'msg', body: '结论' } });
+  MBView.ingest(v, { from: 'mua', id: 'a1', ts: T('02'), status: 'ok',
+    inner: { type: 'ack', ackId: 'm1' } });
+  // taotao has not acked/read yet: partial arrival still counts.
+  let a = MBView.aggregate(v);
+  assert.strictEqual(a.messageCount, 1);
+  assert.strictEqual(a.unackedCount, 1);
+  assert.strictEqual(a.unreadCount, 1);
+  MBView.ingest(v, { from: 'taotao', id: 'a2', ts: T('03'), status: 'ok',
+    inner: { type: 'ack', ackId: 'm1' } });
+  MBView.ingest(v, { from: 'mua', id: 'r1', ts: T('04'), status: 'ok',
+    inner: { type: 'read', readId: 'm1' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r2', ts: T('05'), status: 'ok',
+    inner: { type: 'read', readId: 'm1' } });
+  a = MBView.aggregate(v);
+  assert.strictEqual(a.unackedCount, 0);
+  assert.strictEqual(a.unreadCount, 0);
+  MBView.ingest(v, { from: 'newmuse', id: 'j1', ts: T('06'), status: 'ok',
+    inner: { type: 'join-request', request: { id: 'join-9',
+      candidateId: 'newmuse', room: 'muc-3',
+      fingerprint: 'd'.repeat(64), tracks: ['apply'],
+      status: 'pending' } } });
+  assert.strictEqual(MBView.aggregate(v).pendingJoinCount, 1);
+  // Pending candidate is not a member: no count pollution, and not
+  // an expected ack/read recipient for earlier messages.
+  assert.strictEqual(MBView.aggregate(v).agentCount, 3);
+  assert.match(MBView.aggregateLabel(v), /待审批 1 · 未ack 0 · 未读 0/);
+});
+
+check('filterMessages by member/kind, all-axis, invalid kind, no mutation', () => {
+  const v = MBView.createViewModel({ members: ['mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'm1', ts: T('01'), status: 'ok',
+    inner: { type: 'msg', body: 'hi' } });
+  MBView.ingest(v, { from: 'taotao', id: 'a1', ts: T('02'), status: 'ok',
+    inner: { type: 'ack', ackId: 'm1' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r1', ts: T('03'), status: 'ok',
+    inner: { type: 'read', readId: 'm1' } });
+  MBView.ingest(v, { from: 'mua', id: 'g1', ts: T('04'),
+    status: 'group-key', epoch: 5, members: ['mua', 'taotao', 'owner'] });
+  const ids = (list) => [...list.map((x) => x.mid)];
+  assert.deepStrictEqual(ids(MBView.filterMessages(v, {})), ['m1', 'a1', 'r1', 'g1']);
+  assert.deepStrictEqual(
+    ids(MBView.filterMessages(v, { member: 'all', kind: 'all' })),
+    ['m1', 'a1', 'r1', 'g1']);
+  assert.deepStrictEqual(
+    ids(MBView.filterMessages(v, { member: 'taotao' })), ['a1', 'r1']);
+  assert.deepStrictEqual(
+    ids(MBView.filterMessages(v, { kind: 'msg' })), ['m1']);
+  assert.deepStrictEqual(
+    ids(MBView.filterMessages(v, { member: 'mua', kind: 'system' })), ['g1']);
+  assert.deepStrictEqual(
+    ids(MBView.filterMessages(v, { member: 'nobody' })), []);
+  assert.throws(() => MBView.filterMessages(v, { kind: 'bogus' }),
+    /invalid message kind/);
+  assert.strictEqual(v.messages.length, 4); // untouched
+  assert.deepStrictEqual([...MBView.MESSAGE_KINDS],
+    ['msg', 'ack', 'read', 'system']);
+});
+
+check('owner page wires aggregate bar + filters + fmtTs (no dead refs)', () => {
+  for (const id of ['aggregate', 'memberFilter', 'kindFilter', 'filterCount'])
+    assert.ok(html.includes('id="' + id + '"'), 'missing #' + id);
+  assert.match(html, /function fmtTs\(/);
+  assert.match(html, /MBView\.aggregate\(viewModel\)/);
+  assert.match(html, /MBView\.filterMessages\(viewModel, filter\)/);
+  assert.match(html, /当前筛选下无消息/); // filter empty state
+  assert.match(html, /@media \(max-width: 560px\)/); // narrow screens
+});
+
+check('aggregate freshness: stale/no-data-time never online, guardian measured only', () => {
+  const v = MBView.createViewModel(
+    { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  const now = Date.parse('2026-12-16T05:10:00.000Z');
+  // fresh + measured guardian
+  MBView.setPresence(v, 'miumiu', 'ready',
+    { lastSeen: '2026-12-16T05:09:30.000Z', queuePending: 0,
+      guardianSource: 'system unit',
+      supervisor: { supervised: true, heartbeatMs: 15000,
+        updatedAt: '2026-12-16T05:09:30.000Z' } });
+  // stale ready (10 min old): suspect, never online; supervised but
+  // no measured guardian source -> unknown, not inferred systemd
+  MBView.setPresence(v, 'mua', 'ready',
+    { lastSeen: '2026-12-16T05:00:00.000Z', queuePending: 1,
+      supervisor: { supervised: true, heartbeatMs: 15000,
+        updatedAt: '2026-12-16T05:00:00.000Z' } });
+  // ready with no data time at all: unknown, not online
+  MBView.setPresence(v, 'taotao', 'ready', { queuePending: 0 });
+  const a = MBView.aggregate(v, { now });
+  assert.strictEqual(a.online, 1);
+  assert.strictEqual(a.suspect, 1);
+  assert.strictEqual(a.unknown, 1);
+  const rows = Object.fromEntries(a.members.map((r) => [r.id, r]));
+  assert.strictEqual(rows.miumiu.freshness, 'fresh');
+  assert.strictEqual(rows.miumiu.dataAt, '2026-12-16T05:09:30.000Z');
+  assert.strictEqual(rows.miumiu.guardianSource, 'system unit');
+  assert.strictEqual(rows.mua.freshness, 'stale');
+  assert.strictEqual(rows.mua.effective, 'suspect');
+  assert.match(rows.mua.guardianSource, /未知（未实测上报）/);
+  assert.strictEqual(rows.taotao.freshness, 'unknown');
+  assert.strictEqual(rows.taotao.dataAt, null);
+  // bogus guardian strings are not reported as measured fact
+  MBView.setPresence(v, 'taotao', 'ready',
+    { lastSeen: '2026-12-16T05:09:30.000Z', guardianSource: 'launchd-ish' });
+  assert.match(MBView.guardianSourceOf(v.members[2]), /未知/);
+});
+
+check('latest conclusion verbatim + undecryptable placeholder category/filter', () => {
+  const v = MBView.createViewModel(
+    { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'm1', ts: T('01'), status: 'ok',
+    inner: { type: 'msg', body: '第一行结论\n第二行细节' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r1', ts: T('02'), status: 'ok',
+    inner: { type: 'read', readId: 'm1' } });
+  MBView.ingest(v, { from: 'miumiu', id: 'g1', ts: T('03'),
+    status: 'group-key', epoch: 5, members: ['miumiu', 'mua', 'taotao', 'owner'] });
+  let a = MBView.aggregate(v, { now: Date.parse(T('10')) });
+  // system event after the msg does not replace the conclusion
+  assert.strictEqual(a.latestConclusion.from, 'mua');
+  assert.strictEqual(a.latestConclusion.ts, T('01'));
+  assert.strictEqual(a.latestConclusion.readCount, 1);
+  assert.strictEqual(a.latestConclusion.firstLine, '第一行结论');
+  assert.strictEqual(a.latestConclusion.failureCategory, null);
+  // undecryptable latest: placeholder + category, time/sender kept
+  MBView.ingest(v, { from: 'taotao', id: 'x1', ts: T('04'),
+    status: 'error', error: 'signature verify failed' });
+  MBView.ingest(v, { from: 'mua', id: 'x2', ts: T('05'),
+    status: 'group-unknown-epoch', epoch: 9 });
+  a = MBView.aggregate(v, { now: Date.parse(T('10')) });
+  assert.strictEqual(a.undecryptableCount, 2);
+  assert.strictEqual(a.latestConclusion.from, 'mua');
+  assert.strictEqual(a.latestConclusion.failureCategory, 'unknown-epoch');
+  assert.match(a.latestConclusion.firstLine, /epoch 9/);
+  const bad = MBView.filterMessages(v, { kind: 'undecryptable' });
+  assert.deepStrictEqual([...bad.map((m) => m.mid)], ['x1', 'x2']);
+  assert.strictEqual(bad[0].failureCategory, 'signature-verify-failed');
+  assert.strictEqual(bad[0].from, 'taotao');
+  assert.strictEqual(bad[0].ts, T('04'));
+  assert.match(MBView.aggregateLabel(v, { now: Date.parse(T('10')) }),
+    /解不开 2 · 最新结论 .*mua 已读0：.*unknown-epoch/);
+  assert.ok(html.includes('value="undecryptable"'));
+  assert.match(html, /守护 /); // member chip shows guardian source
+  assert.match(html, /过期，不计在线/);
+});
+
+
 console.log(`shell-test: ${passed} passed`);

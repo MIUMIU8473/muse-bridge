@@ -64,7 +64,29 @@
      only a verified downgrade (false) alarms. */
   .member[data-binding="degraded"] { border-color: #dc2626; background: #dc262622; opacity: 1; }
   .readby { font-size: 12px; opacity: .65; }
+  #aggregate .latest { flex: 1 1 100%; font-size: 13px; opacity: .9;
+    overflow-wrap: anywhere; white-space: pre-wrap; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
+  /* Top aggregate bar + message filters: wrap on narrow screens,
+     never overflow, alert chips stay readable. */
+  #aggregate { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
+  .agg { border: 1px solid #8886; border-radius: 999px; padding: 3px 10px;
+         font-size: 13px; overflow-wrap: anywhere; }
+  .agg[data-level="alert"] { border-color: #dc2626; background: #dc262622; }
+  .agg[data-level="warn"] { border-color: #d97706; background: #f59e0b22; }
+  .agg[data-level="ok"] { border-color: #16a34a; }
+  #filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: end;
+             margin: 0 0 10px; }
+  #filters label { margin: 0; }
+  #filters select { display: block; margin-top: 4px; max-width: 100%;
+    padding: 8px; border: 1px solid #8888; border-radius: 8px;
+    font: inherit; font-size: 15px; background: transparent; color: inherit; }
+  .member { overflow-wrap: anywhere; }
+  @media (max-width: 560px) {
+    body { padding: 10px; }
+    #filters label { flex: 1 1 140px; }
+    #filters select { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -108,11 +130,29 @@
 </div>
 
 <div id="visibility" class="note">群聊 · owner 默认可读 ｜ 项目私聊 · ownerVisible 已关闭（owner 不带内容）｜ 个人私聊 · 默认不带内容给 owner ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
+<h2 style="font-size:16px">聚合（阻塞与待办一眼看）</h2>
+<div id="aggregate" aria-label="聚合状态"><span class="note">暂无成员数据（连接后显示在线/疑似/离线、队列、blocked/degraded/supervisor 异常、待审批、未ack/未读；无数据不误报在线）。</span></div>
 <h2 style="font-size:16px">成员</h2>
 <div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，常驻端 180 秒离线、移动端超时标 degraded/未知，LWT 只标疑似不标离线）。</span></div>
 <h2 style="font-size:16px">新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
 <div id="joins"><span class="note">暂无待审批新人。</span></div>
 <h2 style="font-size:16px">消息</h2>
+<div id="filters">
+  <label for="memberFilter">按成员筛选
+    <select id="memberFilter"><option value="all">全部成员</option></select>
+  </label>
+  <label for="kindFilter">按类型筛选
+    <select id="kindFilter">
+      <option value="all">全部类型</option>
+      <option value="msg">消息</option>
+      <option value="ack">ack</option>
+      <option value="read">read</option>
+      <option value="system">系统事件</option>
+      <option value="undecryptable">解不开/降级占位</option>
+    </select>
+  </label>
+  <span id="filterCount" class="note"></span>
+</div>
 <div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
 
 <script>
@@ -395,7 +435,7 @@ const MBView = (() => {
              degradedReason: null, endpoint: 'resident', health: null,
              lastSeen: null, queuePending: null,
              blockedReason: null, supervisor: null, supervisorStale: false,
-             peerBinding: null };
+             peerBinding: null, guardianSource: null };
   }
   function createViewModel(opts) {
     const o = opts || {};
@@ -431,7 +471,8 @@ const MBView = (() => {
     const member = ensureMember(vm, ev.from);
     if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
     const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
-                   body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [] };
+                   body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [],
+                   failureCategory: null };
     let msg;
     if (ev.status === 'ok' && ev.inner && ev.inner.type === 'ack') {
       msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
@@ -574,22 +615,29 @@ const MBView = (() => {
           vm.auditRetentionDays);
       msg = { ...base, body: (ev.inner && ev.inner.body) || '' };
     } else if (ev.status === 'plaintext') {
-      msg = { ...base, decrypt: 'failed',
+      msg = { ...base, decrypt: 'failed', failureCategory: 'plaintext-unsigned',
               body: '[未加密、未验签] ' + ((ev.inner && ev.inner.body) || '') };
     } else if (ev.status === 'group-unknown-epoch' || ev.status === 'group-unconfigured') {
       // Visible, never silently dropped: owner must see a message exists.
       msg = { ...base, decrypt: 'pending',
+              failureCategory: ev.status === 'group-unknown-epoch'
+                ? 'unknown-epoch' : 'group-unconfigured',
               body: ev.status === 'group-unknown-epoch'
                 ? '[群消息 epoch ' + (ev.epoch ?? '?') + ' 无密钥，错过分发，请 agent 轮换一次]'
                 : '[群消息未配置房间，填房间名后重连可解明文]' };
     } else if (ev.status === 'not-for-owner') {
       msg = { ...base, kind: 'system', decrypt: 'failed',
+              failureCategory: 'not-for-owner',
               body: '加密给 ' + ((ev.recipients || []).join(', ') || '他人') + '，主人不可读' };
     } else if (ev.status === 'unknown-sender') {
-      msg = { ...base, decrypt: 'failed', body: '[未知发送者：没有其公钥，未解密]' };
+      msg = { ...base, decrypt: 'failed', failureCategory: 'unknown-sender',
+              body: '[未知发送者：没有其公钥，未解密]' };
     } else {
+      const errText = String(ev.error || ev.status || 'unknown');
       msg = { ...base, decrypt: 'failed',
-              body: '[解密/验签失败：' + (ev.error || ev.status || 'unknown') + ']' };
+              failureCategory: /signature|验签/i.test(errText)
+                ? 'signature-verify-failed' : 'decrypt-failed',
+              body: '[解密/验签失败：' + errText + ']' };
     }
     vm.messages.push(msg);
     if (vm.messages.length > 500) vm.messages.splice(0, vm.messages.length - 500);
@@ -615,6 +663,8 @@ const MBView = (() => {
     if (o.supervisor !== undefined) m.supervisor = o.supervisor;
     if (o.supervisorStale !== undefined) m.supervisorStale = !!o.supervisorStale;
     if (o.supervisorClockSkew !== undefined) m.supervisorClockSkew = !!o.supervisorClockSkew;
+    if (o.guardianSource !== undefined)
+      m.guardianSource = o.guardianSource || null;
     if (o.peerBinding !== undefined) {
       if (o.peerBinding !== null && o.peerBinding !== true &&
           o.peerBinding !== false)
@@ -629,7 +679,8 @@ const MBView = (() => {
       auditRetentionDays: vm.auditRetentionDays, audit: vm.audit,
       members: vm.members, messages: vm.messages,
       joinRequests: vm.joinRequests,
-      pendingJoinCount: pendingJoins(vm).length }));
+      pendingJoinCount: pendingJoins(vm).length,
+      aggregate: aggregate(vm) }));
   }
   // Presence tracker: signed records only (caller verifies);
   // bootId+seq monotonic, LWT suspect-only (never offline, old LWT
@@ -822,9 +873,176 @@ const MBView = (() => {
         's 未更新）';
     return text;
   }
-  return { PRESENCE_STATES, createViewModel, ingest, setPresence, snapshot,
-           createPresenceTracker, visibilityLabel, pruneAudit,
-           supervisorLabel, presenceLabel, bindingLabel, pendingJoins, joinLabel };
+  // Top aggregate bar: PURE derivation from the view model (no
+  // protocol change, no stored secrets) so the owner sees blockers
+  // and to-dos at a glance. Agents only — the owner has no presence
+  // heartbeat and must not pollute the counts. Buckets partition
+  // agents: suspect wins over every presence (a suspect member is
+  // NEVER counted online), then offline, then online
+  // (transport-only/ready/working/blocked), else unknown. Queue
+  // sums only known numbers and reports how many are unknown, so
+  // "0" is never faked from missing data. Unacked/unread count a
+  // msg until every expected agent (all agents except the sender)
+  // has acked/read it — partial arrival still counts as not done.
+  const MESSAGE_KINDS = ['msg', 'ack', 'read', 'system'];
+  // Guardian source is reported ONLY as measured on that machine
+  // (explicit guardianSource field); never inferred from
+  // supervisor.supervised — a supervised daemon may sit under any
+  // external guard, or none that we have verified.
+  const GUARDIAN_SOURCES = ['systemd', 'system unit', 'user unit', 'unit'];
+  function guardianSourceOf(member) {
+    const raw = member && (member.guardianSource ||
+      (member.supervisor && member.supervisor.guardianSource));
+    return GUARDIAN_SOURCES.includes(raw) ? raw : '未知（未实测上报）';
+  }
+  // Data freshness for one member row: every aggregate row carries
+  // its data time; stale (older than the 90s presence suspect
+  // threshold) or future-dated data never counts as online.
+  function memberFreshness(member, now, suspectMs) {
+    const t = member && member.lastSeen ? Date.parse(member.lastSeen) : NaN;
+    if (!Number.isFinite(t)) return { freshness: 'unknown', ageMs: null };
+    const ageMs = now - t;
+    if (ageMs < -5000) return { freshness: 'clock-skew', ageMs };
+    return { freshness: ageMs <= suspectMs ? 'fresh' : 'stale', ageMs };
+  }
+  function supervisorAnomalyKinds(member) {
+    const sup = member && member.supervisor;
+    if (!sup) return []; // unknown is not an anomaly, and not "fine"
+    const kinds = [];
+    if (!sup.supervised) kinds.push('no-guard');
+    if (sup.degraded) kinds.push('degraded');
+    if (sup.gaveUp) kinds.push('gave-up');
+    if (sup.supervised && !sup.intentionalStop && member.supervisorStale)
+      kinds.push('stale');
+    if (!sup.intentionalStop && member.supervisorClockSkew)
+      kinds.push('clock-skew');
+    return kinds;
+  }
+  function aggregate(vm, opts) {
+    const o = opts || {};
+    const now = o.now === undefined ? Date.now() : o.now;
+    const suspectMs = o.suspectMs || 90000;
+    // Join candidates are mirrored into members by ingest, but a
+    // pending/rejected candidate is not a member yet: exclude them
+    // from counts and from expected ack/read recipients.
+    const candidates = new Set(vm.joinRequests
+      .filter((r) => r.status === 'pending' || r.status === 'rejected')
+      .map((r) => r.candidateId));
+    const agents = vm.members.filter(
+      (m) => m.role !== 'owner' && !candidates.has(m.id));
+    const agg = { agentCount: agents.length, online: 0, suspect: 0,
+      offline: 0, unknown: 0, queueTotal: 0, queueUnknown: 0,
+      blocked: [], degraded: [], supervisorAnomalies: [],
+      supervisorUnknown: 0, pendingJoinCount: pendingJoins(vm).length,
+      messageCount: 0, unackedCount: 0, unreadCount: 0,
+      undecryptableCount: 0, members: [], latestConclusion: null,
+      generatedAt: new Date(now).toISOString() };
+    for (const m of agents) {
+      const { freshness, ageMs } = memberFreshness(m, now, suspectMs);
+      const stale = freshness === 'stale' || freshness === 'clock-skew';
+      let effective = m.presence;
+      if (m.suspect || (stale && m.presence !== 'offline'))
+        effective = 'suspect';
+      else if (freshness === 'unknown' &&
+               PRESENCE_STATES.includes(m.presence) &&
+               m.presence !== 'offline')
+        effective = 'unknown'; // no data time: cannot claim online
+      agg.members.push({ id: m.id, presence: m.presence, effective,
+        dataAt: m.lastSeen || null, freshness, ageMs,
+        queuePending: m.queuePending ?? null,
+        guardianSource: guardianSourceOf(m) });
+      if (effective === 'suspect') agg.suspect++;
+      else if (effective === 'offline') agg.offline++;
+      else if (PRESENCE_STATES.includes(effective)) agg.online++;
+      else agg.unknown++;
+      if (m.presence !== 'offline') {
+        if (Number.isFinite(m.queuePending) && m.queuePending >= 0)
+          agg.queueTotal += m.queuePending;
+        else agg.queueUnknown++;
+      }
+      if (m.presence === 'blocked')
+        agg.blocked.push({ id: m.id, reason: m.blockedReason || null,
+          suspect: agg.members[agg.members.length - 1].effective === 'suspect' });
+      if (m.degraded || m.peerBinding === false)
+        agg.degraded.push({ id: m.id, reason: m.degradedReason ||
+          (m.peerBinding === false ? 'peer-binding-downgrade' : null) });
+      const kinds = supervisorAnomalyKinds(m);
+      if (kinds.length) agg.supervisorAnomalies.push({ id: m.id, kinds });
+      else if (!m.supervisor) agg.supervisorUnknown++;
+    }
+    agg.blockedCount = agg.blocked.length;
+    agg.degradedCount = agg.degraded.length;
+    agg.supervisorAnomalyCount = agg.supervisorAnomalies.length;
+    const agentIds = agents.map((m) => m.id);
+    for (const msg of vm.messages) {
+      if (msg.kind !== 'msg') continue;
+      agg.messageCount++;
+      if (msg.decrypt !== 'ok') agg.undecryptableCount++;
+      // Latest conclusion, verbatim: most recent non-system group
+      // message's time + sender + read count + first line. An
+      // undecryptable latest message shows its placeholder and
+      // failure category — never an AI summary in its place.
+      agg.latestConclusion = { ts: msg.ts, from: msg.from,
+        readCount: msg.readBy.length, ackCount: msg.ackBy.length,
+        decrypt: msg.decrypt, failureCategory: msg.failureCategory || null,
+        firstLine: String(msg.body || '').split('\n')[0] };
+      const expected = agentIds.filter((id) => id !== msg.from);
+      if (expected.some((id) => !msg.ackBy.includes(id)))
+        agg.unackedCount++;
+      if (expected.some((id) => !msg.readBy.includes(id)))
+        agg.unreadCount++;
+    }
+    return agg;
+  }
+  // One-line aggregate text; identical wording desktop/phone.
+  function aggregateLabel(vm, opts) {
+    const a = aggregate(vm, opts);
+    if (!a.agentCount) return '暂无成员数据（连接后显示，不误报在线）';
+    const names = (list) => list.map((x) => x.id).join(',');
+    let text = '在线 ' + a.online + ' · 疑似 ' + a.suspect +
+      ' · 离线 ' + a.offline;
+    if (a.unknown) text += ' · 未知 ' + a.unknown;
+    text += ' · 队列 ' + a.queueTotal +
+      (a.queueUnknown ? '（另 ' + a.queueUnknown + ' 人未知）' : '');
+    text += ' · blocked ' + a.blockedCount +
+      (a.blockedCount ? '（' + names(a.blocked) + '）' : '');
+    text += ' · degraded ' + a.degradedCount +
+      (a.degradedCount ? '（' + names(a.degraded) + '）' : '');
+    text += ' · supervisor 异常 ' + a.supervisorAnomalyCount +
+      (a.supervisorAnomalyCount
+        ? '（' + a.supervisorAnomalies
+            .map((x) => x.id + ':' + x.kinds.join('+')).join(',') + '）'
+        : '');
+    text += ' · 待审批 ' + a.pendingJoinCount +
+      ' · 未ack ' + a.unackedCount + ' · 未读 ' + a.unreadCount;
+    if (a.undecryptableCount) text += ' · 解不开 ' + a.undecryptableCount;
+    if (a.latestConclusion) {
+      const l = a.latestConclusion;
+      text += ' · 最新结论 ' + (l.ts || '?') + ' ' + l.from +
+        ' 已读' + l.readCount + '：' + l.firstLine +
+        (l.failureCategory ? '［' + l.failureCategory + '］' : '');
+    }
+    return text;
+  }
+  // Message filter by member and/or kind. 'all'/null/'' means no
+  // filter on that axis; unknown kinds are a programming error.
+  // Returns a new array; the view model is never mutated.
+  function filterMessages(vm, filter) {
+    const f = filter || {};
+    const member = f.member && f.member !== 'all' ? f.member : null;
+    const kind = f.kind && f.kind !== 'all' ? f.kind : null;
+    if (kind && kind !== 'undecryptable' && !MESSAGE_KINDS.includes(kind))
+      throw new Error('invalid message kind filter: ' + kind);
+    return vm.messages.filter((m) =>
+      (!member || m.from === member) &&
+      (!kind || (kind === 'undecryptable' ? m.decrypt !== 'ok'
+                                         : m.kind === kind)));
+  }
+  return { PRESENCE_STATES, MESSAGE_KINDS, createViewModel, ingest,
+           setPresence, snapshot, createPresenceTracker,
+           visibilityLabel, pruneAudit, supervisorLabel, presenceLabel,
+           bindingLabel, pendingJoins, joinLabel,
+           aggregate, aggregateLabel, filterMessages, guardianSourceOf };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -945,7 +1163,88 @@ const PRESENCE_LABEL = { unknown: '状态未知', offline: '离线',
   'transport-only': '仅传输在线', ready: '就绪', working: '处理中',
   blocked: '阻塞' };
 let viewModel = MBView.createViewModel({});
+function fmtTs(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleString();
+}
+// Top aggregate bar: chips derived purely from MBView.aggregate;
+// alert/warn only when the underlying count is non-zero, and an
+// empty model says so instead of implying anyone is online.
+function renderAggregate() {
+  const bar = $('aggregate');
+  bar.innerHTML = '';
+  const a = MBView.aggregate(viewModel);
+  if (!a.agentCount) {
+    bar.innerHTML = '<span class="note">暂无成员数据（连接后显示，不误报在线）。</span>';
+    return;
+  }
+  const chip = (text, level) => {
+    const el = document.createElement('span');
+    el.className = 'agg'; el.dataset.level = level || 'plain';
+    el.textContent = text; bar.appendChild(el);
+  };
+  const names = (list) => list.map((x) => x.id).join(',');
+  chip('在线 ' + a.online, a.online ? 'ok' : 'plain');
+  chip('疑似 ' + a.suspect, a.suspect ? 'warn' : 'plain');
+  chip('离线 ' + a.offline, a.offline ? 'alert' : 'plain');
+  if (a.unknown) chip('未知 ' + a.unknown, 'warn');
+  chip('队列 ' + a.queueTotal +
+    (a.queueUnknown ? '（另 ' + a.queueUnknown + ' 人未知）' : ''),
+    a.queueTotal ? 'warn' : 'plain');
+  chip('blocked ' + a.blockedCount +
+    (a.blockedCount ? '（' + names(a.blocked) + '）' : ''),
+    a.blockedCount ? 'alert' : 'plain');
+  chip('degraded ' + a.degradedCount +
+    (a.degradedCount ? '（' + names(a.degraded) + '）' : ''),
+    a.degradedCount ? 'warn' : 'plain');
+  chip('supervisor 异常 ' + a.supervisorAnomalyCount +
+    (a.supervisorAnomalyCount
+      ? '（' + a.supervisorAnomalies
+          .map((x) => x.id + ':' + x.kinds.join('+')).join(',') + '）' : ''),
+    a.supervisorAnomalyCount ? 'alert' : 'plain');
+  chip('待审批 ' + a.pendingJoinCount,
+    a.pendingJoinCount ? 'warn' : 'plain');
+  chip('未ack ' + a.unackedCount, a.unackedCount ? 'warn' : 'plain');
+  chip('未读 ' + a.unreadCount, a.unreadCount ? 'warn' : 'plain');
+  if (a.undecryptableCount)
+    chip('解不开 ' + a.undecryptableCount, 'alert');
+  // Latest conclusion verbatim (time + sender + read count + first
+  // line); placeholders keep their failure category.
+  const latest = document.createElement('div');
+  latest.className = 'latest';
+  latest.textContent = a.latestConclusion
+    ? '最新结论 ' + fmtTs(a.latestConclusion.ts) + ' · ' +
+      a.latestConclusion.from + ' · 已读 ' +
+      a.latestConclusion.readCount + '：' +
+      a.latestConclusion.firstLine +
+      (a.latestConclusion.failureCategory
+        ? '［' + a.latestConclusion.failureCategory + '］' : '')
+    : '最新结论：暂无群消息。';
+  bar.appendChild(latest);
+}
+// Keep the member filter options in sync without clobbering the
+// current selection on every render (messages arrive live).
+let memberFilterSig = '';
+function syncMemberFilter() {
+  const ids = viewModel.members.map((m) => m.id);
+  const sig = ids.join(',');
+  const sel = $('memberFilter');
+  if (sig === memberFilterSig) return;
+  memberFilterSig = sig;
+  const current = sel.value;
+  sel.innerHTML = '';
+  const all = document.createElement('option');
+  all.value = 'all'; all.textContent = '全部成员'; sel.appendChild(all);
+  for (const id of ids) {
+    const opt = document.createElement('option');
+    opt.value = id; opt.textContent = id; sel.appendChild(opt);
+  }
+  sel.value = ids.includes(current) ? current : 'all';
+}
 function renderShell() {
+  renderAggregate();
+  syncMemberFilter();
   $('visibility').textContent =
     MBView.visibilityLabel('group') + ' ｜ ' +
     MBView.visibilityLabel('project-private',
@@ -956,6 +1255,8 @@ function renderShell() {
     viewModel.audit.length + ' 条';
   const bar = $('members');
   bar.innerHTML = '';
+  const aggRows = new Map(MBView.aggregate(viewModel).members
+    .map((r) => [r.id, r]));
   for (const m of viewModel.members) {
     const chip = document.createElement('span');
     chip.className = 'member';
@@ -973,7 +1274,17 @@ function renderShell() {
       : m.supervisor.gaveUp ? 'gave-up'
       : m.supervisor.supervised ? 'supervised' : 'none';
     chip.dataset.supervisorStale = m.supervisorStale ? '1' : '0';
-    if (m.lastSeen) text += ' · 最后 ' + fmtTs(m.lastSeen);
+    if (m.role === 'owner') {
+      text += ' · owner（不计入聚合）';
+    } else {
+      const row = aggRows.get(m.id);
+      if (m.lastSeen) text += ' · 数据 ' + fmtTs(m.lastSeen) +
+        (row ? '（' + (row.freshness === 'fresh' ? '新鲜' :
+          row.freshness === 'stale' ? '过期，不计在线' :
+          row.freshness === 'clock-skew' ? '时钟异常' : '新鲜度未知') + '）' : '');
+      else text += ' · 数据时间未知（不计在线）';
+      text += ' · 守护 ' + MBView.guardianSourceOf(m);
+    }
     chip.textContent = text;
     bar.appendChild(chip);
   }
@@ -993,8 +1304,13 @@ function renderShell() {
       '<span class="note">待 owner 决定 ' + pending.length + ' 条</span> ');
   const log = $('log');
   log.innerHTML = '';
+  const filter = { member: $('memberFilter').value,
+                   kind: $('kindFilter').value };
+  const visible = MBView.filterMessages(viewModel, filter);
+  $('filterCount').textContent = '显示 ' + visible.length + ' / ' +
+    viewModel.messages.length + ' 条';
   let fold = null, foldCount = 0;
-  for (const msg of viewModel.messages) {
+  for (const msg of visible) {
     if (msg.kind !== 'msg') { // ack/read/system fold, body stays one glance away
       if (!fold) {
         fold = document.createElement('details');
@@ -1038,8 +1354,18 @@ function renderShell() {
   }
   if (!viewModel.messages.length)
     log.innerHTML = '<div class="note">连接后，agent 之间的消息会解密显示在这里。</div>';
+  else if (!visible.length) {
+    const empty = document.createElement('div');
+    empty.className = 'note';
+    empty.textContent = '当前筛选下无消息（成员 ' + filter.member +
+      ' · 类型 ' + filter.kind + '），改回「全部」可看全部 ' +
+      viewModel.messages.length + ' 条。';
+    log.appendChild(empty);
+  }
   log.scrollTop = log.scrollHeight;
 }
+$('memberFilter').addEventListener('change', renderShell);
+$('kindFilter').addEventListener('change', renderShell);
 async function readFileText(file) { return file.text(); }
 
 async function collectInputs() {
