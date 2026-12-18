@@ -307,6 +307,11 @@ check('dual-track join mirrors one record; presence label one glance', () => {
     '阻塞（等审批） · 队列 3');
   MBView.setPresence(v, 'mua', 'ready', { suspect: true });
   assert.strictEqual(MBView.presenceLabel(v.members[0]), '疑似离线 · 队列 3');
+  // Cumulative disconnectCount shows in label; totalOutageMs does not.
+  MBView.setPresence(v, 'mua', 'ready',
+    { suspect: false, queuePending: 0,
+      health: { disconnectCount: 7, totalOutageMs: 12345 } });
+  assert.strictEqual(MBView.presenceLabel(v.members[0]), '就绪 · 断连 7');
 });
 
 

@@ -3,7 +3,7 @@
 const assert = require('assert');
 const c = require('crypto');
 const { presenceTopic, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher, configFromEnv } = require('./presence');
+  PresencePublisher, configFromEnv, normalizeHealth } = require('./presence');
 
 let n = 0;
 function check(name, fn) { fn(); n++; console.log('ok -', name); }
@@ -189,7 +189,8 @@ check('mobile endpoint timeout = degraded/unknown, never offline', () => {
 check('health + supervisor degraded signed, tracked, surfaced', () => {
   const health = { brokerConnected: true, subscribed: false,
     endpoint: 'resident', disconnectedSince: iso(T0 - 60000),
-    reconnectAttempts: 3, lastAckAt: iso(T0 - 1000),
+    reconnectAttempts: 3, disconnectCount: 7, totalOutageMs: 12345,
+    lastAckAt: iso(T0 - 1000),
     lastPresenceAt: iso(T0), degradedReason: 'not-subscribed',
     updatedAt: iso(T0), monotonicMs: 123456 };
   const sup = { supervised: true, consecutiveRestarts: 6, totalRestarts: 9,
@@ -206,7 +207,15 @@ check('health + supervisor degraded signed, tracked, surfaced', () => {
   assert.strictEqual(ev.health.brokerConnected, true);
   assert.strictEqual(ev.health.subscribed, false);
   assert.strictEqual(ev.health.reconnectAttempts, 3);
+  assert.strictEqual(ev.health.disconnectCount, 7);
+  assert.strictEqual(ev.health.totalOutageMs, 12345);
   assert.strictEqual(ev.health.monotonicMs, 123456);
+  // Old peer health without cumulative fields defaults to 0.
+  const old = normalizeHealth({ brokerConnected: true });
+  assert.strictEqual(old.disconnectCount, 0);
+  assert.strictEqual(old.totalOutageMs, 0);
+  assert.throws(() => normalizeHealth({ disconnectCount: -1 }),
+    /health count/);
   assert.strictEqual(ev.supervisor.gaveUp, false);
   assert.throws(() => signPresence({ from: 'mua', bootId: 'b1', seq: 2,
     state: 'ready', ts: iso(T0), health: { reconnectAttempts: -1 } }, priv),

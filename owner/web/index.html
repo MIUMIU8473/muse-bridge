@@ -852,6 +852,9 @@ const MBView = (() => {
       text += ' · degraded' + (member.degradedReason
         ? '（' + member.degradedReason + '）' : '');
     if (member.queuePending) text += ' · 队列 ' + member.queuePending;
+    // Cumulative disconnects only; totalOutageMs stays in chip title.
+    if (member.health && member.health.disconnectCount)
+      text += ' · 断连 ' + member.health.disconnectCount;
     return text;
   }
   // Peer-binding tri-state text (daemon lastPeerBinding via signed
@@ -1328,6 +1331,8 @@ function renderShell() {
       text += ' · 守护 ' + MBView.guardianSourceOf(m);
     }
     chip.textContent = text;
+    if (m.health && m.health.totalOutageMs)
+      chip.title = '累计断连时长 ' + m.health.totalOutageMs + 'ms';
     bar.appendChild(chip);
   }
   const joins = $('joins');

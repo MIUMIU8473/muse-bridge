@@ -200,6 +200,10 @@ function normalizeHealth(h) {
     lastDisconnectedSince: stamp(h.lastDisconnectedSince),
     lastOutageMs: Number.isFinite(h.lastOutageMs) ? Math.round(h.lastOutageMs) : null,
     lastReconnectAttempts: count(h.lastReconnectAttempts),
+    // Cumulative observability (#99 HealthTracker): carried through
+    // presence so peers/owner can see it; old peers omit -> 0.
+    disconnectCount: count(h.disconnectCount),
+    totalOutageMs: count(h.totalOutageMs),
     updatedAt: stamp(h.updatedAt),
     monotonicMs: Number.isFinite(h.monotonicMs) ? Math.round(h.monotonicMs) : null };
 }
