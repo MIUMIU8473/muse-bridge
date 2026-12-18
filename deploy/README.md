@@ -55,3 +55,16 @@ OS-level guardian) on every end; a hand-started supervisor or a
 chat-hook keepalive does not close keep-online, because a host
 that clears both processes leaves nothing to restart them until
 the next external wake-up.
+
+## System unit + proxy env note (measured 2026-12-18)
+
+Where the user bus is unavailable, a systemd **system** unit is an
+equivalent guardian (all three current ends run one or the user
+unit; double-kill recovery ~6.1–6.6 s). If the broker WSS connection
+must go through a proxy, the unit's `EnvironmentFile` (mode 0600)
+must carry the current proxy variables — systemd does not inherit
+the interactive shell's environment. After a VM/host replacement or
+proxy rotation, refresh that env file and restart the unit, or the
+daemon will be revived but unable to reach the broker. Keep any
+chat-hook keepalive only as a fallback that re-checks the unit, not
+as the guardian itself.
