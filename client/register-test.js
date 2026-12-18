@@ -224,6 +224,16 @@ check('decision context: rehearsal is signed, production omitted', () => {
   assert.strictEqual('context' in prod, false);
   assert.strictEqual(register.verifyDecisionRecord(prod).context,
     'production');
+  // Status self-check surfaces the context to the applicant.
+  const proof = register.createStatusProof({
+    candidateId: 'alice', room: 'muc-3', challenge: 'ctx-1',
+    publicKeys: alice.publicKeys, privateKey: alice.privateKey,
+  });
+  const st = register.queryStatus(s, proof);
+  assert.strictEqual(st.status, 'approved');
+  assert.strictEqual(st.context, 'rehearsal');
+  const stProd = register.queryStatus(s2, proof);
+  assert.strictEqual(stProd.context, 'production');
 });
 
 check('rejection needs a reason code the applicant can query', () => {
