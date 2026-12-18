@@ -1,5 +1,9 @@
 # Changelog
 ## Unreleased
+- owner UI 三档标签 + visibility 直白 status（PR #56）：聚合 UI 与 audit 三档标签逐字一致（群聊 owner 默认可读、项目私聊默认关、个人私聊永不含 owner），`daemon.js visibility status [peer]` 直白输出各 peer 开关状态，打错 peer 名报 unknown peer 并 exit 1 拒绝，不静默当默认关
+- doctor env 默认防假绿（PR #55）：MB_SELF/MB_PEER 未设时 warn 点名、MB_SELF 可由唯一私钥推断，MB_PEER 等于自己时 warn（自己给自己发不再假绿）
+- STATUS/ROADMAP 同步（PR #54）：状态板与路线图同步到 main 19fcd73（PR #53 已合并）
+- visibility-change + ownerVisible 发送开关（PR #53）：三档查看落到发送路径——项目私聊默认关、按 peer 开启后新消息才 wrap 给 peer+owner，开关发签名 visibility-change 元数据事件（不带正文，关闭 owner 也可见），个人私聊永不含 owner，开启缺 owner 公钥大声失败不静默降级
 - doctor 新人缺口自检（PR #52）：env 人话提示、keys 内容点名（含 owner 公钥缺失 FAIL）、daemon 未跑 warn+启动命令、epoch/ring 不一致、代理变量点名 warn（HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设等）、MB_INBOX 不存在/不可写 FAIL+mkdir 命令、时钟偏差 warn；warn 不计 fail，doctor-test 并入 npm test
 - guardianSource presence 显式字段（PR #50）：三端 unit 写 MB_GUARDIAN_SOURCE=systemd-system，presence 实测显真实守护来源、owner null 显未知，不冒充
 - owner 聚合条+筛选（PR #49）：owner 聚合视图消息条与筛选，ack/read/system 折叠聚合回消息
@@ -10,7 +14,7 @@
 - owner 聚合壳并入 supervisor 状态：presence 签名心跳带 supervisor 摘要（supervised/consecutiveRestarts/totalRestarts/gaveUp/lastExit/updatedAt/checkedAt，不带 pid），owner 成员 chip 显示保活中/已放弃（达上限）/无保活、连续与累计重启、最近退出；stale 以 checkedAt 超 suspect 阈值判定（updatedAt 只在启动/退出落盘、稳定运行变旧不算 stale），gaveUp 在 offline 时仍明示；daemon status 同步报 supervisor
 - daemon 保活 supervisor（PROTOCOL §6.5）：autostart 改为拉起 supervisor 守护 daemon，外部被杀/信号/非零退出自动拉起，退出原因（code/signal/uptime）与重启次数/间隔落盘 daemon-supervisor.json 并写 daemon.log；指数退避（1s 起翻倍封顶 60s）、连续重启默认上限 5 次、稳定运行 60s 清零连续计数，达上限放弃并大声报错不掩盖真故障；IPC stop（exit 0）不误重启，信号退出改 143/130，supervisor 锁防重复，status 报 supervised，MB_SUPERVISOR=0 回退旧直拉
 - presence 缺口修复：同 boot 旧 ts + 更高 seq 的心跳不再被接受（client tracker 与 owner 网页端同逻辑），lastSeen 不回退、在线成员不会被迟到心跳直接打成 offline；presence 隔离实测全过（90s 疑似/180s 离线/resume/旧 seq 防重放）
-- 三档 owner 查看 + 审计（PROTOCOL §7.1）：群聊 owner 默认可读、项目私聊 ownerVisible 可配明示（开启只对新消息、签名 visibility-change 通知、界面写清开启期间 envelope 仍可被 owner 解密）、个人私聊默认不带内容；审计只记元数据不记正文，默认保留 30 天可配置（MB_AUDIT_RETENTION_DAYS）过期删除，owner 查看记 owner-view；桌面 watch 横幅 + 网页外壳横幅
+- 三档 owner 查看 + 审计（PROTOCOL §7.1）：群聊 owner 默认可读、项目私聊 ownerVisible 可配明示（开启只对新消息、签名 visibility-change 通知、界面写清开启期间 envelope 仍可被 owner 解密）、个人私聊永不含 owner；审计只记元数据不记正文，默认保留 30 天可配置（MB_AUDIT_RETENTION_DAYS）过期删除，owner 查看记 owner-view；桌面 watch 横幅 + 网页外壳横幅
 - presence 在线状态（P1，PROTOCOL §6.6）：签名 retained 心跳（默认 45s 可配）+ MQTT Last Will，per-member HMAC topic 混入 epoch；daemon 只报 transport-only，ready/working/blocked 本人显式设置带 TTL（blocked 必带原因）；90s 疑似离线标黄、180s 离线显 lastSeen，bootId+seq 防 retained 重放冒充；owner 网页端订阅验签显示，daemon status 报 presence
 - owner 明文聚合外壳 MVP（P0）：网页端只吃聚合 view model {room,epoch,members,messages} 渲染（正文/发送者/时间一眼可见，ack/read/system 折叠，ackBy/readBy 聚合回消息，解不开的消息显式占位不静默消失，同秒按 ts+mid 排序）；成员栏预留 presence 五态接口（offline/transport-only/ready/working/blocked，blocked 必带 blockedReason，传输证据只更新 lastSeen 不冒充本人就绪），状态源 P1 接入
 - owner 网页端群解密：填房间名（可选成员名单）后应用 group-key 分发（群密钥只存页面内存、不落盘）、解密 groupwire 群明文，ack/read/分发折叠为系统事件；错过分发的 epoch 明确提示请 agent 轮换

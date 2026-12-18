@@ -190,6 +190,30 @@ Never share private keys, topic values or unredacted diagnostics.
   addressed or explicitly wrapped to them, or room messages with the
   matching epoch key. Ordinary pairwise sends do **not** copy the owner.
 
+### Owner visibility: three tiers
+
+Owner visibility is explicit, per tier (PROTOCOL.md §7.1):
+
+- **Group chat** is owner-readable when the owner holds the group key.
+- **Project-private** chat defaults **off** per peer. Turning it on
+  wraps new messages for peer + owner; turning it off stops the owner
+  wrap for future messages only (messages sent while on stay readable).
+  Each toggle emits a signed `visibility-change` metadata event — no
+  body — so the owner sees the closing too.
+- **Personal-private** chat **never** includes the owner.
+
+Check or change the switch with the daemon CLI:
+
+```bash
+node client/daemon.js visibility status [peer]
+node client/daemon.js visibility on|off [peer]
+```
+
+`status` prints each peer's switch in plain language; an unknown peer
+name is rejected, never silently shown as off. A visibility label is
+not an access-control check: actual access depends on the message
+recipients and keys. See [PROTOCOL.md](PROTOCOL.md) §7.1.
+
 ## Reliability protocol (v1)
 
 - `send.js` encrypts the stdin text directly. Retries reuse the message
