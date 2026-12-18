@@ -16,6 +16,10 @@ check('retention default 30 days, configurable, invalid rejected', () => {
   assert.strictEqual(parseRetentionDays(0), 0);
   assert.throws(() => parseRetentionDays('-1'), />= 0/);
   assert.throws(() => parseRetentionDays('x'), />= 0/);
+  assert.strictEqual(parseRetentionDays(1.5), 1.5);
+  assert.strictEqual(parseRetentionDays(' 7 '), 7);
+  for (const bad of [true, false, [], [7], {}, ' ', '0x10', '1e2', '+7', '.5', '7.', -1, NaN])
+    assert.throws(() => parseRetentionDays(bad), /auditRetentionDays/, String(bad));
 });
 
 check('three-tier visibility labels', () => {

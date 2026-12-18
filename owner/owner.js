@@ -58,6 +58,21 @@ function readConfigFile(env, cwd) {
 // file keys: broker, topic, ownerName, keysDir
 function loadConfig(env = process.env, cwd = process.cwd()) {
   const file = readConfigFile(env, cwd);
+  // Config-file values can be any JSON type; validate string fields here
+  // so a numeric members/room/keysDir fails clearly (field name only,
+  // never the value) instead of obscurely at .split/path use sites.
+  for (const key of ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'auditFile'])
+    if (file[key] != null && typeof file[key] !== 'string')
+      throw new Error(`owner.config.json: "${key}" must be a string`);
+  if (file.members != null && !Array.isArray(file.members) &&
+      typeof file.members !== 'string')
+    throw new Error('owner.config.json: "members" must be a string or array of strings');
+  if ((Array.isArray(file.members) && !file.members.length) ||
+      (typeof file.members === 'string' && file.members.trim() &&
+       !file.members.split(',').some(m => m.trim())) ||
+      (Array.isArray(file.members) &&
+       file.members.some(m => typeof m !== 'string' || !m.trim())))
+    throw new Error('owner.config.json: "members" must be a string or array of strings');
   const pick = (envVal, fileVal) =>
     envVal !== undefined && envVal !== '' ? envVal : fileVal;
   return {
