@@ -143,7 +143,8 @@ of band.
 
 ```sh
 # verifier posts a single-use challenge on the issue, applicant runs:
-node cli/mb.js status-proof --id alice --room muc-3 --challenge <text>
+node cli/mb.js status-proof --id alice --room muc-3 --challenge <text> \
+  --out proof.json
 # verifier checks the proof against the join store:
 node cli/mb.js verify-status --store join-records.json \
   --proof proof.json --challenge <text>

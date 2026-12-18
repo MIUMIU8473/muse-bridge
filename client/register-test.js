@@ -281,10 +281,12 @@ check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
   assert.strictEqual(verified.status, 'pending');
   assert.deepStrictEqual(verified.grants,
     { groupKey: false, ownerVisibility: false, historicalEpochs: false });
-  const proof = JSON.parse(run('status-proof', '--id', 'carol',
-    '--room', 'muc-3', '--challenge', 'walkthrough-1', '--dir', dir));
   const proofFile = path.join(dir, 'proof.json');
-  fs.writeFileSync(proofFile, JSON.stringify(proof));
+  run('status-proof', '--id', 'carol',
+    '--room', 'muc-3', '--challenge', 'walkthrough-1', '--dir', dir,
+    '--out', proofFile);
+  const proof = JSON.parse(fs.readFileSync(proofFile, 'utf8'));
+  assert.strictEqual(proof.candidateId, 'carol');
   const status = JSON.parse(run('verify-status', '--store', store,
     '--proof', proofFile, '--challenge', 'walkthrough-1'));
   assert.strictEqual(status.status, 'pending');
