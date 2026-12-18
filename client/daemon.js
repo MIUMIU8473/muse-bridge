@@ -499,7 +499,7 @@ function serve() {
   try { peers = peersFromEnv(process.env); }
   catch (e) { console.error('错误：' + e.message); process.exit(1); }
   if (!peers.includes(peer)) peers.unshift(peer);
-  if (!topic) { console.error('错误：未设置 MB_TOPIC'); process.exit(1); }
+  const _te = require('./topic').topicError(topic); if (_te) { console.error('错误：' + _te); process.exit(1); }
   const keysDir = keysDirFromEnv();
   let group = null;
   try { group = groupwire.openGroup(process.env, { keysDir, self }); }

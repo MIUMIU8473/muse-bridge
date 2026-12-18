@@ -20,7 +20,7 @@ const topic = process.env.MB_TOPIC, self = process.env.MB_SELF || 'mua',
   peer = process.env.MB_PEER || 'miumiu';
 const keysDir = keysDirFromEnv();
 const readId = process.argv[2];
-if (!topic) { console.error('错误：未设置 MB_TOPIC（私密话题）。见 INSTALL.md，或运行 node client/doctor.js 自检'); process.exit(1); }
+const _te = require('./topic').topicError(topic); if (_te) { console.error('错误：' + _te); process.exit(1); }
 if (!readId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(readId)) {
   console.error('错误：用法 node client/send-read.js <message-id UUID>');
   process.exit(1);

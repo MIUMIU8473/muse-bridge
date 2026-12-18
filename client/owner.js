@@ -165,7 +165,7 @@ function sendMessage(text, opts = {}) {
 // Publish one envelope over MQTT/WSS (same transport as client/send.js).
 function publishMessage(envelope, opts = {}) {
   const topic = opts.topic || process.env.MB_TOPIC;
-  if (!topic) return Promise.reject(new Error('MB_TOPIC required to publish (or use --dry-run)'));
+  const _te = require('./topic').topicError(topic); if (_te) return Promise.reject(new Error(_te));
   const mqtt = require('mqtt'); // lazy: library/tests need no mqtt install
   const connOpts = {connectTimeout: 15000};
   if (process.env.HTTPS_PROXY) {
@@ -186,7 +186,7 @@ function publishMessage(envelope, opts = {}) {
 function watch(opts = {}) {
   const owner = loadOwner(opts);
   const topic = opts.topic || process.env.MB_TOPIC;
-  if (!topic) throw new Error('MB_TOPIC required to listen');
+  const _te2 = require('./topic').topicError(topic); if (_te2) throw new Error(_te2);
   const mqtt = require('mqtt');
   const connOpts = {connectTimeout: 15000};
   if (process.env.HTTPS_PROXY) {

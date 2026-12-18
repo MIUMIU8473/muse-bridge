@@ -36,7 +36,7 @@ const keysDir=keysDirFromEnv();
 const ackTimeoutMs=envInt('MB_ACK_TIMEOUT_MS',6000);
 const connectTimeoutMs=envInt('MB_CONNECT_TIMEOUT_MS',10000);
 const flushBudgetMs=envInt('MB_QUEUE_FLUSH_MS',30000);
-if(!topic){console.error('错误：未设置 MB_TOPIC（私密话题）。见 INSTALL.md，或运行 node client/doctor.js 自检');process.exit(1)}
+const _te=require('./topic').topicError(topic);if(_te){console.error('错误：'+_te);process.exit(1)}
 let group=null;
 try{group=groupwire.openGroup(process.env,{keysDir,self})}
 catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.message);process.exit(1)}

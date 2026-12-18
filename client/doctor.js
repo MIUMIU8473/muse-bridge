@@ -10,7 +10,7 @@ ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新
 for(const dep of ['mqtt','https-proxy-agent']){
   try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
 }
-ok('MB_TOPIC set',!!process.env.MB_TOPIC,'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
+ok('MB_TOPIC set and not placeholder',!require('./topic').topicError(process.env.MB_TOPIC),'设置 MB_TOPIC 为你的私密话题（见 INSTALL.md）');
 // Unset MB_SELF/MB_PEER used to silently default to mua/miumiu, so a
 // member who forgot to load env.sh saw FAILs for someone else's keys
 // (measured 2026-12-18). Warn loudly; when MB_SELF is unset and the
