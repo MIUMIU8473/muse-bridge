@@ -113,3 +113,10 @@ before any implementation:
 4. Verify active + fresh `connectedSince` + `guardianSource=
    systemd-system`; on failure stop and report to a human, never
    retry in a loop.
+5. Trigger only when the unit is missing/inactive **and** the daemon
+   does not respond; a non-empty queue or a transient broker
+   disconnect alone never triggers reinstall. Post-reinstall
+   verification is the union of both check sets: unit active,
+   daemon socket responds, fresh `connectedSince`, and
+   `guardianSource=systemd-system` — any failure stops and reports
+   to a human with the local log preserved.
