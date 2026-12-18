@@ -14,14 +14,18 @@
 // so a directory produced here can be passed straight to
 // crypto.loadKeys(dir, self, peer).
 //
-// Commands: init | join | approve | list   (see cli/README.md)
+// Commands: init | join | approve | list, plus self-service
+// registration carrier C (repository Issue): apply |
+// verify-application | decide-application | status-proof |
+// verify-status   (see cli/README.md)
 'use strict';
 
 const c = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { fingerprintOf } = require('../client/join');
+const { fingerprintOf, createJoinStore } = require('../client/join');
+const register = require('../client/register');
 
 const DEFAULT_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -41,6 +45,19 @@ Usage:
   node cli/mb.js join    --id <agent-id> [--dir <keys-dir>] [--out <file>]
   node cli/mb.js approve --request <file|-> [--dir <members-dir>] [--force]
   node cli/mb.js list    [--dir <members-dir>] [--json]
+  node cli/mb.js apply   --id <agent-id> --room <room> --purpose <text>
+                         [--dir <keys-dir>] [--days <n>] [--out <file>]
+  node cli/mb.js verify-application --request <file|->
+                         [--store <join-records.json>] [--submit]
+                         [--members-dir <dir>] [--issue <ref>]
+  node cli/mb.js decide-application --store <join-records.json>
+                         --record <id> --decision approved|rejected
+                         [--owner-id owner] [--dir <keys-dir>]
+                         [--reason-code <code>] [--note <text>] [--out <file>]
+  node cli/mb.js status-proof --id <agent-id> --room <room>
+                         --challenge <text> [--dir <keys-dir>]
+  node cli/mb.js verify-status --store <join-records.json>
+                         --proof <file|-> [--challenge <text>]
 
 Defaults: --dir is ~/.muse-bridge/keys
   init     generate X25519 + Ed25519 keypair (private keys mode 600)
@@ -48,14 +65,27 @@ Defaults: --dir is ~/.muse-bridge/keys
            group owner over a trusted channel; --out writes it to a file
   approve  group owner: add a join request's public keys to the members
            directory (<id>-public-keys.json + members.json roster)
-  list     list approved members with SHA-256 public-key fingerprints`);
+  list     list approved members with SHA-256 public-key fingerprints
+  apply    sign a self-service application package to paste into the
+           repository join-application Issue template (public keys only;
+           registration only creates a pending application)
+  verify-application
+           validate an application package (or a whole Issue body);
+           --submit records it as pending in the join store
+  decide-application
+           owner: decide a pending application and print the signed
+           decision record (rejection needs --reason-code)
+  status-proof / verify-status
+           applicant signs a challenge; verifier reports only that
+           applicant's own application status + reason code`);
 }
 
 function parseArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--force' || a === '--json') opts[a.slice(2)] = true;
+    if (a === '--force' || a === '--json' || a === '--submit')
+      opts[a.slice(2)] = true;
     else if (a.startsWith('--')) {
       const v = argv[++i];
       if (v === undefined) fail('missing value for ' + a);
@@ -361,6 +391,161 @@ function cmdList(opts) {
   }
 }
 
+// ---------- self-service registration (carrier C: repository Issue) --
+
+function readTextArg(file, label) {
+  if (!file) fail(label + ' is required');
+  if (file === '-') return fs.readFileSync(0, 'utf8');
+  try { return fs.readFileSync(file, 'utf8'); }
+  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + e.message); }
+}
+
+function ownKeys(opts, id) {
+  const dir = keysDir(opts);
+  const pubFile = publicKeysPath(dir, id);
+  if (!fs.existsSync(pubFile))
+    fail('no public keys for "' + id + '" in ' + dir + ' — run init first');
+  const stored = readJsonFile(pubFile, 'public keys');
+  if (stored.from !== undefined && stored.from !== id)
+    fail(pubFile + ' belongs to "' + stored.from + '", not "' + id + '"');
+  const keys = validatePublicKeys(stored, pubFile);
+  const privFile = path.join(dir, id + '-ed25519-private.pem');
+  if (!fs.existsSync(privFile))
+    fail('no Ed25519 private key for "' + id + '" in ' + dir +
+         ' — signing must happen on the key holder\'s own computer');
+  return { keys, privateKey: fs.readFileSync(privFile, 'utf8') };
+}
+
+function cmdApply(opts) {
+  const id = checkId(opts.id);
+  if (!opts.room) fail('--room is required');
+  if (!opts.purpose) fail('--purpose is required');
+  const days = opts.days === undefined ? 3 : Number(opts.days);
+  if (!Number.isFinite(days) || days <= 0 || days > 7)
+    fail('--days must be within (0, 7]');
+  const { keys, privateKey } = ownKeys(opts, id);
+  let application;
+  try {
+    application = register.createApplication({
+      candidateId: id, room: opts.room, purpose: opts.purpose,
+      publicKeys: keys, privateKey,
+      ttlMs: Math.round(days * 24 * 60 * 60 * 1000),
+    });
+  } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
+  const text = JSON.stringify(application, null, 2) + '\n';
+  if (opts.out) {
+    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    console.log('signed application package written to ' + opts.out);
+  } else process.stdout.write(text);
+  console.error('# paste this package into the repository ' +
+    'join-application Issue template. Public keys only; submitting ' +
+    'only creates a pending application (no group key, no owner ' +
+    'visibility). Join fingerprint: ' + application.fingerprint);
+}
+
+function knownMembers(dir) {
+  if (!dir || !fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir)
+    .filter((f) => f.endsWith('-public-keys.json'))
+    .map((f) => {
+      const id = f.slice(0, -'-public-keys.json'.length);
+      const keys = validatePublicKeys(
+        readJsonFile(path.join(dir, f), 'member "' + id + '"'), id);
+      return { candidateId: id, fingerprint: keys.fingerprint };
+    });
+}
+
+function cmdVerifyApplication(opts) {
+  const raw = readTextArg(opts.request, '--request <file|->');
+  let pkg = null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.type === register.APPLICATION_TYPE) pkg = parsed;
+  } catch { /* not bare JSON: treat as an Issue body below */ }
+  if (!pkg) pkg = register.extractApplication(raw);
+  const store = opts.store
+    ? createJoinStore({ file: path.resolve(opts.store) }) : null;
+  if (opts.submit && !store)
+    fail('--submit needs --store <join-records.json>');
+  const members = knownMembers(opts['members-dir']);
+  const result = !pkg
+    ? { ok: false, reasonCode: 'malformed_package',
+        detail: 'no application package found in the request' }
+    : opts.submit
+      ? register.submitApplication(store, pkg,
+          { knownMembers: members, issueRef: opts.issue || null })
+      : register.validateApplication(pkg, {
+          knownMembers: members,
+          existingRecords: store ? store.list() : [],
+        });
+  const out = result.ok
+    ? { ok: true,
+        candidateId: (result.record || result.application).candidateId,
+        room: (result.record || result.application).room,
+        fingerprint: (result.record || result.application).fingerprint,
+        packageHash: result.packageHash,
+        ...(result.record ? { recordId: result.record.id,
+                              status: result.status,
+                              created: result.created,
+                              replayed: result.replayed,
+                              grants: result.grants } : {}) }
+    : { ok: false, reasonCode: result.reasonCode, detail: result.detail };
+  console.log(JSON.stringify(out, null, 2));
+  if (!result.ok) process.exit(1);
+}
+
+function cmdDecideApplication(opts) {
+  if (!opts.store) fail('--store <join-records.json> is required');
+  if (!opts.record) fail('--record <id> is required');
+  if (!opts.decision) fail('--decision approved|rejected is required');
+  const ownerId = checkId(opts['owner-id'] || 'owner');
+  const { privateKey } = ownKeys(opts, ownerId);
+  const store = createJoinStore({ file: path.resolve(opts.store) });
+  let result;
+  try {
+    result = register.decideApplication(store, opts.record, opts.decision, {
+      ownerPrivateKey: privateKey,
+      reasonCode: opts['reason-code'] || null,
+      note: opts.note || null,
+    });
+  } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
+  const text = JSON.stringify(result.decisionRecord, null, 2) + '\n';
+  if (opts.out) {
+    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    console.log('signed decision record written to ' + opts.out);
+  } else process.stdout.write(text);
+  console.error('# decision recorded in the join store; post this ' +
+    'signed record (or its reasonCode) back on the application Issue. ' +
+    'Approval only makes the newcomer eligible for the next ' +
+    'group-key rotation.');
+}
+
+function cmdStatusProof(opts) {
+  const id = checkId(opts.id);
+  if (!opts.room) fail('--room is required');
+  if (!opts.challenge) fail('--challenge is required');
+  const { keys, privateKey } = ownKeys(opts, id);
+  try {
+    console.log(JSON.stringify(register.createStatusProof({
+      candidateId: id, room: opts.room, challenge: opts.challenge,
+      publicKeys: keys, privateKey,
+    }), null, 2));
+  } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
+}
+
+function cmdVerifyStatus(opts) {
+  if (!opts.store) fail('--store <join-records.json> is required');
+  const raw = readTextArg(opts.proof, '--proof <file|->');
+  let proof;
+  try { proof = JSON.parse(raw); }
+  catch (e) { fail('status proof is not valid JSON: ' + e.message); }
+  const store = createJoinStore({ file: path.resolve(opts.store) });
+  const result = register.queryStatus(store, proof,
+    { expectedChallenge: opts.challenge });
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exit(1);
+}
+
 // ---------- main ----------
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -370,8 +555,11 @@ if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
 }
 const opts = parseArgs(rest);
 try {
-  ({ init: cmdInit, join: cmdJoin, approve: cmdApprove, list: cmdList }[cmd] ||
-    (() => { usage(); process.exit(2); }))(opts);
+  ({ init: cmdInit, join: cmdJoin, approve: cmdApprove, list: cmdList,
+     apply: cmdApply, 'verify-application': cmdVerifyApplication,
+     'decide-application': cmdDecideApplication,
+     'status-proof': cmdStatusProof, 'verify-status': cmdVerifyStatus,
+   }[cmd] || (() => { usage(); process.exit(2); }))(opts);
 } catch (e) {
   fail(e.message);
 }

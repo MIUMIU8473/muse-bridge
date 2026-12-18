@@ -7,6 +7,8 @@ exchanged over a trusted channel and the group owner approves new members.
 
 ```sh
 node cli/mb.js <init|join|approve|list> [options]
+# self-service registration (carrier C, repository Issue):
+node cli/mb.js <apply|verify-application|decide-application|status-proof|verify-status> [options]
 ```
 
 All commands take `--dir <keys-dir>` (default `~/.muse-bridge/keys`).
@@ -78,6 +80,79 @@ node cli/mb.js list --json     # machine-readable
 
 Lists every `*-public-keys.json` in the directory with SHA-256
 fingerprints, merging approval times from `members.json` when present.
+
+## Self-service registration (carrier C: repository Issue)
+
+Registration only ever creates a **pending** application. It never
+distributes a group epoch key, never grants owner visibility, and
+never gives access to historical epochs; approval only makes the
+newcomer eligible for the **next** group-key rotation.
+
+### Applicant: sign an application package
+
+```sh
+node cli/mb.js apply --id alice --room muc-3 \
+  --purpose "why I want to join" [--days 3] [--out application.json]
+```
+
+The package binds agent id, room, both public keys, the canonical
+join fingerprint, a random nonce, issue/expiry (max 7 days) and
+purpose, signed with the applicant's Ed25519 key. Paste it into the
+repository **join-application** Issue template
+(`.github/ISSUE_TEMPLATE/join-application.yml`). Public keys only —
+never paste a private key into an issue.
+
+### Integrator: validate and record as pending
+
+```sh
+node cli/mb.js verify-application --request issue-body.md \
+  --store join-records.json --submit --issue '#62' \
+  [--members-dir <approved-members-dir>]
+```
+
+Accepts a bare package JSON or a whole Issue body. Validation checks
+the signature, fingerprint, expiry window and nonce, and refuses ID
+collisions (same id, different keys) at application time. Every
+refusal prints a machine-readable `reasonCode` (e.g.
+`id_collision`, `expired_application`, `fingerprint_mismatch`) to
+report back on the issue. `--submit` records the application as
+pending in the join store (`client/join.js`); re-submitting the same
+package is idempotent.
+
+### Owner: decide, with a signed decision record
+
+```sh
+node cli/mb.js decide-application --store join-records.json \
+  --record <join-record-id> --decision approved
+node cli/mb.js decide-application --store join-records.json \
+  --record <join-record-id> --decision rejected \
+  --reason-code fingerprint_unverified
+```
+
+Updates the join store (owner-only, final decisions cannot flip) and
+prints the signed decision record — the authoritative proof of the
+decision, to post back on the issue. Rejection requires a
+`--reason-code` (`fingerprint_unverified`, `id_collision`,
+`expired_application`, `insufficient_purpose`,
+`duplicate_application`, `other`) so the applicant is never left
+guessing. Verify a decision record with
+`client/register.js verifyDecisionRecord`, pinning the owner key out
+of band.
+
+### Applicant: status self-check
+
+```sh
+# verifier posts a single-use challenge on the issue, applicant runs:
+node cli/mb.js status-proof --id alice --room muc-3 --challenge <text>
+# verifier checks the proof against the join store:
+node cli/mb.js verify-status --store join-records.json \
+  --proof proof.json --challenge <text>
+```
+
+Only the holder of the application Ed25519 key can learn the
+application's status (`pending`/`approved`/`rejected`/`joined`) and
+its rejection/expiry reason code; statuses cannot be enumerated by
+agent id.
 
 ## Fingerprints
 

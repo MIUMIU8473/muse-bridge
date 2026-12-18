@@ -106,7 +106,26 @@ function validateSubmit(input, nowIso) {
       (typeof idempotencyKey !== 'string' || !idempotencyKey ||
        idempotencyKey.length > 128))
     throw new Error('invalid idempotencyKey');
+  // Self-service application linkage (client/register.js, carrier C):
+  // carrier + signed-package hash + nonce + issue reference only.
+  // The package itself (public keys, purpose) is not copied into the
+  // record beyond fingerprint/note; grants stay empty until the
+  // owner decision, and approval never implies a group key here.
+  let application = null;
+  if (o.application) {
+    const a = o.application;
+    if (typeof a.carrier !== 'string' || !a.carrier ||
+        a.carrier.length > 32 ||
+        !/^[0-9a-f]{64}$/.test(a.packageHash || '') ||
+        !/^[A-Za-z0-9_-]{16,64}$/.test(a.nonce || '') ||
+        (a.issueRef !== null && a.issueRef !== undefined &&
+         (typeof a.issueRef !== 'string' || a.issueRef.length > 200)))
+      throw new Error('invalid application linkage');
+    application = { carrier: a.carrier, packageHash: a.packageHash,
+                    nonce: a.nonce, issueRef: a.issueRef || null };
+  }
   return { track, candidateId: o.candidateId, room: o.room,
+           application,
            fingerprint,
            fingerprintCheck: normalizeFingerprintCheck(o, fingerprint, nowIso),
            idempotencyKey,
@@ -268,6 +287,30 @@ function createJoinStore(opts) {
           existing.idempotencyKeys = [];
         existing.idempotencyKeys.push(v.idempotencyKey); changed = true;
       }
+      // A renewed application package updates the linkage and adds
+      // its nonce to the replay set; earlier nonces stay recorded.
+      if (v.application) {
+        if (!existing.application) {
+          existing.application = { carrier: v.application.carrier,
+            packageHash: v.application.packageHash,
+            issueRef: v.application.issueRef,
+            nonces: [v.application.nonce] };
+          changed = true;
+        } else {
+          if (!Array.isArray(existing.application.nonces))
+            existing.application.nonces = [];
+          if (!existing.application.nonces.includes(v.application.nonce)) {
+            existing.application.nonces.push(v.application.nonce);
+            changed = true;
+          }
+          for (const k of ['carrier', 'packageHash', 'issueRef']) {
+            if (existing.application[k] !== v.application[k]) {
+              existing.application[k] = v.application[k];
+              changed = true;
+            }
+          }
+        }
+      }
       if (changed) { existing.updatedAt = ts; persist(); }
       return { record: existing, created: false };
     }
@@ -297,7 +340,14 @@ function createJoinStore(opts) {
       expiresAt: v.expiresAt,
       trackExpiresAt: { [v.track]: v.expiresAt },
       decidedBy: null, decidedAt: null,
-      decisionNote: null, fingerprintCheckAtDecision: null,
+      decisionNote: null, decisionReasonCode: null,
+      application: v.application
+        ? { carrier: v.application.carrier,
+            packageHash: v.application.packageHash,
+            issueRef: v.application.issueRef,
+            nonces: [v.application.nonce] }
+        : null,
+      fingerprintCheckAtDecision: null,
       fingerprintCheckOverride: null,
       idempotencyKey, idempotencyKeys: [idempotencyKey],
       previousRecordId: prior ? prior.id : null,
@@ -357,13 +407,24 @@ function createJoinStore(opts) {
       throw new Error('fingerprint override only applies to approving ' +
         'a mismatch');
     }
+    // Machine-readable rejection reason the applicant can query
+    // (register.js DECISION_REASON_CODES); approval carries none.
+    let reasonCode = null;
+    if (d.reasonCode !== undefined && d.reasonCode !== null) {
+      if (decision !== 'rejected' ||
+          !/^[a-z][a-z0-9_]{0,63}$/.test(d.reasonCode))
+        throw new Error('reasonCode only applies to a rejection');
+      reasonCode = d.reasonCode;
+    }
     record.decidedBy = 'owner';
     record.decidedAt = ts;
     record.decisionNote = d.note ? String(d.note).slice(0, 200) : null;
+    record.decisionReasonCode = reasonCode;
     record.fingerprintCheckAtDecision = checkAtDecision;
     record.fingerprintCheckOverride = override;
     transition(record, decision, ts, 'owner', record.decisionNote,
       { fingerprintCheck: checkAtDecision,
+        ...(reasonCode ? { reasonCode } : {}),
         ...(override ? { fingerprintCheckOverride: override } : {}) });
     persist();
     return { record, changed: true };
