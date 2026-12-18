@@ -429,4 +429,17 @@ check('queuePending/blockedReason strict validation, null vs 0', () => {
   assert.strictEqual(tr.evaluate('mua', T0).queuePending, null);
 });
 
+check('setAgent whitespace blockedReason throws at set time', () => {
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3',
+    epoch: 5, selfEd: priv });
+  assert.throws(() => pubr.setAgent('blocked', { blockedReason: '  ' }),
+    /blockedReason/);
+  assert.throws(() => pubr.setAgent('blocked', { blockedReason: 42 }),
+    /blockedReason/);
+  pubr.setAgent('blocked', { blockedReason: '等审批' });
+  assert.match(pubr.payload(T0), /等审批/);
+  pubr.setAgent('ready', { blockedReason: '残留' });
+  assert.strictEqual(JSON.parse(pubr.payload(T0)).blockedReason, null);
+});
+
 console.log(`presence-test: ${n} passed`);

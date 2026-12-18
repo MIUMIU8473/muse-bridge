@@ -488,10 +488,11 @@ class PresencePublisher {
     if (state === null || state === 'transport-only') { this.agent = null; return; }
     if (!AGENT_STATES.includes(state))
       throw new Error('agent presence must be ready|working|blocked|transport-only');
-    if (state === 'blocked' && !opts.blockedReason)
-      throw new Error('blocked presence requires blockedReason');
+    // Same strictness as signPresence: a whitespace-only reason must
+    // fail here at set time, not silently kill heartbeats at payload().
+    const blockedReason = normalizeBlockedReason(state, opts.blockedReason);
     const ttlMs = opts.ttlMs > 0 ? opts.ttlMs : 5 * 60 * 1000;
-    this.agent = { state, blockedReason: opts.blockedReason || null,
+    this.agent = { state, blockedReason,
       ttlMs, expiresAt: now + ttlMs };
   }
   currentState(now = Date.now()) {

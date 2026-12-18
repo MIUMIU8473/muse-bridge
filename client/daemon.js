@@ -620,7 +620,9 @@ function serve() {
     if (!presenceCfg.enabled || !health.brokerConnected) return;
     try { client.publish(presenceTopicFor(self, presencePub.epoch),
       presencePub.payload(), { qos: 1, retain: true },
-      (e) => { if (!e) health.onPresencePublished(); }); } catch (e) {}
+      (e) => { if (!e) health.onPresencePublished(); }); }
+    catch (e) { console.error(' [daemon] presence publish failed: ' +
+      (e && e.message)); }
   }
   if (presenceCfg.enabled) {
     const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
