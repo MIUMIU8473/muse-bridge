@@ -15,10 +15,15 @@ const DAY_MS = 86400000;
 function parseRetentionDays(value) {
   if (value === undefined || value === null || value === '')
     return DEFAULT_RETENTION_DAYS;
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0)
-    throw new Error('audit retention days must be a number >= 0: ' + value);
-  return n;
+  // Strict: a JSON boolean/array must not coerce (true->1, []->0 would
+  // silently shrink retention and prune audit history). Accept a finite
+  // number >= 0 or a plain decimal string (env form); error names the
+  // field only, never echoes the value.
+  const ok = (typeof value === 'number' && Number.isFinite(value) && value >= 0) ||
+    (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()));
+  if (!ok)
+    throw new Error('auditRetentionDays must be a number >= 0');
+  return Number(value);
 }
 
 // Three-tier owner visibility labels — single wording for desktop + web.

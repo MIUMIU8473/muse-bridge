@@ -62,6 +62,19 @@ try {
     assert.strictEqual(warns.length, 2);
     assert.ok(warns.every(w => !w.includes('mb-x-secret')));
   });
+  check('owner config other fields type-checked, members forms kept', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-cfg-'));
+    const write = obj => fs.writeFileSync(path.join(dir, 'owner.config.json'), JSON.stringify(obj));
+    for (const bad of [{ members: 42 }, { members: ['mua', 42] }, { members: [' '] },
+      { members: [] }, { members: ' , ' }, { room: 789 }, { keysDir: 456 }, { ownerName: 123 }, { auditFile: true }]) {
+      write(bad);
+      assert.throws(() => owner.loadConfig({}, dir), /must be a string/);
+    }
+    write({ members: ['mua', 'owner'] });
+    assert.strictEqual(owner.loadConfig({}, dir).members, 'mua,owner');
+    write({ members: 'mua,owner' });
+    assert.strictEqual(owner.loadConfig({}, dir).members, 'mua,owner');
+  });
   const members = owner.loadMembers(keysDir);
   const ctx = { ownerName: 'owner',
     ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };
