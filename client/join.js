@@ -143,8 +143,14 @@ function createJoinStore(opts) {
   let records = [];
   function load() {
     if (!file) return; // in-memory store: records are the state
-    records = fs.existsSync(file)
-      ? JSON.parse(fs.readFileSync(file, 'utf8')).records || [] : [];
+    if (!fs.existsSync(file)) { records = []; return; }
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (e) { throw new Error('cannot parse join records ' + file + ': ' + e.message); }
+    if (!parsed || !Array.isArray(parsed.records) ||
+        parsed.records.some(r => !r || typeof r !== 'object' || Array.isArray(r)))
+      throw new Error('join records ' + file + ' must be {records:[...]} (file left untouched)');
+    records = parsed.records;
   }
   load();
   function persist() {
