@@ -14,42 +14,40 @@
 // subscribed have held continuously for stableMs (default 120 s):
 // mere process uptime (e.g. alive but broker-down) does not reset.
 
+const { envInt } = require('./env-int');
 const BROKER_RECONNECT_STEPS_MS = [1000, 2000, 5000, 10000, 20000, 30000];
 const DEGRADED_STEPS = [1, 2, 5]; // × degradedBackoffMs → 60/120/300 s
 
 function supervisorConfigFromEnv(env = process.env) {
-  const int = (v, d) => {
-    const n = parseInt(v || '', 10);
-    return Number.isFinite(n) && n >= 0 ? n : d;
-  };
+  const int = (name, d, min = 0) => envInt(env, name, d, { min });
   return {
     // Legacy name kept: consecutive restarts before degraded (was
     // "before giving up"; the guardian never gives up permanently).
-    maxRestarts: int(env.MB_SUPERVISOR_MAX_RESTARTS, 5),
-    degradedThreshold: int(env.MB_SUPERVISOR_DEGRADED_THRESHOLD,
-      int(env.MB_SUPERVISOR_MAX_RESTARTS, 5)),
-    backoffMs: int(env.MB_SUPERVISOR_BACKOFF_MS, 1000),
-    maxBackoffMs: int(env.MB_SUPERVISOR_MAX_BACKOFF_MS, 60000),
-    degradedBackoffMs: int(env.MB_SUPERVISOR_DEGRADED_BACKOFF_MS, 60000),
-    degradedMaxBackoffMs: int(env.MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS, 300000),
+    maxRestarts: int('MB_SUPERVISOR_MAX_RESTARTS', 5),
+    degradedThreshold: int('MB_SUPERVISOR_DEGRADED_THRESHOLD',
+      int('MB_SUPERVISOR_MAX_RESTARTS', 5)),
+    backoffMs: int('MB_SUPERVISOR_BACKOFF_MS', 1000, 1),
+    maxBackoffMs: int('MB_SUPERVISOR_MAX_BACKOFF_MS', 60000, 1),
+    degradedBackoffMs: int('MB_SUPERVISOR_DEGRADED_BACKOFF_MS', 60000, 1),
+    degradedMaxBackoffMs: int('MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS', 300000, 1),
     // Sustained brokerConnected+subscribed required to clear the
     // consecutive counter (定版 120 s).
-    stableMs: int(env.MB_SUPERVISOR_STABLE_MS, 120000),
-    healthPollMs: int(env.MB_SUPERVISOR_HEALTH_POLL_MS, 1000),
+    stableMs: int('MB_SUPERVISOR_STABLE_MS', 120000),
+    healthPollMs: int('MB_SUPERVISOR_HEALTH_POLL_MS', 1000, 1),
     // Periodic state-file heartbeat: updatedAt must keep moving while
     // the supervisor lives (stable run AND backoff wait), so staleness
     // can be judged from updatedAt alone. 15s write, 45s stale = 3
     // cycles of slack against a missed write / clock jitter.
-    heartbeatMs: int(env.MB_SUPERVISOR_HEARTBEAT_MS, 15000),
+    heartbeatMs: int('MB_SUPERVISOR_HEARTBEAT_MS', 15000, 1),
     // Broker watchdog: restart a daemon that has been unhealthy
     // (not brokerConnected+subscribed) for watchdogMs AND whose
     // recovery attempts have stopped advancing for
     // watchdogAttemptStaleMs — the timer-frozen / alive-but-stuck
     // case. A real broker outage keeps attempts advancing (ladder
     // cap 30 s), so it never triggers a restart. 0 disables.
-    watchdogMs: int(env.MB_SUPERVISOR_WATCHDOG_MS, 90000),
+    watchdogMs: int('MB_SUPERVISOR_WATCHDOG_MS', 90000),
     watchdogAttemptStaleMs: int(
-      env.MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS, 60000),
+      'MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS', 60000),
   };
 }
 
@@ -92,8 +90,7 @@ function brokerReconnectDelayMs(n, opts = {}) {
 }
 
 function brokerConfigFromEnv(env = process.env) {
-  const n = parseInt(env.MB_BROKER_RECONNECT_UNIT_MS || '', 10);
-  return { unitMs: Number.isFinite(n) && n > 0 ? n : 1000 };
+  return { unitMs: envInt(env, 'MB_BROKER_RECONNECT_UNIT_MS', 1000, { min: 1 }) };
 }
 
 // Split health, wall + monotonic clocks. brokerConnected and
