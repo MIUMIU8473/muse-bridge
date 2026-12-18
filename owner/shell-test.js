@@ -354,6 +354,32 @@ check('shell mirror merges fingerprintCheckOverride; label shows reason', () => 
   assert.match(MBView.joinLabel(rec), /BB当面核对过/);
 });
 
+check('shell mirror shows rehearsal decision context, not production', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  const base = { id: 'join-rh', candidateId: 'rhmuse', room: 'muc-3',
+    fingerprint: 'd'.repeat(64), tracks: ['apply'], status: 'pending' };
+  MBView.ingest(v, { from: 'rhmuse', id: 'r1', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: base } });
+  MBView.ingest(v, { from: 'owner', id: 'r2', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+      context: 'rehearsal', request: { id: 'join-rh' } } });
+  const rec = MBView.snapshot(v).joinRequests[0];
+  assert.strictEqual(rec.decisionContext, 'rehearsal');
+  assert.match(v.messages[v.messages.length - 1].body, /演练，非正式批准/);
+  assert.match(MBView.joinLabel(rec), /已批准（演练）/);
+  // Production / legacy (no context field) must not be mislabelled.
+  const v2 = MBView.createViewModel({ room: 'muc-3', members: ['mua'] });
+  MBView.ingest(v2, { from: 'rhmuse', id: 'r3', ts: T('01'), status: 'ok',
+    inner: { type: 'join-request', request: { ...base, id: 'join-pr' } } });
+  MBView.ingest(v2, { from: 'owner', id: 'r4', ts: T('02'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+      request: { id: 'join-pr' } } });
+  const rec2 = MBView.snapshot(v2).joinRequests[0];
+  assert.strictEqual(rec2.decisionContext, 'production');
+  assert.doesNotMatch(MBView.joinLabel(rec2), /演练/);
+  assert.doesNotMatch(v2.messages[v2.messages.length - 1].body, /演练/);
+});
+
 check('aggregate bar: suspect never online, owner excluded, queue known-only', () => {
   const v = MBView.createViewModel(
     { room: 'muc-3', members: ['miumiu', 'mua', 'taotao', 'owner'] });
