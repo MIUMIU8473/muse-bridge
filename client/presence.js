@@ -49,6 +49,17 @@ function presenceTopic(baseTopic, room, epoch, member) {
   return 'mb-presence/' + mac;
 }
 
+const endpointWarned = new Set();
+function endpointFromEnv(env) {
+  const raw = env.MB_ENDPOINT;
+  if (raw === undefined || raw === '') return 'resident';
+  if (ENDPOINTS.includes(raw)) return raw;
+  if (!endpointWarned.has(raw)) {
+    endpointWarned.add(raw);
+    console.error(`[env] MB_ENDPOINT=${JSON.stringify(raw)} 不是 ${ENDPOINTS.join('|')}，按 resident 处理`);
+  }
+  return 'resident';
+}
 function configFromEnv(env = process.env) {
   const int = (name, d) => envInt(env, name, d, { min: 1 });
   return {
@@ -56,7 +67,7 @@ function configFromEnv(env = process.env) {
     heartbeatMs: int('MB_PRESENCE_HEARTBEAT_MS', DEFAULTS.heartbeatMs),
     suspectMs: int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs),
     offlineMs: int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs),
-    endpoint: ENDPOINTS.includes(env.MB_ENDPOINT) ? env.MB_ENDPOINT : 'resident',
+    endpoint: endpointFromEnv(env),
     // Explicit deployment config only (e.g. system unit sets
     // MB_GUARDIAN_SOURCE=systemd-system); never inferred from
     // supervised/ppid/process name. Illegal env value degrades to
