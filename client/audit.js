@@ -5,7 +5,7 @@
 // pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
 // itself an auditable event (owner-view), as are visibility changes.
 const fs = require('fs');
-const crypto = require('crypto');
+const { writeTmpExclusive } = require('./atomic');
 const { envBool } = require('./env-int');
 const os = require('os');
 const path = require('path');
@@ -90,11 +90,9 @@ function createAuditLog(opts = {}) {
   }
   function writeAll(entries) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = file + '.tmp-' + process.pid + '-' +
-      crypto.randomBytes(6).toString('hex');
-    fs.writeFileSync(tmp,
+    const tmp = writeTmpExclusive(file,
       entries.map((e) => JSON.stringify(e)).join('\n') +
-        (entries.length ? '\n' : ''), { mode: 0o600 });
+        (entries.length ? '\n' : ''), 0o600);
     // chmod before rename: a pre-existing wide tmp (writeFileSync mode
     // is ignored then) must not land at the final path wide. Failure
     // logs with context instead of throwing — audit is a record path

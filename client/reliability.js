@@ -1,5 +1,6 @@
 // muse-bridge v1 reliability: message ids, ACK, retry with backoff, dedup.
 const crypto=require('crypto'),fs=require('fs'),path=require('path');
+const {writeTmpExclusive}=require('./atomic');
 // Dedup window: most recent `max` ids (FIFO), optionally persisted to
 // `file` (JSON [[id,seenAtMs],...], mode 0600, atomic rename) so a
 // restarted listener still suppresses replays; entries older than
@@ -62,9 +63,8 @@ class Dedup{
     if(!this.file)return;
     try{
       fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
-      const tmp=this.file+'.tmp-'+process.pid+'-'+
-        crypto.randomBytes(6).toString('hex');
-      fs.writeFileSync(tmp,JSON.stringify([...this.seen]),{mode:0o600});
+      const tmp=writeTmpExclusive(this.file,
+        JSON.stringify([...this.seen]),0o600);
       // chmod before rename: a pre-planted wide tmp/symlink target must
       // not land wide. Failure logs with context, never throws and
       // never carries ids; delivery must not block on dedup hygiene.

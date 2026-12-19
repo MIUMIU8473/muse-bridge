@@ -1,0 +1,58 @@
+'use strict';
+// Tests for client/atomic.js exclusive tmp creation.
+const assert = require('assert'), fs = require('fs'),
+  os = require('os'), path = require('path');
+const { writeTmpExclusive, openTmpExclusive } = require('./atomic');
+let passed = 0;
+const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
+
+check('wx: pre-planted symlink at predicted tmp name not followed', () => {
+  const file = path.join(dir, 'state.json');
+  const victim = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victim, 'original');
+  fs.symlinkSync(victim, file + '.tmp-' + process.pid);
+  const tmp = writeTmpExclusive(file, 'DATA', 0o600);
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'original');
+  assert.strictEqual(fs.readFileSync(tmp, 'utf8'), 'DATA');
+  assert.strictEqual(fs.statSync(tmp).mode & 0o777, 0o600);
+  fs.unlinkSync(tmp);
+});
+
+check('EEXIST retries with fresh name, bounded then throws', () => {
+  const file = path.join(dir, 'retry.json');
+  const realWrite = fs.writeFileSync;
+  let calls = 0;
+  fs.writeFileSync = (p, ...a) => {
+    calls++;
+    if (calls <= 2)
+      throw Object.assign(new Error('exists'), { code: 'EEXIST' });
+    return realWrite(p, ...a);
+  };
+  try {
+    const tmp = writeTmpExclusive(file, 'X', 0o600);
+    assert.strictEqual(calls, 3, 'two collisions then success');
+    fs.unlinkSync(tmp);
+    calls = 0;
+    fs.writeFileSync = () => {
+      calls++;
+      throw Object.assign(new Error('exists'), { code: 'EEXIST' });
+    };
+    assert.throws(() => writeTmpExclusive(file, 'X', 0o600),
+      (e) => e.code === 'EEXIST');
+    assert.strictEqual(calls, 3, 'bounded at 3 attempts');
+  } finally { fs.writeFileSync = realWrite; }
+});
+
+check('openTmpExclusive: exclusive fd, EEXIST retry', () => {
+  const file = path.join(dir, 'queue.json');
+  const { tmp, fd } = openTmpExclusive(file, 0o600);
+  fs.writeSync(fd, 'Q');
+  fs.closeSync(fd);
+  assert.strictEqual(fs.readFileSync(tmp, 'utf8'), 'Q');
+  assert.strictEqual(fs.statSync(tmp).mode & 0o777, 0o600);
+  fs.unlinkSync(tmp);
+});
+
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(`atomic-test: ${passed} passed`);

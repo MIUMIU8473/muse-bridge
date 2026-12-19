@@ -66,6 +66,7 @@ const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
+const { writeTmpExclusive } = require('./atomic');
 
 function socketPathFromEnv(env = process.env) {
   if (env.MB_DAEMON_SOCKET) return env.MB_DAEMON_SOCKET;
@@ -219,10 +220,8 @@ async function supervise(env = process.env) {
   const persist = () => {
     state.updatedAt = new Date().toISOString();
     try {
-      const tmp = paths.state + '.tmp-' + process.pid + '-' +
-        crypto.randomBytes(6).toString('hex');
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
-        { mode: 0o600 });
+      const tmp = writeTmpExclusive(paths.state,
+        JSON.stringify(state, null, 2) + '\n', 0o600);
       // chmod before rename; failure logs with context, state still
       // lands (supervisor must not die on hygiene).
       try { fs.chmodSync(tmp, 0o600); }
