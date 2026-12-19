@@ -603,7 +603,7 @@ function serve() {
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
     makePublish, nextFlushDelayMs, makeSameErrorLogger } = require('./outbox');
-  const { readReceiptsEnabled, pairwiseReadText, ReadTracker } = require('./read');
+  const { readReceiptsEnabled, pairwiseReadText, ReadTracker, readLogLine } = require('./read');
   const groupwire = require('./groupwire');
   const presenceLib = require('./presence');
   const { envInt: strictEnvInt } = require('./env-int');
@@ -726,9 +726,15 @@ function serve() {
         if (!groupReadTracker) groupReadTracker = new ReadTracker(
           groupwire.approvedMembers(group) || [], { self });
         const st = groupReadTracker.record(from, readId);
-        console.error('[已读] ' + from + ' 已读 ' + readId +
-          '，群已读人数 ' + st.readCount + '/' + st.total);
-      } else console.error('[已读] ' + from + ' 已读 ' + readId);
+        const line = readLogLine(from, readId, {
+          approved: groupwire.approvedMembers(group) || [],
+          count: [st.readCount, st.total] });
+        if (line) console.error(line);
+      } else {
+        const line = readLogLine(from, readId, {
+          approved: group ? (groupwire.approvedMembers(group) || []) : peers });
+        if (line) console.error(line);
+      }
     } });
   const publish = makePublish(client, topic, ackTimeoutMs);
   const waitAck = (id, ms) => tracker.waitAck(id, ms);

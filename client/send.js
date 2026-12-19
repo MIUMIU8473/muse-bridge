@@ -27,7 +27,7 @@ const visibility=require('./visibility');
 const {sendWithRetry}=require('./reliability');
 const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
-const {ReadTracker}=require('./read');
+const {ReadTracker,readLogLine}=require('./read');
 const {keysDirFromEnv}=require('./paths');
 const t0=Date.now();
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
@@ -104,8 +104,9 @@ const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onAck:()=>lo
       if(!readTracker)readTracker=new ReadTracker(
         groupwire.approvedMembers(group)||[],{self});
       const s=readTracker.record(from,readId);
-      console.error('[已读] '+from+' 已读 '+readId+'，群已读人数 '+s.readCount+'/'+s.total);
-    }else console.error('[已读] '+from+' 已读 '+readId);
+      const line=readLogLine(from,readId,{approved:groupwire.approvedMembers(group)||[],count:[s.readCount,s.total]});
+      if(line)console.error(line);
+    }else{const line=readLogLine(from,readId,{approved:peers});if(line)console.error(line);}
   },
   extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);

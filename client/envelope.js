@@ -59,5 +59,5 @@ function maxAgeFromEnv(env = process.env) {
   return envInt(env, 'MB_MAX_AGE_MS', DEFAULT_MAX_AGE_MS, { max: Infinity });
 }
 
-module.exports = { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
+module.exports = { UUID_RE, validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv, DEFAULT_MAX_AGE_MS, DEFAULT_INNER_MAX_AGE_MS };

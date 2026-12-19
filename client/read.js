@@ -21,7 +21,7 @@
 const crypto = require('crypto');
 const { envBool } = require('./env-int');
 const { encryptText } = require('./crypto');
-const { ackTsFresh, maxAgeFromEnv } = require('./envelope');
+const { ackTsFresh, maxAgeFromEnv, UUID_RE } = require('./envelope');
 
 function readReceiptsEnabled(env = process.env) {
   return envBool(env, 'MB_READ_RECEIPTS', true);
@@ -41,12 +41,25 @@ function readFor(msg, self, ts) {
 function parseReadInner(inner, { from, now, maxAgeMs } = {}) {
   if (!inner || inner.type !== 'read') return null;
   if (from && inner.from !== from) return null;
-  if (typeof inner.read_id !== 'string' || !inner.read_id) return null;
+  if (typeof inner.read_id !== 'string' || !UUID_RE.test(inner.read_id))
+    return null;
   if (!ackTsFresh(inner.ts, {
     now: now === undefined ? Date.now() : now,
     maxAgeMs: maxAgeMs === undefined ? maxAgeFromEnv() : maxAgeMs,
   })) return null;
   return inner.read_id;
+}
+
+// Safe 已读 log line: read_id must be a UUID (else no line at all,
+// the raw string never echoes) and `from` is printed only when it
+// is an approved member/peer name, else 'unknown'. `count` is the
+// optional [readCount, total] group suffix.
+function readLogLine(from, readId, { approved, count } = {}) {
+  if (typeof readId !== 'string' || !UUID_RE.test(readId)) return null;
+  const who = Array.isArray(approved) && approved.includes(from)
+    ? from : 'unknown';
+  return '[已读] ' + who + ' 已读 ' + readId +
+    (count ? '，群已读人数 ' + count[0] + '/' + count[1] : '');
 }
 
 // Pairwise read-receipt payload text for readId, bound (mid/mts) to
@@ -94,4 +107,5 @@ class ReadTracker {
 
 module.exports = {
   readReceiptsEnabled, readFor, parseReadInner, pairwiseReadText, ReadTracker,
+  readLogLine,
 };
