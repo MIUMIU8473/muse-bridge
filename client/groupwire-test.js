@@ -272,6 +272,19 @@ test('send.js group mode without key/rotation fails before queueing', () => {
   assert.ok(!fs.existsSync(queueFile));
 });
 
+test('invalid group control inner.type error names field only, raw values not echoed', () => {
+  const a = ctx('a'), b = ctx('b');
+  const stale = prepareGroupSend(b, JSON.stringify({
+    from: 'b', type: 'ack', ack_id: 'pasted-secret-ack',
+    ts: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+  }));
+  let err = null;
+  try { handleGroupEnvelope(a, envelope('b', stale.text)); }
+  catch (e) { err = e; }
+  assert.ok(err && /群控制消息（type 字段）/.test(err.message), err && err.message);
+  assert.ok(!err.message.includes('pasted-secret'), err.message);
+});
+
 (async () => {
   let failed = 0;
   try {

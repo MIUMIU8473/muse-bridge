@@ -25,7 +25,7 @@ const SCOPES = ['group', 'project-private', 'personal-private'];
 
 function normalizeScope(v) {
   const scope = v || 'project-private';
-  if (!SCOPES.includes(scope)) throw new Error('invalid scope: ' + v);
+  if (!SCOPES.includes(scope)) throw new Error('invalid scope');
   return scope;
 }
 

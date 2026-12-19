@@ -161,4 +161,13 @@ check('fsync failure removes tmp, old audit file untouched', () => {
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });
+
+check('unknown scope error names field only, raw value not echoed', () => {
+  let err = null;
+  try { visibilityLabel('pasted-secret-scope', false); } catch (e) { err = e; }
+  assert.ok(err && /unknown visibility scope/.test(err.message),
+    err && err.message);
+  assert.ok(!err.message.includes('pasted-secret'), err.message);
+});
+
 console.log(`audit-test: ${passed} passed`);
