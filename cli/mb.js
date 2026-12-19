@@ -274,7 +274,7 @@ function cmdJoin(opts) {
   };
   const text = JSON.stringify(request, null, 2) + '\n';
   if (opts.out) {
-    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    writeFileAtomic(opts.out, text, 0o644);
     console.log('join request for "' + id + '" written to ' + opts.out);
     console.log('send it to the group owner over a trusted channel; ' +
                 'it contains public keys only.');
@@ -459,7 +459,7 @@ function cmdApply(opts) {
   } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
   const text = JSON.stringify(application, null, 2) + '\n';
   if (opts.out) {
-    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    writeFileAtomic(opts.out, text, 0o644);
     console.log('signed application package written to ' + opts.out);
   } else process.stdout.write(text);
   console.error('# paste this package into the repository ' +
@@ -537,7 +537,7 @@ function cmdDecideApplication(opts) {
   } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
   const text = JSON.stringify(result.decisionRecord, null, 2) + '\n';
   if (opts.out) {
-    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    writeFileAtomic(opts.out, text, 0o644);
     console.log('signed decision record written to ' + opts.out);
   } else process.stdout.write(text);
   console.error('# decision recorded in the join store; post this ' +
@@ -560,7 +560,7 @@ function cmdStatusProof(opts) {
   } catch (e) { fail(e.message + (e.reasonCode ? ' [' + e.reasonCode + ']' : '')); }
   const text = JSON.stringify(proof, null, 2) + '\n';
   if (opts.out) {
-    fs.writeFileSync(opts.out, text, { mode: 0o644 });
+    writeFileAtomic(opts.out, text, 0o644);
     console.log('signed status proof written to ' + opts.out);
   } else process.stdout.write(text);
 }

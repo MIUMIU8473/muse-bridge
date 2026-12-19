@@ -217,28 +217,47 @@ function keygen(keysDir, ownerName) {
   fs.mkdirSync(keysDir, { recursive: true });
   const x = nodeCrypto.generateKeyPairSync('x25519');
   const ed = nodeCrypto.generateKeyPairSync('ed25519');
-  fs.writeFileSync(
-    files.xPriv,
-    x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    { mode: 0o600 }
-  );
-  fs.writeFileSync(
-    files.edPriv,
-    ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
-    { mode: 0o600 }
-  );
-  fs.writeFileSync(
-    files.pub,
-    JSON.stringify(
-      {
-        from: ownerName,
-        x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
-        ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
-      },
-      null,
-      2
-    ) + '\n'
-  );
+  // 'wx' exclusive create for all three: the pre-check above is only a
+  // friendly early refusal; wx is what actually refuses a file (or a
+  // pre-planted symlink) that appears between check and write, so a
+  // private key can never be redirected or overwrite an existing file.
+  // On any failure, remove only the files this run already created --
+  // a half-written key set must not linger, and pre-existing files are
+  // never touched.
+  const created = [];
+  try {
+    fs.writeFileSync(
+      files.xPriv,
+      x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      { mode: 0o600, flag: 'wx' }
+    );
+    created.push(files.xPriv);
+    fs.writeFileSync(
+      files.edPriv,
+      ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      { mode: 0o600, flag: 'wx' }
+    );
+    created.push(files.edPriv);
+    fs.writeFileSync(
+      files.pub,
+      JSON.stringify(
+        {
+          from: ownerName,
+          x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+          ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }),
+        },
+        null,
+        2
+      ) + '\n',
+      { mode: 0o644, flag: 'wx' }
+    );
+    created.push(files.pub);
+  } catch (e) {
+    for (const file of created) {
+      try { fs.unlinkSync(file); } catch {}
+    }
+    throw e;
+  }
   return files;
 }
 
