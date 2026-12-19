@@ -20,7 +20,7 @@
 // MB_GROUP_AUTO_ROTATE (group mode, see client/groupwire.js)
 // No CLI parameters: an argument (e.g. --group) must fail loudly,
 // never be silently ignored while the message goes pairwise.
-if(process.argv.length>2){console.error('错误：send.js 不接受参数：'+process.argv.slice(2).join(' ')+'。用法: echo msg | node client/send.js（正文走 stdin，群发用 daemon.js send --group 或 MB_ROOM 群模式）');process.exit(1)}
+if(process.argv.length>2){console.error('错误：send.js 不接受参数（'+(process.argv.length-2)+' 个）。用法: echo msg | node client/send.js（正文走 stdin，群发用 daemon.js send --group 或 MB_ROOM 群模式）');process.exit(1)}
 const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
 const {loadKeysMulti,peersFromEnv,keysForPeer,encryptText}=require('./crypto');
 const visibility=require('./visibility');

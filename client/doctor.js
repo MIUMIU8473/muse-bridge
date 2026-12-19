@@ -2,7 +2,7 @@
 // Verifies local setup without printing secrets (topic/keys never shown).
 const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto');
 const {envBool}=require('./env-int');
-if(process.argv.length>2){console.error('错误：doctor.js 不接受参数：'+process.argv.slice(2).join(' ')+'。用法: node client/doctor.js（无参数，配置走 MB_* 环境变量）');process.exit(1)}
+if(process.argv.length>2){console.error('错误：doctor.js 不接受参数（'+(process.argv.length-2)+' 个）。用法: node client/doctor.js（无参数，配置走 MB_* 环境变量）');process.exit(1)}
 let fail=0,warns=0;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
 // warn = does not block self-service onboarding (guardian unset,

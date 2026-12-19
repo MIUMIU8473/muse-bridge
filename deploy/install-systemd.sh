@@ -3,7 +3,8 @@
 # Idempotent; never overwrites an existing env file.
 set -euo pipefail
 if [ $# -gt 0 ]; then
-  echo "错误：未知参数 $1（用法：bash deploy/install-systemd.sh，无参数）" >&2; exit 1
+  case "$1" in --*) _flag="${1%%=*}" ;; *) _flag="(非 flag 参数)" ;; esac
+  echo "错误：未知参数 $_flag（用法：bash deploy/install-systemd.sh，无参数）" >&2; exit 1
 fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"

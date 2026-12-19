@@ -42,7 +42,9 @@ const run = (args, env, input) => new Promise((resolve) => {
       { autostart: true, group: true, rotate: null });
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'periodic']),
       { autostart: false, group: true, rotate: 'periodic' });
-    assert.throws(() => parseSendArgs(['--bogus']), /未知参数/);
+    assert.throws(() => parseSendArgs(['--bogus=pasted-secret']),
+      (e) => /未知参数：--bogus/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
     assert.throws(() => parseSendArgs(['--rotate']), /--rotate/);
     assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
   });
@@ -65,12 +67,13 @@ const run = (args, env, input) => new Promise((resolve) => {
     visibility: ['visibility', 'status', 'peer', 'bogus-extra'],
     unknown: ['bogus-cmd'],
   })) extraRuns[name] = await run(args, extraEnv);
-  check('CLI extra args: fail naming token + full usage, supervise starts nothing', () => {
+  check('CLI extra args: fail by count + full usage, supervise starts nothing', () => {
     for (const name of ['ping', 'status', 'stop', 'supervise',
       'presence', 'visibility']) {
       const r = extraRuns[name];
       assert.strictEqual(r.code, 1, name + ': ' + r.stdout + r.stderr);
-      assert.ok(r.stderr.includes('多余参数：bogus-extra'),
+      assert.ok(r.stderr.includes('多余参数 1 个') &&
+        !r.stderr.includes('bogus-extra'),
         name + ': ' + r.stderr);
       assert.ok(r.stderr.includes('presence ready|working|blocked'),
         name + ': ' + r.stderr);

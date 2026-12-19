@@ -728,8 +728,9 @@ function parseSendArgs(args) {
       toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (!literal && args[i].startsWith('--')) {
       // A mistyped flag (--grup) used to be sent as message body.
-      const hint = suggestFlagName(args[i].slice(2), ['group', 'to']);
-      throw new Error('unknown flag ' + args[i] +
+      const flagName = args[i].split('=')[0];
+      const hint = suggestFlagName(flagName.slice(2), ['group', 'to']);
+      throw new Error('unknown flag ' + flagName +
         (hint ? ' (did you mean --' + hint + '?)' : '') +
         '; use -- before a body that starts with --, or - for stdin');
     } else {

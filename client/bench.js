@@ -3,8 +3,8 @@
 // 不打印 MB_TOPIC。MB_BROKER / HTTPS_PROXY 与 send/listen 相同。
 const mqtt = require('mqtt'), crypto = require('crypto');
 const { cliInt } = require('./env-int');
-if (process.argv.length > 3) { console.error('错误：bench.js 多余参数：' +
-  process.argv.slice(3).join(' ') + '。用法: node client/bench.js [次数]'); process.exit(1); }
+if (process.argv.length > 3) { console.error('错误：bench.js 多余参数 ' +
+  (process.argv.length - 3) + ' 个。用法: node client/bench.js [次数]'); process.exit(1); }
 const N = cliInt(process.argv[2] || '10', { min: 1, max: 100 });
 if (N === null) { console.error('错误：次数必须是1-100的整数'); process.exit(1); }
 const topic = 'mb-bench/' + crypto.randomBytes(12).toString('hex');
