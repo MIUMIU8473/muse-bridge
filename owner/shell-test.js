@@ -900,8 +900,8 @@ check('E3 unverified merge: category key, 60s anchored window, caps', () => {
   const a = MBView.aggregate(v, { now: Date.parse(at(200)) });
   assert.strictEqual(a.messageCount, 2 + 1 + 2 + 2 + 1);
   assert.strictEqual(a.undecryptableCount, 2 + 1 + 2 + 2);
-  assert.strictEqual(a.unackedCount, 3); // 2 pending + 1 ok only
-  assert.strictEqual(a.unreadCount, 3);
+  assert.strictEqual(a.unackedCount, 2); // 2 pending; ok row acked above
+  assert.strictEqual(a.unreadCount, 3); // 2 pending + 1 ok
   MBView.ingest(v, { from: 'evil9', id: 'e9', ts: at(180),
     status: 'unknown-sender' });
   MBView.ingest(v, { from: 'evil8', id: 'e8', ts: at(181),
