@@ -52,24 +52,40 @@ function createAuditLog(opts = {}) {
     opts.retentionDays !== undefined ? opts.retentionDays
       : env.MB_AUDIT_RETENTION_DAYS);
   const file = opts.file || defaultAuditFile(env);
+  const log = opts.log || console.error;
 
+  // Corrupt lines / invalid-ts entries are dropped by the next
+  // writeAll, so they must be logged (file + count, never content)
+  // at read/prune time, before that write — silently losing audit
+  // history is exactly what this log exists to prevent. After the
+  // write-back the damage is gone, so this does not repeat.
   function readAll() {
     let raw;
     try { raw = fs.readFileSync(file, 'utf8'); }
     catch (e) { if (e.code === 'ENOENT') return []; throw e; }
     const out = [];
+    let corrupt = 0;
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
-      try { out.push(JSON.parse(line)); } catch { /* skip corrupt line */ }
+      try { out.push(JSON.parse(line)); } catch { corrupt++; }
     }
+    if (corrupt)
+      log('警告：audit 文件有 ' + corrupt + ' 行损坏无法解析 (' + file +
+        ')，这些行将在下次写入时被丢弃，请人工检查');
     return out;
   }
   function prune(entries, now) {
     const cutoff = now - retentionDays * DAY_MS;
-    return entries.filter((e) => {
-      const ts = Date.parse(e.ts);
-      return Number.isFinite(ts) && ts >= cutoff;
+    let invalidTs = 0;
+    const kept = entries.filter((e) => {
+      const ts = Date.parse(e && e.ts);
+      if (!Number.isFinite(ts)) { invalidTs++; return false; }
+      return ts >= cutoff;
     });
+    if (invalidTs)
+      log('警告：audit 文件有 ' + invalidTs + ' 条记录时间戳无效 (' +
+        file + ')，将在下次写入时被丢弃，请人工检查');
+    return kept;
   }
   function writeAll(entries) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

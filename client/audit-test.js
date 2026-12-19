@@ -95,5 +95,38 @@ check('chmod failure logs with context, record still lands; wide tmp fixed', () 
   assert.strictEqual(log.list(NOW).length, 2);
 });
 
+check('corrupt lines + invalid ts logged with count before write-back drop', () => {
+  const f4 = path.join(tmp, 'audit-corrupt.jsonl');
+  const lines = [];
+  const log = createAuditLog({ file: f4, retentionDays: 30,
+    log: (s) => lines.push(String(s)) });
+  fs.writeFileSync(f4, [
+    JSON.stringify({ ts: new Date(NOW).toISOString(), type: 'owner-view' }),
+    '{broken SECRET-LINE',
+    JSON.stringify({ ts: 'not-a-date', type: 'owner-view' }),
+    '{also broken',
+  ].join('\n') + '\n');
+  const entries = log.list(NOW);
+  assert.strictEqual(entries.length, 1);
+  assert.strictEqual(lines.length, 2);
+  assert.match(lines[0], /2 行损坏/);
+  assert.ok(lines[0].includes(f4), lines[0]);
+  assert.match(lines[1], /1 条记录时间戳无效/);
+  assert.ok(!lines.join('\n').includes('SECRET-LINE'), lines.join('\n'));
+  // write-back dropped the damage: next read is clean and silent
+  assert.strictEqual(log.list(NOW).length, 1);
+  assert.strictEqual(lines.length, 2);
+  // log failure must not silently drop data: if the warning cannot
+  // be emitted, list throws before writeAll and the file is untouched
+  const damaged = JSON.stringify(
+    { ts: new Date(NOW).toISOString(), type: 'owner-view' }) +
+    '\n{broken again\n';
+  fs.writeFileSync(f4, damaged);
+  const badLog = createAuditLog({ file: f4, retentionDays: 30,
+    log: () => { throw new Error('log sink down'); } });
+  assert.throws(() => badLog.list(NOW), /log sink down/);
+  assert.strictEqual(fs.readFileSync(f4, 'utf8'), damaged);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`audit-test: ${passed} passed`);

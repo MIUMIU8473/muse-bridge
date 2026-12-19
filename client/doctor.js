@@ -186,6 +186,43 @@ try{
     ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
     if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
 }catch(e){ok('dedup persistence opens',false,e.message)}
+// --- visibility / audit state files parseable ---
+// Corrupt visibility = ownerVisible switch silently back to default
+// off; corrupt audit lines are dropped on next write. Both must be
+// visible here, counts/paths only, never file content.
+try{
+  const {visibilityFileFromEnv}=require('./visibility');
+  const vfile=visibilityFileFromEnv(process.env);
+  if(!fs.existsSync(vfile))ok('visibility 状态文件不存在（默认关）',true);
+  else{
+    try{
+      const d=JSON.parse(fs.readFileSync(vfile,'utf8'));
+      ok('visibility 状态文件可解析',!!(d&&typeof d==='object'&&d.peers&&typeof d.peers==='object'),
+        '结构不识别，ownerVisible 开关按默认关处理，人工检查 '+vfile);
+    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+(e.code||e.name)+'），开关按默认关处理，人工检查 '+vfile)}
+  }
+}catch(e){ok('visibility 状态文件可解析',false,e.message)}
+try{
+  if(process.env.MB_AUDIT==='0')ok('audit disabled (MB_AUDIT=0)',true);
+  else{
+    const {defaultAuditFile}=require('./audit');
+    const afile=defaultAuditFile(process.env);
+    if(!fs.existsSync(afile))ok('audit 文件不存在（尚无记录）',true);
+    else{
+      let corrupt=0,invalidTs=0,total=0;
+      for(const line of fs.readFileSync(afile,'utf8').split('\n')){
+        if(!line.trim())continue;
+        total++;
+        try{
+          const e=JSON.parse(line);
+          if(!Number.isFinite(Date.parse(e&&e.ts)))invalidTs++;
+        }catch{corrupt++}
+      }
+      ok('audit 文件可解析 ('+total+' 条)',corrupt===0&&invalidTs===0,
+        '损坏行 '+corrupt+'、时间戳无效 '+invalidTs+'，下次写入将被丢弃，人工检查 '+afile);
+    }
+  }
+}catch(e){ok('audit 文件可解析',false,e.message)}
 // --- daemon running? (warn only: one-shot send/listen still work) ---
 (async()=>{
   try{
