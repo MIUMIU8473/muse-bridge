@@ -735,6 +735,7 @@ function serve() {
     queuePollMsFromEnv } = require('./outbox');
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker, readLogLine } = require('./read');
   const groupwire = require('./groupwire');
+  const { DuplicateGate, FailureLogThrottle } = require('./reack');
   const presenceLib = require('./presence');
   const { envInt: strictEnvInt } = require('./env-int');
   const envInt = (name, d, min = 0) => strictEnvInt(process.env, name, d, { min });
@@ -775,6 +776,15 @@ function serve() {
   const dedup = new Dedup(1000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
     { file: process.env.MB_DEDUP_FILE ||
       path.join(path.dirname(keysDir), 'dedup.json') });
+  // Batch E2: duplicate re-ACK/read rate limit + group digest
+  // gate + inbound failure-log throttle (client/reack.js).
+  const dupGate = new DuplicateGate();
+  const failLog = new FailureLogThrottle();
+  const fail = (site, what, e) => {
+    const label = require('./broker').brokerErrLabel(e);
+    failLog.report(site + '|' + what + '|' + label,
+      what + '（' + label + '）');
+  };
   const socketPath = socketPathFromEnv();
   const startedAt = new Date().toISOString();
   let connected = false, flushing = null, flushAgain = false;
@@ -1120,20 +1130,46 @@ function serve() {
   }
   // Inbound room envelope: distribution applied+persisted before ACK,
   // room message to inbox then group ACK + read receipt. Duplicates
-  // re-ACK (and re-read for messages) without re-delivering.
+  // re-ACK (and re-read for messages) without re-delivering, rate
+  // limited per (id, from) with ack/read separate keys (batch E2).
+  // Group duplicate fast path needs an exact (id, from, digest)
+  // hit recorded at delivery; a miss (forged text, unknown id,
+  // restart) falls through to full verification and only a
+  // verified duplicate is replied to -- forged gets zero publish.
+  function replyGroupDuplicate(d, entry) {
+    // Refresh first (stamp-cached) so a rotated-out leaver does
+    // not keep earning replies off a stale approved list.
+    groupwire.refresh(group);
+    const approved = groupwire.approvedMembers(group) || [];
+    // Construct before consuming the rate slot: a payload-build
+    // failure must not burn the window. Ack/read independent.
+    if (entry.acked) {
+      let payload = null;
+      try { payload = groupAckPayload(d); }
+      catch (e) { fail('daemon-group', '警告：发送群 ACK 失败 (group ack, duplicate)', e); }
+      if (payload && dupGate.allow('ack', d.id, d.from, approved))
+        try { client.publish(topic, payload, { qos: 1 }); }
+        catch (e) { fail('daemon-group', '警告：发送群 ACK 失败 (group ack, duplicate)', e); }
+    }
+    if (entry.read && readEnabled) {
+      let payload = null;
+      try { payload = groupReadPayload(d); }
+      catch (e) { fail('daemon-group', '警告：发送群已读回执失败 (group read, duplicate)', e); }
+      if (payload && dupGate.allow('read', d.id, d.from, approved))
+        try { client.publish(topic, payload, { qos: 1 }); }
+        catch (e) { fail('daemon-group', '警告：发送群已读回执失败 (group read, duplicate)', e); }
+    }
+  }
   function handleGroup(d) {
-    const peek = groupwire.peekGroupPayload(d.text);
-    if (dedup.has(d.id)) {
-      try { client.publish(topic, groupAckPayload(d), { qos: 1 }); }
-      catch (e) { console.error('警告：发送群 ACK 失败 (group ack, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
-      if (readEnabled && peek && peek.kind === 'group-msg')
-        try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
-        catch (e) { console.error('警告：发送群已读回执失败 (group read, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
-      return;
+    const wasDuplicate = dedup.has(d.id);
+    if (wasDuplicate) {
+      const entry = dupGate.lookup(d.id, d.from, d.text);
+      if (entry && entry.kind === 'msg') { replyGroupDuplicate(d, entry); failLog.reset('daemon-group|'); return; }
+      // Digest miss: verify below; never reply on plaintext id.
     }
     let r;
     try { r = groupwire.handleGroupEnvelope(group, d); }
-    catch (e) { console.error('群消息处理失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+    catch (e) { fail('daemon-group', '群消息处理失败，不回 ACK', e); return; }
     // Stale distribution is signature-verified but not unwrapped, so
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true);
@@ -1142,6 +1178,15 @@ function serve() {
     // recording first would turn a crash/write failure into silent
     // loss (retry seen as duplicate, ACKed, never delivered).
     if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
+      // group-key duplicate is checked separately from messages:
+      // verified stale distribution gets a rate-limited ACK only,
+      // never a read receipt, never a second inbox notice.
+      if (wasDuplicate && r.kind === 'group-key-stale') {
+        dupGate.record(d.id, d.from, d.text, { acked: true, kind: 'group-key' });
+        replyGroupDuplicate(d, { acked: true, read: false });
+        failLog.reset('daemon-group|');
+        return;
+      }
       console.error('[群模式] 房间 ' + group.room + ' ' + (r.kind === 'group-key'
         ? '已应用 epoch ' + r.epoch + ' 群密钥（' + r.reason +
           '，成员 ' + r.members.join(',') + '）'
@@ -1151,21 +1196,36 @@ function serve() {
           writeInbox(r.from, '[group-key] room=' + group.room + ' epoch=' +
             r.epoch + ' reason=' + r.reason + ' members=' +
             r.members.join(','), group.room);
-        } catch (e) { console.error('群密钥通知写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+        } catch (e) { fail('daemon-group', '群密钥通知写 inbox 失败，不回 ACK', e); return; }
       }
       dedup.check(d.id);
+      dupGate.record(d.id, d.from, d.text,
+        { acked: true, kind: 'group-key' });
       client.publish(topic, groupAckPayload(d), { qos: 1 });
       syncPresenceSubscriptions();
       publishPresence();
+      failLog.reset('daemon-group|');
+      return;
+    }
+    if (wasDuplicate) {
+      // Verified duplicate (digest miss / restart): reply only,
+      // never re-deliver; backfill the digest entry first.
+      const entry = { acked: true, read: readEnabled };
+      dupGate.record(d.id, d.from, d.text, entry);
+      replyGroupDuplicate(d, entry);
+      failLog.reset('daemon-group|');
       return;
     }
     try { writeInbox(r.from, r.plain, group.room); }
-    catch (e) { console.error('群消息写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+    catch (e) { fail('daemon-group', '群消息写 inbox 失败，不回 ACK', e); return; }
     dedup.check(d.id);
+    dupGate.record(d.id, d.from, d.text,
+      { acked: true, read: readEnabled });
     client.publish(topic, groupAckPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+    failLog.reset('daemon-group|');
   }
 
   // lastPeerBinding tri-state (crypto.js peerBindingUpdate): only a
@@ -1236,7 +1296,7 @@ function serve() {
           meta: { id: d.id, requireBinding: requireBindingFromEnv(),
             maxAgeMs: innerMaxAgeFromEnv() } });
     } catch (e) {
-      console.error('解密/验签失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return;
+      fail('daemon-pairwise', '解密/验签失败，不回 ACK', e); return;
     }
     notePeerBinding(d, false, true);
     try {
@@ -1246,7 +1306,14 @@ function serve() {
         // Signed switch event: update per-peer state + audit
         // metadata, ACK, never write to inbox as a message.
         // Duplicate first: re-ACK without re-applying state/audit.
-        if (dedup.has(d.id)) { client.publish(topic, ackPayload(d), { qos: 1 }); return; }
+        if (dedup.has(d.id)) {
+          let payload = null;
+          try { payload = ackPayload(d); }
+          catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (visibility duplicate)', e); }
+          if (payload && dupGate.allow('ack', d.id, d.from, peers))
+            client.publish(topic, payload, { qos: 1 });
+          return;
+        }
         const ev = visibility.parseVisibilityChange(inner);
         // Strict load + monotonic apply: corrupt state or a failed
         // save must throw out to the handler below (no inbox, no
@@ -1278,26 +1345,38 @@ function serve() {
       try { isVis = JSON.parse(plain).type === 'visibility-change'; }
       catch { /* not JSON: plain message path */ }
       if (isVis) {
-        console.error('visibility-change 处理失败，不落 inbox 不回 ACK（' + require('./broker').brokerErrLabel(e) + '）');
+        fail('daemon-pairwise', 'visibility-change 处理失败，不落 inbox 不回 ACK', e);
         return;
       }
     }
     if (dedup.has(d.id)) {
-      client.publish(topic, ackPayload(d), { qos: 1 });
-      if (readEnabled)
-        try { client.publish(topic, readPayload(d), { qos: 1 }); }
-        catch (e) { console.error('警告：发送已读回执失败 (pairwise read, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
+      // Pairwise duplicates reach here only after decrypt/verify
+      // above, so no digest gate is needed; rate-limit the reply.
+      let ackP = null, readP = null;
+      try { ackP = ackPayload(d); }
+      catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (pairwise duplicate)', e); }
+      if (ackP && dupGate.allow('ack', d.id, d.from, peers))
+        client.publish(topic, ackP, { qos: 1 });
+      if (readEnabled) {
+        try { readP = readPayload(d); }
+        catch (e) { fail('daemon-pairwise', '警告：发送已读回执失败 (pairwise read, duplicate)', e); }
+        if (readP && dupGate.allow('read', d.id, d.from, peers))
+          try { client.publish(topic, readP, { qos: 1 }); }
+          catch (e) { fail('daemon-pairwise', '警告：发送已读回执失败 (pairwise read, duplicate)', e); }
+      }
+      failLog.reset('daemon-pairwise|');
       return;
     }
     // Record dedup only after the inbox write succeeds (see group
     // path): a failed write must stay retryable, never ACKed away.
     try { writeInbox(d.from, plain, null); }
-    catch (e) { console.error('消息写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+    catch (e) { fail('daemon-pairwise', '消息写 inbox 失败，不回 ACK', e); return; }
     dedup.check(d.id);
     client.publish(topic, ackPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+    failLog.reset('daemon-pairwise|');
   });
 
   // Publish write-ahead-queued items FIFO (pairwise: one item; group:

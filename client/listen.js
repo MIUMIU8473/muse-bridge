@@ -34,6 +34,7 @@ const {writeExclusiveDurable}=require('./atomic');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger,queuePollMsFromEnv}=require('./outbox');
 const {readReceiptsEnabled,pairwiseReadText,ReadTracker,readLogLine}=require('./read');
 const groupwire=require('./groupwire');
+const {DuplicateGate,FailureLogThrottle}=require('./reack');
 const crypto=require('crypto');
 const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
 if(process.argv.length>3){console.error('错误：listen.js 多余参数 '+(process.argv.length-3)+' 个。用法: node client/listen.js [timeout-seconds]');process.exit(1)}
@@ -89,6 +90,12 @@ function onReadReceipt(readId,from){
 // listener must still suppress replays of already-delivered ids.
 const dedup=new Dedup(1000,!envBool(process.env,'MB_DEDUP',true)?{}:
   {file:process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json')});
+// Batch E2 mirror of daemon: duplicate rate limit + group digest
+// gate + inbound failure-log throttle (client/reack.js).
+const dupGate=new DuplicateGate();
+const failLog=new FailureLogThrottle();
+const fail=(site,what,e)=>{const label=require('./broker').brokerErrLabel(e);
+  failLog.report(site+'|'+what+'|'+label,what+'（'+label+'）')};
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),opts);
@@ -157,16 +164,16 @@ client.on('message',(t,m)=>{
   // Group mode accepts any approved member, pairwise only MB_PEER
   // (groupwire additionally checks the approved-member list).
   const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
-  if(bad){console.error('丢弃不合法信封：'+bad);return}
+  if(bad){failLog.report('listen-envelope|'+bad,'丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
   if(group)return handleGroup(d);
   let plain; try{plain=visibility.decryptPrivateMessage(d.text,{keys,self,from:d.from,
     meta:{id:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()}})}
-  catch(e){console.error('解密/验签失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}
+  catch(e){fail('listen-pairwise','解密/验签失败，不回 ACK',e);return}
   try{const inner=JSON.parse(plain);
     if(inner&&(inner.type==='ack'||inner.type==='read'))return;
     if(inner&&inner.type==='visibility-change'){
-      if(dedup.has(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
+      if(dedup.has(d.id)){let pl=null;try{pl=ackPayload(d)}catch(e){fail('listen-pairwise','警告：发送 ACK 失败（visibility duplicate）',e)}if(pl&&dupGate.allow('ack',d.id,d.from,peers))client.publish(topic,pl,{qos:1});failLog.reset('listen-pairwise|');return}
       const ev=visibility.parseVisibilityChange(inner);
       const file=visibility.visibilityFileFromEnv();
       const state=visibility.loadVisibilityState(file,{strict:true});
@@ -184,15 +191,21 @@ client.on('message',(t,m)=>{
       return;
     }
     if(inner&&inner.type==='msg')plain=inner.body;
-  }catch(e){let isVis=false;try{isVis=JSON.parse(plain).type==='visibility-change'}catch{}if(isVis){console.error('visibility-change 处理失败，不落 inbox 不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}}
+  }catch(e){let isVis=false;try{isVis=JSON.parse(plain).type==='visibility-change'}catch{}if(isVis){fail('listen-pairwise','visibility-change 处理失败，不落 inbox 不回 ACK',e);return}}
   if(dedup.has(d.id)){
-    client.publish(topic,ackPayload(d),{qos:1});
-    if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
+    // Verified above (decrypt first): rate-limit the reply only.
+    let ackP=null,readP=null;
+    try{ackP=ackPayload(d)}catch(e){fail('listen-pairwise','警告：发送 ACK 失败（duplicate）',e)}
+    if(ackP&&dupGate.allow('ack',d.id,d.from,peers))client.publish(topic,ackP,{qos:1});
+    if(readEnabled){try{readP=readPayload(d)}catch(e){fail('listen-pairwise','警告：发送已读回执失败（duplicate）',e)}
+      if(readP&&dupGate.allow('read',d.id,d.from,peers))try{client.publish(topic,readP,{qos:1})}catch(e){fail('listen-pairwise','警告：发送已读回执失败（duplicate）',e)}}
+    failLog.reset('listen-pairwise|');
     return;
   }
   // Dedup recorded inside deliver after the inbox write succeeds:
   // recording first would ACK away a crash/write failure as a dup.
-  deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null,()=>dedup.check(d.id));
+  deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null,
+    ()=>{dedup.check(d.id);dupGate.record(d.id,d.from,d.text,{acked:true,read:readEnabled});failLog.reset('listen-pairwise|')});
 });
 function deliver(from,plain,makeAck,makeRead,onWritten){
   stopping=true; // flush finishes its current round, starts no new item
@@ -230,40 +243,71 @@ function deliver(from,plain,makeAck,makeRead,onWritten){
     catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）');proceed()}
   }
 }
+function replyGroupDuplicate(d,entry){
+  groupwire.refresh(group); // stamp-cached; leaver drops out
+  const approved=groupwire.approvedMembers(group)||[];
+  // Construct before consuming the rate slot; ack/read independent.
+  if(entry.acked){
+    let payload=null;
+    try{payload=groupAckPayload(d)}catch(e){fail('listen-group','警告：发送群 ACK 失败（duplicate）',e)}
+    if(payload&&dupGate.allow('ack',d.id,d.from,approved))
+      try{client.publish(topic,payload,{qos:1})}catch(e){fail('listen-group','警告：发送群 ACK 失败（duplicate）',e)}
+  }
+  if(entry.read&&readEnabled){
+    let payload=null;
+    try{payload=groupReadPayload(d)}catch(e){fail('listen-group','警告：发送已读回执失败（duplicate）',e)}
+    if(payload&&dupGate.allow('read',d.id,d.from,approved))
+      try{client.publish(topic,payload,{qos:1})}catch(e){fail('listen-group','警告：发送已读回执失败（duplicate）',e)}
+  }
+}
 function handleGroup(d){
   // Duplicate envelope (retry after a lost ACK): re-ACK, never
-  // re-deliver or re-apply. Checked before handling because a
-  // duplicate distribution would otherwise fail as stale.
-  if(dedup.has(d.id)){
-    client.publish(topic,groupAckPayload(d),{qos:1});
-    // Re-send the read receipt too (it may have been the lost one);
-    // receivers dedup by member. A duplicate distribution gets no
-    // receipt: peek the kind first.
-    const peek=groupwire.peekGroupPayload(d.text);
-    if(readEnabled&&peek&&peek.kind==='group-msg')
-      try{client.publish(topic,groupReadPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
-    return;
+  // re-deliver or re-apply. Fast path only on an exact
+  // (id, from, digest) hit for a delivered message; a miss
+  // (forged/unknown/restart) verifies first and only a verified
+  // duplicate is replied to -- forged gets zero publish.
+  // group-key duplicates always re-verify (stale path persists).
+  const wasDuplicate=dedup.has(d.id);
+  if(wasDuplicate){
+    const entry=dupGate.lookup(d.id,d.from,d.text);
+    if(entry&&entry.kind==='msg'){replyGroupDuplicate(d,entry);failLog.reset('listen-group|');return}
   }
   let r;
   try{r=groupwire.handleGroupEnvelope(group,d)}
-  catch(e){console.error('群消息处理失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}
+  catch(e){fail('listen-group','群消息处理失败，不回 ACK',e);return}
   if(r.kind==='ack'||r.kind==='read'){
     // tracker normally consumes these first; never ACK either.
     if(r.kind==='read')onReadReceipt(r.read_id,r.from);
     return;
   }
   if(r.kind==='group-key'||r.kind==='group-key-stale'){
+    if(wasDuplicate&&r.kind==='group-key-stale'){
+      dupGate.record(d.id,d.from,d.text,{acked:true,kind:'group-key'});
+      replyGroupDuplicate(d,{acked:true,read:false});
+      failLog.reset('listen-group|');
+      return;
+    }
     // Distribution applied+persisted (or already held): ACK so the
     // rotator's queue drops it, then keep listening for a message.
     console.error('[群模式] 房间 '+group.room+' '+(r.kind==='group-key'
       ?'已应用 epoch '+r.epoch+' 群密钥（'+r.reason+'，成员 '+r.members.join(',')+'）'
       :'已持有 epoch '+r.epoch+' 群密钥，重复分发'));
     dedup.check(d.id);
+    dupGate.record(d.id,d.from,d.text,{acked:true,kind:'group-key'});
     client.publish(topic,groupAckPayload(d),{qos:1});
+    failLog.reset('listen-group|');
+    return;
+  }
+  if(wasDuplicate){
+    const entry={acked:true,read:readEnabled};
+    dupGate.record(d.id,d.from,d.text,entry);
+    replyGroupDuplicate(d,entry);
+    failLog.reset('listen-group|');
     return;
   }
   deliver(r.from,r.plain,()=>groupAckPayload(d),
-    readEnabled?()=>groupReadPayload(d):null,()=>dedup.check(d.id));
+    readEnabled?()=>groupReadPayload(d):null,
+    ()=>{dedup.check(d.id);dupGate.record(d.id,d.from,d.text,{acked:true,read:readEnabled});failLog.reset('listen-group|')});
 }
 client.on('error',e=>{
   if(!connected){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
