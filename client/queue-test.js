@@ -162,6 +162,13 @@ try{
   assert.strictEqual(chmodQ.size,1);
   ok('chmod failure logs with context, enqueue still lands');
 
+  // New queue directory is created 0700 (existing dirs untouched).
+  const nestedFile=path.join(dir,'nested','queue.json');
+  const nestedQ=new OfflineQueue(nestedFile);
+  nestedQ.enqueue({text:'cipher-nested'},{id:'mn'});
+  assert.strictEqual(fs.statSync(path.dirname(nestedFile)).mode&0o777,0o700);
+  ok('new queue directory created 0700');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

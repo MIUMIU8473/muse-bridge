@@ -63,7 +63,7 @@ class OfflineQueue{
     }
   }
   _persist(){
-    fs.mkdirSync(path.dirname(this.file),{recursive:true});
+    fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
     const {tmp,fd}=openTmpExclusive(this.file,0o600);
     try{
       fs.writeSync(fd,JSON.stringify({version:1,items:this.items,dead:this.dead}));
@@ -77,7 +77,7 @@ class OfflineQueue{
     fs.renameSync(tmp,this.file);
   }
   _withLock(fn){
-    fs.mkdirSync(path.dirname(this.file),{recursive:true});
+    fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
     const lock=this.file+'.lock', deadline=Date.now()+this.lockTimeoutMs;
     let fd=null;
     while(fd===null){
