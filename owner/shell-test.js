@@ -768,4 +768,91 @@ check('web supervisor heartbeat clamped in stale判定+文案', () => {
   }
 });
 
-console.log(`shell-test: ${passed} passed`);
+check('placeholder upgrades to plaintext, ack/read preserved+backfilled', () => {
+  const v = MBView.createViewModel({ members: ['mua', 'taotao', 'owner'] });
+  const MID = 'AAAAAAAA-1111-4222-8333-444444444444';
+  // ack arrives before the message; placeholder lands; read
+  // attaches to the placeholder; redelivery with the key (and a
+  // case-flipped id) upgrades the same row to plaintext.
+  MBView.ingest(v, { from: 'taotao', id: 'ack1', ts: T('01'), status: 'ok',
+    inner: { type: 'ack', ackId: MID.toLowerCase() } });
+  MBView.ingest(v, { from: 'mua', id: MID, ts: T('02'),
+    status: 'group-unknown-epoch', epoch: 6 });
+  MBView.ingest(v, { from: 'taotao', id: 'read1', ts: T('03'), status: 'ok',
+    inner: { type: 'read', readId: MID } });
+  const up = MBView.ingest(v, { from: 'mua', id: MID.toLowerCase(),
+    ts: T('02'), status: 'ok', inner: { type: 'msg', body: '明文到了' } });
+  const rows = v.messages.filter((m) => m.body === '明文到了');
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(up.decrypt, 'ok');
+  assert.deepStrictEqual([...up.ackBy], ['taotao']); // backfilled
+  assert.deepStrictEqual([...up.readBy], ['taotao']); // preserved
+  assert.strictEqual(v.messages.filter(
+    (m) => m.failureCategory === 'unknown-epoch').length, 0);
+  // Verified row is never overwritten by a later failure/forgery.
+  assert.strictEqual(MBView.ingest(v, { from: 'mua', id: MID, ts: T('04'),
+    status: 'error', error: 'signature verify failed' }), null);
+  assert.strictEqual(up.body, '明文到了');
+  // Forged error placeholder first, real ok later still upgrades;
+  // a different sender cannot upgrade someone else's placeholder.
+  MBView.ingest(v, { from: 'mua', id: 'f1', ts: T('05'), status: 'error',
+    error: 'signature verify failed' });
+  // Unverified placeholder from is unauthenticated: it cannot
+  // squat the mid — a verified ok from the real sender upgrades.
+  const real = MBView.ingest(v, { from: 'taotao', id: 'f1', ts: T('06'),
+    status: 'ok', inner: { type: 'msg', body: '真消息' } });
+  assert.strictEqual(real.body, '真消息');
+  assert.strictEqual(real.decrypt, 'ok');
+});
+
+check('ack/read before target backfill; non-msg ok cannot upgrade', () => {
+  const v = MBView.createViewModel({ members: ['mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'taotao', id: 'a9', ts: T('01'), status: 'ok',
+    inner: { type: 'ack', ackId: 't9' } });
+  MBView.ingest(v, { from: 'taotao', id: 'r9', ts: T('02'), status: 'ok',
+    inner: { type: 'read', readId: 't9' } });
+  const target = MBView.ingest(v, { from: 'mua', id: 't9', ts: T('03'),
+    status: 'ok', inner: { type: 'msg', body: '后到正文' } });
+  assert.deepStrictEqual([...target.ackBy], ['taotao']);
+  assert.deepStrictEqual([...target.readBy], ['taotao']);
+  // Placeholder + same-mid ok ack: refused, placeholder intact,
+  // real msg still upgrades afterwards.
+  MBView.ingest(v, { from: 'mua', id: 'p9', ts: T('04'),
+    status: 'group-unknown-epoch', epoch: 6 });
+  assert.strictEqual(MBView.ingest(v, { from: 'mua', id: 'p9', ts: T('05'),
+    status: 'ok', inner: { type: 'ack', ackId: 'p9' } }), null);
+  const up = MBView.ingest(v, { from: 'mua', id: 'p9', ts: T('04'),
+    status: 'ok', inner: { type: 'msg', body: '升级明文' } });
+  assert.strictEqual(up.body, '升级明文');
+  assert.deepStrictEqual([...up.ackBy], []); // no self-ack
+});
+
+(async () => {
+  // Serial order despite out-of-order completion; count/byte caps
+  // drop the new arrival and count it; a throwing task does not
+  // break the chain; dropped tasks never run.
+  const order = [];
+  let dropNotice = 0;
+  const q = MBView.createInboundQueue({ maxItems: 3, maxBytes: 100,
+    onDrop: (n) => { dropNotice = n; } });
+  const slow = (name, ms) => () => new Promise((res) =>
+    setTimeout(() => { order.push(name); res(); }, ms));
+  assert.strictEqual(q.push(10, slow('a', 30)), true);
+  assert.strictEqual(q.push(10, slow('b', 0)), true);
+  assert.strictEqual(q.push(10, () => { throw new Error('boom'); }), true);
+  assert.strictEqual(q.push(10, slow('dropped-count', 0)), false);
+  await q.idle();
+  assert.deepStrictEqual(order, ['a', 'b']);
+  assert.strictEqual(dropNotice, 1);
+  assert.strictEqual(q.snapshot().dropped, 1);
+  assert.strictEqual(q.snapshot().pending, 0);
+  // Byte cap: one 60-byte task in flight, next 60 exceeds 100.
+  const q2 = MBView.createInboundQueue({ maxItems: 128, maxBytes: 100 });
+  assert.strictEqual(q2.push(60, slow('x', 20)), true);
+  assert.strictEqual(q2.push(60, slow('dropped-bytes', 0)), false);
+  await q2.idle();
+  assert.deepStrictEqual(order, ['a', 'b', 'x']);
+  passed++;
+  console.log('ok - inbound queue serial order, caps drop-new counted');
+  console.log(`shell-test: ${passed} passed`);
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -127,6 +127,7 @@
   <button id="connectBtn" type="button">连接并查看</button>
   <button id="disconnectBtn" type="button" class="secondary" disabled>断开</button>
   <span id="status">未连接</span>
+  <span id="dropNotice" class="note"></span>
 </div>
 
 <div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
@@ -508,12 +509,79 @@ const MBView = (() => {
       String(a.ts || '').localeCompare(String(b.ts || '')) ||
       String(a.mid || '').localeCompare(String(b.mid || '')));
   }
+  // Serial inbound queue (batch E1): onMessage used to fire async
+  // handlers concurrently, so a group-key still decrypting could
+  // lose to the message needing it (unknown-epoch placeholder) and
+  // ack/read could land before their target. Tasks now run one at
+  // a time in arrival order. Pending (queued + running) is capped
+  // by count and bytes; overflow drops the NEW arrival, keeping
+  // the queued order intact, and counts the drop — the caller
+  // surfaces the count, never the dropped content or id. A dropped
+  // task never runs, so it triggers no ack/read association. A
+  // throwing task never breaks the chain.
+  const MAX_INBOUND_PENDING = 128, MAX_INBOUND_BYTES = 8 * 1024 * 1024;
+  function createInboundQueue(opts) {
+    const o = opts || {};
+    const maxItems = o.maxItems ?? MAX_INBOUND_PENDING;
+    const maxBytes = o.maxBytes ?? MAX_INBOUND_BYTES;
+    let chain = Promise.resolve(), pending = 0, bytes = 0, dropped = 0;
+    return {
+      push(n, task) {
+        const size = Math.max(0, Number(n) || 0);
+        if (pending >= maxItems || bytes + size > maxBytes) {
+          dropped++;
+          if (o.onDrop) try { o.onDrop(dropped); } catch {}
+          return false;
+        }
+        pending++; bytes += size;
+        chain = chain.then(task).catch(() => {}).finally(() => {
+          pending--; bytes -= size;
+        });
+        return true;
+      },
+      snapshot() { return { pending, bytes, dropped }; },
+      idle() { return chain; },
+    };
+  }
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  // Message-id comparison key: UUIDs compare lowercase (a
+  // case-flipped replay is the same message, matching the dedup
+  // gate); other ids compare exactly.
+  function midKey(mid) {
+    return typeof mid === 'string' && UUID_RE.test(mid)
+      ? mid.toLowerCase() : mid;
+  }
   // event: decryptForOwner result {from,id,ts,status,inner,epoch,members,
   // error,recipients}. Returns the stored message, or null for duplicates.
   function ingest(vm, ev) {
     if (!ev || !ev.from) return null;
     const mid = ev.id || null;
-    if (mid && vm.messages.some((m) => m.mid === mid)) return null;
+    // Same-mid handling: a verified (decrypt ok) row is never
+    // overwritten. A placeholder row (unknown-epoch/unconfigured/
+    // failed) is upgraded in place when the same sender's event
+    // later verifies ok — key arrived, redelivery decrypts — so
+    // the plaintext is not permanently lost behind the placeholder;
+    // ackBy/readBy gathered meanwhile are preserved at the tail.
+    let upgrade = null;
+    if (mid) {
+      const existing = vm.messages.find(
+        (m) => m.mid && midKey(m.mid) === midKey(mid));
+      if (existing) {
+        // Only a verified ok *message* upgrades, and only a
+        // placeholder: other ok kinds (ack/join/visibility) with
+        // the same mid are refused whole, zero side effects. A
+        // verified placeholder (unknown-epoch/unconfigured, signed
+        // before the key check) keeps its sender gate; an
+        // unverified placeholder's from is unauthenticated, so it
+        // must not squat the mid against the real sender.
+        const verifiedPlaceholder = existing.decrypt === 'pending';
+        if (existing.decrypt !== 'ok' && ev.status === 'ok' &&
+            ev.inner && ev.inner.type === 'msg' &&
+            (!verifiedPlaceholder || existing.from === ev.from))
+          upgrade = existing;
+        else return null;
+      }
+    }
     const member = ensureMember(vm, ev.from);
     if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
     const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
@@ -523,14 +591,16 @@ const MBView = (() => {
     if (ev.status === 'ok' && ev.inner && ev.inner.type === 'ack') {
       msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
               body: 'ack 已确认' };
-      const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
-      if (target && target.ackBy.length < MAX_VIEW_ACKERS &&
+      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      if (target && target.from !== ev.from &&
+          target.ackBy.length < MAX_VIEW_ACKERS &&
           !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
     } else if (ev.status === 'ok' && ev.inner && ev.inner.type === 'read') {
       msg = { ...base, kind: 'read', ackFor: ev.inner.readId || null,
               body: 'read 已读' };
-      const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
-      if (target && target.readBy.length < MAX_VIEW_ACKERS &&
+      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      if (target && target.from !== ev.from &&
+          target.readBy.length < MAX_VIEW_ACKERS &&
           !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
     } else if (ev.status === 'group-key' || ev.status === 'group-key-stale') {
       if (ev.epoch) vm.epoch = ev.epoch;
@@ -698,8 +768,27 @@ const MBView = (() => {
                 ? 'signature-verify-failed' : 'decrypt-failed',
               body: '[解密/验签失败：' + errText + ']' };
     }
-    vm.messages.push(msg);
-    if (vm.messages.length > 500) vm.messages.splice(0, vm.messages.length - 500);
+    if (upgrade) {
+      const ackBy = upgrade.ackBy, readBy = upgrade.readBy;
+      Object.assign(upgrade, msg, { ackBy, readBy });
+      msg = upgrade;
+    } else {
+      vm.messages.push(msg);
+      if (vm.messages.length > 500)
+        vm.messages.splice(0, vm.messages.length - 500);
+    }
+    // ack/read that arrived before their target (or while it was
+    // a placeholder) backfill onto it now that it exists/upgraded.
+    if (msg.mid && msg.kind === 'msg') {
+      for (const m of vm.messages) {
+        if (!m.ackFor || midKey(m.ackFor) !== midKey(msg.mid)) continue;
+        const list = m.kind === 'ack' ? msg.ackBy
+          : m.kind === 'read' ? msg.readBy : null;
+        if (list && m.from !== msg.from &&
+            list.length < MAX_VIEW_ACKERS &&
+            !list.includes(m.from)) list.push(m.from);
+      }
+    }
     sortMessages(vm);
     return msg;
   }
@@ -1117,6 +1206,7 @@ const MBView = (() => {
                                          : m.kind === kind)));
   }
   return { PRESENCE_STATES, MESSAGE_KINDS, createViewModel, ingest,
+           createInboundQueue,
            setPresence, snapshot, createPresenceTracker,
            visibilityLabel, pruneAudit, supervisorLabel, presenceLabel,
            bindingLabel, pendingJoins, joinLabel,
@@ -1258,6 +1348,7 @@ const seenIds = new Set();
 // seenIds only after a verified outcome (see onRawMessage).
 const inFlightIds = new Set();
 let client = null;
+let connectGen = 0, presenceTimer = null;
 let groupState = null; // survives reconnects in this page; reload clears it
 
 function setStatus(text, cls) {
@@ -1566,6 +1657,7 @@ $('connectBtn').addEventListener('click', async () => {
     $('connectBtn').disabled = true;
     $('disconnectBtn').disabled = false;
     setStatus('连接中…');
+    $('dropNotice').textContent = '';
     const tracker = MBView.createPresenceTracker({});
     const presenceByTopic = new Map();
     let presenceEpoch = -1;
@@ -1592,19 +1684,33 @@ $('connectBtn').addEventListener('click', async () => {
       }
       renderShell();
     };
+    // All inbound (presence + messages) runs through one serial
+    // queue in arrival order, capped pending 128 / 8MB; overflow
+    // drops the new arrival and shows only the drop count.
+    const gen = ++connectGen;
+    if (presenceTimer) clearInterval(presenceTimer);
+    const inbound = MBView.createInboundQueue({
+      onDrop: (n) => {
+        if (gen !== connectGen) return;
+        $('dropNotice').textContent =
+          '入站积压超限，已丢弃 ' + n + ' 条新到消息（保序，内容未展示）';
+      } });
     client = new MqttWsClient(ctx.broker, ctx.topic,
-      async (raw, topicName) => {
-        if (presenceByTopic.has(topicName)) {
-          const member = presenceByTopic.get(topicName);
-          try {
-            const rec = await MB.verifyPresence(raw,
-              ctx.members.get(member).ed25519, member, ctx.room);
-            if (tracker.apply(rec)) applyPresence();
-          } catch { /* unverified presence never counts */ }
-          return;
-        }
-        await onRawMessage(raw, ctx);
-        refreshPresence(); // epoch may have rotated
+      (raw, topicName) => {
+        inbound.push(new TextEncoder().encode(raw).length, async () => {
+          if (gen !== connectGen) return; // stale connection queue
+          if (presenceByTopic.has(topicName)) {
+            const member = presenceByTopic.get(topicName);
+            try {
+              const rec = await MB.verifyPresence(raw,
+                ctx.members.get(member).ed25519, member, ctx.room);
+              if (tracker.apply(rec)) applyPresence();
+            } catch { /* unverified presence never counts */ }
+            return;
+          }
+          await onRawMessage(raw, ctx);
+          refreshPresence(); // epoch may have rotated
+        });
       },
       (state, text) => {
         setStatus(text, state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
@@ -1615,7 +1721,7 @@ $('connectBtn').addEventListener('click', async () => {
       });
     client.connect();
     refreshPresence();
-    setInterval(applyPresence, 15000); // suspect/offline transitions
+    presenceTimer = setInterval(applyPresence, 15000); // suspect/offline
   } catch (e) {
     setStatus('错误：' + e.message, 'err');
     $('connectBtn').disabled = false;
@@ -1623,6 +1729,8 @@ $('connectBtn').addEventListener('click', async () => {
   }
 });
 $('disconnectBtn').addEventListener('click', () => {
+  connectGen++; // invalidate queued inbound from this connection
+  if (presenceTimer) clearInterval(presenceTimer);
   if (client) client.disconnect();
   $('connectBtn').disabled = false;
   $('disconnectBtn').disabled = true;
