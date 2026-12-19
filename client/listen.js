@@ -55,7 +55,6 @@ else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误�
 let queue=null;
 try{
   queue=openQueue(process.env,keysDir);
-  if(queue&&queue.corruptBackup)console.error('警告：离线队列文件损坏，已隔离到 '+queue.corruptBackup+'，从空队列继续');
 }catch(e){console.error('警告：离线队列不可用（'+e.message+'），本次监听不重发队列消息');queue=null}
 function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
