@@ -693,10 +693,76 @@ check('view bounds: members/joinRequests refuse-new, audit trims oldest', () => 
   assert.strictEqual(pruned[0].n, 1); // oldest trimmed
   assert.strictEqual(pruned[pruned.length - 1].n, 10000); // newest kept
 
-  // seenIds guard: only UUID-shaped ids enter the dedup set.
-  assert.ok(html.includes('seenIds.add(env.id)'));
-  assert.ok(/0-9a-f\]\{8\}.*seenIds\.has/s.test(html),
-    'seenIds gated on UUID shape');
+  // seenIds guard (source-level; onRawMessage is page wiring, not
+  // exported): the UUID gate must wrap seenIds.add, and decrypt
+  // must follow outside the gate so non-UUID ids still decrypt.
+  const rawFn = html.slice(html.indexOf('async function onRawMessage'),
+    html.indexOf("$('connectBtn')"));
+  assert.ok(/if \(typeof env\.id === 'string' &&[\s\S]*?test\(env\.id\)\) \{[\s\S]*?seenIds\.has\(env\.id\)[\s\S]*?seenIds\.add\(env\.id\)[\s\S]*?\}[\s\S]*?await MB\.decryptForOwner/.test(rawFn),
+    'seenIds UUID-gated, non-UUID falls through to decrypt');
+});
+
+
+check('ackBy/readBy cap at 256 distinct, no double count (behavioral)', () => {
+  // Separate view models per kind: 257 ack + 257 read envelopes
+  // would exceed the 500-message view cap and evict the target.
+  for (const [kind, field, idField] of
+      [['ack', 'ackBy', 'ackId'], ['read', 'readBy', 'readId']]) {
+    const v = MBView.createViewModel({});
+    MBView.ingest(v, { from: 'sender', id: 'm1', ts: T('01'), status: 'ok',
+      inner: { type: 'msg', body: 'x' } });
+    for (let i = 0; i <= 256; i++)
+      MBView.ingest(v, { from: 'p' + i, id: kind + i, ts: T('02'),
+        status: 'ok', inner: { type: kind, [idField]: 'm1' } });
+    const msg = v.messages.find((x) => x.mid === 'm1');
+    assert.strictEqual(msg[field].length, 256, kind);
+    assert.ok(!msg[field].includes('p256'), kind);
+    // Re-feed existing + overflow, fresh envelope ids: no dup/entry.
+    MBView.ingest(v, { from: 'p0', id: kind + '-again', ts: T('04'),
+      status: 'ok', inner: { type: kind, [idField]: 'm1' } });
+    MBView.ingest(v, { from: 'p256', id: kind + '-over', ts: T('04'),
+      status: 'ok', inner: { type: kind, [idField]: 'm1' } });
+    assert.strictEqual(msg[field].length, 256, kind);
+    assert.strictEqual(msg[field].filter((x) => x === 'p0').length, 1, kind);
+  }
+  // View layer accepts a non-UUID mid (decrypt-side proof is in
+  // web-group-test; onRawMessage routing is the source guard above).
+  const v2 = MBView.createViewModel({});
+  const stored = MBView.ingest(v2, { from: 'mua', id: 'not-a-uuid',
+    ts: T('01'), status: 'ok', inner: { type: 'msg', body: 'hi' } });
+  assert.ok(stored && stored.mid === 'not-a-uuid' && stored.body === 'hi');
+});
+
+check('web supervisor heartbeat clamped in stale判定+文案', () => {
+  const now = Date.parse(T('10'));
+  const mk = (heartbeatMs) => {
+    const tr = MBView.createPresenceTracker({});
+    tr.apply({ from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
+      ts: T('10'), epoch: 5, supervisor: { supervised: true,
+        consecutiveRestarts: 0, totalRestarts: 1, gaveUp: false,
+        lastExit: null, heartbeatMs, updatedAt: T('10') } }, now);
+    return tr;
+  };
+  // Absurd claim: stale past 3x60s=180s, label says 180s not a day.
+  let tr = mk(86400000);
+  assert.strictEqual(tr.evaluate('mua', now + 180000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', now + 180001).supervisorStale, true);
+  assert.match(MBView.supervisorLabel(
+    { supervisor: tr.evaluate('mua', now).supervisor,
+      supervisorStale: true }), /180s/);
+  // Tiny claim clamps up: stale past 3x1s=3s, label 3s.
+  tr = mk(200);
+  assert.strictEqual(tr.evaluate('mua', now + 3000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', now + 3001).supervisorStale, true);
+  assert.match(MBView.supervisorLabel(
+    { supervisor: tr.evaluate('mua', now).supervisor,
+      supervisorStale: true }), /超过 3s/);
+  // Non-integer/negative: unknown cadence, 45s default boundary.
+  for (const bad of [-5, 1.5, '15000', null]) {
+    tr = mk(bad);
+    assert.strictEqual(tr.evaluate('mua', now + 45000).supervisorStale, false);
+    assert.strictEqual(tr.evaluate('mua', now + 45001).supervisorStale, true);
+  }
 });
 
 console.log(`shell-test: ${passed} passed`);

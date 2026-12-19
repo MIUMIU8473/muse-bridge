@@ -39,7 +39,13 @@ function supervisorConfigFromEnv(env = process.env) {
     // the supervisor lives (stable run AND backoff wait), so staleness
     // can be judged from updatedAt alone. 15s write, 45s stale = 3
     // cycles of slack against a missed write / clock jitter.
-    heartbeatMs: int('MB_SUPERVISOR_HEARTBEAT_MS', 15000, 1),
+    // Clamped, not rejected: a legal integer outside 1000..60000 is
+    // pulled to the bound (envInt alone would fall back to default
+    // or pass an absurd value through); an illegal literal still
+    // falls back to 15000 via envInt. An unclamped huge heartbeat
+    // would mask supervisor staleness for as long as it claims.
+    heartbeatMs: Math.min(60000, Math.max(1000,
+      int('MB_SUPERVISOR_HEARTBEAT_MS', 15000, 1))),
     // Broker watchdog: restart a daemon that has been unhealthy
     // (not brokerConnected+subscribed) for watchdogMs AND whose
     // recovery attempts have stopped advancing for

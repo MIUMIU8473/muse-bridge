@@ -187,5 +187,17 @@ try {
     const parse = src.indexOf('parseEnvelope(message.toString())');
     assert.ok(cap >= 0 && parse > cap, 'owner 1MB cap before parse');
   });
+  check('owner watch dedup UUID-gated before decrypt, id preserved', () => {
+    // watch() is not exported: source guard for the gate placement,
+    // behavioral check that parseEnvelope keeps a non-UUID id for
+    // display/audit (only dedup entry is gated).
+    const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
+    const gate = src.indexOf(
+      'if (uuidOrNull(envelope.id) && !dedup.check(envelope.id)) return;');
+    const decrypt = src.indexOf('decryptForOwner(envelope', gate);
+    assert.ok(gate >= 0 && decrypt > gate, 'UUID gate before decrypt');
+    assert.strictEqual(owner.parseEnvelope(JSON.stringify(
+      { from: 'mua', id: 'not-a-uuid', text: 'x' })).id, 'not-a-uuid');
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

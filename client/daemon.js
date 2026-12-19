@@ -582,8 +582,13 @@ function readSupervisorStatus(socketPath, env = process.env) {
       ? st.degradedReason : null,
     intentionalStop: !!st.intentionalStop,
     stopReason: typeof st.stopReason === 'string' ? st.stopReason : null,
-    heartbeatMs: st.config && Number.isInteger(st.config.heartbeatMs)
-      ? st.config.heartbeatMs : null,
+    // Negative/non-integer state-file values become null (unknown):
+    // passing a negative through would make signPresence throw and
+    // stop the whole presence heartbeat. Positive values are
+    // clamped again in normalizeSupervisor.
+    heartbeatMs: st.config && Number.isInteger(st.config.heartbeatMs) &&
+        st.config.heartbeatMs > 0
+      ? Math.min(60000, Math.max(1000, st.config.heartbeatMs)) : null,
     lastExit: e && typeof e === 'object' ? { at: e.at || null,
       code: Number.isInteger(e.code) ? e.code : null,
       signal: typeof e.signal === 'string' ? e.signal : null } : null,
@@ -726,9 +731,15 @@ function serve() {
   const health = new keepalive.HealthTracker(
     { endpoint: presenceCfg.endpoint, ...healthSeed });
   const syncConnected = () => { connected = health.healthy; };
-  const presenceMembers = [...new Set([...peers,
+  // Presence roster is dynamic: peers ∪ approved − self (owner
+  // included; ReadTracker separately excludes owner — the two
+  //口径 stay distinct). Recomputed on every sync so runtime
+  // join/leave converges without a daemon restart.
+  let groupReadTracker = null;
+  const currentPresenceMembers = () => [...new Set([...peers,
     ...(group ? (groupwire.approvedMembers(group) || []) : [])])]
     .filter(m => m !== self);
+  let rosterMembers = currentPresenceMembers();
   const presenceTracker = new presenceLib.PresenceTracker(presenceCfg);
   const presencePub = new presenceLib.PresencePublisher({
     self, room: group ? group.room : null,
@@ -744,10 +755,26 @@ function serve() {
     topic, group ? group.room : null, epoch, member);
   let presenceTopics = new Map(); // topic -> member
   function refreshPresenceTopics() {
+    if (group) groupwire.refresh(group);
     const epoch = group ? group.ring.currentEpoch : 0;
     presencePub.epoch = epoch;
+    // LWT topic must follow epoch too (takes effect next CONNECT;
+    // the live connection's will cannot be changed).
+    if (typeof client !== 'undefined' && client.options &&
+        client.options.will)
+      client.options.will.topic = presenceTopicFor(self, epoch);
+    const members = currentPresenceMembers();
+    // Leave: drop only the presence tracker record (a rejoin's
+    // fresh heartbeat must not be rejected against the stale
+    // record); ReadTracker.byId old reads are preserved, only
+    // its required set follows the new roster.
+    for (const m of rosterMembers)
+      if (!members.includes(m)) presenceTracker.forget(m);
+    rosterMembers = members;
+    if (groupReadTracker && group)
+      groupReadTracker.setMembers(groupwire.approvedMembers(group) || []);
     const next = new Map();
-    for (const m of presenceMembers) {
+    for (const m of members) {
       next.set(presenceTopicFor(m, epoch), m);
       // Transition: keep previous-epoch topic subscribed until a
       // current-epoch record for that member cuts it over (tracker).
@@ -755,6 +782,50 @@ function serve() {
     }
     presenceTopics = next;
     return [...next.keys()];
+  }
+  // Topic-level subscription diff: subscribed + pending sets so a
+  // sync during an in-flight SUBACK never double-subscribes, and
+  // removed topics are unsubscribed. Disconnect clears subscribed
+  // (broker-side subs die with the connection) so reconnect
+  // re-subscribes the full desired set — the roster-change-during-
+  // outage fallback. Generation guard: a pending callback from a
+  // dead connection must not mark a topic subscribed.
+  const subscribedTopics = new Set();
+  const pendingTopics = new Set();
+  let subscribeGen = 0;
+  function syncPresenceSubscriptions() {
+    // Roster/ReadTracker refresh runs even with presence disabled;
+    // only the wire subscribe/unsubscribe ops are gated.
+    const desired = new Set(refreshPresenceTopics());
+    if (!presenceCfg.enabled || !health.brokerConnected) return;
+    for (const t of desired) {
+      if (subscribedTopics.has(t) || pendingTopics.has(t)) continue;
+      pendingTopics.add(t);
+      const gen = subscribeGen;
+      try {
+        client.subscribe(t, { qos: 1 }, (err, granted) => {
+          pendingTopics.delete(t);
+          // granted qos 128 is a broker refusal with err null;
+          // a topic removed while pending must not land subscribed.
+          const refused = granted && granted[0] && granted[0].qos === 128;
+          if (!err && !refused && gen === subscribeGen &&
+              presenceTopics.has(t)) subscribedTopics.add(t);
+        });
+      } catch (e) { pendingTopics.delete(t); }
+    }
+    for (const t of [...subscribedTopics, ...pendingTopics]) {
+      if (desired.has(t)) continue;
+      const wasSubscribed = subscribedTopics.delete(t);
+      pendingTopics.delete(t);
+      try {
+        client.unsubscribe(t, (err) => {
+          // Broker still holds it: restore the ledger entry so
+          // the next sync retries the unsubscribe.
+          if (err && wasSubscribed && !presenceTopics.has(t))
+            subscribedTopics.add(t);
+        });
+      } catch (e) { if (wasSubscribed) subscribedTopics.add(t); }
+    }
   }
   // Broker reconnect is daemon-owned (reconnectPeriod 0): independent
   // 1/2/5/10/20/30s ±20% jitter ladder, never counted as crash-loop.
@@ -769,7 +840,6 @@ function serve() {
   }
   const client = mqtt.connect(
     require('./broker').resolveBrokerOrExit(process.env), opts);
-  let groupReadTracker = null;
   const groupReadIds = new Set();
   const tracker = new AckTracker({ keys, self, peer, peers,
     onAck: () => health.onAck(),
@@ -786,6 +856,8 @@ function serve() {
       if (group && groupReadIds.delete(readId)) {
         if (!groupReadTracker) groupReadTracker = new ReadTracker(
           groupwire.approvedMembers(group) || [], { self });
+        else groupReadTracker.setMembers(
+          groupwire.approvedMembers(group) || []);
         const st = groupReadTracker.record(from, readId);
         const line = readLogLine(from, readId, {
           approved: groupwire.approvedMembers(group) || [],
@@ -811,6 +883,14 @@ function serve() {
     const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
     t.unref && t.unref();
   }
+  // Roster sync fallback: converges within 45s even if the
+  // presence heartbeat is configured slower (min(heartbeat,
+  // 45000)); runs with presence disabled too so the ReadTracker
+  // roster stays fresh. Wire ops gate on brokerConnected inside;
+  // changes during an outage land via reconnect full re-subscribe.
+  const syncTimer = setInterval(syncPresenceSubscriptions,
+    Math.min(presenceCfg.heartbeatMs, 45000));
+  syncTimer.unref && syncTimer.unref();
 
   function runFlush() {
     if (!queue || !connected) return Promise.resolve();
@@ -891,8 +971,7 @@ function serve() {
         health.disconnectCount + ' totalOutageMs=' +
         health.totalOutageMs);
       if (presenceCfg.enabled) {
-        for (const t of refreshPresenceTopics())
-          client.subscribe(t, { qos: 1 });
+        syncPresenceSubscriptions();
         publishPresence();
       }
       runFlush();
@@ -903,6 +982,10 @@ function serve() {
     subscribeMain();
   });
   const onBrokerDown = (err) => {
+    // Broker-side subscriptions die with the connection: clear
+    // subscribed (and invalidate pending callbacks) so reconnect
+    // re-subscribes the full desired roster set.
+    subscribedTopics.clear(); pendingTopics.clear(); subscribeGen++;
     const was = health.brokerConnected || health.subscribed;
     health.onDisconnected(err); syncConnected();
     if (was) console.error(new Date().toISOString() +
@@ -997,11 +1080,8 @@ function serve() {
       }
       dedup.check(d.id);
       client.publish(topic, groupAckPayload(d), { qos: 1 });
-      if (presenceCfg.enabled && connected) {
-        for (const t of refreshPresenceTopics())
-          client.subscribe(t, { qos: 1 });
-        publishPresence();
-      }
+      syncPresenceSubscriptions();
+      publishPresence();
       return;
     }
     try { writeInbox(r.from, r.plain, group.room); }
@@ -1257,6 +1337,10 @@ function serve() {
     try { groupwire.save(group); }
     catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     const r = await run;
+    // Rotation may have changed epoch/members: converge presence
+    // subscriptions now instead of waiting for the sync timer.
+    syncPresenceSubscriptions();
+    publishPresence();
     return { ...r, group: { room: group.room, epoch: prepared.epoch,
       members: group.ring.members } };
   }
@@ -1283,7 +1367,11 @@ function serve() {
       const reply = (obj) => { try { sock.end(JSON.stringify(obj) + '\n'); } catch (e) {} };
       try {
         if (req.cmd === 'ping') return reply({ ok: true, connected, health: health.snapshot() });
-        if (req.cmd === 'status') return reply({ ok: true, connected,
+        if (req.cmd === 'status') {
+          // Refresh + roster sync before assembling status so
+          // presence/group member lists never disagree in one reply.
+          syncPresenceSubscriptions();
+          return reply({ ok: true, connected,
           health: health.snapshot(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
           supervised: envBool(process.env, 'MB_SUPERVISED', false),
@@ -1295,7 +1383,7 @@ function serve() {
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
           presence: presenceCfg.enabled
-            ? presenceTracker.snapshot(presenceMembers) : null,
+            ? presenceTracker.snapshot(rosterMembers) : null,
           selfPresence: presenceCfg.enabled
             ? presencePub.currentState().state : null,
           visibility: visibility.loadVisibilityState(visibilityFile).peers,
@@ -1303,6 +1391,7 @@ function serve() {
             epoch: (groupwire.refresh(group), group.ring.currentEpoch),
             members: group.ring.members,
             approved: groupwire.approvedMembers(group) } : null });
+        }
         if (req.cmd === 'stop') {
           reply({ ok: true });
           // Exit 0 is the supervisor's "intentional, do not restart"

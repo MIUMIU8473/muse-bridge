@@ -574,7 +574,13 @@ function watch(cfg) {
     if (message.length > 1024 * 1024) return; // inbound cap, same as daemon
     const envelope = parseEnvelope(message.toString());
     if (!envelope) return;
-    if (envelope.id && !dedup.check(envelope.id)) return; // retry duplicate
+    // UUID gate (aligned with web shell seenIds): dedup runs
+    // before decrypt/verify, so a non-UUID id must never enter it
+    // — an unauthenticated sender could otherwise fill the
+    // 1000-entry dedup with near-1MB ids and evict legitimate
+    // ones. Non-UUID ids still decrypt and display (id preserved),
+    // just undeduped.
+    if (uuidOrNull(envelope.id) && !dedup.check(envelope.id)) return;
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
     const result = decryptForOwner(envelope, ctx, cryptoImpl);

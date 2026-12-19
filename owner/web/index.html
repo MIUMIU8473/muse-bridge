@@ -844,7 +844,13 @@ const MBView = (() => {
       // past 45s). Degraded is the main state, stale secondary;
       // intentional stop distinct, never accidental-stale.
       const updated = sup && sup.updatedAt ? Date.parse(sup.updatedAt) : NaN;
-      const staleMs = 3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
+      // Clamped like client/presence.js: this shell never runs the
+      // client normalize, so integer-check + clamp here too — an
+      // absurd heartbeatMs must not mask staleness.
+      const supHeartbeatMs = sup && Number.isInteger(sup.heartbeatMs) &&
+        sup.heartbeatMs > 0
+        ? Math.min(60000, Math.max(1000, sup.heartbeatMs)) : 15000;
+      const staleMs = 3 * supHeartbeatMs;
       // Future updatedAt beyond 5s clock tolerance = stale/clock
       // anomaly, never fresh (same rule as client/presence.js).
       const clockSkew = Number.isFinite(updated) && updated - now > 5000;
@@ -937,7 +943,9 @@ const MBView = (() => {
       text += '（时钟异常：supervisor 状态时间在未来）';
     else if (member.supervisorStale && !sup.intentionalStop)
       text += '（stale：supervisor 状态超过 ' +
-        Math.round(3 * (sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000) / 1000) +
+        Math.round(3 * (Number.isInteger(sup.heartbeatMs) &&
+          sup.heartbeatMs > 0
+          ? Math.min(60000, Math.max(1000, sup.heartbeatMs)) : 15000) / 1000) +
         's 未更新）';
     return text;
   }

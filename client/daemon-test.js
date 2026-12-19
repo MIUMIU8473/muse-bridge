@@ -500,8 +500,18 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(cfg.degradedMaxBackoffMs, 300000);
     assert.strictEqual(cfg.stableMs, 120000);
     assert.strictEqual(cfg.heartbeatMs, 15000);
+    // Clamped, not rejected: legal integers pull to the bound,
+    // illegal literals fall back to the 15000 default.
     assert.strictEqual(supervisorConfigFromEnv(
-      { MB_SUPERVISOR_HEARTBEAT_MS: '200' }).heartbeatMs, 200);
+      { MB_SUPERVISOR_HEARTBEAT_MS: '200' }).heartbeatMs, 1000);
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_HEARTBEAT_MS: '86400000' }).heartbeatMs, 60000);
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_HEARTBEAT_MS: '15000' }).heartbeatMs, 15000);
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_HEARTBEAT_MS: '0' }).heartbeatMs, 15000);
+    assert.strictEqual(supervisorConfigFromEnv(
+      { MB_SUPERVISOR_HEARTBEAT_MS: '15s' }).heartbeatMs, 15000);
     // 1/2/4/8/16 then degraded 60/120/300 cap — never gives up.
     assert.deepStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9].map(
       n => restartDelayMs(n, cfg)),
@@ -530,6 +540,18 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.lastExit.code, 1);
     assert.strictEqual(st.updatedAt, '2026-12-16T04:00:00.000Z');
     assert.strictEqual(st.heartbeatMs, 15000);
+    // Negative/non-integer state-file heartbeat -> null (unknown),
+    // never passed through to throw in signPresence; positive
+    // out-of-range values clamp like the wire normalize.
+    for (const [raw, want] of [[-1, null], [0, null], [1.5, null],
+        ['15000', null], [200, 1000], [86400000, 60000]]) {
+      fs.writeFileSync(path.join(dir, 'daemon-supervisor.json'),
+        JSON.stringify({ config: { heartbeatMs: raw },
+          updatedAt: '2026-12-16T04:00:00.000Z' }));
+      assert.strictEqual(
+        readSupervisorStatus(sock, { MB_SUPERVISED: '1' }, now).heartbeatMs,
+        want, 'heartbeatMs ' + raw);
+    }
     assert.strictEqual(st.watchdogRestarts, 2);
     assert.strictEqual(st.lastWatchdog.reason, 'unhealthy 95000ms');
     assert.ok(!('childPid' in st.lastWatchdog));
@@ -578,7 +600,7 @@ const run = (args, env, input) => new Promise((resolve) => {
     MB_DEDUP_FILE: path.join(root2, 'dedup.json'),
     MB_SUPERVISOR_BACKOFF_MS: '50', MB_SUPERVISOR_MAX_BACKOFF_MS: '100',
     MB_SUPERVISOR_STATE: path.join(root2, 'daemon-supervisor.json'),
-    MB_SUPERVISOR_HEARTBEAT_MS: '200' };
+    MB_SUPERVISOR_HEARTBEAT_MS: '1000' };
   delete senv.MB_ROOM;
   const statePath = path.join(root2, 'daemon-supervisor.json');
   // Corrupt prior state: supervise seed must warn (path only),
@@ -615,11 +637,15 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.strictEqual(readState().watchdogRestarts, 0);
     });
     const hb1 = readState().updatedAt;
-    await new Promise(r => setTimeout(r, 550));
+    // Heartbeat floor is now 1000ms (clamped): wait for the rewrite
+    // instead of a fixed sleep shorter than one cycle.
+    assert.ok(await waitFor(() =>
+      Date.parse(readState().updatedAt) > Date.parse(hb1), 4000),
+      'supervisor heartbeat rewrites state file');
     check('supervisor heartbeat rewrites state file periodically', () => {
       assert.ok(Date.parse(readState().updatedAt) > Date.parse(hb1),
         hb1 + ' -> ' + readState().updatedAt);
-      assert.strictEqual(readState().config.heartbeatMs, 200);
+      assert.strictEqual(readState().config.heartbeatMs, 1000);
     });
     const dup = await run(['supervise'], senv);
     check('second supervisor refused by lock', () => {
@@ -788,6 +814,223 @@ const run = (args, env, input) => new Promise((resolve) => {
     try { wdSup.kill('SIGKILL'); } catch (e) {}
   }
   fs.rmSync(root2, { recursive: true, force: true });
+
+
+  // Behavioral inbound tests via a fake mqtt preload: the real
+  // serve() handler is fed envelopes over stdin, publishes are
+  // logged to a file. Covers (a) inbox write failure ENOTDIR:
+  // no ACK, no dedup, recovery redelivery lands exactly once;
+  // (b) presence roster diff on true rotation join/leave.
+  {
+    const root3 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-fake-mqtt-'));
+    const keys3 = path.join(root3, 'keys');
+    fs.mkdirSync(keys3, { recursive: true });
+    const pubOf = {};
+    for (const name of ['mua', 'miumiu', 'owner', 'taotao']) {
+      pubOf[name] = genKeys(name === 'mua' ? keys3 : root3, name);
+      if (name !== 'mua') fs.writeFileSync(
+        path.join(keys3, name + '-public-keys.json'),
+        JSON.stringify({ from: name, ...pubOf[name] }));
+    }
+    // Peer-side keys for crafting a pairwise envelope miumiu->mua.
+    const peerKeys = path.join(root3, 'peer-keys');
+    fs.mkdirSync(peerKeys, { recursive: true });
+    fs.renameSync(path.join(root3, 'miumiu-x25519-private.pem'),
+      path.join(peerKeys, 'miumiu-x25519-private.pem'));
+    fs.renameSync(path.join(root3, 'miumiu-ed25519-private.pem'),
+      path.join(peerKeys, 'miumiu-ed25519-private.pem'));
+    fs.writeFileSync(path.join(peerKeys, 'mua-public-keys.json'),
+      JSON.stringify({ from: 'mua', ...pubOf.mua }));
+    const fakeMqtt = path.join(root3, 'fake-mqtt.js');
+    fs.writeFileSync(fakeMqtt, `
+      const Module = require('module'), fs = require('fs');
+      const { EventEmitter } = require('events');
+      const orig = Module._load;
+      const log = (o) => fs.appendFileSync(
+        process.env.MB_TEST_MQTT_LOG, JSON.stringify(o) + '\\n');
+      class Fake extends EventEmitter {
+        constructor(opts) { super(); this.options = opts; }
+        subscribe(t, o, cb) { log({ op: 'subscribe', topic: t });
+          if (typeof o === 'function') cb = o; cb && cb(null); }
+        unsubscribe(t, cb) { log({ op: 'unsubscribe', topic: t });
+          cb && cb(null); }
+        publish(t, p, o, cb) { log({ op: 'publish', topic: t,
+          payload: String(p) });
+          if (typeof o === 'function') cb = o; cb && cb(null); }
+        end() {} reconnect() {}
+      }
+      let client = null;
+      Module._load = function (req, ...a) {
+        if (req === 'mqtt') return { connect: (url, opts) => {
+          client = new Fake(opts);
+          process.nextTick(() => client.emit('connect'));
+          return client; } };
+        return orig.call(this, req, ...a);
+      };
+      let buf = '';
+      process.stdin.on('data', (d) => { buf += d; let i;
+        while ((i = buf.indexOf('\\n')) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1);
+          if (line && client) client.emit('message',
+            process.env.MB_TOPIC, Buffer.from(line));
+        } });
+    `);
+    const wait3 = async (fn, ms = 8000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (await fn()) return true;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      return false;
+    };
+    const mqttLog = (file) => fs.existsSync(file)
+      ? fs.readFileSync(file, 'utf8').trim().split('\n')
+          .filter(Boolean).map(l => JSON.parse(l)) : [];
+
+    // (a) ENOTDIR write failure, pairwise.
+    const blocker = path.join(root3, 'blocker');
+    fs.writeFileSync(blocker, 'not a directory');
+    const logA = path.join(root3, 'mqtt-a.log');
+    const envA = { ...process.env, HTTPS_PROXY: '',
+      NODE_OPTIONS: '--require ' + fakeMqtt,
+      MB_TEST_MQTT_LOG: logA,
+      MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+      MB_SELF: 'mua', MB_PEER: 'miumiu', MB_PEERS: 'miumiu',
+      MB_KEYS_DIR: keys3, MB_INBOX: path.join(blocker, 'inbox'),
+      MB_BROKER: 'wss://127.0.0.1:9/mqtt',
+      MB_DAEMON_SOCKET: path.join(root3, 'a.sock'),
+      MB_QUEUE_FILE: path.join(root3, 'a-queue.json'),
+      MB_DEDUP_FILE: path.join(root3, 'a-dedup.json'),
+      MB_PRESENCE: '0', MB_READ_RECEIPTS: '0',
+      MB_SUPERVISOR_STATE: path.join(root3, 'a-supervisor.json') };
+    delete envA.MB_ROOM;
+    const daemonA = spawn(process.execPath,
+      [path.join(__dirname, 'daemon.js')], { env: envA });
+    let errA = '';
+    daemonA.stderr.on('data', d => { errA += d; });
+    try {
+      assert.ok(await wait3(() => daemonRunning(envA.MB_DAEMON_SOCKET)),
+        'fake-mqtt daemon A up: ' + errA);
+      const { encryptText, loadKeys } = require('./crypto');
+      const mid = crypto.randomUUID(), mts = new Date().toISOString();
+      const envelope = JSON.stringify({ from: 'miumiu', id: mid, ts: mts,
+        text: encryptText(JSON.stringify({ type: 'msg', body: '写失败重发' }),
+          loadKeys(peerKeys, 'miumiu', 'mua'), 'miumiu', 'mua',
+          { id: mid, ts: mts }) });
+      daemonA.stdin.write(envelope + '\n');
+      assert.ok(await wait3(() =>
+        errA.includes('消息写 inbox 失败，不回 ACK')),
+        'write failure logged: ' + errA);
+      check('inbox write failure (ENOTDIR): no ACK, no dedup', () => {
+        assert.ok(errA.includes('ENOTDIR'), errA);
+        assert.strictEqual(mqttLog(logA)
+          .filter(e => e.op === 'publish').length, 0);
+        const dedupFile = envA.MB_DEDUP_FILE;
+        assert.ok(!fs.existsSync(dedupFile) ||
+          !fs.readFileSync(dedupFile, 'utf8').includes(mid));
+      });
+      fs.rmSync(blocker);
+      fs.mkdirSync(blocker, { recursive: true });
+      daemonA.stdin.write(envelope + '\n');
+      assert.ok(await wait3(() => mqttLog(logA)
+        .filter(e => e.op === 'publish').length === 1),
+        'ACK after recovery: ' + errA);
+      const inboxFiles = fs.readdirSync(path.join(blocker, 'inbox'));
+      check('recovery redelivery lands exactly once, dedup recorded', () => {
+        assert.strictEqual(inboxFiles.length, 1);
+        assert.ok(fs.readFileSync(
+          path.join(blocker, 'inbox', inboxFiles[0]), 'utf8')
+          .includes('写失败重发'));
+        assert.ok(fs.readFileSync(envA.MB_DEDUP_FILE, 'utf8').includes(mid));
+      });
+      daemonA.stdin.write(envelope + '\n');
+      assert.ok(await wait3(() => mqttLog(logA)
+        .filter(e => e.op === 'publish').length === 2),
+        'duplicate re-ACK: ' + errA);
+      check('third delivery re-ACKs, inbox still one file', () => {
+        assert.strictEqual(
+          fs.readdirSync(path.join(blocker, 'inbox')).length, 1);
+      });
+      await request(envA.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+      await new Promise(r => daemonA.on('exit', r));
+    } finally {
+      try { daemonA.kill('SIGKILL'); } catch (e) {}
+    }
+
+    // (b) Presence roster diff via true rotation join/leave.
+    const logB = path.join(root3, 'mqtt-b.log');
+    const envB = { ...envA, MB_TEST_MQTT_LOG: logB,
+      MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+      MB_ROOM: 'roster-room', MB_MEMBERS: 'mua,miumiu,owner',
+      MB_INBOX: path.join(root3, 'inbox-b'),
+      MB_DAEMON_SOCKET: path.join(root3, 'b.sock'),
+      MB_QUEUE_FILE: path.join(root3, 'b-queue.json'),
+      MB_DEDUP_FILE: path.join(root3, 'b-dedup.json'),
+      MB_PRESENCE: '1', MB_PRESENCE_HEARTBEAT_MS: '45000',
+      // Fake broker never ACKs: keep rotate sends from waiting
+      // out the full flush budget.
+      MB_ACK_TIMEOUT_MS: '100', MB_QUEUE_FLUSH_MS: '100' };
+    const daemonB = spawn(process.execPath,
+      [path.join(__dirname, 'daemon.js')], { env: envB });
+    let errB = '';
+    daemonB.stderr.on('data', d => { errB += d; });
+    const { presenceTopic } = require('./presence');
+    const pTopic = (epoch, member) =>
+      presenceTopic(envB.MB_TOPIC, 'roster-room', epoch, member);
+    const has = (op, topic) => mqttLog(logB)
+      .some(e => e.op === op && e.topic === topic);
+    try {
+      assert.ok(await wait3(async () => {
+        try { const st = await request(envB.MB_DAEMON_SOCKET,
+          { cmd: 'status' }, 2000); return st.connected; }
+        catch (e) { return false; }
+      }), 'fake-mqtt daemon B connected: ' + errB);
+      let st = await request(envB.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+      check('roster at boot: peers+approved-self incl owner', () => {
+        assert.deepStrictEqual(st.presence.map(m => m.id).sort(),
+          ['miumiu', 'owner']);
+        assert.ok(has('subscribe', pTopic(0, 'miumiu')));
+        assert.ok(has('subscribe', pTopic(0, 'owner')));
+      });
+      let rot = await request(envB.MB_DAEMON_SOCKET,
+        { cmd: 'group-rotate', rotate: 'init',
+          members: ['mua', 'miumiu', 'owner'] }, 10000);
+      assert.strictEqual(rot.ok, true, JSON.stringify(rot) + errB);
+      check('rotation epoch1: presence topics move, epoch0 unsubscribed', () => {
+        assert.ok(has('subscribe', pTopic(1, 'miumiu')));
+        assert.ok(has('unsubscribe', pTopic(0, 'miumiu')));
+        assert.ok(has('unsubscribe', pTopic(0, 'owner')));
+      });
+      rot = await request(envB.MB_DAEMON_SOCKET,
+        { cmd: 'group-rotate', rotate: 'join',
+          members: ['mua', 'miumiu', 'owner', 'taotao'] }, 10000);
+      assert.strictEqual(rot.ok, true, JSON.stringify(rot) + errB);
+      st = await request(envB.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+      check('join rotation: newcomer presence subscribed, no restart', () => {
+        assert.ok(st.presence.map(m => m.id).includes('taotao'),
+          JSON.stringify(st.presence));
+        assert.ok(has('subscribe', pTopic(2, 'taotao')));
+        assert.deepStrictEqual(st.group.approved.sort(),
+          ['miumiu', 'mua', 'owner', 'taotao']);
+      });
+      rot = await request(envB.MB_DAEMON_SOCKET,
+        { cmd: 'group-rotate', rotate: 'leave',
+          members: ['mua', 'miumiu', 'owner'] }, 10000);
+      assert.strictEqual(rot.ok, true, JSON.stringify(rot) + errB);
+      st = await request(envB.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+      check('leave rotation: leaver unsubscribed and out of roster', () => {
+        assert.ok(!st.presence.map(m => m.id).includes('taotao'),
+          JSON.stringify(st.presence));
+        assert.ok(has('unsubscribe', pTopic(2, 'taotao')));
+        assert.ok(has('unsubscribe', pTopic(1, 'taotao')));
+      });
+      await request(envB.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+      await new Promise(r => daemonB.on('exit', r));
+    } finally {
+      try { daemonB.kill('SIGKILL'); } catch (e) {}
+      fs.rmSync(root3, { recursive: true, force: true });
+    }
+  }
 
   check('dedup recorded only after inbox write (daemon+listen)', () => {
     const daemon = fs.readFileSync(path.join(__dirname, 'daemon.js'), 'utf8');

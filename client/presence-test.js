@@ -3,7 +3,7 @@
 const assert = require('assert');
 const c = require('crypto');
 const { presenceTopic, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher, configFromEnv, normalizeHealth } = require('./presence');
+  PresencePublisher, configFromEnv, normalizeHealth, normalizeSupervisor } = require('./presence');
 
 let n = 0;
 function check(name, fn) { fn(); n++; console.log('ok -', name); }
@@ -250,6 +250,43 @@ check('same boot older ts + higher seq rejected, lastSeen never regresses', () =
   assert.ok(tr.apply(mk(3, T0 + 60000))); // same ts, higher seq: allowed
   assert.ok(tr.apply(mk(4, T0 + 105000))); // normal fresher heartbeat
   assert.strictEqual(tr.evaluate('mua', T0 + 106000).lastSeen, iso(T0 + 105000));
+});
+
+check('supervisor heartbeatMs clamped not rejected (1000..60000)', () => {
+  const base = { supervised: true, updatedAt: iso(T0) };
+  assert.strictEqual(normalizeSupervisor({ ...base, heartbeatMs: 200 }).heartbeatMs, 1000);
+  assert.strictEqual(normalizeSupervisor({ ...base, heartbeatMs: 86400000 }).heartbeatMs, 60000);
+  assert.strictEqual(normalizeSupervisor({ ...base, heartbeatMs: 15000 }).heartbeatMs, 15000);
+  assert.strictEqual(normalizeSupervisor({ ...base, heartbeatMs: 0 }).heartbeatMs, null);
+  assert.strictEqual(normalizeSupervisor({ ...base }).heartbeatMs, null);
+  assert.throws(() => normalizeSupervisor({ ...base, heartbeatMs: -1 }),
+    /supervisor heartbeatMs/);
+  assert.throws(() => normalizeSupervisor({ ...base, heartbeatMs: 1.5 }),
+    /supervisor heartbeatMs/);
+  assert.throws(() => normalizeSupervisor({ ...base, heartbeatMs: '15000' }),
+    /supervisor heartbeatMs/);
+  // Absurd claim at default presence interval masks stale at most
+  // 45s + 3x60s = 225s, never a day.
+  const tr = new PresenceTracker({});
+  tr.apply(parsePresence(signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b1', seq: 1, state: 'transport-only', ts: iso(T0),
+    supervisor: { ...base, heartbeatMs: 86400000 } }, priv), pub, { room: 'muc-3' }));
+  assert.strictEqual(tr.evaluate('mua', T0 + 1000).supervisor.heartbeatMs, 60000);
+  assert.strictEqual(tr.evaluate('mua', T0 + 225000).supervisorStale, false);
+  assert.strictEqual(tr.evaluate('mua', T0 + 225001).supervisorStale, true);
+});
+
+check('tracker forget on leave: rejoin fresh heartbeat not rejected', () => {
+  const tr = new PresenceTracker({});
+  const mk = (bootId, seq, ts) => parsePresence(
+    signPresence({ room: 'muc-3', epoch: 5, from: 'mua', bootId, seq,
+      state: 'ready', ts: iso(ts), ttlMs: 3600000 }, priv), pub, { room: 'muc-3' });
+  assert.ok(tr.apply(mk('b1', 99, T0 + 60000)));
+  assert.strictEqual(tr.forget('mua'), true);
+  assert.strictEqual(tr.evaluate('mua', T0 + 61000).presence, 'unknown');
+  // Rejoin: new boot, low seq, ts older than the forgotten record.
+  assert.ok(tr.apply(mk('b2', 1, T0 + 30000)));
+  assert.strictEqual(tr.evaluate('mua', T0 + 61000).presence, 'ready');
 });
 
 check('config defaults 45s heartbeat, env overrides, disable switch', () => {

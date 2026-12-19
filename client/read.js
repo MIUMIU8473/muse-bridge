@@ -85,6 +85,14 @@ class ReadTracker {
       .filter(m => m !== self && (inc || m !== owner));
     this.byId = new Map(); // read_id -> Set<member>
   }
+  // Roster change at runtime: recompute required from the new
+  // member list, preserving byId — already-read receipts must not
+  // flip back to unread when membership changes.
+  setMembers(members = []) {
+    this.required = [...new Set(members || [])]
+      .filter(m => m !== this.self &&
+        (this.includeOwner || m !== this.owner));
+  }
   record(from, readId) {
     if (readId && this.required.includes(from)) {
       if (!this.byId.has(readId)) {
