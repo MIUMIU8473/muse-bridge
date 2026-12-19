@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- daemon 多余参数 + docs 同步（PR #180–#181，main eab6add）：daemon.js 六子命令多余参数动作前 fail 点名+完整 usage（补 presence/visibility，supervise 校验在起 supervisor 前、补测断言无 state/socket 拉起），新增 1 测试（#180）；STATUS/CHANGELOG 同步到 ef93d60/372、入账 #178/#179（#181）；如实记小MIUMIU 审 #180 及 pull/复测/重启被其端安检拦、已标 BB 待当次放行，Mua 兼审+独立复测通过，小MIUMIU daemon 暂 ef93d60；桃桃/Mua pull 复测 373 ok 并重启运行 eab6add（Mua 18:25:19 AEDT 重连）；全套 npm test exit 0、373 ok
 - 两个 owner CLI 未知 flag + docs 同步（PR #178–#179，main ef93d60）：client/owner.js 清单外 flag fail 点名、owner/owner.js parseSendArgs 未知 flag 不进正文（-- 分隔符逃生、inline =value 不误伤），新增 2 测试（#178）；STATUS/CHANGELOG 同步到 aab118e/370、入账 #176/#177（#179）；三端 pull 复测 372 ok 对齐（cli/owner/docs-only 不重启 daemon）；全套 npm test exit 0、372 ok
 - cli 未知 flag + docs 同步（PR #176–#177，main aab118e）：cli/mb.js parseArgs 已知 21 flag（布尔 3+值 18）外 fail 点名带 did-you-mean，布尔带 =值 fail，非文本值不吞下一 flag，purpose/note/challenge 文本值可 -- 开头、--flag=value 逃生，新增 1 测试（#176）；STATUS/CHANGELOG 同步到 5ed219d/369、入账 #174/#175（#177）；三端 pull 复测 370 ok 对齐；全套 npm test exit 0、370 ok
 - doctor 未知 MB_* warn + docs 同步（PR #174–#175，main 5ed219d）：doctor 对清单外 MB_* warn 点名不 FAIL（拼写错误 MB_ROOMM/MB_TOPCI 不再静默忽略，只报变量名不报值），清单 JS 读取 65（含测试变量）+deploy shell 11 个 guardian/install 变量=76 防误报同 env 合法变量，新增 1 测试（#174）；STATUS/CHANGELOG 同步到 9d8cf02/368、入账 #172/#173（#175）；三端 pull 复测 369 ok 对齐；全套 npm test exit 0、369 ok
