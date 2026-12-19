@@ -22,13 +22,35 @@
 // cannot be decrypted (ask the sender to resend under the current epoch,
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
-const { wrapKey, unwrapKey, checkName, checkBinding } = require('./crypto');
+const { wrapKey, unwrapKey, checkName, checkBinding, strictB64 } = require('./crypto');
 const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
 const DEFAULT_MAX_MESSAGES = 10000;              // ...or every 10k messages
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
+// Bounds (batch 3b): an approved member must not be able to sign a
+// distribution that wedges every ring (epoch beyond safe integer /
+// past any real rotation count) or amplifies member lists into
+// sort/subscribe/read-tracking work. Weekly rotation reaches
+// MAX_EPOCH in ~19000 years; jumping straight to the newest epoch
+// stays legal (no +1 requirement).
+const MAX_EPOCH = 1000000;
+const MAX_MEMBERS = 256;
+function checkEpoch(epoch) {
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch > MAX_EPOCH)
+    throw new Error('invalid epoch');
+  return epoch;
+}
+function checkMembers(members) {
+  if (!Array.isArray(members) || !members.length ||
+      members.length > MAX_MEMBERS)
+    throw new Error('invalid member list');
+  members.forEach(checkName);
+  if (new Set(members).size !== members.length)
+    throw new Error('invalid member list');
+  return members;
+}
 
 function checkRoom(room) {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(room || '')) throw new Error('invalid room name');
@@ -48,7 +70,8 @@ function parseSigned(text, senderEd25519Pem, kind) {
   let p; try { p = JSON.parse(text.slice(i + 8).trim()); } catch (e) { throw new Error('invalid payload JSON'); }
   if (!p || p.v !== 1) throw new Error('unsupported payload version');
   if (p.kind !== kind) throw new Error('unexpected payload kind');
-  if (typeof p.sig_b64 !== 'string' || Buffer.from(p.sig_b64, 'base64').length !== 64)
+  strictB64(p.sig_b64, 'sig_b64');
+  if (Buffer.from(p.sig_b64, 'base64').length !== 64)
     throw new Error('invalid signature length');
   const { sig_b64, ...unsigned } = p;
   if (!c.verify(null, Buffer.from(JSON.stringify(unsigned)), senderEd25519Pem, Buffer.from(sig_b64, 'base64')))
@@ -77,7 +100,8 @@ class GroupKeyRing {
   }
   // Install a key for `epoch`, make it current, prune beyond the transition window.
   install(epoch, key, members, now = Date.now()) {
-    if (!Number.isInteger(epoch) || epoch < 1) throw new Error('invalid epoch');
+    checkEpoch(epoch);
+    checkMembers(members);
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('group key must be 32 bytes');
     this.keys.set(epoch, Buffer.from(key));
     if (epoch >= this.currentEpoch) {
@@ -118,20 +142,27 @@ class GroupKeyRing {
     for (const [e, b64] of Object.entries(obj.keys)) {
       // Canonical positive-integer epoch only: 'abc'->NaN, '1.5', '-1'
       // used to load as unusable keys instead of naming corruption.
-      if (!/^[1-9][0-9]*$/.test(e) || !Number.isSafeInteger(Number(e)))
+      if (!/^[1-9][0-9]*$/.test(e) || !Number.isSafeInteger(Number(e)) ||
+          Number(e) > MAX_EPOCH)
         throw new Error('stored ring has invalid epoch key');
       if (typeof b64 !== 'string')
         throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
+      try { strictB64(b64, 'stored group key'); }
+      catch (err) {
+        throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
+      }
       const key = Buffer.from(b64, 'base64');
       if (key.length !== 32) throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
       ring.keys.set(Number(e), key);
     }
-    if (!Number.isSafeInteger(obj.currentEpoch) || obj.currentEpoch < 0)
+    if (!Number.isSafeInteger(obj.currentEpoch) || obj.currentEpoch < 0 ||
+        obj.currentEpoch > MAX_EPOCH)
       throw new Error('stored ring currentEpoch must be a non-negative integer');
     ring.currentEpoch = obj.currentEpoch;
     if (obj.members !== undefined && !Array.isArray(obj.members))
       throw new Error('stored ring members must be an array');
-    ring.members = Array.isArray(obj.members) ? obj.members.map(checkName) : [];
+    ring.members = Array.isArray(obj.members) && obj.members.length
+      ? checkMembers(obj.members) : [];
     for (const f of ['lastRotatedAt', 'messagesSinceRotation']) {
       const v = obj[f] ?? 0;
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0)
@@ -201,6 +232,10 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
   if (!REASONS.includes(reason)) throw new Error('invalid rotation reason');
   const names = Object.keys(members || {});
   if (!names.length) throw new Error('rotation needs at least one member');
+  if (names.length > MAX_MEMBERS)
+    throw new Error('rotation member list exceeds ' + MAX_MEMBERS);
+  if (ring.currentEpoch >= MAX_EPOCH)
+    throw new Error('epoch bound reached; start a new room');
   names.forEach(checkName);
   if (!names.includes(from)) throw new Error('rotator must be in the new member set');
   const epoch = ring.currentEpoch + 1;
@@ -227,14 +262,20 @@ function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now 
     { mid: p.mid, mts: p.ts }, { expectId, requireBinding, maxAgeMs, now });
   if (!REASONS.includes(p.reason)) throw new Error('invalid rotation reason');
   if (!Array.isArray(p.members) || !p.members.length) throw new Error('group-key missing members');
-  p.members.forEach(checkName);
+  checkMembers(p.members);
+  // Rotator must be in the NEW member set (sender side already
+  // requires it); a distribution excluding its own sender is not
+  // a rotation this ring accepts.
+  checkName(p.from);
+  if (!p.members.includes(p.from))
+    throw new Error('group-key sender not in member list');
   if (!p.wraps || typeof p.wraps !== 'object') throw new Error('group-key missing wraps');
   const wrapNames = Object.keys(p.wraps).sort();
   if (JSON.stringify(wrapNames) !== JSON.stringify([...p.members].sort()))
     throw new Error('group-key wraps do not match member list');
   if (!p.members.includes(selfName))
     throw new Error('not a member of this epoch (removed, or distribution not for this member)');
-  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch');
+  checkEpoch(p.epoch);
   if (p.epoch <= ring.currentEpoch)
     throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + ring.currentEpoch + ')');
   const key = unwrapKey(p.wraps[selfName], selfX);
@@ -270,13 +311,22 @@ function decryptGroupMessage(ring, text, { senderEd, expectFrom, expectId, requi
   checkName(p.from);
   if (expectFrom && p.from !== expectFrom) throw new Error('group-msg from mismatch');
   checkBinding(p, { expectId, requireBinding, maxAgeMs, now });
-  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch');
+  checkEpoch(p.epoch);
+  // Current-epoch sender must be a current member; retained
+  // old-epoch messages keep transition semantics (a just-removed
+  // member's in-flight message still decrypts, daemon approval
+  // gates delivery separately).
+  if (p.epoch === ring.currentEpoch && ring.members.length &&
+      !ring.members.includes(p.from))
+    throw new Error('group-msg sender not in member list');
   const key = ring.keys.get(p.epoch);
   if (!key) throw new Error('unknown group epoch ' + p.epoch +
     ' (missed rotation or pruned; resync before decrypting)');
-  if (typeof p.nonce_b64 !== 'string' || Buffer.from(p.nonce_b64, 'base64').length !== 12)
+  for (const f of ['nonce_b64', 'ciphertext_b64', 'tag_b64'])
+    strictB64(p[f], f);
+  if (Buffer.from(p.nonce_b64, 'base64').length !== 12)
     throw new Error('invalid nonce length');
-  if (typeof p.tag_b64 !== 'string' || Buffer.from(p.tag_b64, 'base64').length !== 16)
+  if (Buffer.from(p.tag_b64, 'base64').length !== 16)
     throw new Error('invalid tag length');
   const dec = c.createDecipheriv('aes-256-gcm', key, Buffer.from(p.nonce_b64, 'base64'));
   dec.setAAD(aad(p.room, p.epoch, p.from));
@@ -288,4 +338,5 @@ module.exports = {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
+  MAX_EPOCH, MAX_MEMBERS,
 };

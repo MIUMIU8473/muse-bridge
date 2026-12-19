@@ -1,7 +1,17 @@
 // muse-bridge v1 crypto: X25519 ephemeral + HKDF-SHA256 + AES-256-GCM, Ed25519 signed.
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
-function checkName(n){if(!/^[A-Za-z0-9_-]+$/.test(n||''))throw new Error('invalid member name');return n}
+function checkName(n){if(!/^[A-Za-z0-9_-]{1,64}$/.test(n||''))throw new Error('invalid member name');return n}
+// Canonical base64 only: Buffer.from(s,'base64') silently ignores
+// whitespace/illegal chars, accepts missing/excess padding, urlsafe
+// alphabets and non-canonical trailing bits, so re-encoding must
+// reproduce the input exactly. Error names the field only, never
+// echoes the value. Empty string is canonical (empty plaintext).
+function strictB64(s,field){
+  if(typeof s!=='string'||Buffer.from(s,'base64').toString('base64')!==s)
+    throw new Error('invalid '+field);
+  return s;
+}
 // Parse keys at load: swapped/corrupt private PEMs or a malformed peer
 // public-keys file otherwise fail obscurely at first encrypt/decrypt.
 function loadPrivate(dir,self,kind){
@@ -109,6 +119,7 @@ function checkBinding(payload,opts={}){
 // the second call, leaving the state untouched.
 function peerBindingUpdate(current,payload,envelopeId,opts={}){
   if(!payload||typeof payload.sig_b64!=='string'||!opts.senderEd) return current;
+  try{strictB64(payload.sig_b64,'sig_b64')}catch(e){return current}
   const {sig_b64,...unsigned}=payload;
   let verified=false;
   try{verified=c.verify(null,Buffer.from(JSON.stringify(unsigned)),
@@ -144,6 +155,8 @@ function parsePayload(text){
   if(!payload||payload.v!==1) throw new Error('unsupported payload version');
   for(const f of ['from','nonce_b64','ciphertext_b64','tag_b64','sig_b64'])
     if(typeof payload[f]!=='string'||(f!=='ciphertext_b64'&&!payload[f])) throw new Error('payload missing '+f);
+  for(const f of ['nonce_b64','ciphertext_b64','tag_b64','sig_b64'])
+    strictB64(payload[f],f);
   if(Buffer.from(payload.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
   if(Buffer.from(payload.tag_b64,'base64').length!==16) throw new Error('invalid tag length');
   if(Buffer.from(payload.sig_b64,'base64').length!==64) throw new Error('invalid signature length');
@@ -180,6 +193,11 @@ function wrapKey(msgKey,recipientX25519Pem){
   return {ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),wrapped_key_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
 }
 function unwrapKey(w,selfX25519Pem){
+  if(!w||typeof w!=='object'||typeof w.ephemeral_public_pem!=='string')
+    throw new Error('invalid key wrap');
+  for(const f of ['nonce_b64','wrapped_key_b64','tag_b64']) strictB64(w[f],f);
+  if(Buffer.from(w.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
+  if(Buffer.from(w.tag_b64,'base64').length!==16) throw new Error('invalid tag length');
   const shared=c.diffieHellman({privateKey:c.createPrivateKey(selfX25519Pem),publicKey:c.createPublicKey(w.ephemeral_public_pem)});
   const kek=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1-wrap',32));
   const dec=c.createDecipheriv('aes-256-gcm',kek,Buffer.from(w.nonce_b64,'base64'));
@@ -215,5 +233,6 @@ module.exports.wrapKey=wrapKey;
 module.exports.unwrapKey=unwrapKey;
 module.exports.parsePayload=parsePayload;
 module.exports.checkName=checkName;
+module.exports.strictB64=strictB64;
 module.exports.checkBinding=checkBinding;
 module.exports.peerBindingUpdate=peerBindingUpdate;

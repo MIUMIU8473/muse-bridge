@@ -39,6 +39,7 @@ const REASON_CODES = Object.freeze([
   'application_not_yet_valid', 'expired_application',
   'expiry_window_too_long', 'invalid_signature', 'id_collision',
   'nonce_replay', 'unknown_application', 'invalid_status_proof',
+  'application_frozen',
   'untrusted_signer',
 ]);
 // Why an owner rejected an application; shown to the applicant so a
@@ -52,6 +53,7 @@ const DECISION_REASON_CODES = Object.freeze([
 function codedError(reasonCode, detail) {
   const e = new Error(detail || reasonCode);
   e.reasonCode = reasonCode;
+  e.detail = detail || reasonCode;
   return e;
 }
 function fail(reasonCode, detail) {
@@ -308,17 +310,36 @@ function submitApplication(store, pkg, opts) {
   });
   if (!v.ok) return v;
   const a = v.application;
-  const { record, created, replayed } = store.submit({
-    track: 'apply', candidateId: a.candidateId, room: a.room,
-    publicKeys: a.publicKeys, expiresAt: a.expiresAt,
-    note: a.purpose,
-    idempotencyKey: 'register:' + v.packageHash,
-    application: {
-      carrier: o.carrier || 'github-issue',
-      packageHash: v.packageHash, nonce: a.nonce,
-      issueRef: o.issueRef || null,
-    },
-  }, o.now ? new Date(o.now) : undefined);
+  let submitted;
+  try {
+    submitted = store.submit({
+      track: 'apply', candidateId: a.candidateId, room: a.room,
+      publicKeys: a.publicKeys, expiresAt: a.expiresAt,
+      note: a.purpose,
+      idempotencyKey: 'register:' + v.packageHash,
+      application: {
+        carrier: o.carrier || 'github-issue',
+        packageHash: v.packageHash, nonce: a.nonce,
+        issueRef: o.issueRef || null,
+      },
+    }, o.now ? new Date(o.now) : undefined, {
+      // Re-validate collision / nonce replay INSIDE the store lock
+      // against freshly loaded records: the snapshot check above
+      // cannot see a same-id different-key record landing between
+      // validation and submit (TOCTOU).
+      guard: (records) => {
+        const again = validateApplication(pkg, {
+          now: o.now, knownMembers: o.knownMembers,
+          existingRecords: records,
+        });
+        if (!again.ok) throw codedError(again.reasonCode, again.detail);
+      },
+    });
+  } catch (e) {
+    if (e && e.reasonCode) return fail(e.reasonCode, e.detail || e.reasonCode);
+    throw e;
+  }
+  const { record, created, replayed } = submitted;
   return {
     ok: true, record, created: !!created, replayed: !!replayed,
     status: record.status, packageHash: v.packageHash,

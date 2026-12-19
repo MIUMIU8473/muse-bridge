@@ -45,16 +45,22 @@ const { checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
 const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
-  encryptGroupMessage, decryptGroupMessage,
+  encryptGroupMessage, decryptGroupMessage, MAX_MEMBERS,
 } = require('./group');
 
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
 function parseMembers(v) {
-  if (Array.isArray(v)) return [...new Set(v.map((n) => checkName(String(n).trim())))];
-  if (!v) return null;
-  const names = String(v).split(',').map((s) => s.trim()).filter(Boolean);
-  return names.length ? [...new Set(names.map(checkName))] : null;
+  let out;
+  if (Array.isArray(v)) out = [...new Set(v.map((n) => checkName(String(n).trim())))];
+  else if (!v) return null;
+  else {
+    const names = String(v).split(',').map((s) => s.trim()).filter(Boolean);
+    out = names.length ? [...new Set(names.map(checkName))] : null;
+  }
+  if (out && out.length > MAX_MEMBERS)
+    throw new Error('member list exceeds ' + MAX_MEMBERS);
+  return out;
 }
 
 function loadSelfKeys(keysDir, self) {

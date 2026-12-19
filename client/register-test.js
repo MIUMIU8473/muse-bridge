@@ -454,4 +454,30 @@ check('mb writeFileAtomic: symlink tmp not followed, chmod failure throws', () =
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+
+check('collision re-validated inside store lock (TOCTOU) + frozen', () => {
+  const s = createJoinStore();
+  register.submitApplication(s, apply(alice));
+  // Simulate the race: caller-side validation saw an empty store
+  // (list() snapshot), but alice's record landed before submit.
+  // The in-lock guard must still refuse mallory's same-id package.
+  const racing = { list: () => [],
+    submit: (...a) => s.submit(...a) };
+  const r = register.submitApplication(racing, apply(mallory));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reasonCode, 'id_collision');
+  assert.strictEqual(s.list().length, 1);
+  // After approval, a fresh package (same keys, new nonce/purpose)
+  // cannot rebind the decided linkage.
+  const s2 = createJoinStore();
+  const { record } = register.submitApplication(s2, apply(alice));
+  s2.decide(record.id, 'approved');
+  const snap = JSON.stringify(s2.list());
+  const frozen = register.submitApplication(s2,
+    apply(alice, { purpose: 'changed purpose' }));
+  assert.strictEqual(frozen.ok, false);
+  assert.strictEqual(frozen.reasonCode, 'application_frozen');
+  assert.strictEqual(JSON.stringify(s2.list()), snap);
+});
+
 console.log(`register-test: ${passed} passed`);

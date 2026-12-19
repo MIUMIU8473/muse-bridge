@@ -494,4 +494,75 @@ check('lock stat failure warns once, timeout carries cause', () => {
   }
 });
 
+
+check('approved/joined linkage frozen; pending renewal keeps history', () => {
+  const s = createJoinStore();
+  const app = (h, n) => ({ carrier: 'github-issue',
+    packageHash: h.repeat(64), nonce: n, issueRef: '#1' });
+  const { record } = s.submit({ track: 'apply', candidateId: 'fz1',
+    room: 'muc-3', fingerprint: 'a'.repeat(64),
+    application: app('1', 'nonce-0000000001') });
+  // Pending renewal rebinds but keeps the replaced linkage.
+  const renewed = s.submit({ track: 'apply', candidateId: 'fz1',
+    room: 'muc-3', fingerprint: 'a'.repeat(64),
+    application: app('2', 'nonce-0000000002') });
+  assert.strictEqual(renewed.record.application.packageHash, '2'.repeat(64));
+  assert.strictEqual(renewed.record.application.history.length, 1);
+  assert.strictEqual(
+    renewed.record.application.history[0].packageHash, '1'.repeat(64));
+  s.decide(record.id, 'approved');
+  const snapshot = JSON.stringify(s.list());
+  // Different package after approval: refused, store byte-identical
+  // (no track/expiry/nonce mutation before the throw).
+  assert.throws(() => s.submit({ track: 'invite', candidateId: 'fz1',
+    room: 'muc-3', fingerprint: 'a'.repeat(64), invitedBy: 'mua',
+    application: app('3', 'nonce-0000000003') }),
+    (e) => e.reasonCode === 'application_frozen');
+  assert.strictEqual(JSON.stringify(s.list()), snapshot);
+  s.markJoined(record.id);
+  const snap2 = JSON.stringify(s.list());
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'fz1',
+    room: 'muc-3', fingerprint: 'a'.repeat(64),
+    application: app('2', 'nonce-0000000002') && // same hash, new issueRef
+      { ...app('2', 'nonce-0000000002'), issueRef: '#2' } }),
+    (e) => e.reasonCode === 'application_frozen');
+  assert.strictEqual(JSON.stringify(s.list()), snap2);
+  // Same linkage resubmission stays idempotent.
+  const same = s.submit({ track: 'apply', candidateId: 'fz1',
+    room: 'muc-3', fingerprint: 'a'.repeat(64),
+    application: app('2', 'nonce-0000000002') });
+  assert.strictEqual(same.created, false);
+});
+
+check('join field validation + lock-internal collision re-check', () => {
+  const s = createJoinStore();
+  const base = { track: 'apply', candidateId: 'fv1', room: 'muc-3',
+    fingerprint: 'b'.repeat(64) };
+  assert.throws(() => s.submit({ ...base, room: 'bad room!' }),
+    /invalid room/);
+  assert.throws(() => s.submit({ ...base, invitedBy: 'bad name!' }),
+    /invalid invitedBy/);
+  assert.throws(() => s.submit({ ...base, note: { x: 1 } }),
+    /invalid note/);
+  assert.throws(() => s.submit({ ...base, expiresAt: 'not-a-date' }),
+    /invalid expiresAt/);
+  assert.throws(() => s.submit({ ...base, application: {
+    carrier: 'bad carrier!', packageHash: 'c'.repeat(64),
+    nonce: 'nonce-0000000001', issueRef: null } }),
+    /invalid application linkage/);
+  assert.throws(() => s.submit({ ...base, fingerprintCheck: {
+    result: 'match', checkedBy: 42 } }), /checkedBy/);
+  // Application submission under different keys for a live candidate
+  // is refused inside the store even with no caller-side validation.
+  s.submit({ ...base, application: { carrier: 'github-issue',
+    packageHash: 'd'.repeat(64), nonce: 'nonce-0000000009',
+    issueRef: null } });
+  assert.throws(() => s.submit({ ...base,
+    fingerprint: 'e'.repeat(64), application: {
+      carrier: 'github-issue', packageHash: 'f'.repeat(64),
+      nonce: 'nonce-0000000010', issueRef: null } }),
+    (e) => e.reasonCode === 'id_collision');
+  assert.strictEqual(s.list().length, 1);
+});
+
 console.log(`join-test: ${passed} passed`);
