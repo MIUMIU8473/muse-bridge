@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- stack 帧位置校验 + docs 同步（PR #208–#209，main 9d808d7）：stackLabel 只留本机真实存在的绝对/盘符 .js/.cjs/.mjs/.json 帧位置，函数名与 node: 帧全丢，伪造帧行（裸标记/函数名/不存在路径/node:internal 自由段）断言不回显（#208）；STATUS/CHANGELOG 同步到 cf02f12/414、入账 #206/#207（#209）；三端 pull 复测 414 ok 并重启运行 9d808d7 部署对齐；全套 npm test exit 0、414 ok
 - daemon crash stack 脱敏 + docs 同步（PR #206–#207，main cf02f12）：daemon uncaught/unhandled 只报 stackLabel 白名单 label+帧行、非 Error unknown，新增 1 测试（#206）；STATUS/CHANGELOG 同步到 0580465/413、入账 #204/#205（#207）；如实记伪造帧行漏面待后续 fix 补严位置校验；全套 npm test exit 0、414 ok
 - e.message 分类收尾 + docs 同步（PR #204–#205，main 0580465）：剩余 e.message 59 处分类，改 34 处（库传播固定文案、doctor label+提示、peer 面、fs、CLI 读、send/daemon、sameErrorLogger 节流键随 label），保留 25 处本地操作者面（启动配置/密钥加载/CLI 自家校验/IPC 本地回执，暴露远程面须改 label）+内部正则 3 处守卫锁 28，新增 1 测试（#204）；STATUS/CHANGELOG 同步到 ff61a88/412、入账 #202/#203（#205）；三端 pull 复测 413 ok 并重启运行 0580465 部署对齐；全套 npm test exit 0、413 ok
 - 队列/fs 标签 + docs 同步（PR #202–#203，main ff61a88）：队列/保存 e.message 5 处与 code||message 落日志回退 15 处改走白名单 label（全仓 code||message 清零、daemon cause 整体 label、reliability 去重注释），新增守卫 1 测试（#202）；STATUS/CHANGELOG 同步到 32f42aa/411、入账 #200/#201（#203）；三端 pull 复测 412 ok 并重启运行 ff61a88 部署对齐；全套 npm test exit 0、412 ok
