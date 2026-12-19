@@ -87,39 +87,70 @@ const IPC_MAX_BYTES = 4 * 1024 * 1024;
 // Bounds the serialized send chain: pending count + queued body bytes.
 // tryEnter returns a release fn, or null when full (caller refuses
 // without enqueueing, so FIFO order of accepted sends is unchanged).
-// Presence subscription ledger: subscribed + pending (SUBACK in
-// flight) topic sets. A topic removed while pending may already
-// be subscribed at the broker, so a failed unsubscribe must
-// restore it to the ledger (as subscribed) or no later sync ever
-// retries and the subscription leaks until disconnect. A topic
-// back in the desired set is never restored for unsubscribe.
+// Presence subscription ledger: subscribed set + pending map
+// (SUBACK in flight, topic -> attempt token). A topic removed
+// while pending may already be subscribed at the broker, so a
+// failed unsubscribe must restore it to the ledger (as
+// subscribed) or no later sync ever retries and the subscription
+// leaks until disconnect. A topic back in the desired set is
+// never restored for unsubscribe. Attempt tokens: a subscribe
+// callback whose token no longer matches the pending entry is
+// stale (topic removed and re-added, disconnect cleared the
+// ledger, or a future SUBACK-timeout retry superseded it) and is
+// ignored whole — it must neither delete the newer pending entry
+// nor mark the topic subscribed, or a refused newer SUB would
+// never be retried. Generation: clear() (disconnect) bumps it;
+// removals stamp the generation they were issued in, and an
+// unsubscribe failure from an older generation is dropped instead
+// of restoring a phantom subscribed entry over a fresh
+// re-subscription.
 function createPresenceLedger() {
   const subscribed = new Set();
-  const pending = new Set();
+  const pending = new Map();
+  let gen = 0, seq = 0;
   return {
     subscribed, pending,
-    clear() { subscribed.clear(); pending.clear(); },
+    get gen() { return gen; },
+    clear() { subscribed.clear(); pending.clear(); gen++; },
     toSubscribe(desired) {
       return [...desired].filter(
         (t) => !subscribed.has(t) && !pending.has(t));
     },
-    beginSubscribe(t) { pending.add(t); },
-    subscribeDone(t, ok) {
+    // Every beginSubscribe must pair with one wire SUB (or a
+    // subscribeDone(false) on throw): superseding a pending entry
+    // ignores the old callback, so an unpaired begin would strand
+    // the topic pending with no callback ever settling it. A
+    // future SUBACK-timeout retry is just beginSubscribe again
+    // plus a fresh SUB; the late old callback mismatches.
+    beginSubscribe(t) {
+      if (subscribed.has(t)) return null;
+      const token = ++seq;
+      pending.set(t, token);
+      return token;
+    },
+    subscribeDone(t, ok, token) {
+      if (pending.get(t) !== token) return false;
       pending.delete(t);
       if (ok) subscribed.add(t);
+      return true;
     },
     removals(desired) {
       const out = [];
-      for (const t of [...subscribed, ...pending]) {
+      for (const t of new Set([...subscribed, ...pending.keys()])) {
         if (desired.has(t)) continue;
         out.push({ topic: t, wasSubscribed: subscribed.delete(t),
-                   wasPending: pending.delete(t) });
+                   wasPending: pending.delete(t), gen });
       }
       return out;
     },
     unsubscribeFailed(r, stillDesired) {
+      // Same-generation double-cycle late error can spuriously
+      // restore subscribed; the next sync re-unsubscribes, so it
+      // self-heals without leaking or killing a desired topic.
+      if (r.gen !== gen) return false;
       if ((r.wasSubscribed || r.wasPending) && !stillDesired)
         subscribed.add(r.topic);
+      return true;
     },
   };
 }
@@ -821,35 +852,42 @@ function serve() {
     presenceTopics = next;
     return [...next.keys()];
   }
-  // Topic-level subscription diff: subscribed + pending sets so a
-  // sync during an in-flight SUBACK never double-subscribes, and
-  // removed topics are unsubscribed. Disconnect clears subscribed
+  // Topic-level subscription diff: subscribed + pending so a sync
+  // during an in-flight SUBACK never double-subscribes, and
+  // removed topics are unsubscribed. Disconnect clears the ledger
   // (broker-side subs die with the connection) so reconnect
   // re-subscribes the full desired set — the roster-change-during-
-  // outage fallback. Generation guard: a pending callback from a
-  // dead connection must not mark a topic subscribed.
+  // outage fallback. Stale-callback guards live in the ledger:
+  // subscribe callbacks carry their attempt token (mismatch =
+  // ignored whole), unsubscribe failures carry their generation
+  // (older generation = dropped, no phantom restore).
   const presenceLedger = createPresenceLedger();
-  let subscribeGen = 0;
   function syncPresenceSubscriptions() {
     // Roster/ReadTracker refresh runs even with presence disabled;
     // only the wire subscribe/unsubscribe ops are gated.
     const desired = new Set(refreshPresenceTopics());
     if (!presenceCfg.enabled || !health.brokerConnected) return;
+    const syncGen = presenceLedger.gen;
     for (const t of presenceLedger.toSubscribe(desired)) {
-      presenceLedger.beginSubscribe(t);
-      const gen = subscribeGen;
+      // A synchronous close mid-loop bumps the generation; stop
+      // issuing wire ops against the dead connection.
+      if (presenceLedger.gen !== syncGen) return;
+      const token = presenceLedger.beginSubscribe(t);
       try {
         client.subscribe(t, { qos: 1 }, (err, granted) => {
           // granted qos 128 is a broker refusal with err null;
           // a topic removed while pending must not land subscribed.
           const refused = granted && granted[0] && granted[0].qos === 128;
-          presenceLedger.subscribeDone(t,
-            !err && !refused && gen === subscribeGen &&
-            presenceTopics.has(t));
+          // ok is the wire result only: the token arbitrates
+          // staleness, and the ledger mirrors broker state — a
+          // topic since removed from desired is unsubscribed by
+          // the next sync's removals, not dropped from tracking.
+          presenceLedger.subscribeDone(t, !err && !refused, token);
         });
-      } catch (e) { presenceLedger.subscribeDone(t, false); }
+      } catch (e) { presenceLedger.subscribeDone(t, false, token); }
     }
     for (const r of presenceLedger.removals(desired)) {
+      if (presenceLedger.gen !== syncGen) return;
       try {
         client.unsubscribe(r.topic, (err) => {
           // Broker still holds it: restore the ledger entry so
@@ -1019,9 +1057,10 @@ function serve() {
   });
   const onBrokerDown = (err) => {
     // Broker-side subscriptions die with the connection: clear
-    // subscribed (and invalidate pending callbacks) so reconnect
-    // re-subscribes the full desired roster set.
-    presenceLedger.clear(); subscribeGen++;
+    // the ledger (bumps its generation, invalidating pending
+    // subscribe tokens and in-flight unsubscribe failures) so
+    // reconnect re-subscribes the full desired roster set.
+    presenceLedger.clear();
     const was = health.brokerConnected || health.subscribed;
     health.onDisconnected(err); syncConnected();
     if (was) console.error(new Date().toISOString() +
