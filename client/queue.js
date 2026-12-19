@@ -79,7 +79,13 @@ class OfflineQueue{
     const lock=this.file+'.lock', deadline=Date.now()+this.lockTimeoutMs;
     let fd=null;
     while(fd===null){
-      try{ fd=fs.openSync(lock,'wx',0o600); fs.writeSync(fd,String(process.pid)); }
+      try{ fd=fs.openSync(lock,'wx',0o600);
+        try{ fs.writeSync(fd,String(process.pid)); }
+        catch(e){ // no pid-less lock left to wait out the stale window
+          try{fs.closeSync(fd);}catch(e2){}
+          try{fs.unlinkSync(lock);}catch(e2){}
+          throw e;
+        } }
       catch(e){
         if(e.code!=='EEXIST') throw e;
         // A lock left by a killed process must not block forever.
