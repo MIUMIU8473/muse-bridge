@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- presence 未来 ts + docs 同步（PR #221–#222，main 51cb32b）：parsePresence 拒 ts>now+5min（opts.now 可注入）、tracker apply 同判不落记录、LWT 同判、epoch 非负 safe integer、ttlMs 有限非负≤24h，新增 1 测试（#222）；STATUS/CHANGELOG 同步到 0de9429/423、入账 #219/#220（#221）；三端 pull 复测 424 ok 并重启运行 51cb32b 部署对齐；批3a 隐私/批准边界定版桃桃双领目标 2026-12-20 00:50 AEDT 双 PR；全套 npm test exit 0、424 ok
 - ACK 落稳 + docs 同步（PR #219–#220，main 0de9429）：dedup 改序四处（daemon 群/pairwise+listen 镜像，has 判重→writeInbox→check 记录→ACK，落盘失败不记 dedup 不 ACK、重投可再入）、visibility-change 先 dedup 判重再改状态、group save 失败 stale 先落盘才可 ACK，新增 2 测试（#219）；STATUS/CHANGELOG 同步到 b83a307/421、入账 #217/#218（#220）；三端 pull 复测 423 ok 并重启运行 0de9429 部署对齐；presence 未来 ts 批定版桃桃双领、目标 2026-12-20 00:05 AEDT 双 PR；全套 npm test exit 0、423 ok
 - owner 入站上限 + docs 同步（PR #217–#218，main b83a307）：owner 三面（client/owner watch、owner/owner watch、owner web PUBLISH）1MB 上限 parse/decode 前丢弃与 daemon 同口径，新增 3 守卫测试（#217）；STATUS/CHANGELOG 同步到 ffec4be/418、入账 #216（#218）；三端 pull 复测 421 ok 并重启运行 b83a307 部署对齐；子代理上限 Bibby 定 4 个质量优先，三面只读审查候选汇总，下一批 dedup 改序+group save-stale 等定版；全套 npm test exit 0、421 ok
 - docs 同步（PR #216，main ffec4be）：STATUS/CHANGELOG 同步到 e3cd82a/418、入账 #214/#215；owner 三面 1MB 入站上限批定版（桃桃双领 fix+docs、Mua 复核、截止 2026-12-19 22:55 AEDT），fix #217 待复核、web feed 缓冲无界记下一候选；全套 npm test exit 0、418 ok
