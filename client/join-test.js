@@ -326,4 +326,23 @@ check('corrupt join records file rejected clearly, left untouched', () => {
   }
 });
 
+
+const withChmodFailure = (fn) => {
+  const origChmod = fs.chmodSync, origErr = console.error, lines = [];
+  fs.chmodSync = () => { throw new Error('EPERM simulated'); };
+  console.error = (...a) => lines.push(a.join(' '));
+  try { fn(); } finally { fs.chmodSync = origChmod; console.error = origErr; }
+  return lines.join('\n');
+};
+
+check('join chmod 0600 failure is logged, not silent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-chmod-'));
+  const s = createJoinStore({ file: path.join(dir, 'join-records.json') });
+  const out = withChmodFailure(() => s.submit({ track: 'apply',
+    candidateId: 'chmodmuse', room: 'muc-3',
+    fingerprint: 'b'.repeat(64) }));
+  assert.match(out, /join chmod/);
+  assert.match(out, /EPERM simulated/);
+});
+
 console.log(`join-test: ${passed} passed`);

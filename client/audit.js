@@ -78,7 +78,7 @@ function createAuditLog(opts = {}) {
       entries.map((e) => JSON.stringify(e)).join('\n') +
         (entries.length ? '\n' : ''), { mode: 0o600 });
     fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch {}
+    try { fs.chmodSync(file, 0o600); } catch (e) { console.error('警告：审计文件权限收紧失败 (audit chmod, file=' + file + ')，文件可能宽权限：' + e.message); }
   }
   // event: {type, actor, scope?, room?, mid?, detail?} — body/keys stripped.
   function record(event, now = Date.now()) {

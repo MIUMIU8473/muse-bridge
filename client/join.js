@@ -161,7 +161,7 @@ function createJoinStore(opts) {
     fs.writeFileSync(tmp, JSON.stringify({ records }, null, 2),
       { mode: 0o600 });
     fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch {}
+    try { fs.chmodSync(file, 0o600); } catch (e) { console.error('警告：join 记录文件权限收紧失败 (join chmod, file=' + file + ')，文件可能宽权限：' + e.message); }
   }
   // Cross-process lock: several surfaces (desktop / phone export /
   // chat tooling) share one record file, so every mutation re-reads

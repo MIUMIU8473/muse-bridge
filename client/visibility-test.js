@@ -135,4 +135,21 @@ check('non-boolean ownerVisible never turns visibility on', () => {
     { peers: { miumiu: { ownerVisible: true } } }, 'miumiu', {}), true);
 });
 
+
+const withChmodFailure = (fn) => {
+  const origChmod = fs.chmodSync, origErr = console.error, lines = [];
+  fs.chmodSync = () => { throw new Error('EPERM simulated'); };
+  console.error = (...a) => lines.push(a.join(' '));
+  try { fn(); } finally { fs.chmodSync = origChmod; console.error = origErr; }
+  return lines.join('\n');
+};
+
+check('visibility chmod 0600 failure is logged, not silent', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-chmod-'));
+  const out = withChmodFailure(() => v.saveVisibilityState(
+    path.join(dir, 'visibility.json'), { peers: {} }));
+  assert.match(out, /visibility chmod/);
+  assert.match(out, /EPERM simulated/);
+});
+
 console.log(`visibility-test: ${n} passed`);

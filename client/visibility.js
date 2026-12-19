@@ -50,7 +50,7 @@ function saveVisibilityState(file, state) {
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
     { mode: 0o600 });
   fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch {}
+  try { fs.chmodSync(file, 0o600); } catch (e) { console.error('警告：visibility 状态文件权限收紧失败 (visibility chmod, file=' + file + ')，文件可能宽权限：' + e.message); }
 }
 function ownerVisibleFor(state, peer, env = process.env) {
   const raw = env.MB_OWNER_VISIBLE;

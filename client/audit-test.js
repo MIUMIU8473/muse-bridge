@@ -68,5 +68,22 @@ check('retention configurable: 0 days keeps nothing old; MB_AUDIT=0 off', () => 
   assert.deepStrictEqual(off.list(NOW), []);
 });
 
+
+const withChmodFailure = (fn) => {
+  const origChmod = fs.chmodSync, origErr = console.error, lines = [];
+  fs.chmodSync = () => { throw new Error('EPERM simulated'); };
+  console.error = (...a) => lines.push(a.join(' '));
+  try { fn(); } finally { fs.chmodSync = origChmod; console.error = origErr; }
+  return lines.join('\n');
+};
+
+check('audit chmod 0600 failure is logged, not silent', () => {
+  const log = createAuditLog({ file: path.join(tmp, 'a3.jsonl') });
+  const out = withChmodFailure(() =>
+    log.record({ type: 'owner-view', actor: 'owner' }, NOW));
+  assert.match(out, /audit chmod/);
+  assert.match(out, /EPERM simulated/);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`audit-test: ${passed} passed`);
