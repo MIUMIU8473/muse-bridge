@@ -1,0 +1,59 @@
+// Tests for cli/mb.js writeFileAtomic (private-key/config writes).
+// Run: node cli/mb-test.js
+const assert = require('assert/strict');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { writeFileAtomic } = require('./mb');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-cli-'));
+let passed = 0;
+function check(name, fn) {
+  try { fn(); passed++; console.log('ok - ' + name); }
+  catch (e) { console.error('not ok - ' + name); throw e; }
+}
+
+try {
+  check('pre-planted symlink at predictable tmp name is not followed', () => {
+    const file = path.join(dir, 'a-x25519-private.pem');
+    const victim = path.join(dir, 'victim.txt');
+    fs.writeFileSync(victim, 'original\n');
+    // Old predictable tmp name, pre-planted as a symlink to victim.
+    fs.symlinkSync(victim, file + '.tmp-' + process.pid);
+    writeFileAtomic(file, 'PRIVATE\n', 0o600);
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'original\n',
+      'symlink target untouched');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'PRIVATE\n');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.ok(!fs.lstatSync(file).isSymbolicLink());
+  });
+
+  check('chmod failure throws before rename, old file untouched', () => {
+    const file = path.join(dir, 'b-ed25519-private.pem');
+    fs.writeFileSync(file, 'OLD\n', { mode: 0o600 });
+    const lines = [], realChmod = fs.chmodSync, realErr = console.error;
+    fs.chmodSync = () => { throw Object.assign(
+      new Error('simulated chmod failure'), { code: 'EPERM' }); };
+    console.error = (m) => lines.push(String(m));
+    try {
+      assert.throws(() => writeFileAtomic(file, 'NEW\n', 0o600),
+        /simulated chmod failure/);
+    } finally { fs.chmodSync = realChmod; console.error = realErr; }
+    assert.equal(fs.readFileSync(file, 'utf8'), 'OLD\n', 'old file unchanged');
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /chmod 600 失败/);
+    assert.ok(lines[0].includes(file), 'log carries path');
+    assert.ok(!lines[0].includes('NEW'), 'log carries no content');
+    const leftovers = fs.readdirSync(dir)
+      .filter((n) => n.startsWith('b-ed25519-private.pem.tmp-'));
+    assert.deepEqual(leftovers, [], 'tmp removed, no key material left');
+  });
+
+  check('mode-less write still lands atomically', () => {
+    const file = path.join(dir, 'c-public-keys.json');
+    writeFileAtomic(file, '{}\n', 0o644);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{}\n');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+  });
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+console.log(`mb-test: all ${passed} tests passed`);

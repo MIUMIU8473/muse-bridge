@@ -154,10 +154,17 @@ function writeFileAtomic(file, data, mode) {
   // (key material) is removed.
   const tmp = file + '.tmp-' + process.pid + '-' +
     c.randomBytes(6).toString('hex');
-  fs.writeFileSync(tmp, data, { mode });
+  // 'wx' refuses any existing tmp outright instead of following a
+  // pre-planted symlink or racing another writer onto the same name.
+  fs.writeFileSync(tmp, data, { mode, flag: 'wx' });
   try {
     if (mode !== undefined) fs.chmodSync(tmp, mode);
-  } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+  } catch (e) {
+    console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
+      file + ')，不降级落盘，旧文件不动：' + e.message);
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
   fs.renameSync(tmp, file);
 }
 
