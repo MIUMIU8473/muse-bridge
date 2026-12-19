@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- ack_id UUID 校验 + docs 同步（PR #212–#213，main 1cb313d）：groupwire 两处+outbox 一处 ack_id 严格 UUID、owner.js 与 web 两份 decodeInner ackId/readId UUID-or-null、early Set 上限 1024 删最旧，新增 2 测试（#212）；STATUS/CHANGELOG 同步到 ec3bec8/415、入账 #210/#211（#213）；三端 pull 复测 417 ok 并重启运行 1cb313d 部署对齐；全套 npm test exit 0、417 ok
 - read_id UUID 校验 + docs 同步（PR #210–#211，main ec3bec8）：parseReadInner 严格 UUID、readLogLine 中心 helper 非 UUID 不打日志/from 非批准名单 unknown、daemon/listen/send 三处全走 helper，新增 1 测试（#210）；STATUS/CHANGELOG 同步到 9d808d7/414、入账 #208/#209（#211）；三端 pull 复测 415 ok 并重启运行 ec3bec8 部署对齐；全套 npm test exit 0、415 ok
 - stack 帧位置校验 + docs 同步（PR #208–#209，main 9d808d7）：stackLabel 只留本机真实存在的绝对/盘符 .js/.cjs/.mjs/.json 帧位置，函数名与 node: 帧全丢，伪造帧行（裸标记/函数名/不存在路径/node:internal 自由段）断言不回显（#208）；STATUS/CHANGELOG 同步到 cf02f12/414、入账 #206/#207（#209）；三端 pull 复测 414 ok 并重启运行 9d808d7 部署对齐；全套 npm test exit 0、414 ok
 - daemon crash stack 脱敏 + docs 同步（PR #206–#207，main cf02f12）：daemon uncaught/unhandled 只报 stackLabel 白名单 label+帧行、非 Error unknown，新增 1 测试（#206）；STATUS/CHANGELOG 同步到 0580465/413、入账 #204/#205（#207）；如实记伪造帧行漏面待后续 fix 补严位置校验；全套 npm test exit 0、414 ok
