@@ -20,10 +20,17 @@ const {keysDirFromEnv,isLegacyDir}=require('./paths');
 const keysDir=keysDirFromEnv();
 let self=process.env.MB_SELF;
 if(!self){
-  let inferred=[];
+  let inferred=[],inferErr=null;
   try{inferred=fs.readdirSync(keysDir)
-    .map(f=>(f.match(/^(.+)-x25519-private\.pem$/)||[])[1]).filter(Boolean)}catch(e){}
-  if(inferred.length===1){
+    .map(f=>(f.match(/^(.+)-x25519-private\.pem$/)||[])[1]).filter(Boolean)}
+  catch(e){inferErr=e}
+  if(inferErr){
+    // Unreadable keys dir is not an empty one: name code+path so
+    // EACCES/ENOTDIR is not mistaken for "no keys yet".
+    self='mua';
+    warn('MB_SELF 未设置且推断失败','读取 keys 目录 '+keysDir+' 失败（'+
+      (inferErr.code||inferErr.message)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
+  }else if(inferred.length===1){
     self=inferred[0];
     warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+self+'；正式运行先 source env.sh 或设置 MB_SELF='+self);
   }else{
@@ -78,9 +85,13 @@ if(peer===self)
   {
     const {inboxFromEnv}=require('./paths');
     const inbox=inboxFromEnv();
-    let writable=false;
-    try{fs.accessSync(inbox,fs.constants.W_OK);writable=fs.statSync(inbox).isDirectory()}catch(e){}
-    ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）');
+    let writable=false,inboxErr=null,notDir=false;
+    try{fs.accessSync(inbox,fs.constants.W_OK);
+      notDir=!fs.statSync(inbox).isDirectory();writable=!notDir}
+    catch(e){inboxErr=e}
+    ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
+      (inboxErr?'（错误码 '+(inboxErr.code||inboxErr.message)+'）':
+        notDir?'（该路径不是目录）':''));
   }
   if(process.env.MB_ROOM){
     const members=(process.env.MB_MEMBERS||'').split(',').map(x=>x.trim()).filter(Boolean);
@@ -98,7 +109,13 @@ if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+keysDir,'建议移到 ~
 // inbox checks below -- do not double-report it here).
 for(const [label,dir] of [['keys 目录',keysDir],
     ['MB_INBOX 目录',require('./paths').inboxFromEnv()]]){
-  let st=null; try{st=fs.statSync(dir)}catch(e){}
+  let st=null; try{st=fs.statSync(dir)}catch(e){
+    // ENOENT already named by key/inbox checks; anything else must
+    // not silently skip the permission check.
+    if(e&&e.code!=='ENOENT')
+      warn(label+' stat 失败','stat '+dir+' 失败（'+(e.code||e.message)+
+        '），已跳过权限检查；修好路径/权限后重跑 doctor');
+  }
   if(st&&st.isDirectory()&&(st.mode&0o077)!==0)
     warn(label+'权限过宽 ('+(st.mode&0o777).toString(8)+')',
       '运行 chmod 700 '+dir+'（含私钥/消息明文，只新建时自动 0700，既有目录需手动收紧）');
