@@ -879,10 +879,22 @@ check('E3 unverified merge: category key, 60s anchored window, caps', () => {
   rows = v.messages.filter((m) => m.failureCategory ===
     'signature-verify-failed');
   assert.strictEqual(rows[0].count, 2);
-  // Ack for a merged-away mid attaches nowhere.
+  // Ack for a merged-away mid attaches nowhere; ack for the merged
+  // row's first mid skips the failed row and lands on the verified
+  // same-mid row (merged rows never trigger ack/read).
   MBView.ingest(v, { from: 'taotao', id: 'ack-e2', ts: at(151),
     status: 'ok', inner: { type: 'ack', ackId: 'e2' } });
   assert.deepStrictEqual([...rows[0].ackBy], []);
+  MBView.ingest(v, { from: 'taotao', id: 'ack-e1', ts: at(152),
+    status: 'ok', inner: { type: 'ack', ackId: 'e1' } });
+  assert.deepStrictEqual([...rows[0].ackBy], []);
+  assert.deepStrictEqual([...okRow.ackBy], ['taotao']);
+  // Pending (signed placeholder) as latest is not marked unverified.
+  const vp = MBView.createViewModel({ members: ['mua', 'owner'] });
+  MBView.ingest(vp, { from: 'mua', id: 'u9', ts: at(0),
+    status: 'group-unknown-epoch', epoch: 9 });
+  assert.ok(!MBView.aggregateLabel(vp, { now: Date.parse(at(10)) })
+    .includes('未验'));
   // Aggregate: real counts by count, failed rows owe no ack/read,
   // latest carries the unverified mark + count.
   const a = MBView.aggregate(v, { now: Date.parse(at(200)) });

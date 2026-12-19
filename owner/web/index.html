@@ -670,14 +670,20 @@ const MBView = (() => {
     if (ev.status === 'ok' && ev.inner && ev.inner.type === 'ack') {
       msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
               body: 'ack 已确认' };
-      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      // ack/read never attach to a failed (merged) row: skip it so a
+      // same-mid verified row later in the list still gets them.
+      const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.ackBy.length < MAX_VIEW_ACKERS &&
           !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
     } else if (ev.status === 'ok' && ev.inner && ev.inner.type === 'read') {
       msg = { ...base, kind: 'read', ackFor: ev.inner.readId || null,
               body: 'read 已读' };
-      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      // ack/read never attach to a failed (merged) row: skip it so a
+      // same-mid verified row later in the list still gets them.
+      const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.readBy.length < MAX_VIEW_ACKERS &&
           !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
@@ -857,7 +863,7 @@ const MBView = (() => {
     }
     // ack/read that arrived before their target (or while it was
     // a placeholder) backfill onto it now that it exists/upgraded.
-    if (msg.mid && msg.kind === 'msg') {
+    if (msg.mid && msg.kind === 'msg' && msg.decrypt !== 'failed') {
       for (const m of vm.messages) {
         if (!m.ackFor || midKey(m.ackFor) !== midKey(msg.mid)) continue;
         const list = m.kind === 'ack' ? msg.ackBy
@@ -1286,7 +1292,7 @@ const MBView = (() => {
       text += ' · 最新结论 ' + (l.ts || '?') + ' ' + l.from +
         ' 已读' + l.readCount + '：' + l.firstLine +
         (l.failureCategory ? '［' + l.failureCategory + '］' : '') +
-        (l.decrypt !== 'ok' ? '［未验 ×' + (l.count || 1) + '］' : '');
+        (l.decrypt === 'failed' ? '［未验 ×' + (l.count || 1) + '］' : '');
     }
     return text;
   }
@@ -1518,7 +1524,7 @@ function renderAggregate() {
       a.latestConclusion.firstLine +
       (a.latestConclusion.failureCategory
         ? '［' + a.latestConclusion.failureCategory + '］' : '') +
-      (a.latestConclusion.decrypt !== 'ok'
+      (a.latestConclusion.decrypt === 'failed'
         ? '［未验 ×' + (a.latestConclusion.count || 1) + '］' : '')
     : '最新结论：暂无群消息。';
   bar.appendChild(latest);
