@@ -6,6 +6,37 @@ const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+h
 // warn = does not block self-service onboarding (guardian unset,
 // daemon not started yet); FAIL = hard misconfiguration, exit 1.
 const warn=(n,hint)=>{console.log('warn '+n+'  -> '+hint);warns++};
+// Unknown MB_* vars are silently ignored everywhere else, so a typo
+// (MB_ROOMM/MB_TOPCI) looks like "configured but not working" -- the
+// hardest newcomer failure to spot. Warn by name, never FAIL: a var
+// added by newer code than this list must not block onboarding.
+// List = every MB_* read in client/owner/cli JS (65, incl. test-only)
+// plus deploy shell scripts (11 guardian/install vars that legitimately
+// live in the same env file); keep in sync when adding a var.
+const KNOWN_MB_VARS=new Set([
+  'MB_ACK_TIMEOUT_MS','MB_AUDIT','MB_AUDIT_FILE','MB_AUDIT_RETENTION_DAYS',
+  'MB_BROKER','MB_BROKER_RECONNECT_UNIT_MS','MB_CONFIG','MB_CONNECT_TIMEOUT_MS',
+  'MB_DAEMON','MB_DAEMON_PING','MB_DAEMON_SOCKET','MB_DAEMON_STATUS_CMD',
+  'MB_DEDUP','MB_DEDUP_FILE','MB_ENDPOINT','MB_ENV_FILE',
+  'MB_GROUP_AUTO_ROTATE','MB_GROUP_FILE','MB_GROUP_ROTATE','MB_GUARDIAN_SOURCE',
+  'MB_HEARTBEAT_AGE_S','MB_INBOX','MB_INNER_MAX_AGE_MS','MB_KEYS_DIR',
+  'MB_MAX_AGE_MS','MB_MEMBERS','MB_NODE_BIN','MB_OWNER',
+  'MB_OWNER_ACK','MB_OWNER_KEYS_DIR','MB_OWNER_NAME','MB_OWNER_READ',
+  'MB_OWNER_VISIBLE','MB_PEER','MB_PEERS','MB_PRESENCE',
+  'MB_PRESENCE_HEARTBEAT_MS','MB_PRESENCE_OFFLINE_MS','MB_PRESENCE_SUSPECT_MS','MB_QUEUE',
+  'MB_QUEUE_FILE','MB_QUEUE_FLUSH_MS','MB_QUEUE_MAX','MB_QUEUE_MAX_RETRIES',
+  'MB_QUEUE_POLL_MS','MB_READ_RECEIPTS','MB_REQUIRE_INNER_BINDING','MB_ROOM',
+  'MB_SCOPE','MB_SELF','MB_STATE_DIR','MB_SUPERVISED',
+  'MB_SUPERVISOR','MB_SUPERVISOR_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS',
+  'MB_SUPERVISOR_DEGRADED_THRESHOLD','MB_SUPERVISOR_HEALTH_POLL_MS','MB_SUPERVISOR_HEARTBEAT_MS','MB_SUPERVISOR_LOCK',
+  'MB_SUPERVISOR_MAX_BACKOFF_MS','MB_SUPERVISOR_MAX_RESTARTS','MB_SUPERVISOR_STABLE_MS','MB_SUPERVISOR_STATE',
+  'MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS','MB_SUPERVISOR_WATCHDOG_MS','MB_SYSTEMCTL','MB_SYSTEMCTL_BIN',
+  'MB_TEST_RECORD','MB_TIMING','MB_TOPIC','MB_UNIT_FILE',
+  'MB_UNIT_NAME','MB_VERIFY_POLL_S','MB_VERIFY_TIMEOUT_S','MB_VISIBILITY_FILE',
+]);
+for(const k of Object.keys(process.env).sort())
+  if(k.startsWith('MB_')&&!KNOWN_MB_VARS.has(k))
+    warn('未知环境变量 '+k,'不在已知 MB_* 清单内，多半是拼写错误（如 MB_ROOM/MB_TOPIC 写错会被静默忽略）；确认拼写，或新版本变量可忽略此 warn');
 ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新版本（见 INSTALL.md）');
 for(const dep of ['mqtt','https-proxy-agent']){
   try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
