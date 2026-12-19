@@ -164,8 +164,11 @@ client.on('message',(t,m)=>{
       if(dedup.has(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
       const ev=visibility.parseVisibilityChange(inner);
       const file=visibility.visibilityFileFromEnv();
-      const state=visibility.loadVisibilityState(file);
-      visibility.setOwnerVisible(state,d.from,ev.ownerVisible,d.from);
+      const state=visibility.loadVisibilityState(file,{strict:true});
+      if(visibility.applyVisibilityChange(state,d.from,ev)==='stale'){
+        dedup.check(d.id);client.publish(topic,ackPayload(d),{qos:1});
+        return;
+      }
       visibility.saveVisibilityState(file,state);
       try{require('./audit').createAuditLog({}).record(
         {type:'visibility-change',actor:d.from,scope:ev.scope,
@@ -176,7 +179,7 @@ client.on('message',(t,m)=>{
       return;
     }
     if(inner&&inner.type==='msg')plain=inner.body;
-  }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}}
+  }catch(e){let isVis=false;try{isVis=JSON.parse(plain).type==='visibility-change'}catch{}if(isVis){console.error('visibility-change 处理失败，不落 inbox 不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}}
   if(dedup.has(d.id)){
     client.publish(topic,ackPayload(d),{qos:1});
     if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}

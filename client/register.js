@@ -380,6 +380,20 @@ function decideApplication(store, recordId, decision, opts) {
       !['production', 'rehearsal'].includes(o.context))
     throw codedError('malformed_package',
       'context must be production|rehearsal');
+  // Production decisions must be pinned to the known owner key
+  // BEFORE the store mutates: any Ed25519 private key can sign, so
+  // without a pin an applicant could self-approve with their own
+  // key. Rehearsal is the explicit exception (marked in the signed
+  // record, never passable as production).
+  if (o.context !== 'rehearsal') {
+    const expected = o.expectedSignerPublicKey
+      ? normalizePublicKey(o.expectedSignerPublicKey, 'ed25519') : null;
+    if (!expected || expected !== normalizePublicKey(signerPublicKey,
+        'ed25519'))
+      throw codedError('untrusted_signer',
+        'production decision must pin the owner public key ' +
+        '(expectedSignerPublicKey) and sign with its private key');
+  }
   const { record, changed } = store.decide(recordId, decision, {
     decidedBy: 'owner', note: o.note || null,
     context: o.context || null,
@@ -410,9 +424,11 @@ function decideApplication(store, recordId, decision, opts) {
 }
 
 // Verify a signed decision record. The signature only proves the
-// record was signed by signerPublicKey; callers must pin that key to
-// the room owner out of band (opts.expectedSignerPublicKey), exactly
-// like fingerprint comparison at approval time.
+// record was signed by signerPublicKey; production records REQUIRE
+// pinning that key to the room owner out of band
+// (opts.expectedSignerPublicKey) — without a pin a self-signed
+// record would verify against its own embedded key. Rehearsal
+// records may verify unpinned but report context=rehearsal.
 function verifyDecisionRecord(d, opts) {
   const o = opts || {};
   if (!d || typeof d !== 'object' || d.type !== DECISION_TYPE || d.v !== 1 ||
@@ -425,9 +441,9 @@ function verifyDecisionRecord(d, opts) {
   const signerPublicKey = normalizePublicKey(d.signerPublicKey, 'ed25519');
   if (!signerPublicKey)
     return fail('invalid_public_key', 'signerPublicKey is not Ed25519');
-  if (o.expectedSignerPublicKey) {
-    const expected = normalizePublicKey(o.expectedSignerPublicKey,
-      'ed25519');
+  if (o.expectedSignerPublicKey || d.context !== 'rehearsal') {
+    const expected = o.expectedSignerPublicKey
+      ? normalizePublicKey(o.expectedSignerPublicKey, 'ed25519') : null;
     if (!expected || expected !== signerPublicKey)
       return fail('untrusted_signer',
         'decision signer is not the pinned owner key');
@@ -451,6 +467,9 @@ function verifyDecisionRecord(d, opts) {
     return fail('invalid_signature', 'decision signature does not verify');
   return { ok: true, decision: d.decision, reasonCode: d.reasonCode,
            context: d.context || 'production',
+           // pinned=false only for unpinned rehearsal verification;
+           // never let it read as owner-key-verified.
+           pinned: !!o.expectedSignerPublicKey,
            candidateId: d.candidateId, room: d.room,
            fingerprint: d.fingerprint, decidedAt: d.decidedAt,
            grants: d.grants };

@@ -170,4 +170,43 @@ check('unknown scope error names field only, raw value not echoed', () => {
   assert.ok(!err.message.includes('pasted-secret'), err.message);
 });
 
+check('whitelist: nested body/key/detail/ts never land, caps hold', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-audit-wl-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const log = createAuditLog({ file: f, retentionDays: 99999,
+    maxEntries: 3 });
+  assert.strictEqual(log.retentionDays, 3650); // clamped
+  const entry = log.record({ type: 'owner-view', actor: 'owner',
+    room: 'muc-3', mid: 'm9', ownerVisible: true,
+    ts: '2999-01-01T00:00:00.000Z', detail: 'SECRET DETAIL',
+    nested: { body: 'SECRET BODY', key: 'SECRET KEY' },
+    token: 'SECRET TOKEN', body: 'SECRET2' }, NOW);
+  assert.strictEqual(entry.ts, new Date(NOW).toISOString());
+  const raw = fs.readFileSync(f, 'utf8');
+  for (const secret of ['SECRET', '2999', 'nested', 'token', 'detail'])
+    assert.ok(!raw.includes(secret), secret);
+  assert.deepStrictEqual(Object.keys(JSON.parse(raw)).sort(),
+    ['actor', 'mid', 'ownerVisible', 'room', 'ts', 'type']);
+  // Non-boolean ownerVisible / non-string fields dropped.
+  log.record({ type: 'visibility-change', actor: 42,
+    ownerVisible: 'true' }, NOW);
+  const second = log.list(NOW)[1];
+  assert.strictEqual('actor' in second, false);
+  assert.strictEqual('ownerVisible' in second, false);
+  // Entry cap: newest kept.
+  for (let i = 0; i < 5; i++)
+    log.record({ type: 'owner-view', actor: 'owner', mid: 'cap' + i },
+      NOW + i);
+  const capped = log.list(NOW + 10);
+  assert.strictEqual(capped.length, 3);
+  assert.strictEqual(capped[2].mid, 'cap4');
+  // Pre-whitelist history is re-sanitized on the next write.
+  fs.writeFileSync(f, JSON.stringify({ ts: new Date(NOW).toISOString(),
+    type: 'owner-view', actor: 'owner',
+    nested: { body: 'OLD SECRET' } }) + '\n');
+  log.record({ type: 'owner-view', actor: 'owner' }, NOW);
+  assert.ok(!fs.readFileSync(f, 'utf8').includes('OLD SECRET'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`audit-test: ${passed} passed`);
