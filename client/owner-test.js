@@ -6,7 +6,7 @@
 const assert = require('assert'), c = require('crypto'), fs = require('fs'),
   os = require('os'), path = require('path');
 const {loadKeys, encryptForRecipients, decryptAsRecipient} = require('./crypto');
-const {joinOwner, viewMessage, sendMessage} = require('./owner');
+const {joinOwner, loadOwner, viewMessage, sendMessage} = require('./owner');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-'));
 function agent(name) { // same on-disk format as client/test.js
@@ -88,6 +88,71 @@ try {
   fs.writeFileSync(path.join(dir, 'mua-public-keys.json'),
     JSON.stringify({ ...muaPub, from: 'mallory' }));
   assert.throws(() => viewMessage(wire, {keysDir: dir, sender: 'mua'}), /from mismatch/);
+  // joinOwner mid-write failure: partial set removed, retry not wedged.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-join-'));
+  try {
+    const realWrite = fs.writeFileSync;
+    let calls = 0;
+    fs.writeFileSync = function (fd, data) {
+      calls++;
+      if (calls === 2) {
+        realWrite(fd, 'PARTIAL');
+        throw Object.assign(new Error('simulated mid-write failure'), {code: 'EIO'});
+      }
+      return realWrite(fd, data);
+    };
+    try {
+      assert.throws(() => joinOwner({keysDir: dir2}), /simulated mid-write failure/);
+    } finally { fs.writeFileSync = realWrite; }
+    assert.deepStrictEqual(fs.readdirSync(dir2), [],
+      'partial second file and first file both removed');
+    assert.strictEqual(joinOwner({keysDir: dir2}).created, true, 'retry joins cleanly');
+    console.log('ok - joinOwner mid-write failure removes partial set, retry works');
+
+    // EEXIST race: a file appearing mid-join is never unlinked, only
+    // this run's own created files are cleaned up.
+    const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-race-'));
+    try {
+      const realOpen = fs.openSync;
+      let planted = false;
+      fs.openSync = function (file, flags, mode) {
+        if (!planted && String(file).endsWith('-x25519-private.pem')) {
+          planted = true;
+          fs.writeFileSync(path.join(dir3, 'owner-ed25519-private.pem'), 'SENTINEL');
+        }
+        return realOpen(file, flags, mode);
+      };
+      try {
+        assert.throws(() => joinOwner({keysDir: dir3}), e => e.code === 'EEXIST');
+      } finally { fs.openSync = realOpen; }
+      assert.deepStrictEqual(fs.readdirSync(dir3), ['owner-ed25519-private.pem']);
+      assert.strictEqual(
+        fs.readFileSync(path.join(dir3, 'owner-ed25519-private.pem'), 'utf8'), 'SENTINEL');
+      console.log('ok - joinOwner EEXIST cleans only own files, pre-existing untouched');
+    } finally { fs.rmSync(dir3, {recursive: true, force: true}); }
+
+    // loadOwner recovers a lost pub atomically; a mid-write failure
+    // during recovery leaves no partial pub/tmp and retry succeeds.
+    const pubPath = path.join(dir2, 'owner-public-keys.json');
+    const pubBefore = fs.readFileSync(pubPath, 'utf8');
+    fs.unlinkSync(pubPath);
+    const realWrite2 = fs.writeFileSync;
+    fs.writeFileSync = function (fd, data) {
+      realWrite2(fd, 'PARTIAL');
+      throw Object.assign(new Error('simulated recovery failure'), {code: 'EIO'});
+    };
+    try {
+      assert.throws(() => loadOwner({keysDir: dir2}), /simulated recovery failure/);
+    } finally { fs.writeFileSync = realWrite2; }
+    assert.ok(!fs.existsSync(pubPath), 'no partial pub left');
+    assert.deepStrictEqual(fs.readdirSync(dir2).filter(f => f.includes('.tmp-')), [],
+      'no tmp left');
+    loadOwner({keysDir: dir2});
+    assert.strictEqual(fs.readFileSync(pubPath, 'utf8'), pubBefore,
+      'recovered pub identical');
+    console.log('ok - loadOwner pub recovery atomic, failure leaves nothing partial');
+  } finally { fs.rmSync(dir2, {recursive: true, force: true}); }
+
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});
