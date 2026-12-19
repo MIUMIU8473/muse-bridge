@@ -694,12 +694,15 @@ check('view bounds: members/joinRequests refuse-new, audit trims oldest', () => 
   assert.strictEqual(pruned[pruned.length - 1].n, 10000); // newest kept
 
   // seenIds guard (source-level; onRawMessage is page wiring, not
-  // exported): the UUID gate must wrap seenIds.add, and decrypt
-  // must follow outside the gate so non-UUID ids still decrypt.
+  // exported): has() pre-check + in-flight guard, decrypt, then
+  // seenIds.add only on a verified status; keys lowercase; non-UUID
+  // ids fall through to decrypt undeduped.
   const rawFn = html.slice(html.indexOf('async function onRawMessage'),
     html.indexOf("$('connectBtn')"));
-  assert.ok(/if \(typeof env\.id === 'string' &&[\s\S]*?test\(env\.id\)\) \{[\s\S]*?seenIds\.has\(env\.id\)[\s\S]*?seenIds\.add\(env\.id\)[\s\S]*?\}[\s\S]*?await MB\.decryptForOwner/.test(rawFn),
-    'seenIds UUID-gated, non-UUID falls through to decrypt');
+  assert.ok(/env\.id\.toLowerCase\(\)[\s\S]*?seenIds\.has\(dedupKey\) \|\| inFlightIds\.has\(dedupKey\)[\s\S]*?inFlightIds\.add\(dedupKey\)[\s\S]*?await MB\.decryptForOwner[\s\S]*?r\.status === 'ok'[\s\S]*?seenIds\.add\(dedupKey\)[\s\S]*?finally[\s\S]*?inFlightIds\.delete\(dedupKey\)/.test(rawFn),
+    'seenIds records only after verified decrypt, in-flight guarded');
+  assert.ok(!/seenIds\.add\(env\.id\)/.test(rawFn),
+    'no pre-verify seenIds.add on raw id');
 });
 
 

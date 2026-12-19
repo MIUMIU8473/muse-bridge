@@ -187,17 +187,34 @@ try {
     const parse = src.indexOf('parseEnvelope(message.toString())');
     assert.ok(cap >= 0 && parse > cap, 'owner 1MB cap before parse');
   });
-  check('owner watch dedup UUID-gated before decrypt, id preserved', () => {
-    // watch() is not exported: source guard for the gate placement,
-    // behavioral check that parseEnvelope keeps a non-UUID id for
-    // display/audit (only dedup entry is gated).
+  check('owner dedup records only after verified decrypt', () => {
+    // watch() is not exported: source guard for the order — has()
+    // pre-check, decrypt, check() record only on verified status —
+    // plus behavioral checks on the exported helpers. A forged
+    // same-UUID envelope must not squat the slot before verify.
     const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
-    const gate = src.indexOf(
-      'if (uuidOrNull(envelope.id) && !dedup.check(envelope.id)) return;');
-    const decrypt = src.indexOf('decryptForOwner(envelope', gate);
-    assert.ok(gate >= 0 && decrypt > gate, 'UUID gate before decrypt');
+    const pre = src.indexOf('if (dedupKey && dedup.has(dedupKey)) return;');
+    const decrypt = src.indexOf('decryptForOwner(envelope', pre);
+    const record = src.indexOf(
+      'if (dedupKey && shouldRecordDedup(result.status))', decrypt);
+    assert.ok(pre >= 0 && decrypt > pre && record > decrypt,
+      'has pre-check -> decrypt -> verified-only record');
+    assert.ok(!src.includes('!dedup.check(envelope.id)'),
+      'no pre-verify dedup.check on raw id');
+    // Key normalization: case-flipped replay hits the same slot,
+    // non-UUID never enters dedup, id preserved for display.
+    const u = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+    assert.strictEqual(owner.dedupKeyFor(u), u.toLowerCase());
+    assert.strictEqual(owner.dedupKeyFor(u.toLowerCase()),
+      owner.dedupKeyFor(u));
+    assert.strictEqual(owner.dedupKeyFor('not-a-uuid'), null);
     assert.strictEqual(owner.parseEnvelope(JSON.stringify(
       { from: 'mua', id: 'not-a-uuid', text: 'x' })).id, 'not-a-uuid');
+    for (const st of ['ok', 'group-key', 'group-key-stale'])
+      assert.strictEqual(owner.shouldRecordDedup(st), true, st);
+    for (const st of ['unknown-sender', 'not-for-owner', 'plaintext',
+        'error', 'group-unconfigured'])
+      assert.strictEqual(owner.shouldRecordDedup(st), false, st);
   });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

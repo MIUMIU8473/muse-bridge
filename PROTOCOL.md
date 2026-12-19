@@ -399,6 +399,17 @@ Defaults: `retries = 3`, `timeoutMs = 6000` (measured 2026-12-15 via `client/ben
 - Because the window is finite, a replay older than the last 1000 ids
   will be delivered again; v1 accepts this (see §10). QoS 1 redelivery
   and sender retries both land well inside the window in normal use.
+- Owner watch (desktop `owner/owner.js` and the web shell) follows
+  the same order: `has()` pre-check, decrypt/verify, then record
+  only on a verified outcome (`ok`/`group-key`/`group-key-stale`).
+  Recording before verification would let a forged same-UUID
+  envelope squat the slot and drop the real message. Keys normalize
+  to lowercase (a case-flipped replay cannot bypass; the envelope
+  `id` stays as sent for display/audit); non-UUID ids never enter
+  the window but still decrypt and display. Unverified outcomes are
+  not recorded, so their retries display again. The web shell adds
+  an in-flight set so a duplicate arriving mid-decrypt cannot
+  double-display.
 - Dedup state is persisted by `listen.js` to `MB_DEDUP_FILE` (default
   `dedup.json` next to `MB_KEYS_DIR`, mode `0600`, atomic rename;
   `MB_DEDUP=0` for in-memory only), so a restarted listener still

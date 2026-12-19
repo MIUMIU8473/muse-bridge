@@ -330,6 +330,24 @@ function classifyPayload(text) {
 // non-JSON plaintext is treated as the body (backward compatibility).
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const uuidOrNull = (v) => (typeof v === 'string' && UUID_RE.test(v) ? v : null);
+// Dedup key: UUIDs normalize to lowercase so a case-flipped replay
+// cannot bypass dedup; envelope.id itself stays as sent for
+// display/audit. Non-UUID ids never enter dedup (an unauthenticated
+// sender could fill the 1000-entry store with near-1MB ids and
+// evict legitimate ones) — they still decrypt and display.
+const dedupKeyFor = (id) => {
+  const u = uuidOrNull(id);
+  return u ? u.toLowerCase() : null;
+};
+// Only verified outcomes consume the id: recording before
+// decrypt/verify lets a forged same-UUID envelope (observed id +
+// topic publish access) squat the slot and drop the real message,
+// and 1000 forged ids evict legitimate ones. Unverified statuses
+// (unknown-sender/not-for-owner/plaintext/error/group-unconfigured)
+// are not recorded, so their retries display again — acceptable,
+// a spammer can always mint fresh UUIDs anyway.
+const DEDUP_RECORD_STATUSES = new Set(['ok', 'group-key', 'group-key-stale']);
+const shouldRecordDedup = (status) => DEDUP_RECORD_STATUSES.has(status);
 function decodeInner(plain) {
   try {
     const d = JSON.parse(plain);
@@ -574,16 +592,16 @@ function watch(cfg) {
     if (message.length > 1024 * 1024) return; // inbound cap, same as daemon
     const envelope = parseEnvelope(message.toString());
     if (!envelope) return;
-    // UUID gate (aligned with web shell seenIds): dedup runs
-    // before decrypt/verify, so a non-UUID id must never enter it
-    // — an unauthenticated sender could otherwise fill the
-    // 1000-entry dedup with near-1MB ids and evict legitimate
-    // ones. Non-UUID ids still decrypt and display (id preserved),
-    // just undeduped.
-    if (uuidOrNull(envelope.id) && !dedup.check(envelope.id)) return;
+    // Dedup order (aligned with web shell seenIds): has() pre-check
+    // only, decrypt/verify, then record solely on a verified
+    // outcome — never record before verification (see dedupKeyFor).
+    const dedupKey = dedupKeyFor(envelope.id);
+    if (dedupKey && dedup.has(dedupKey)) return;
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
     const result = decryptForOwner(envelope, ctx, cryptoImpl);
+    if (dedupKey && shouldRecordDedup(result.status))
+      dedup.check(dedupKey);
     if (result.status === 'ok' && result.inner &&
         result.inner.type === 'msg') {
       // Owner viewing is itself audited (metadata only, no body).
@@ -813,6 +831,8 @@ module.exports = {
   classifyPayload,
   decodeInner,
   decryptForOwner,
+  dedupKeyFor,
+  shouldRecordDedup,
   formatResult,
   formatTimestamp,
   isImportant,

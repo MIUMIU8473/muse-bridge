@@ -1253,6 +1253,10 @@ class MqttWsClient {
 /* ===== page wiring ===== */
 const $ = (id) => document.getElementById(id);
 const seenIds = new Set();
+// Ids currently decrypting: onRawMessage is async, so a duplicate
+// arriving mid-decrypt must not double-display. The id moves to
+// seenIds only after a verified outcome (see onRawMessage).
+const inFlightIds = new Set();
 let client = null;
 let groupState = null; // survives reconnects in this page; reload clears it
 
@@ -1524,14 +1528,32 @@ async function onRawMessage(raw, ctx) {
   try { env = JSON.parse(raw); } catch { return; }
   if (!env || typeof env.from !== 'string') return;
   env.text = typeof env.text === 'string' ? env.text : '';
-  if (typeof env.id === 'string' &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(env.id)) {
-    if (seenIds.has(env.id)) return; // retry duplicate
-    seenIds.add(env.id);
-    if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
+  // Dedup order: has() pre-check, decrypt/verify, record only on a
+  // verified outcome — recording first lets a forged same-UUID
+  // envelope squat the slot and drop the real message. Keys
+  // normalize to lowercase (case-flipped replay cannot bypass);
+  // env.id stays as sent for display. Non-UUID ids never enter
+  // seenIds (near-1MB ids would evict legitimate ones) but still
+  // decrypt and display. Unverified statuses are not recorded, so
+  // their retries display again (a spammer can mint fresh UUIDs).
+  const dedupKey = (typeof env.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(env.id))
+    ? env.id.toLowerCase() : null;
+  if (dedupKey) {
+    if (seenIds.has(dedupKey) || inFlightIds.has(dedupKey)) return;
+    inFlightIds.add(dedupKey);
   }
-  const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
-  if (MBView.ingest(viewModel, r)) renderShell();
+  try {
+    const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
+    if (dedupKey && (r.status === 'ok' || r.status === 'group-key' ||
+        r.status === 'group-key-stale')) {
+      seenIds.add(dedupKey);
+      if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
+    }
+    if (MBView.ingest(viewModel, r)) renderShell();
+  } finally {
+    if (dedupKey) inFlightIds.delete(dedupKey);
+  }
 }
 
 $('connectBtn').addEventListener('click', async () => {
