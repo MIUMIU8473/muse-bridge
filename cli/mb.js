@@ -83,17 +83,66 @@ Defaults: --dir is ~/.muse-bridge/keys
            applicant's own application status + reason code`);
 }
 
+// Known flags from usage(): a typo (--outt/--idd) used to be silently
+// swallowed, so the command ran without the option the user typed.
+const BOOL_FLAGS = new Set(['force', 'json', 'submit']);
+const VALUE_FLAGS = new Set(['id', 'dir', 'out', 'request', 'room',
+  'purpose', 'days', 'store', 'members-dir', 'issue', 'record',
+  'decision', 'owner-id', 'reason-code', 'note', 'context',
+  'challenge', 'proof']);
+// Free-text values may legitimately start with -- (purpose/note/
+// challenge); every other value flag treats a following --xxx as a
+// missing value instead of swallowing the next flag. The --flag=value
+// form remains the escape hatch for any value starting with --.
+const TEXT_FLAGS = new Set(['purpose', 'note', 'challenge']);
+function suggestFlag(name) {
+  let best = null, bestDist = 3;
+  for (const known of [...BOOL_FLAGS, ...VALUE_FLAGS]) {
+    // Levenshtein, tiny inputs only.
+    const d = Array.from({ length: known.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= name.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= known.length; j++) {
+        const cur = d[j];
+        d[j] = Math.min(d[j] + 1, d[j - 1] + 1,
+          prev + (name[i - 1] === known[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+    }
+    if (d[known.length] < bestDist) {
+      bestDist = d[known.length]; best = known;
+    }
+  }
+  return best;
+}
 function parseArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--force' || a === '--json' || a === '--submit')
-      opts[a.slice(2)] = true;
-    else if (a.startsWith('--')) {
-      const v = argv[++i];
-      if (v === undefined) fail('missing value for ' + a);
-      opts[a.slice(2)] = v;
-    } else fail('unexpected argument: ' + a);
+    if (!a.startsWith('--')) fail('unexpected argument: ' + a);
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
+    const inline = eq === -1 ? undefined : a.slice(eq + 1);
+    if (BOOL_FLAGS.has(name)) {
+      if (inline !== undefined)
+        fail('--' + name + ' is a boolean flag, takes no value');
+      opts[name] = true;
+    } else if (VALUE_FLAGS.has(name)) {
+      let v = inline;
+      if (v === undefined) {
+        v = argv[++i];
+        if (v === undefined ||
+            (v.startsWith('--') && !TEXT_FLAGS.has(name)))
+          fail('missing value for --' + name +
+            ' (use --' + name + '=<value> if the value starts with --)');
+      }
+      opts[name] = v;
+    } else {
+      const hint = suggestFlag(name);
+      fail('unknown flag --' + name +
+        (hint ? ' (did you mean --' + hint + '?)' : '') +
+        '; run with --help for known flags');
+    }
   }
   return opts;
 }
@@ -598,4 +647,4 @@ try {
   fail(e.message);
 }
 }
-module.exports = { writeFileAtomic };
+module.exports = { writeFileAtomic, parseArgs };
