@@ -1138,6 +1138,9 @@ class MqttWsClient {
     this.ws.onerror = () => this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
     this.ws.onclose = () => {
       clearInterval(this.pingTimer);
+      // A feed-bound failure keeps its specific reason; the generic
+      // close wording must not overwrite why we disconnected.
+      if (this.feedError) { this.onState('error', this.feedError); return; }
       this.onState('closed', this.closedByUser ? '已断开' : '连接已关闭（broker 可能拒绝或网络中断）');
     };
   }
@@ -1163,7 +1166,8 @@ class MqttWsClient {
     const MAX_PACKET = 1024 * 1024 + 65536;
     const fail = () => {
       this.buf = new Uint8Array(0);
-      this.onState('error', '入站包超过上限，已断开（防无界缓冲）');
+      this.feedError = '入站包超过上限，已断开（防无界缓冲）';
+      this.onState('error', this.feedError);
       try { this.ws && this.ws.close(); } catch {}
     };
     const joined = new Uint8Array(this.buf.length + chunk.length);

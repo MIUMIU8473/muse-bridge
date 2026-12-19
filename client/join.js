@@ -270,7 +270,12 @@ function createJoinStore(opts) {
       throw new Error('join record transition bound reached');
   }
   function transition(record, to, at, by, reason, extra) {
-    checkTransitionBound(record);
+    // Terminal transitions (owner decision / joined) are EXEMPT
+    // from the bound: fingerprint-check flips must never be able
+    // to fill the log and permanently block the owner's decision.
+    // The bound only refuses non-terminal appends.
+    if (!['approved', 'rejected', 'joined'].includes(to))
+      checkTransitionBound(record);
     const from = record.status;
     record.status = to;
     record.updatedAt = at;
@@ -597,7 +602,6 @@ function createJoinStore(opts) {
         throw new Error('reasonCode only applies to a rejection');
       reasonCode = d.reasonCode;
     }
-    checkTransitionBound(record);
     record.decidedBy = 'owner';
     record.decidedAt = ts;
     record.decisionContext = d.context || 'production';

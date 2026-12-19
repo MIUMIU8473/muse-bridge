@@ -147,6 +147,11 @@ const mk = () => {
   assert.ok(states.some(([st, m]) => st === 'error' && /超过上限/.test(m)),
     JSON.stringify(states));
   assert.strictEqual(c.buf.length, 0);
+  // fail() records the reason so onclose cannot overwrite it with
+  // the generic close wording.
+  assert.ok(/超过上限/.test(c.feedError), c.feedError);
+  assert.ok(html.includes('if (this.feedError)'),
+    'onclose preserves feedError');
 }
 // Varint longer than 4 bytes closes.
 {

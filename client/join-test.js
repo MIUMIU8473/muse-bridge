@@ -600,7 +600,7 @@ check('join volume bounds refuse, never evict (batch 4a)', () => {
 });
 
 
-check('transition bound throws before any mutation (decide/submit)', () => {
+check('transition bound: non-terminal refused pre-mutation, terminal exempt', () => {
   const { MAX_TRANSITIONS } = require('./join');
   const s = createJoinStore();
   const { record } = s.submit({ track: 'apply', candidateId: 'tb1',
@@ -612,11 +612,6 @@ check('transition bound throws before any mutation (decide/submit)', () => {
     result = result === 'match' ? 'mismatch' : 'match';
   }
   const snap = JSON.stringify(s.list());
-  assert.throws(() => s.decide(record.id, 'approved'),
-    /transition bound/);
-  assert.strictEqual(JSON.stringify(s.list()), snap);
-  assert.strictEqual(record.status, 'pending');
-  assert.strictEqual(record.decidedBy, null);
   // Submit-renewal carrying a new check result likewise refuses
   // before touching tracks/expiry.
   const next = record.fingerprintCheck.result === 'match'
@@ -625,6 +620,11 @@ check('transition bound throws before any mutation (decide/submit)', () => {
     room: 'muc-3', fingerprint: 'c'.repeat(64), invitedBy: 'mua',
     fingerprintCheck: { result: next } }), /transition bound/);
   assert.strictEqual(JSON.stringify(s.list()), snap);
+  // Terminal transitions are exempt: the owner can still decide
+  // and mark joined at the bound (check flips cannot wedge it).
+  assert.strictEqual(s.decide(record.id, 'approved').changed, true);
+  assert.strictEqual(s.markJoined(record.id).changed, true);
+  assert.strictEqual(record.status, 'joined');
 });
 
 console.log(`join-test: ${passed} passed`);
