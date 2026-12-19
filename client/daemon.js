@@ -484,7 +484,7 @@ function serve() {
   const { keysDirFromEnv, inboxFromEnv } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
-    makePublish, nextFlushDelayMs } = require('./outbox');
+    makePublish, nextFlushDelayMs, makeSameErrorLogger } = require('./outbox');
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker } = require('./read');
   const groupwire = require('./groupwire');
   const presenceLib = require('./presence');
@@ -648,9 +648,16 @@ function serve() {
     return flushing;
   }
   if (queue && pollMs > 0) {
+    // Same poll error only logs once until it changes or a poll
+    // succeeds (reset), so a persistent failure cannot spam the log.
+    const logPollError = makeSameErrorLogger(
+      '警告：轮询离线队列失败 (queue poll)：');
     const t = setInterval(() => {
       if (!connected || flushing) return;
-      try { if (nextFlushDelayMs(queue) === 0) runFlush(); } catch (e) {}
+      try {
+        if (nextFlushDelayMs(queue) === 0) runFlush();
+        logPollError.reset();
+      } catch (e) { logPollError(e); }
     }, pollMs);
     t.unref && t.unref();
   }

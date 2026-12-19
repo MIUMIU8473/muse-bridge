@@ -118,7 +118,7 @@ function finish(acked,reason,fatal){
       const dead=queue.deadLetters().some(i=>i.id===mainId);
       if(!stillQueued&&!dead)acked=true;
       if(dead)queued=false;
-    }catch(e){}
+    }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告：'+e.message)}
   }
   try{client.end(true)}catch(e){}
   if(acked){console.log('acked');process.exit(0)}

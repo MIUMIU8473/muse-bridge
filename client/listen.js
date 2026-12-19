@@ -29,7 +29,7 @@ const visibility=require('./visibility');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
 const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
-const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs}=require('./outbox');
+const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger}=require('./outbox');
 const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
@@ -125,9 +125,12 @@ function runFlush(){
   return flushing;
 }
 // Pick up items queued by a concurrent send.js while we listen.
+// Same poll error logs once only (again when the message changes).
+const pollErrorLog=makeSameErrorLogger('警告：轮询离线队列失败 (queue poll)：');
 const pollTimer=(queue&&pollMs>0)?setInterval(()=>{
   if(stopping||!connected||flushing)return;
-  try{if(nextFlushDelayMs(queue)===0)runFlush()}catch(e){}
+  try{if(nextFlushDelayMs(queue)===0)runFlush();pollErrorLog.reset()}
+  catch(e){pollErrorLog(e)}
 },pollMs):null;
 if(pollTimer)pollTimer.unref&&pollTimer.unref();
 client.on('connect',()=>{

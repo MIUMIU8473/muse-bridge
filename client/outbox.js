@@ -225,8 +225,27 @@ function makePublish(client, topic, timeoutMs = 6000) {
   });
 }
 
+// Logger for poll loops (daemon.js/listen.js queue poll): a persistent
+// failure must not print one line per poll round. The first occurrence
+// is logged, repeats of the same message are suppressed, a changed
+// message is logged again, and reset() (call after a successful poll)
+// re-arms it so a later recurrence of the same error is logged anew.
+function makeSameErrorLogger(prefix, log = console.error) {
+  let last = null;
+  const report = (e) => {
+    const msg = (e && e.message) || String(e);
+    if (msg === last) return false;
+    last = msg;
+    log(prefix + msg);
+    return true;
+  };
+  report.reset = () => { last = null; };
+  return report;
+}
+
 module.exports = {
   AckTracker, flushQueue, enqueueMessage, isQueuedMessage, makePublish,
   openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
+  makeSameErrorLogger,
   DEFAULT_MAX_RETRIES,
 };
