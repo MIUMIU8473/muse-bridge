@@ -398,4 +398,63 @@ check('lock close failure does not strand lock, write failure cleans', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+check('lock unlink failure warns path+code, ENOENT silent, stale warns once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-unlink-'));
+  const file = path.join(dir, 'join.json'), lock = file + '.lock';
+  const s = createJoinStore({ file });
+  const lines = [], realErr = console.error, realUnlink = fs.unlinkSync;
+  console.error = (m) => lines.push(String(m));
+  try {
+    // finally release: EPERM warns, submit still lands, no throw.
+    fs.unlinkSync = () => { throw Object.assign(
+      new Error('operation not permitted'), { code: 'EPERM' }); };
+    s.submit({ track: 'apply', candidateId: 'unlink1', room: 'muc-3',
+      fingerprint: 'a'.repeat(64) });
+    assert.strictEqual(s.pendingCount(), 1);
+    assert.strictEqual(lines.length, 1);
+    assert.ok(lines[0].includes(lock) && lines[0].includes('EPERM'),
+      lines[0]);
+    realUnlink(lock);
+    // finally release: ENOENT silent.
+    fs.unlinkSync = () => { throw Object.assign(
+      new Error('no such file'), { code: 'ENOENT' }); };
+    s.submit({ track: 'apply', candidateId: 'unlink2', room: 'muc-3',
+      fingerprint: 'b'.repeat(64) });
+    assert.strictEqual(lines.length, 1);
+    realUnlink(lock);
+    // Write-failure cleanup: warn, original write error still throws.
+    fs.unlinkSync = () => { throw Object.assign(
+      new Error('operation not permitted'), { code: 'EPERM' }); };
+    const realWrite = fs.writeSync;
+    fs.writeSync = () => { throw Object.assign(
+      new Error('simulated write failure'), { code: 'EIO' }); };
+    try {
+      assert.throws(() => s.submit({ track: 'apply',
+        candidateId: 'unlink3', room: 'muc-3',
+        fingerprint: 'c'.repeat(64) }), /simulated write failure/);
+    } finally { fs.writeSync = realWrite; }
+    assert.strictEqual(lines.length, 2);
+    assert.ok(lines[1].includes('EPERM'), lines[1]);
+    realUnlink(lock);
+    // Stale reclaim: EPERM warns once only, then lock timeout (Date.now
+    // is advanced by hand so the 10s deadline passes in 3 checks).
+    fs.writeFileSync(lock, '999999');
+    const old = new Date(Date.now() - 60000);
+    fs.utimesSync(lock, old, old);
+    const realNow = Date.now; let t = realNow();
+    Date.now = () => (t += 6000) - 6000;
+    try {
+      assert.throws(() => s.submit({ track: 'apply',
+        candidateId: 'unlink4', room: 'muc-3',
+        fingerprint: 'd'.repeat(64) }), /lock timeout/);
+    } finally { Date.now = realNow; }
+    assert.strictEqual(lines.length, 3);
+    assert.ok(lines[2].includes(lock) && lines[2].includes('EPERM'),
+      lines[2]);
+  } finally {
+    console.error = realErr; fs.unlinkSync = realUnlink;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 console.log(`join-test: ${passed} passed`);

@@ -197,6 +197,50 @@ try{
   assert.strictEqual(new OfflineQueue(lockWriteFile).size,0);
   ok('lock pid write failure cleans lock, retry opens');
 
+  // Lock unlink failure: finally/stale/write-cleanup warn path+code,
+  // ENOENT silent; stale keeps throwing, finally never throws.
+  const unlinkFile=path.join(dir,'queue-unlink.json');
+  const ulines=[];
+  const uq=new OfflineQueue(unlinkFile,{log:(s)=>ulines.push(String(s))});
+  const realUnlink=fs.unlinkSync;
+  try{
+    fs.unlinkSync=()=>{throw Object.assign(
+      new Error('operation not permitted'),{code:'EPERM'});};
+    uq.enqueue({text:'cipher-u1'},{id:'u1'}); // finally unlink fails
+    assert.strictEqual(uq.size,1);
+    assert.strictEqual(ulines.length,1);
+    assert.ok(ulines[0].includes(unlinkFile+'.lock')&&
+      ulines[0].includes('EPERM'),ulines[0]);
+    assert.ok(!ulines[0].includes('cipher-u1'),ulines[0]);
+    realUnlink(unlinkFile+'.lock');
+    fs.unlinkSync=()=>{throw Object.assign(
+      new Error('no such file'),{code:'ENOENT'});};
+    uq.enqueue({text:'cipher-u2'},{id:'u2'});
+    assert.strictEqual(ulines.length,1); // ENOENT silent
+    realUnlink(unlinkFile+'.lock');
+    // Stale reclaim unlink EPERM: warn once, still throws (no spin).
+    fs.writeFileSync(unlinkFile+'.lock','999999');
+    const uold=new Date(Date.now()-60000);
+    fs.utimesSync(unlinkFile+'.lock',uold,uold);
+    fs.unlinkSync=()=>{throw Object.assign(
+      new Error('operation not permitted'),{code:'EPERM'});};
+    assert.throws(()=>uq.enqueue({text:'cipher-u3'},{id:'u3'}),
+      e=>e.code==='EPERM');
+    assert.strictEqual(ulines.length,2);
+    realUnlink(unlinkFile+'.lock');
+    // Write-failure cleanup unlink EPERM: warn, write error throws.
+    const realWrite2=fs.writeSync;
+    fs.writeSync=()=>{throw Object.assign(
+      new Error('simulated lock write failure'),{code:'EIO'});};
+    try{ assert.throws(()=>uq.enqueue({text:'cipher-u4'},{id:'u4'}),
+      /simulated lock write failure/); }
+    finally{ fs.writeSync=realWrite2; }
+    assert.strictEqual(ulines.length,3);
+    assert.ok(ulines[2].includes('EPERM'),ulines[2]);
+  } finally{ fs.unlinkSync=realUnlink; }
+  if(fs.existsSync(unlinkFile+'.lock')) fs.unlinkSync(unlinkFile+'.lock');
+  ok('lock unlink failure warns path+code, ENOENT silent, stale throws');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
