@@ -265,4 +265,31 @@ check('throwaway tmp: wx writes, rmSync failure warns path+code', () => {
   fs.rmSync(rec.rmPath, { recursive: true, force: true });
 });
 
+check('read/stat failures carry cause, not silent (3 spots)', () => {
+  const f = fixture();
+  const file = path.join(f.dir, 'a-file');
+  fs.writeFileSync(file, 'x');
+  // 1) keys dir unreadable (ENOTDIR): inference failure named,
+  //    distinct from empty dir.
+  let r = run({ ...base(f), MB_SELF: '', MB_KEYS_DIR: file });
+  assert.match(r.out, /warn MB_SELF 未设置且推断失败/);
+  assert.ok(r.out.includes('ENOTDIR') && r.out.includes(file), r.out);
+  // 2) inbox missing: FAIL hint carries ENOENT; inbox=file: not-dir.
+  r = run({ ...base(f), MB_INBOX: path.join(f.dir, 'nope', 'inbox') });
+  assert.match(r.out, /FAIL MB_INBOX 可写/);
+  assert.ok(r.out.includes('错误码 ENOENT'), r.out);
+  r = run({ ...base(f), MB_INBOX: file });
+  assert.match(r.out, /FAIL MB_INBOX 可写/);
+  assert.ok(r.out.includes('不是目录'), r.out);
+  // 3) dir stat non-ENOENT warns; plain ENOENT does not double-report.
+  r = run({ ...base(f), MB_KEYS_DIR: path.join(file, 'keys'),
+    MB_INBOX: path.join(file, 'inbox') });
+  assert.match(r.out, /warn keys 目录 stat 失败/);
+  assert.match(r.out, /warn MB_INBOX 目录 stat 失败/);
+  assert.ok(r.out.includes('ENOTDIR'), r.out);
+  r = run({ ...base(f), MB_KEYS_DIR: path.join(f.dir, 'no-keys'),
+    MB_INBOX: path.join(f.dir, 'no-inbox') });
+  assert.ok(!r.out.includes('stat 失败'), r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
