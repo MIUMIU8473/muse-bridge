@@ -17,13 +17,21 @@ const DAY_MS = 86400000;
 // Whitelist, not blacklist: only these metadata fields may land on
 // disk. Anything else — body/text/key at any nesting, free-text
 // detail, caller-supplied ts — is dropped, never stored.
-const STRING_FIELDS = ['type', 'actor', 'scope', 'room', 'from',
-  'peer', 'mid'];
+// Values are shape-checked too, not just field names: a newline
+// smuggled in a legitimate field would forge audit lines. Ids use
+// the member-id charset, mid must be a UUID, scope is an enum.
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AUDIT_SCOPES = ['group', 'project-private', 'personal-private'];
 function sanitizeEntry(e, ts) {
   const out = { ts };
   if (!e || typeof e !== 'object') return out;
-  for (const f of STRING_FIELDS)
-    if (typeof e[f] === 'string' && e[f]) out[f] = e[f].slice(0, 256);
+  if (typeof e.type === 'string' && /^[a-z][a-z-]{0,63}$/.test(e.type))
+    out.type = e.type;
+  for (const f of ['actor', 'room', 'from', 'peer'])
+    if (typeof e[f] === 'string' && ID_RE.test(e[f])) out[f] = e[f];
+  if (AUDIT_SCOPES.includes(e.scope)) out.scope = e.scope;
+  if (typeof e.mid === 'string' && UUID_RE.test(e.mid)) out.mid = e.mid;
   if (typeof e.ownerVisible === 'boolean')
     out.ownerVisible = e.ownerVisible;
   return out;
