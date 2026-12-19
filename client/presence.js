@@ -291,6 +291,22 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('presence invalid seq');
   if (!Number.isFinite(Date.parse(p.ts)))
     throw new Error('presence invalid ts');
+  // Future-ts poison guard (tracker apply() repeats it for records
+  // built without parse): >5min ahead of the receiver clock is
+  // rejected outright, LWT included. opts.now is injectable for tests.
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  if (Date.parse(p.ts) - now > 5 * 60 * 1000)
+    throw new Error('presence ts in future');
+  // epoch/ttlMs feed tracker ordering and agent-state expiry: a
+  // huge epoch would block every later real-epoch heartbeat, a
+  // huge ttlMs would pin an agent state. Bound both.
+  if (p.epoch !== undefined &&
+      (!Number.isSafeInteger(p.epoch) || p.epoch < 0))
+    throw new Error('presence invalid epoch');
+  if (p.ttlMs !== undefined &&
+      (!Number.isFinite(p.ttlMs) || p.ttlMs < 0 ||
+       p.ttlMs > 24 * 60 * 60 * 1000))
+    throw new Error('presence invalid ttlMs');
   if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
   if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
   if (p.endpoint !== undefined) normalizeEndpoint(p.endpoint);
@@ -323,6 +339,13 @@ class PresenceTracker {
   apply(p, now = Date.now()) {
     const prev = this.records.get(p.from);
     const ts = Date.parse(p.ts);
+    // A ts far in the future would poison the record: lastSeen never
+    // ages past suspect/offline and every real heartbeat after it is
+    // rejected as older. Reject beyond 5min future skew (the doctor
+    // clock-skew warn threshold; LWT included: a future lwtAt would
+    // block the boot's later real LWT/heartbeat ordering the same
+    // way). Skew within tolerance still lands and ages out in <=5min.
+    if (ts - now > 5 * 60 * 1000) return false;
     if (p.lwt) {
       // LWT only marks SUSPECT (degraded), never offline: the same
       // boot may reconnect and heartbeat again. The will is signed at
