@@ -93,6 +93,16 @@ if(peer===self)
   }
 }
 if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+keysDir,'建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
+// Sensitive dirs wider than 0700: warn only (existing dirs are never
+// chmodded for you, and a missing dir is already named by the key /
+// inbox checks below -- do not double-report it here).
+for(const [label,dir] of [['keys 目录',keysDir],
+    ['MB_INBOX 目录',require('./paths').inboxFromEnv()]]){
+  let st=null; try{st=fs.statSync(dir)}catch(e){}
+  if(st&&st.isDirectory()&&(st.mode&0o077)!==0)
+    warn(label+'权限过宽 ('+(st.mode&0o777).toString(8)+')',
+      '运行 chmod 700 '+dir+'（含私钥/消息明文，只新建时自动 0700，既有目录需手动收紧）');
+}
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
   ok('key file '+f,exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');

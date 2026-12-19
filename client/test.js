@@ -393,18 +393,23 @@ test('Dedup save failure: logs once per same error, reset on success', () => {
   };
   const lines = [];
   const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
-  assert.equal(d.check('s1'), true, 'delivery not blocked by save failure');
-  assert.equal(d.check('s2'), true);
-  const saveLines = () => lines.filter((s) => s.includes('落盘失败'));
-  assert.equal(saveLines().length, 1, 'same save error not spammed');
-  assert.ok(saveLines()[0].includes(file), 'log carries file context');
-  assert.ok(!saveLines()[0].includes('s1'), 'log carries no message ids');
-  failTmp = false;
-  assert.equal(d.check('s3'), true, 'save succeeds again (reset)');
-  failTmp = true;
-  assert.equal(d.check('s4'), true);
-  assert.equal(saveLines().length, 2, 'same error re-logged after reset');
-  fs.writeFileSync = realWrite;
+  // Distinctive ids: a short id like 's1' can appear by chance inside
+  // the random tmp dir name in the log's file path (measured flaky:
+  // 'log carries no message ids' false-failed, and the throw skipped
+  // restoring fs.writeFileSync, cascading into the next test).
+  try {
+    assert.equal(d.check('msg-alpha-1'), true, 'delivery not blocked by save failure');
+    assert.equal(d.check('msg-alpha-2'), true);
+    const saveLines = () => lines.filter((s) => s.includes('落盘失败'));
+    assert.equal(saveLines().length, 1, 'same save error not spammed');
+    assert.ok(saveLines()[0].includes(file), 'log carries file context');
+    assert.ok(!saveLines()[0].includes('msg-alpha-1'), 'log carries no message ids');
+    failTmp = false;
+    assert.equal(d.check('msg-alpha-3'), true, 'save succeeds again (reset)');
+    failTmp = true;
+    assert.equal(d.check('msg-alpha-4'), true);
+    assert.equal(saveLines().length, 2, 'same error re-logged after reset');
+  } finally { fs.writeFileSync = realWrite; }
 });
 
 test('Dedup chmod failure: logs with context, no throw, ids not logged', () => {
