@@ -8,7 +8,7 @@ const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
   readSupervisorStatus, readSupervisorStateFile,
-  parseSendArgs, acquireSupervisorLock,
+  parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES, createSendGate,
   releaseSupervisorLock } = require('./daemon');
 
 function genKeys(dir, name) {
@@ -34,6 +34,18 @@ const run = (args, env, input) => new Promise((resolve) => {
 (async () => {
   let passed = 0;
   const check = (name, fn) => { fn(); passed++; console.log('ok - ' + name); };
+
+  check('send gate: pending/byte bounds, release re-admits', () => {
+    assert.strictEqual(IPC_MAX_BYTES, 4 * 1024 * 1024);
+    const g = createSendGate(2, 10);
+    const a = g.tryEnter(6), b = g.tryEnter(4);
+    assert.ok(a && b);
+    assert.strictEqual(g.tryEnter(1), null); // pending full
+    a(); a(); // double release is a no-op
+    assert.deepStrictEqual(g.snapshot().pending, 1);
+    assert.strictEqual(g.tryEnter(7), null); // byte bound first
+    assert.ok(g.tryEnter(6));
+  });
 
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
@@ -360,6 +372,32 @@ const run = (args, env, input) => new Promise((resolve) => {
     });
     const bad = await request(env.MB_DAEMON_SOCKET, { cmd: 'nope' }, 5000);
     check('unknown cmd rejected', () => assert.strictEqual(bad.ok, false));
+    // IPC bounds: >4MiB without a newline is refused, daemon stays up;
+    // a second line on one connection does not re-dispatch.
+    const net = require('net');
+    const rawExchange = (writes) => new Promise((resolve) => {
+      const c = net.connect(env.MB_DAEMON_SOCKET);
+      let out = '';
+      c.on('data', d => { out += d; });
+      c.on('error', () => resolve(out));
+      c.on('close', () => resolve(out));
+      c.on('connect', async () => {
+        for (const w of writes) { c.write(w); await new Promise(r => setTimeout(r, 150)); }
+        setTimeout(() => { c.destroy(); resolve(out); }, 600);
+      });
+    });
+    const big = await rawExchange(['x'.repeat(IPC_MAX_BYTES + 1024)]);
+    const pingAfter = await request(env.MB_DAEMON_SOCKET, { cmd: 'ping' }, 5000);
+    const qBefore = (await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000)).queueRemaining;
+    const twice = await rawExchange([
+      JSON.stringify({ cmd: 'send', body: 'once only' }) + '\n',
+      JSON.stringify({ cmd: 'send', body: 'once only' }) + '\n']);
+    const qAfter = (await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000)).queueRemaining;
+    check('IPC oversize refused, second line not re-dispatched', () => {
+      assert.ok(big.includes('request too large'), big.slice(0, 120));
+      assert.strictEqual(pingAfter.ok, true);
+      assert.strictEqual(qAfter, qBefore + 1, twice.slice(0, 200));
+    });
     const vis = await request(env.MB_DAEMON_SOCKET,
       { cmd: 'visibility', peer: 'miumiu', ownerVisible: true }, 15000);
     for (let i = 0; i < 30 &&
@@ -386,8 +424,8 @@ const run = (args, env, input) => new Promise((resolve) => {
         await new Promise(r => setTimeout(r, 100));
       const status3 = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
       check('queue persists across daemon restart', () => {
-        // hello + the queued visibility-change event above
-        assert.strictEqual(status3.queueRemaining, 2);
+        // hello + IPC once-only send + queued visibility-change event
+        assert.strictEqual(status3.queueRemaining, 3);
         const q = fs.readFileSync(path.join(root, 'outbox-queue.json'), 'utf8');
         assert.ok(q.includes('payload=') && !q.includes('hello daemon'));
       });

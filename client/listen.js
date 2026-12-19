@@ -20,14 +20,15 @@
 // MB_QUEUE_MAX, MB_QUEUE_MAX_RETRIES, MB_QUEUE_FLUSH_MS, MB_QUEUE_POLL_MS,
 // MB_READ_RECEIPTS, MB_ROOM, MB_MEMBERS, MB_GROUP_FILE (group mode)
 // Usage: node client/listen.js [timeout-seconds]
-// Exit: 0 received, 2 timed out, 3 connection error before first connect.
+// Exit: 0 received (or inbox-quota refusal, no ACK), 1 inbox write
+// failure (no ACK), 2 timed out, 3 connection error before first connect.
 // Exiting waits for an in-flight queue flush round to settle (bounded
 // by the ACK timeout) so a just-ACKed item is removed, not resent.
 const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path');
 const {loadKeysMulti,peersFromEnv,keysForPeer,decryptText,encryptText}=require('./crypto');
 const visibility=require('./visibility');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
-const {keysDirFromEnv,inboxFromEnv,assertInboxQuota}=require('./paths');
+const {keysDirFromEnv,inboxFromEnv,assertInboxQuota,isInboxQuotaError,makeInboxUsageCache}=require('./paths');
 const {Dedup}=require('./reliability');
 const {writeExclusiveDurable}=require('./atomic');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger}=require('./outbox');
@@ -44,6 +45,10 @@ let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'
 if(!peers.includes(peer))peers.unshift(peer);
 const keysDir=keysDirFromEnv();
 const inbox=inboxFromEnv();
+// Shared 60s usage cache (paths): listen is one-shot so hits are
+// rare (a second delivery in the ACK window), but the quota path
+// stays identical to the daemon's, stamp check included.
+const inboxCache=makeInboxUsageCache(inbox);
 const ackTimeoutMs=envInt('MB_ACK_TIMEOUT_MS',6000,1);
 const flushBudgetMs=envInt('MB_QUEUE_FLUSH_MS',30000);
 const pollMs=envInt('MB_QUEUE_POLL_MS',5000);
@@ -195,13 +200,22 @@ function deliver(from,plain,makeAck,makeRead,onWritten){
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
   const name=group?`${from}-group-${group.room}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
     :`${from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
-  fs.mkdirSync(inbox,{recursive:true,mode:0o700});
-  // Inbox quota (batch 4a): over quota refuse loudly, no ACK, no
-  // silent deletion; sender queue retries/dead-letters.
-  try{assertInboxQuota(inbox,Buffer.byteLength(plain)+1)}
-  catch(e){console.error('inbox 配额已满，拒收不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(0);return}
-  // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
-  writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
+  // Inbox quota (batch 4a) + error split (batch 4b): only
+  // INBOX_QUOTA is quota refusal (exit 0, contract unchanged); any
+  // real fs error is a write failure with its label and exit 1, so
+  // callers do not mistake it for "received". Neither ACKs nor
+  // records dedup, so the sender retries.
+  try{
+    fs.mkdirSync(inbox,{recursive:true,mode:0o700});
+    assertInboxQuota(inbox,Buffer.byteLength(plain)+1,process.env,inboxCache.usage());
+    // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
+    writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
+    inboxCache.noteWrite(Buffer.byteLength(plain)+1);
+  }catch(e){
+    if(isInboxQuotaError(e)){console.error('inbox 配额已满，拒收不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(0)}
+    else{console.error('写 inbox 失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(1)}
+    return;
+  }
   if(onWritten)onWritten();
   console.log(name);
   // ACK first, then the read receipt (§5.1) when enabled; exit after

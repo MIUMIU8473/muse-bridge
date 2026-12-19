@@ -14,6 +14,14 @@ Canonical files:
   use absolute paths).
 - `install-systemd.sh` — renders the unit for this checkout, seeds
   the env file if absent, `daemon-reload` + `enable --now`.
+- `muse-bridge.logrotate` — optional logrotate entry for
+  `daemon.log`; not rendered by the installer, replace
+  `__MB_STATE_DIR__` by hand to match the unit's `append:` path.
+  Installing into `/etc/logrotate.d/` (root-run, log in a
+  user-owned directory) requires uncommenting the `su <user>
+  <group>` line or logrotate skips it as insecure; a user-level
+  timer must not set `su`. Alternative is the daemon's built-in
+  rotation (`MB_DAEMON_LOG_*`); use one, not both.
 
 ## Known environment issue: `systemctl --user` bus (recorded 2026-12-17)
 

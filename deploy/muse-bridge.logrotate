@@ -1,8 +1,17 @@
 # logrotate for the systemd path (StandardOutput=append:daemon.log).
-# copytruncate keeps the open append fd valid. Replace the path with
-# your MB state dir (~/.muse-bridge by default) and install into
-# /etc/logrotate.d/ or ~/.config/logrotate/ with a user timer.
+# copytruncate keeps the open append fd valid. Replace __MB_STATE_DIR__
+# with your MB state dir (install-systemd.sh renders the unit with
+# ~/.local/state/muse-bridge by default; older installs used
+# ~/.muse-bridge -- match the append: path in your unit) and install
+# into /etc/logrotate.d/ or ~/.config/logrotate/ with a user timer.
+# Installing into /etc/logrotate.d/ runs as root while the log lives
+# in a user-owned directory: logrotate then skips the entry as
+# insecure unless you uncomment the su line below with the log
+# owner's user/group. A user-level timer does not need (or want) su.
+# Alternative: the daemon's built-in rotation (MB_DAEMON_LOG_*) --
+# use one or the other, not both on the same file.
 __MB_STATE_DIR__/daemon.log {
+    # su <your-user> <your-group>   # required for /etc/logrotate.d/ only
     size 10M
     rotate 3
     copytruncate

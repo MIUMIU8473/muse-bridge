@@ -444,6 +444,13 @@ const MB = (() => {
 /* MB-VIEWMODEL-BEGIN */
 const MBView = (() => {
   const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
+  // View-model bounds (batch 4b), mirroring server constants:
+  // members=group MAX_MEMBERS, joinRequests=join MAX_RECORDS,
+  // audit=audit MAX_ENTRIES. Members/joinRequests refuse new records
+  // whole (zero mutation); audit is retention semantics, so it trims
+  // oldest like the server instead of freezing at the first 10000.
+  const MAX_VIEW_MEMBERS = 256, MAX_VIEW_JOIN_REQUESTS = 1000,
+        MAX_VIEW_AUDIT = 10000, MAX_VIEW_ACKERS = 256;
   // Three-tier owner visibility (PROTOCOL §7.1); audit retention
   // default 30 days configurable, expired pruned, metadata only.
   function visibilityLabel(scope, ownerVisible) {
@@ -459,7 +466,8 @@ const MBView = (() => {
     if (!Number.isFinite(days) || days < 0)
       throw new Error('audit retention days must be >= 0');
     const cutoff = (now || Date.now()) - days * 86400000;
-    return entries.filter((e) => Date.parse(e.ts) >= cutoff);
+    const kept = entries.filter((e) => Date.parse(e.ts) >= cutoff);
+    return kept.length > MAX_VIEW_AUDIT ? kept.slice(-MAX_VIEW_AUDIT) : kept;
   }
   function memberOf(id, role) {
     return { id, role: role || (id === 'owner' ? 'owner' : 'agent'),
@@ -479,14 +487,20 @@ const MBView = (() => {
                                personalPrivate: false } };
     for (const m of o.members || []) {
       const id = typeof m === 'string' ? m : m.id;
-      if (id && !vm.members.some((x) => x.id === id))
+      if (id && vm.members.length < MAX_VIEW_MEMBERS &&
+          !vm.members.some((x) => x.id === id))
         vm.members.push(memberOf(id, typeof m === 'string' ? null : m.role));
     }
     return vm;
   }
   function ensureMember(vm, id) {
     let m = vm.members.find((x) => x.id === id);
-    if (!m) { m = memberOf(id); vm.members.push(m); }
+    if (!m) {
+      m = memberOf(id);
+      // Full: return a detached record so callers can write
+      // lastSeen/presence harmlessly without growing stored state.
+      if (vm.members.length < MAX_VIEW_MEMBERS) vm.members.push(m);
+    }
     return m;
   }
   function sortMessages(vm) {
@@ -510,12 +524,14 @@ const MBView = (() => {
       msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
               body: 'ack 已确认' };
       const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
-      if (target && !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
+      if (target && target.ackBy.length < MAX_VIEW_ACKERS &&
+          !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
     } else if (ev.status === 'ok' && ev.inner && ev.inner.type === 'read') {
       msg = { ...base, kind: 'read', ackFor: ev.inner.readId || null,
               body: 'read 已读' };
       const target = vm.messages.find((m) => m.mid && m.mid === msg.ackFor);
-      if (target && !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
+      if (target && target.readBy.length < MAX_VIEW_ACKERS &&
+          !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
     } else if (ev.status === 'group-key' || ev.status === 'group-key-stale') {
       if (ev.epoch) vm.epoch = ev.epoch;
       for (const id of ev.members || []) ensureMember(vm, id);
@@ -531,10 +547,12 @@ const MBView = (() => {
       // it — pending first, owner decision final, never two states.
       const jr = ev.inner.request || {};
       let rec = vm.joinRequests.find((r) => r.id === jr.id);
-      if (!rec && jr.id) {
+      if (!rec && jr.id && vm.joinRequests.length < MAX_VIEW_JOIN_REQUESTS) {
         rec = { ...jr, tracks: [...(jr.tracks || [])] };
         vm.joinRequests.push(rec);
       }
+      // Full: rec stays null; the system message below still shows
+      // who applied, but no record is stored (zero mutation).
       // Mirror merge: a later request for the same record syncs the
       // fields that can still move — tracks (union, both entrances),
       // a real fingerprint-check result (mismatch/match; 'unchecked'
@@ -1498,7 +1516,8 @@ async function onRawMessage(raw, ctx) {
   try { env = JSON.parse(raw); } catch { return; }
   if (!env || typeof env.from !== 'string') return;
   env.text = typeof env.text === 'string' ? env.text : '';
-  if (env.id) {
+  if (typeof env.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(env.id)) {
     if (seenIds.has(env.id)) return; // retry duplicate
     seenIds.add(env.id);
     if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);

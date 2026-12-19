@@ -20,15 +20,18 @@ const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms
 const warnLockUnlink=(log,lock,err)=>{ if(err&&err.code!=='ENOENT')
   log('警告：离线队列锁文件 unlink 失败 ('+lock+')：'+require('./broker').brokerErrLabel(err)); };
 
+const DEFAULT_MAX_BYTES=64*1024*1024;
+const itemBytes=item=>Buffer.byteLength(JSON.stringify(item));
 class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
   // dead letters). maxRetries: failed attempts allowed before an item
   // is moved to the dead-letter list instead of being retried again.
-  constructor(file,{max=1000,maxRetries=5,lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}={}){
+  constructor(file,{max=1000,maxBytes=DEFAULT_MAX_BYTES,maxRetries=5,lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}={}){
     if(!file) throw new TypeError('queue file path required');
     if(!Number.isInteger(max)||max<1) throw new TypeError('max must be a positive integer');
+    if(!Number.isInteger(maxBytes)||maxBytes<1) throw new TypeError('maxBytes must be a positive integer');
     if(!Number.isInteger(maxRetries)||maxRetries<1) throw new TypeError('maxRetries must be a positive integer');
-    this.file=file; this.max=max; this.maxRetries=maxRetries; this.log=log;
+    this.file=file; this.max=max; this.maxBytes=maxBytes; this.maxRetries=maxRetries; this.log=log;
     this.lockTimeoutMs=lockTimeoutMs; this.lockStaleMs=lockStaleMs;
     this.items=[]; this.dead=[]; this.corruptBackup=null;
     this._withLock(()=>this._load(true));
@@ -135,9 +138,16 @@ class OfflineQueue{
         const err=new Error('offline queue full (max '+this.max+')');
         err.code='QUEUE_FULL'; throw err;
       }
-      this.dead=this.dead.filter(i=>i.id!==itemId);
       const item={id:itemId,payload:JSON.parse(serialized),attempts:0,
         enqueuedAt:new Date().toISOString(),lastAttemptAt:null,nextRetryAt:null};
+      // Byte cap mirrors the count cap: refuse the new item whole
+      // (QUEUE_FULL, zero mutation) rather than evicting queued mail.
+      const bytes=this.items.reduce((n,i)=>n+itemBytes(i),0)+itemBytes(item);
+      if(bytes>this.maxBytes){
+        const err=new Error('offline queue full (bytes '+bytes+' > maxBytes '+this.maxBytes+')');
+        err.code='QUEUE_FULL'; throw err;
+      }
+      this.dead=this.dead.filter(i=>i.id!==itemId);
       this.items.push(item); this._persist();
       return clone(item);
     });
@@ -167,8 +177,7 @@ class OfflineQueue{
       const idx=id===undefined?0:this.items.findIndex(i=>i.id===id);
       if(idx<0||idx>=this.items.length) return null;
       const [item]=this.items.splice(idx,1);
-      this.dead.push(item);
-      if(this.dead.length>this.max) this.dead.splice(0,this.dead.length-this.max);
+      this.dead.push(item); this._trimDead();
       this._persist();
       return clone(item);
     });
@@ -191,13 +200,20 @@ class OfflineQueue{
       const dropped=item.attempts>=this.maxRetries;
       if(dropped){
         this.items.splice(idx,1);
-        this.dead.push(item);
-        if(this.dead.length>this.max) this.dead.splice(0,this.dead.length-this.max);
+        this.dead.push(item); this._trimDead();
       }
       this._persist();
       return {item:clone(item),dropped};
     });
   }
+  // Dead letters share the count cap and get the same byte cap,
+  // trimming oldest first; keep at least one so a single oversize
+  // legacy item is not deleted by the act of dead-lettering it.
+  _trimDead(){
+    while(this.dead.length>1&&(this.dead.length>this.max||
+      this.dead.reduce((n,i)=>n+itemBytes(i),0)>this.maxBytes))
+      this.dead.shift();
+  }
   clear(){ this._mutate(()=>{ this.items=[]; this.dead=[]; this._persist(); }); }
 }
-module.exports={OfflineQueue};
+module.exports={OfflineQueue,DEFAULT_MAX_BYTES};

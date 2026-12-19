@@ -647,4 +647,56 @@ check('queuePending/blockedReason mirror: snapshot then update', () => {
   assert.ok(html.includes("invalid queuePending")); // web verify rejects
 });
 
+check('view bounds: members/joinRequests refuse-new, audit trims oldest', () => {
+  const v = MBView.createViewModel({ room: 'muc-3', members: [] });
+  for (let i = 0; i < 256; i++)
+    MBView.ingest(v, { from: 'm' + i, id: 'x' + i, ts: T('01'),
+      status: 'unknown-sender' });
+  const before = JSON.stringify(v.members);
+  MBView.ingest(v, { from: 'overflow', id: 'x256', ts: T('02'),
+    status: 'unknown-sender' });
+  assert.strictEqual(v.members.length, 256);
+  assert.ok(!v.members.some((m) => m.id === 'overflow'));
+  assert.strictEqual(JSON.stringify(v.members), before); // zero mutation
+  // Already-registered member still updates; presence on a new id at
+  // full does not register or throw.
+  MBView.ingest(v, { from: 'm0', id: 'x257', ts: T('03'),
+    status: 'unknown-sender' });
+  assert.strictEqual(v.members.find((m) => m.id === 'm0').lastSeen, T('03'));
+  MBView.setPresence(v, 'overflow2', 'ready');
+  assert.strictEqual(v.members.length, 256);
+
+  const vj = MBView.createViewModel({ room: 'muc-3', members: ['owner'] });
+  for (let i = 0; i < 1000; i++)
+    MBView.ingest(vj, { from: 'cand' + i, id: 'j' + i, ts: T('01'),
+      status: 'ok', inner: { type: 'join-request',
+        request: { id: 'join-' + i, candidateId: 'cand' + i,
+          room: 'muc-3', fingerprint: 'a'.repeat(64), status: 'pending' } } });
+  const jBefore = JSON.stringify(vj.joinRequests);
+  MBView.ingest(vj, { from: 'late', id: 'j1000', ts: T('02'), status: 'ok',
+    inner: { type: 'join-request', request: { id: 'join-1000',
+      candidateId: 'late', room: 'muc-3', fingerprint: 'b'.repeat(64),
+      status: 'pending' } } });
+  assert.strictEqual(vj.joinRequests.length, 1000);
+  assert.strictEqual(JSON.stringify(vj.joinRequests), jBefore);
+  // Existing record still takes the owner decision at full.
+  MBView.ingest(vj, { from: 'owner', id: 'jd', ts: T('03'), status: 'ok',
+    inner: { type: 'join-decision', decision: 'approved',
+             request: { id: 'join-0' } } });
+  assert.strictEqual(vj.joinRequests[0].status, 'approved');
+
+  const entries = Array.from({ length: 10001 }, (_, i) =>
+    ({ ts: '2026-12-16T00:00:00.000Z', n: i }));
+  const pruned = MBView.pruneAudit(entries, 30,
+    Date.parse('2026-12-16T01:00:00Z'));
+  assert.strictEqual(pruned.length, 10000);
+  assert.strictEqual(pruned[0].n, 1); // oldest trimmed
+  assert.strictEqual(pruned[pruned.length - 1].n, 10000); // newest kept
+
+  // seenIds guard: only UUID-shaped ids enter the dedup set.
+  assert.ok(html.includes('seenIds.add(env.id)'));
+  assert.ok(/0-9a-f\]\{8\}.*seenIds\.has/s.test(html),
+    'seenIds gated on UUID shape');
+});
+
 console.log(`shell-test: ${passed} passed`);

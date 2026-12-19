@@ -80,16 +80,41 @@ function socketPathFromEnv(env = process.env) {
   return path.join(path.dirname(keysDirFromEnv(env)), 'daemon.sock');
 }
 
+// IPC is one newline-JSON line per connection. A legitimate request
+// body is capped at 512K chars, so 4MiB on the wire covers worst-case
+// UTF-8/JSON escaping while pinning per-connection buffer memory.
+const IPC_MAX_BYTES = 4 * 1024 * 1024;
+// Bounds the serialized send chain: pending count + queued body bytes.
+// tryEnter returns a release fn, or null when full (caller refuses
+// without enqueueing, so FIFO order of accepted sends is unchanged).
+function createSendGate(maxPending = 100, maxBytes = 16 * 1024 * 1024) {
+  let pending = 0, bytes = 0;
+  return {
+    tryEnter(n) {
+      if (pending >= maxPending || bytes + n > maxBytes) return null;
+      pending += 1; bytes += n;
+      let released = false;
+      return () => { if (!released) { released = true; pending -= 1; bytes -= n; } };
+    },
+    snapshot() { return { pending, bytes, maxPending, maxBytes }; },
+  };
+}
+
 // One newline-JSON request/response round trip to the daemon.
 function request(socketPath, obj, timeoutMs = 90000) {
   return new Promise((resolve, reject) => {
     const sock = net.connect(socketPath);
-    let buf = '';
+    let buf = '', bufBytes = 0;
     const timer = setTimeout(() => {
       sock.destroy(); reject(new Error('daemon request timeout'));
     }, timeoutMs);
     sock.on('connect', () => sock.write(JSON.stringify(obj) + '\n'));
     sock.on('data', (chunk) => {
+      bufBytes += chunk.length;
+      if (bufBytes > IPC_MAX_BYTES) {
+        clearTimeout(timer); sock.destroy();
+        reject(new Error('daemon response too large')); return;
+      }
       buf += chunk;
       const i = buf.indexOf('\n');
       if (i < 0) return;
@@ -630,7 +655,7 @@ function serve() {
   const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload, peerBindingUpdate } = require('./crypto');
   const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
     requireBindingFromEnv } = require('./envelope');
-  const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, inboxUsage } = require('./paths');
+  const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, makeInboxUsageCache } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
     makePublish, nextFlushDelayMs, makeSameErrorLogger } = require('./outbox');
@@ -681,6 +706,7 @@ function serve() {
   let connected = false, flushing = null, flushAgain = false;
   let lastPeerBinding = null, received = 0, sent = 0;
   let sendChain = Promise.resolve();
+  const sendGate = createSendGate(envInt('MB_DAEMON_SEND_MAX_PENDING', 100, 1));
 
   const presenceCfg = presenceLib.configFromEnv(process.env);
   // Split health (定版): brokerConnected vs subscribed (SUBACK),
@@ -915,17 +941,12 @@ function serve() {
     return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
       text: groupwire.groupReadText(group, d, id) });
   }
-  // Cached inbox usage for the quota check: rescanning up to 10k
-  // files per message is wasteful; refresh at most every 60s and
-  // count our own writes in between. External deletions only make
-  // the cache conservative until the next refresh.
-  let inboxCache = null, inboxCacheAt = 0;
+  // Cached inbox usage (60s TTL + directory-stamp external-write
+  // detection, paths.makeInboxUsageCache).
+  const inboxCache = makeInboxUsageCache(inbox);
   function writeInbox(from, plain, groupRoom) {
     const incoming = Buffer.byteLength(plain) + 1;
-    if (!inboxCache || Date.now() - inboxCacheAt > 60000) {
-      inboxCache = inboxUsage(inbox); inboxCacheAt = Date.now();
-    }
-    assertInboxQuota(inbox, incoming, process.env, inboxCache);
+    assertInboxQuota(inbox, incoming, process.env, inboxCache.usage());
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const name = groupRoom
       ? `${from}-group-${groupRoom}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
@@ -934,7 +955,7 @@ function serve() {
     // fsync before the ACK that follows: an ACKed message must
     // survive a crash, or the sender drops it from its queue.
     writeExclusiveDurable(path.join(inbox, name), plain + '\n', 0o600);
-    inboxCache.files++; inboxCache.bytes += incoming;
+    inboxCache.noteWrite(incoming);
     received++;
     console.error('[daemon] 收到消息 ' + name);
     return name;
@@ -1241,11 +1262,21 @@ function serve() {
   }
 
   const server = net.createServer((sock) => {
-    let buf = '';
+    let buf = '', bufBytes = 0, handled = false;
     sock.on('data', async (chunk) => {
+      // One request per connection: later chunks must not re-dispatch
+      // the first line (a second send would duplicate the message).
+      if (handled) return;
+      bufBytes += chunk.length;
+      if (bufBytes > IPC_MAX_BYTES && buf.indexOf('\n') < 0) {
+        handled = true;
+        sock.end(JSON.stringify({ ok: false, error: 'request too large' }) + '\n');
+        return;
+      }
       buf += chunk;
       const i = buf.indexOf('\n');
       if (i < 0) return;
+      handled = true;
       let req;
       try { req = JSON.parse(buf.slice(0, i)); }
       catch (e) { sock.end(JSON.stringify({ ok: false, error: 'bad json' }) + '\n'); return; }
@@ -1301,12 +1332,16 @@ function serve() {
             return reply({ ok: false, error: 'group-rotate needs rotate reason' });
           if (!isGroup && !body)
             return reply({ ok: false, error: 'body missing/too large' });
-          // Serialize sends so FIFO order matches call order.
+          // Serialize sends so FIFO order matches call order, bounded
+          // by the send gate so a stuck broker cannot pile unbounded
+          // closures (each capturing its body) onto the chain.
+          const release = sendGate.tryEnter(Buffer.byteLength(body));
+          if (!release) return reply({ ok: false, error: 'send queue full' });
           const run = sendChain.then(() => isGroup
             ? doGroupSend(body, { rotate: req.rotate, members: req.members })
             : doSend(body, req.to, req.scope));
           sendChain = run.catch(() => {});
-          return reply(await run);
+          try { return reply(await run); } finally { release(); }
         }
         return reply({ ok: false, error: 'unknown cmd' });
       } catch (e) { return reply({ ok: false, error: e.message }); }
@@ -1499,6 +1534,7 @@ if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
+  IPC_MAX_BYTES, createSendGate,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,

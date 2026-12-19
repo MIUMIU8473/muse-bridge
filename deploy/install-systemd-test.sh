@@ -31,5 +31,8 @@ bad "install-systemd percent path" XDG_CONFIG_HOME="$TMP/a%b"
 bad "install-systemd space path" XDG_CONFIG_HOME="$TMP/a b"
 bad "install-systemd semicolon path" XDG_CONFIG_HOME="$TMP/a;b"
 bad "install-systemd quote path" XDG_CONFIG_HOME="$TMP/a\"b"
+if grep -q 'su <your-user> <your-group>' deploy/muse-bridge.logrotate && grep -q 'logrotate' deploy/README.md; then
+  echo "ok - logrotate su guidance present"; pass=$((pass+1))
+else echo "FAIL - logrotate su guidance"; fail=$((fail+1)); fi
 echo "install-systemd-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
