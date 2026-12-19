@@ -338,13 +338,13 @@ async function supervise(env = process.env) {
       try { fs.chmodSync(tmp, 0o600); }
       catch (e) {
         console.error('[supervisor] 状态文件 chmod 0600 失败 (' +
-          paths.state + ')：' + e.message);
+          paths.state + ')：' + require('./broker').brokerErrLabel(e));
       }
       fs.renameSync(tmp, paths.state);
     } catch (e) {
       if (tmp) { try { fs.unlinkSync(tmp); }
         catch (err) { warnUnlink(tmp, err, '[supervisor] 状态 tmp 文件'); } }
-      console.error('[supervisor] 状态落盘失败：' + e.message);
+      console.error('[supervisor] 状态落盘失败（' + require('./broker').brokerErrLabel(e) + '）');
     }
   };
   persist();
@@ -453,7 +453,7 @@ async function supervise(env = process.env) {
           settled = true;
           resolve({ code, signal, error: error || null });
         };
-        child.on('error', (e) => done(null, null, e.message));
+        child.on('error', (e) => done(null, null, require('./broker').brokerErrLabel(e)));
         child.on('exit', (code, signal) => done(code, signal));
       });
       if (healthTimer) clearInterval(healthTimer);
@@ -1119,7 +1119,7 @@ function serve() {
       scope: 'project-private', ownerVisible: !!ownerVisible,
       peer: target }); }
     catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
-      self + ' scope=project-private peer=' + target + ')：' + e.message); }
+      self + ' scope=project-private peer=' + target + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
     const mid = crypto.randomUUID();
     const text = visibility.encryptVisibilityChange({ peer: target,
       ownerVisible, keys, self,
@@ -1282,7 +1282,7 @@ function serve() {
     try { fs.chmodSync(socketPath, 0o600); }
     catch (e) {
       console.error('[daemon] 警告：socket chmod 0600 失败 (' +
-        socketPath + ')：' + e.message);
+        socketPath + ')：' + require('./broker').brokerErrLabel(e));
     }
     console.error('[daemon] 监听 ' + socketPath);
   });

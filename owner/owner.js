@@ -397,7 +397,7 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
     return { ...base, status: 'error', error: 'malformed payload' };
   } catch (e) {
     // Includes signature-verification failure from client/crypto.js.
-    return { ...base, status: 'error', error: e.message };
+    return { ...base, status: 'error', error: require('../client/broker').brokerErrLabel(e) };
   }
 }
 

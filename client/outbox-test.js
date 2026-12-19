@@ -276,17 +276,21 @@ test('makeSameErrorLogger: same poll error logs once, change/reset re-logs', () 
   const lines = [];
   const report = makeSameErrorLogger('queue poll: ', (s) => lines.push(s));
   // Persistent failure across poll ticks: one line, no spam.
+  // Label only: message text (paths/fragments) never logs, and the
+  // throttle key is the label, so same-label errors collapse.
   assert.equal(report(new Error('queue file corrupt')), true);
   assert.equal(report(new Error('queue file corrupt')), false);
-  assert.equal(report(new Error('queue file corrupt')), false);
-  assert.deepEqual(lines, ['queue poll: queue file corrupt']);
-  // Changed message logs again; repeats of it are suppressed.
-  assert.equal(report(new Error('permission denied')), true);
-  assert.equal(report(new Error('permission denied')), false);
-  assert.equal(lines.length, 2);
+  assert.equal(report(new Error('different detail, same label')), false);
+  assert.deepEqual(lines, ['queue poll: Error']);
+  // Changed label logs again; repeats of it are suppressed.
+  const denied = Object.assign(new Error('permission denied'),
+    { code: 'EACCES' });
+  assert.equal(report(denied), true);
+  assert.equal(report(denied), false);
+  assert.deepEqual(lines, ['queue poll: Error', 'queue poll: EACCES']);
   // After a successful poll (reset), recurrence logs anew.
   report.reset();
-  assert.equal(report(new Error('permission denied')), true);
+  assert.equal(report(denied), true);
   assert.equal(lines.length, 3);
 });
 

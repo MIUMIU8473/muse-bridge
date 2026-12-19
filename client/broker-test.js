@@ -51,4 +51,19 @@ for (const [file, labels] of [
   }
 }
 console.log('ok - queue/group-key catches log label only, no e.message');
-console.log('broker-test: 5 passed');
+// e.message classification guard: exactly the 25 retained local-
+// operator sites (startup/config/key-load/CLI own wording) plus 3
+// internal regex checks (groupwire/daemon/listen) remain;
+// any new e.message site must be classified before it lands.
+{
+  const fs = require('fs'), path = require('path');
+  let count = 0;
+  for (const dir of ['client', 'owner', 'cli'])
+    for (const f of fs.readdirSync(path.join(__dirname, '..', dir)))
+      if (f.endsWith('.js') && !f.endsWith('-test.js'))
+        count += (fs.readFileSync(path.join(__dirname, '..', dir, f),
+          'utf8').match(/\b(?:e|err)\.message\b/g) || []).length;
+  assert.strictEqual(count, 28);
+}
+console.log('ok - e.message sites = 25 retained + 3 internal regex');
+console.log('broker-test: 6 passed');

@@ -120,7 +120,7 @@ function createApplication(opts) {
   try { signer = crypto.createPrivateKey(o.privateKey); }
   catch (e) {
     throw codedError('invalid_signature',
-      'cannot load Ed25519 private key: ' + e.message);
+      'cannot load Ed25519 private key');
   }
   if (signer.asymmetricKeyType !== 'ed25519')
     throw codedError('invalid_signature',
@@ -369,7 +369,7 @@ function decideApplication(store, recordId, decision, opts) {
   try { signer = crypto.createPrivateKey(o.ownerPrivateKey); }
   catch (e) {
     throw codedError('invalid_signature',
-      'cannot load owner Ed25519 private key: ' + e.message);
+      'cannot load owner Ed25519 private key');
   }
   if (signer.asymmetricKeyType !== 'ed25519')
     throw codedError('invalid_signature',
@@ -486,7 +486,7 @@ function createStatusProof(opts) {
   try { signer = crypto.createPrivateKey(o.privateKey); }
   catch (e) {
     throw codedError('invalid_signature',
-      'cannot load Ed25519 private key: ' + e.message);
+      'cannot load Ed25519 private key');
   }
   if (signer.asymmetricKeyType !== 'ed25519' ||
       crypto.createPublicKey(signer)

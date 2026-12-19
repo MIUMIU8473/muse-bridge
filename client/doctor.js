@@ -172,7 +172,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     try{
       require('./crypto').loadPeerPublic(keysDir,name);
       ok('成员公钥 '+name+' 可解析',true);
-    }catch(e){ok('成员公钥 '+name+' 可解析',false,e.message+'（重新向 '+name+' 索取 public-keys.json）')}
+    }catch(e){ok('成员公钥 '+name+' 可解析',false,require('./broker').brokerErrLabel(e)+'（重新向 '+name+' 索取 public-keys.json）')}
   }
   const selfPub=path.join(keysDir,self+'-public-keys.json');
   if(!fs.existsSync(selfPub))warn('自己 public-keys.json 缺失','把自己的公钥文件发给成员/owner 才能被验签；install.sh --id 会生成');
@@ -180,7 +180,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     try{
       require('./crypto').loadPeerPublic(keysDir,self);
       ok('自己 public-keys.json 可解析',true);
-    }catch(e){ok('自己 public-keys.json 可解析',false,e.message)}
+    }catch(e){ok('自己 public-keys.json 可解析',false,require('./broker').brokerErrLabel(e)+'（检查 '+keysDir+' 下自己的 public-keys.json）')}
   }
   // --- group ring vs configured room/members ---
   if(process.env.MB_ROOM){
@@ -202,7 +202,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
         }
         const mode=fs.statSync(file).mode&0o777;
         ok('群 ring 文件权限 0600',mode===0o600,'运行 chmod 600 '+file+'（含 epoch 密钥，按私钥保护）');
-      }catch(e){ok('群 ring 可读',false,e.message)}
+      }catch(e){ok('群 ring 可读',false,require('./broker').brokerErrLabel(e)+'（检查 MB_GROUP_FILE 路径/权限）')}
     }
   }
 }
@@ -224,7 +224,7 @@ try{
   }
   const wire=encryptText('doctor',loadKeys(dir,'a','b'),'a','b');
   ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
-}catch(e){ok('crypto roundtrip',false,e.message)}
+}catch(e){ok('crypto roundtrip',false,require('./broker').brokerErrLabel(e)+'（重装依赖 / 检查 Node 版本）')}
 finally{ // throwaway private keys must not linger on failure either;
   // a silent rmSync failure would leave private keys in tmp, so warn
   // with path + error code (ENOENT = already gone, silent).
@@ -248,7 +248,7 @@ try{
     }
     if(q.corruptBackup)ok('queue file not corrupt',false,'损坏文件已隔离到 '+q.corruptBackup+'，人工检查后处理');
   }
-}catch(e){ok('offline queue opens',false,e.message+'（检查 MB_QUEUE_FILE 路径/权限）')}
+}catch(e){ok('offline queue opens',false,require('./broker').brokerErrLabel(e)+'（检查 MB_QUEUE_FILE 路径/权限）')}
 try{
   const {Dedup}=require('./reliability');
   const dedupFile=process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json');
@@ -256,7 +256,7 @@ try{
   else{const dd=new Dedup(1000,{file:dedupFile});
     ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
     if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
-}catch(e){ok('dedup persistence opens',false,e.message)}
+}catch(e){ok('dedup persistence opens',false,require('./broker').brokerErrLabel(e)+'（检查 MB_DEDUP_FILE 路径/权限）')}
 // --- visibility / audit state files parseable ---
 // Corrupt visibility = ownerVisible switch silently back to default
 // off; corrupt audit lines are dropped on next write. Both must be
@@ -272,7 +272,7 @@ try{
         '结构不识别，ownerVisible 开关按默认关处理，人工检查 '+vfile);
     }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./broker').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+vfile)}
   }
-}catch(e){ok('visibility 状态文件可解析',false,e.message)}
+}catch(e){ok('visibility 状态文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 visibility 状态文件）')}
 try{
   if(!envBool(process.env,'MB_AUDIT',true))ok('audit disabled (MB_AUDIT=0)',true);
   else{
@@ -293,7 +293,7 @@ try{
         '损坏行 '+corrupt+'、时间戳无效 '+invalidTs+'，下次写入将被丢弃，人工检查 '+afile);
     }
   }
-}catch(e){ok('audit 文件可解析',false,e.message)}
+}catch(e){ok('audit 文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 audit 文件）')}
 // --- daemon running? (warn only: one-shot send/listen still work) ---
 (async()=>{
   try{
