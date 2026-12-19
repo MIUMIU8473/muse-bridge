@@ -41,7 +41,7 @@
 //                       allowSend:true});       // -> MQTT envelope object
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic} = require('./crypto');
-const {writeTmpExclusiveDurable} = require('./atomic');
+const {writeTmpExclusiveDurable, warnUnlink} = require('./atomic');
 
 // Open 'wx' first and register the file as created before writing
 // (same口径 as owner/keygen): a mid-write failure still cleans up the
@@ -112,7 +112,8 @@ function loadOwner(opts = {}) {
       if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
         throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
     } finally {
-      try { fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(tmp); }
+      catch (err) { warnUnlink(tmp, err, 'owner pub tmp 文件'); }
     }
   }
   return {name, keysDir: dir, created: false, publicKeys, publicKeysPath: p.pub, keys: {selfX, selfEd}};
@@ -139,7 +140,8 @@ function joinOwner(opts = {}) {
     writeExclusive(p.pub, JSON.stringify(publicKeys, null, 2) + '\n', 0o644, created);
   } catch (e) {
     for (const file of created) {
-      try { fs.unlinkSync(file); } catch {}
+      try { fs.unlinkSync(file); }
+      catch (err) { warnUnlink(file, err, 'owner partial 文件'); }
     }
     throw e;
   }

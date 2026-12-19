@@ -447,6 +447,29 @@ test('Dedup fsync failure: tmp removed, old file untouched, delivery unblocked',
     []);
 });
 
+test('Dedup tmp unlink failure: throttled warn, delivery unblocked', () => {
+  const file = path.join(dir, 'dedup-unlink.json');
+  const lines = [];
+  const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
+  assert.equal(d.check('unlink-id-1'), true);
+  const realRename = fs.renameSync, realUnlink = fs.unlinkSync;
+  fs.renameSync = () => { throw Object.assign(
+    new Error('simulated rename failure'), { code: 'EIO' }); };
+  fs.unlinkSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  try {
+    assert.equal(d.check('unlink-id-2'), true);
+    assert.equal(d.check('unlink-id-3'), true);
+  } finally { fs.renameSync = realRename; fs.unlinkSync = realUnlink; }
+  const ul = lines.filter((s) => s.includes('tmp 文件 unlink 失败'));
+  assert.equal(ul.length, 1, 'same unlink error throttled: ' + lines);
+  assert.ok(ul[0].includes(file + '.tmp-') && ul[0].includes('EPERM'), ul[0]);
+  assert.ok(!ul[0].includes('unlink-id'), 'no ids in log');
+  for (const f of fs.readdirSync(dir)
+    .filter((f) => f.startsWith('dedup-unlink.json.tmp-')))
+    fs.unlinkSync(path.join(dir, f));
+});
+
 test('Dedup corrupt file: logs with context, no spam, delivery unblocked', () => {
   const file = path.join(dir, 'dedup-corrupt.json');
   fs.writeFileSync(file, 'not json');

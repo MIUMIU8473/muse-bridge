@@ -66,7 +66,7 @@ const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
-const { writeTmpExclusiveDurable, writeExclusiveDurable } =
+const { writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
   require('./atomic');
 
 function socketPathFromEnv(env = process.env) {
@@ -299,7 +299,8 @@ async function supervise(env = process.env) {
       }
       fs.renameSync(tmp, paths.state);
     } catch (e) {
-      if (tmp) { try { fs.unlinkSync(tmp); } catch {} }
+      if (tmp) { try { fs.unlinkSync(tmp); }
+        catch (err) { warnUnlink(tmp, err, '[supervisor] 状态 tmp 文件'); } }
       console.error('[supervisor] 状态落盘失败：' + e.message);
     }
   };
@@ -1206,7 +1207,8 @@ function serve() {
       catch (e) { console.error('警告：发送离线 presence 失败 (offline presence)：' + e.message); }
     }
     try { server.close(); } catch (e) {}
-    try { fs.unlinkSync(socketPath); } catch (e) {}
+    try { fs.unlinkSync(socketPath); }
+    catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
     try { client.end(true); } catch (e) {}
     process.exit(code);
   }
@@ -1228,7 +1230,10 @@ function serve() {
   });
 
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-  try { fs.unlinkSync(socketPath); } catch (e) {} // stale socket
+  // Stale socket: warn on failure, keep starting (listen error below
+  // is the hard failure if the path is still occupied).
+  try { fs.unlinkSync(socketPath); }
+  catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
   server.listen(socketPath, () => {
     try { fs.chmodSync(socketPath, 0o600); }
     catch (e) {

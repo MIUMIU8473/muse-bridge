@@ -241,6 +241,33 @@ try{
   if(fs.existsSync(unlinkFile+'.lock')) fs.unlinkSync(unlinkFile+'.lock');
   ok('lock unlink failure warns path+code, ENOENT silent, stale throws');
 
+  // Rename failure + tmp unlink failure: warn via log, old file
+  // untouched, original rename error still throws.
+  const ruFile=path.join(dir,'queue-rename-unlink.json');
+  const rulines=[];
+  const ruq=new OfflineQueue(ruFile,{log:(s)=>rulines.push(String(s))});
+  ruq.enqueue({text:'cipher-ru1'},{id:'ru1'});
+  const rubefore=fs.readFileSync(ruFile,'utf8');
+  const realRename2=fs.renameSync, realUnlink2=fs.unlinkSync;
+  fs.renameSync=()=>{throw Object.assign(
+    new Error('simulated rename failure'),{code:'EIO'});};
+  fs.unlinkSync=()=>{throw Object.assign(
+    new Error('operation not permitted'),{code:'EPERM'});};
+  try{ assert.throws(()=>ruq.enqueue({text:'cipher-ru2'},{id:'ru2'}),
+    /simulated rename failure/); }
+  finally{ fs.renameSync=realRename2; fs.unlinkSync=realUnlink2; }
+  assert.strictEqual(fs.readFileSync(ruFile,'utf8'),rubefore);
+  // tmp unlink warn + lock finally unlink warn (both mocked EPERM).
+  assert.strictEqual(rulines.length,2);
+  assert.ok(rulines[0].includes('tmp 文件 unlink 失败')&&
+    rulines[0].includes('EPERM'),rulines[0]);
+  assert.ok(rulines[1].includes('锁文件 unlink 失败'),rulines[1]);
+  assert.ok(!rulines[0].includes('cipher-ru2'),rulines[0]);
+  for(const f of fs.readdirSync(dir)
+    .filter(f=>f.startsWith('queue-rename-unlink.json.tmp-')))
+    fs.unlinkSync(path.join(dir,f));
+  ok('rename+tmp unlink failure warns, old queue untouched');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

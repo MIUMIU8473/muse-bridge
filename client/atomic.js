@@ -8,6 +8,16 @@
 // (log-and-land vs throw-and-keep-old differs per state file).
 const crypto = require('crypto'), fs = require('fs');
 
+// Cleanup unlink that fails leaves a tmp/partial behind (possibly
+// key material); ENOENT means already gone, anything else warns
+// with path + error code only, never contents. Callers keep their
+// own throw / best-effort semantics.
+function warnUnlink(file, err, label = '文件', log = console.error) {
+  if (err && err.code !== 'ENOENT')
+    log('警告：' + label + ' unlink 失败 (' + file + ')：' +
+      (err.code || err.message));
+}
+
 function tmpName(file) {
   return file + '.tmp-' + process.pid + '-' +
     crypto.randomBytes(6).toString('hex');
@@ -59,7 +69,8 @@ function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
     fs.fsyncSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.unlinkSync(tmp); }
+    catch (err) { warnUnlink(tmp, err, 'tmp 文件'); }
     throw e;
   }
   // Contents are complete and fsynced: a close failure here must
@@ -81,7 +92,8 @@ function writeExclusiveDurable(file, data, mode = 0o600) {
     fs.fsyncSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
-    try { fs.unlinkSync(file); } catch {}
+    try { fs.unlinkSync(file); }
+    catch (err) { warnUnlink(file, err, 'partial 文件'); }
     throw e;
   }
   // Complete + fsynced: close failure keeps the file (caller may
@@ -92,5 +104,5 @@ function writeExclusiveDurable(file, data, mode = 0o600) {
 
 module.exports = {
   writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
-  writeExclusiveDurable,
+  writeExclusiveDurable, warnUnlink,
 };

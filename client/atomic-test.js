@@ -3,7 +3,7 @@
 const assert = require('assert'), fs = require('fs'),
   os = require('os'), path = require('path');
 const { writeTmpExclusive, openTmpExclusive,
-  writeTmpExclusiveDurable, writeExclusiveDurable } =
+  writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
   require('./atomic');
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -109,6 +109,46 @@ check('durable close failure after fsync keeps complete file, no 2nd close', () 
       name.startsWith('inbox') ? 'PLAIN' : 'KEY');
     fs.unlinkSync(out);
   }
+});
+
+check('warnUnlink: ENOENT silent, other warns path+code only', () => {
+  const lines = [];
+  const log = (s) => lines.push(s);
+  warnUnlink('/x/tmp', { code: 'ENOENT', message: 'gone' }, 'tmp 文件', log);
+  assert.deepStrictEqual(lines, []);
+  warnUnlink('/x/tmp', { code: 'EPERM', message: 'nope SECRET' },
+    'tmp 文件', log);
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('/x/tmp') && lines[0].includes('EPERM'),
+    lines[0]);
+  assert.ok(!lines[0].includes('SECRET'), lines[0]);
+});
+
+check('durable cleanup unlink failure warns, original error throws', () => {
+  const lines = [], realErr = console.error;
+  const realFsync = fs.fsyncSync, realUnlink = fs.unlinkSync;
+  console.error = (m) => lines.push(String(m));
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  fs.unlinkSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  try {
+    assert.throws(() => writeTmpExclusiveDurable(
+      path.join(dir, 'unlink-tmp.json'), 'KEY', 0o600),
+      /simulated fsync failure/);
+    assert.throws(() => writeExclusiveDurable(
+      path.join(dir, 'unlink-partial.json'), 'PLAIN', 0o600),
+      /simulated fsync failure/);
+  } finally {
+    console.error = realErr; fs.fsyncSync = realFsync;
+    fs.unlinkSync = realUnlink;
+  }
+  assert.strictEqual(lines.length, 2);
+  assert.ok(lines[0].includes('tmp 文件 unlink 失败') &&
+    lines[0].includes('EPERM'), lines[0]);
+  assert.ok(lines[1].includes('partial 文件 unlink 失败') &&
+    lines[1].includes('EPERM'), lines[1]);
+  assert.ok(!lines.join(' ').includes('KEY'), lines);
 });
 
 fs.rmSync(dir, { recursive: true, force: true });
