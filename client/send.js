@@ -80,7 +80,6 @@ let queue=null,queued=false;
 try{
   queue=openQueue(process.env,keysDir);
   if(queue){
-    if(queue.corruptBackup)console.error('警告：离线队列文件损坏，已隔离到 '+queue.corruptBackup+'，从空队列继续');
     for(const item of items)enqueueMessage(queue,item);
     queued=true;
   }

@@ -80,16 +80,25 @@ try{
   ok('retry limit moves item to dead letters; re-enqueue revives');
 
   // A corrupt queue file is quarantined, not silently discarded,
-  // and the queue keeps working afterwards.
+  // and the queue keeps working afterwards. The quarantine itself
+  // logs once at the site (original + quarantine path, no payload),
+  // so daemon openQueue -- which has no corruptBackup check -- is
+  // not blind; send/listen no longer repeat the warning.
   const corruptFile=path.join(dir,'corrupt.json');
   fs.writeFileSync(corruptFile,'not json{');
-  const cq=new OfflineQueue(corruptFile);
+  const corruptLogs=[];
+  const cq=new OfflineQueue(corruptFile,{log:m=>corruptLogs.push(m)});
   assert.strictEqual(cq.size,0);
   assert.ok(cq.corruptBackup&&fs.existsSync(cq.corruptBackup));
   assert.strictEqual(fs.readFileSync(cq.corruptBackup,'utf8'),'not json{');
+  assert.strictEqual(corruptLogs.length,1);
+  assert.ok(corruptLogs[0].includes(corruptFile));
+  assert.ok(corruptLogs[0].includes(cq.corruptBackup));
+  assert.ok(!corruptLogs[0].includes('not json'));
   cq.enqueue({text:'cipher-e'},{id:'e1'});
   assert.strictEqual(new OfflineQueue(corruptFile).peek().id,'e1');
-  ok('corrupt file quarantined and queue recovers');
+  assert.strictEqual(corruptLogs.length,1);
+  ok('corrupt file quarantined, logged once with paths, queue recovers');
 
   // Non-JSON payloads are rejected instead of being stored as null.
   assert.throws(()=>cq.enqueue(undefined),TypeError);

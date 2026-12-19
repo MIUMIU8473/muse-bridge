@@ -19,11 +19,11 @@ class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
   // dead letters). maxRetries: failed attempts allowed before an item
   // is moved to the dead-letter list instead of being retried again.
-  constructor(file,{max=1000,maxRetries=5,lockTimeoutMs=5000,lockStaleMs=10000}={}){
+  constructor(file,{max=1000,maxRetries=5,lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}={}){
     if(!file) throw new TypeError('queue file path required');
     if(!Number.isInteger(max)||max<1) throw new TypeError('max must be a positive integer');
     if(!Number.isInteger(maxRetries)||maxRetries<1) throw new TypeError('maxRetries must be a positive integer');
-    this.file=file; this.max=max; this.maxRetries=maxRetries;
+    this.file=file; this.max=max; this.maxRetries=maxRetries; this.log=log;
     this.lockTimeoutMs=lockTimeoutMs; this.lockStaleMs=lockStaleMs;
     this.items=[]; this.dead=[]; this.corruptBackup=null;
     this._withLock(()=>this._load(true));
@@ -48,9 +48,16 @@ class OfflineQueue{
     }catch(e){
       // Never silently discard a damaged queue: set it aside for manual
       // recovery and start empty so sending is not blocked forever.
+      // Log here, once, at the quarantine site (original + quarantine
+      // path, never payload): callers like daemon openQueue have no
+      // corruptBackup check of their own, so relying on send/listen
+      // to warn afterwards left the main path blind.
       this.corruptBackup=this.file+'.corrupt.'+Date.now();
       try{ fs.renameSync(this.file,this.corruptBackup); }
       catch(e2){ if(e2.code!=='ENOENT') throw e2; this.corruptBackup=null; }
+      if(this.corruptBackup)
+        this.log('警告：离线队列文件损坏，已隔离到 '+this.corruptBackup+
+          '（原文件 '+this.file+'），从空队列继续');
       this.items=[]; this.dead=[];
     }
   }
