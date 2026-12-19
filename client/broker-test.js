@@ -80,6 +80,28 @@ console.log('ok - e.message sites = 25 retained + 3 internal regex');
     require('path').join(__dirname, 'daemon.js'), 'utf8');
   assert.ok(!src.includes('e.stack || e'), 'raw stack fallback remains');
   assert.ok(src.includes('stackLabel(e)'), 'stackLabel not wired');
+  // Forged frame lines in a multi-line message must not echo: only
+  // a strictly validated position survives, function name dropped.
+  const real = require('path').join(__dirname, 'daemon.js');
+  const forged = new Error('x');
+  forged.stack = ['Error: x',
+    '    at forged-marker',
+    '    at forged-marker (' + real + ':1:2)',
+    '    at fn (/tmp/forged-marker.js:3:4)',
+    '    at fn (' + real + ':10:15)',
+    '    at async fn (node:internal/modules/cjs/loader:100:20)',
+    '    at fn (node:internal/forged-marker:3:4)',
+    '    at node:internal/forged-marker2:3:4',
+    '    at C:\\app\\forged-marker.js:7:9',
+    '    at relative.js:1:2',
+    '    at fn (' + real + ')',
+  ].join('\n');
+  const fout = stackLabel(forged);
+  assert.ok(!fout.includes('forged-marker'), fout);
+  assert.ok(fout.includes('    at ' + real + ':10:15'), fout);
+  assert.ok(!fout.includes('node:internal'), fout);
+  assert.ok(!fout.includes('relative.js'), fout);
+  assert.ok(!/\bfn\b/.test(fout), fout);
 }
 console.log('ok - crash stack label only, frames kept, no echo');
 console.log('broker-test: 7 passed');
