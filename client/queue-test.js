@@ -185,6 +185,18 @@ try{
     .filter(f=>f.startsWith('queue-rename.json.tmp-')),[]);
   ok('rename failure removes tmp, old queue untouched');
 
+  // Lock pid write failure: lock cleaned, not left pid-less.
+  const lockWriteFile=path.join(dir,'queue-lock-write.json');
+  const realWriteSync=fs.writeSync;
+  fs.writeSync=()=>{throw Object.assign(
+    new Error('simulated lock write failure'),{code:'EIO'});};
+  try{ assert.throws(()=>new OfflineQueue(lockWriteFile),
+    /simulated lock write failure/); }
+  finally{ fs.writeSync=realWriteSync; }
+  assert.strictEqual(fs.existsSync(lockWriteFile+'.lock'),false);
+  assert.strictEqual(new OfflineQueue(lockWriteFile).size,0);
+  ok('lock pid write failure cleans lock, retry opens');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
