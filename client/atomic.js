@@ -44,4 +44,28 @@ function openTmpExclusive(file, mode = 0o600, attempts = 3) {
   throw lastErr;
 }
 
-module.exports = { writeTmpExclusive, openTmpExclusive };
+// Durable variant for sensitive files (private keys, group ring):
+// exclusive tmp, write, fsync the tmp file before the caller renames
+// it into place, so a crash cannot land a torn/empty key file. Any
+// failure after creation removes the tmp (it may hold key material)
+// and rethrows; the caller's old file is never touched here.
+// Directory fsync is deliberately not done: it is not portable
+// (Windows cannot fsync a directory handle), so durability covers
+// file contents, not the rename's directory entry.
+function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
+  const { tmp, fd } = openTmpExclusive(file, mode, attempts);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+  } catch (e) {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+  return tmp;
+}
+
+module.exports = {
+  writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
+};

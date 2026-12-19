@@ -197,6 +197,27 @@ test('persistence: chmod failure throws before rename, old ring untouched', () =
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('persistence: rename failure throws, old ring untouched, tmp removed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-group-rename-'));
+  try {
+    const file = path.join(dir, 'room1-group.json');
+    const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+    apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+      members: xPubs('a', 'b'), reason: 'init' }), 'b');
+    rb.save(file);
+    const before = fs.readFileSync(file, 'utf8');
+    const realRename = fs.renameSync;
+    fs.renameSync = () => { throw Object.assign(
+      new Error('simulated rename failure'), { code: 'EPERM' }); };
+    try { assert.throws(() => rb.save(file), /simulated rename failure/); }
+    finally { fs.renameSync = realRename; }
+    assert.equal(fs.readFileSync(file, 'utf8'), before,
+      'old ring file unchanged');
+    assert.deepEqual(fs.readdirSync(dir), ['room1-group.json'],
+      'no tmp with key material left behind');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('persistence: corrupt ring fields rejected clearly', () => {
   const k = Buffer.alloc(32).toString('base64');
   const base = { v: 1, room: 'room1', keys: { 1: k }, currentEpoch: 1, members: ['a'] };

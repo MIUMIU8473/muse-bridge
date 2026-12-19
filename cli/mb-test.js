@@ -47,6 +47,22 @@ try {
     assert.deepEqual(leftovers, [], 'tmp removed, no key material left');
   });
 
+  check('rename failure throws, old file untouched, tmp removed', () => {
+    const file = path.join(dir, 'd-x25519-private.pem');
+    fs.writeFileSync(file, 'OLD\n', { mode: 0o600 });
+    const realRename = fs.renameSync;
+    fs.renameSync = () => { throw Object.assign(
+      new Error('simulated rename failure'), { code: 'EPERM' }); };
+    try {
+      assert.throws(() => writeFileAtomic(file, 'NEW\n', 0o600),
+        /simulated rename failure/);
+    } finally { fs.renameSync = realRename; }
+    assert.equal(fs.readFileSync(file, 'utf8'), 'OLD\n', 'old file unchanged');
+    const leftovers = fs.readdirSync(dir)
+      .filter((n) => n.startsWith('d-x25519-private.pem.tmp-'));
+    assert.deepEqual(leftovers, [], 'tmp removed, no key material left');
+  });
+
   check('mode-less write still lands atomically', () => {
     const file = path.join(dir, 'c-public-keys.json');
     writeFileAtomic(file, '{}\n', 0o644);
