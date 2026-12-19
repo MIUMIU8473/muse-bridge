@@ -157,9 +157,11 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
   }
 }
 // Crypto roundtrip with throwaway keys (no real key material involved).
+let doctorTmpDir=null;
 try{
   const {loadKeys,encryptText,decryptText}=require('./crypto');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mb-doctor-'));
+  doctorTmpDir=dir;
   for(const name of ['a','b']){
     const x=c.generateKeyPairSync('x25519'),ed=c.generateKeyPairSync('ed25519');
     fs.writeFileSync(path.join(dir,name+'-x25519-private.pem'),x.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
@@ -170,8 +172,10 @@ try{
   }
   const wire=encryptText('doctor',loadKeys(dir,'a','b'),'a','b');
   ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
-  fs.rmSync(dir,{recursive:true,force:true});
 }catch(e){ok('crypto roundtrip',false,e.message)}
+finally{ // throwaway private keys must not linger on failure either
+  if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}catch(e){}
+}
 // Offline queue: opens cleanly, backlog/dead-letter counts, perms.
 // Contents are ciphertext and are never printed.
 try{

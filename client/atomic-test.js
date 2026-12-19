@@ -91,5 +91,25 @@ check('exclusive durable: fsync failure removes partial, EEXIST keeps old', () =
   assert.strictEqual(fs.readFileSync(file, 'utf8'), 'PLAIN');
 });
 
+check('durable close failure after fsync keeps complete file, no 2nd close', () => {
+  const realClose = fs.closeSync;
+  for (const [name, write] of [
+    ['inbox-close.txt', (f) => writeExclusiveDurable(f, 'PLAIN', 0o600)],
+    ['ring-close.json', (f) => writeTmpExclusiveDurable(f, 'KEY', 0o600)],
+  ]) {
+    const file = path.join(dir, name);
+    let closes = 0;
+    fs.closeSync = (fd) => { closes++; realClose(fd);
+      throw Object.assign(new Error('simulated close failure'),
+        { code: 'EIO' }); };
+    let out;
+    try { out = write(file); } finally { fs.closeSync = realClose; }
+    assert.strictEqual(closes, 1, 'exactly one close attempt');
+    assert.strictEqual(fs.readFileSync(out, 'utf8'),
+      name.startsWith('inbox') ? 'PLAIN' : 'KEY');
+    fs.unlinkSync(out);
+  }
+});
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`atomic-test: ${passed} passed`);
