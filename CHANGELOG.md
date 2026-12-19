@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- 入站错误不回显 + docs 同步（PR #198–#199，main b9e8cd6）：daemon 入站 7 处与 listen 镜像 6 处 catch 只报白名单 code/name（code 大写下划线形态 fs code 保留、name *Error 形态、不合规 unknown），源头 group/groupwire/crypto 固定文案不拼 peer room/epoch/member/from 原值，新增 4 测试含恶意换行标记串断言（#198）；STATUS/CHANGELOG 同步到 284dcbc/406、入账 #196/#197 并更正三端对齐（#199）；三端 pull 复测 410 ok 并重启运行 b9e8cd6 部署对齐；全套 npm test exit 0、410 ok
 - publish 补漏 + docs 同步（PR #196–#197，main 284dcbc）：publish 同步 catch/reject 只报 code/name 不打原文（daemon/listen/owner/outbox），broker 脱敏漏面清完，新增 1 测试（#196）；STATUS/CHANGELOG 同步到 ee6aaf6/405、入账 #194/#195（#197）；三端 pull 复测 406 ok 并重启运行 284dcbc 部署对齐（小MIUMIU 20:11:20 AEDT 重连，daemon 暂 ef93d60 旧记更正）；全套 npm test exit 0、406 ok
 - broker 错误脱敏 + docs 同步（PR #194–#195，main ee6aaf6）：MQTT error/subscribe/publish 只报 code/name 不打原文、health/keepalive lastError 只存 code/name，新增 2 测试（#194）；STATUS/CHANGELOG 同步到 77d7351/403、入账 #192/#193（#195）；如实记 publish 同步 catch/reject 漏面下一批补；桃桃/Mua pull 复测 405 ok 并重启运行 ee6aaf6，小MIUMIU daemon 暂 ef93d60 待安检放行；全套 npm test exit 0、405 ok
 - JSON 解析不带摘录 + docs 同步（PR #192–#193，main 77d7351）：JSON.parse 错误固定文案不带输入摘录 13 处（join/owner config+members/client-owner 三处/cli-mb 三处/groupwire/group ring/reliability Dedup/web addMember），新增 7 测试（#192）；STATUS/CHANGELOG 同步到 3fd9b3b/396、入账 #190/#191（#193）；桃桃/Mua pull 复测 403 ok 并重启运行 77d7351，小MIUMIU daemon 暂 ef93d60 待安检放行；全套 npm test exit 0、403 ok
