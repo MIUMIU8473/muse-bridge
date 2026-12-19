@@ -5,7 +5,7 @@
 // pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
 // itself an auditable event (owner-view), as are visibility changes.
 const fs = require('fs');
-const { writeTmpExclusive } = require('./atomic');
+const { writeTmpExclusiveDurable } = require('./atomic');
 const { envBool } = require('./env-int');
 const os = require('os');
 const path = require('path');
@@ -90,7 +90,7 @@ function createAuditLog(opts = {}) {
   }
   function writeAll(entries) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = writeTmpExclusive(file,
+    const tmp = writeTmpExclusiveDurable(file,
       entries.map((e) => JSON.stringify(e)).join('\n') +
         (entries.length ? '\n' : ''), 0o600);
     // chmod before rename: a pre-existing wide tmp (writeFileSync mode
@@ -102,7 +102,11 @@ function createAuditLog(opts = {}) {
       console.error('警告：audit 文件 chmod 0600 失败 (' + file + ')：' +
         e.message);
     }
-    fs.renameSync(tmp, file);
+    try { fs.renameSync(tmp, file); }
+    catch (e) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
   }
   // event: {type, actor, scope?, room?, mid?, detail?} — body/keys stripped.
   function record(event, now = Date.now()) {
