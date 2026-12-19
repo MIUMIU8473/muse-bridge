@@ -649,19 +649,21 @@ check('queuePending/blockedReason mirror: snapshot then update', () => {
 
 check('view bounds: members/joinRequests refuse-new, audit trims oldest', () => {
   const v = MBView.createViewModel({ room: 'muc-3', members: [] });
+  // Verified events fill the member table; unverified (failed)
+  // arrivals must not register their unauthenticated from (E3).
   for (let i = 0; i < 256; i++)
     MBView.ingest(v, { from: 'm' + i, id: 'x' + i, ts: T('01'),
-      status: 'unknown-sender' });
+      status: 'ok', inner: { type: 'msg', body: 'hi' } });
   const before = JSON.stringify(v.members);
   MBView.ingest(v, { from: 'overflow', id: 'x256', ts: T('02'),
-    status: 'unknown-sender' });
+    status: 'ok', inner: { type: 'msg', body: 'hi' } });
   assert.strictEqual(v.members.length, 256);
   assert.ok(!v.members.some((m) => m.id === 'overflow'));
   assert.strictEqual(JSON.stringify(v.members), before); // zero mutation
   // Already-registered member still updates; presence on a new id at
   // full does not register or throw.
   MBView.ingest(v, { from: 'm0', id: 'x257', ts: T('03'),
-    status: 'unknown-sender' });
+    status: 'ok', inner: { type: 'msg', body: 'hi' } });
   assert.strictEqual(v.members.find((m) => m.id === 'm0').lastSeen, T('03'));
   MBView.setPresence(v, 'overflow2', 'ready');
   assert.strictEqual(v.members.length, 256);
@@ -825,6 +827,115 @@ check('ack/read before target backfill; non-msg ok cannot upgrade', () => {
     status: 'ok', inner: { type: 'msg', body: '升级明文' } });
   assert.strictEqual(up.body, '升级明文');
   assert.deepStrictEqual([...up.ackBy], []); // no self-ack
+});
+
+check('E3 unverified merge: category key, 60s anchored window, caps', () => {
+  const at = (sec) => new Date(Date.parse('2026-12-16T05:00:00.000Z') +
+    sec * 1000).toISOString();
+  const v = MBView.createViewModel({ members: ['mua', 'taotao', 'owner'] });
+  // Merge by failureCategory, not by unauthenticated from; <=60s
+  // merges, the window is anchored at the first row (no sliding):
+  // t+61 starts a new row even 1s after the t+60 arrival.
+  MBView.ingest(v, { from: 'evil1', id: 'e1', ts: at(0),
+    status: 'error', error: 'signature verify failed' });
+  MBView.ingest(v, { from: 'evil2', id: 'e2', ts: at(60),
+    status: 'error', error: 'signature verify failed' });
+  MBView.ingest(v, { from: 'evil3', id: 'e3', ts: at(61),
+    status: 'error', error: 'signature verify failed' });
+  let rows = v.messages.filter((m) => m.failureCategory ===
+    'signature-verify-failed');
+  assert.strictEqual(rows.length, 2);
+  assert.strictEqual(rows[0].count, 2);
+  assert.strictEqual(rows[0].ts, at(0)); // ts frozen at first
+  assert.strictEqual(rows[0].lastTs, at(60));
+  assert.strictEqual(rows[1].count, 1);
+  // Unverified from never registers a member or touches lastSeen.
+  assert.ok(!v.members.some((m) => m.id.startsWith('evil')));
+  assert.strictEqual(v.audit.length, 0);
+  // Plaintext: first body + unsigned mark kept, later bodies hidden.
+  MBView.ingest(v, { from: 'mua', id: 'p1', ts: at(120),
+    status: 'plaintext', inner: { type: 'msg', body: '第一条★重要' } });
+  MBView.ingest(v, { from: 'taotao', id: 'p2', ts: at(130),
+    status: 'plaintext', inner: { type: 'msg', body: '第二条不应展示' } });
+  const prow = v.messages.find((m) => m.failureCategory ===
+    'plaintext-unsigned');
+  assert.strictEqual(prow.count, 2);
+  assert.match(prow.body, /未加密、未验签.*第一条/);
+  assert.ok(!JSON.stringify(v.messages).includes('第二条不应展示'));
+  assert.match(MBView.mergedLabel(prow), /\[未验 ×2·plaintext-unsigned·/);
+  // Pending placeholders never merge (E1 upgrade path intact).
+  MBView.ingest(v, { from: 'mua', id: 'u1', ts: at(140),
+    status: 'group-unknown-epoch', epoch: 9 });
+  MBView.ingest(v, { from: 'mua', id: 'u2', ts: at(141),
+    status: 'group-unknown-epoch', epoch: 9 });
+  assert.strictEqual(v.messages.filter(
+    (m) => m.decrypt === 'pending').length, 2);
+  // count>1 merged row is never upgraded whole: verified ok with
+  // the first row's mid starts its own row, merged count stays.
+  const okRow = MBView.ingest(v, { from: 'mua', id: 'e1', ts: at(150),
+    status: 'ok', inner: { type: 'msg', body: '真明文' } });
+  assert.strictEqual(okRow.decrypt, 'ok');
+  assert.strictEqual(okRow.body, '真明文');
+  rows = v.messages.filter((m) => m.failureCategory ===
+    'signature-verify-failed');
+  assert.strictEqual(rows[0].count, 2);
+  // Ack for a merged-away mid attaches nowhere; ack for the merged
+  // row's first mid skips the failed row and lands on the verified
+  // same-mid row (merged rows never trigger ack/read).
+  MBView.ingest(v, { from: 'taotao', id: 'ack-e2', ts: at(151),
+    status: 'ok', inner: { type: 'ack', ackId: 'e2' } });
+  assert.deepStrictEqual([...rows[0].ackBy], []);
+  MBView.ingest(v, { from: 'taotao', id: 'ack-e1', ts: at(152),
+    status: 'ok', inner: { type: 'ack', ackId: 'e1' } });
+  assert.deepStrictEqual([...rows[0].ackBy], []);
+  assert.deepStrictEqual([...okRow.ackBy], ['taotao']);
+  // Pending (signed placeholder) as latest is not marked unverified.
+  const vp = MBView.createViewModel({ members: ['mua', 'owner'] });
+  MBView.ingest(vp, { from: 'mua', id: 'u9', ts: at(0),
+    status: 'group-unknown-epoch', epoch: 9 });
+  assert.ok(!MBView.aggregateLabel(vp, { now: Date.parse(at(10)) })
+    .includes('未验'));
+  // Aggregate: real counts by count, failed rows owe no ack/read,
+  // latest carries the unverified mark + count.
+  const a = MBView.aggregate(v, { now: Date.parse(at(200)) });
+  assert.strictEqual(a.messageCount, 2 + 1 + 2 + 2 + 1);
+  assert.strictEqual(a.undecryptableCount, 2 + 1 + 2 + 2);
+  assert.strictEqual(a.unackedCount, 2); // 2 pending; ok row acked above
+  assert.strictEqual(a.unreadCount, 3); // 2 pending + 1 ok
+  MBView.ingest(v, { from: 'evil9', id: 'e9', ts: at(180),
+    status: 'unknown-sender' });
+  MBView.ingest(v, { from: 'evil8', id: 'e8', ts: at(181),
+    status: 'unknown-sender' });
+  const a2 = MBView.aggregate(v, { now: Date.parse(at(200)) });
+  assert.strictEqual(a2.latestConclusion.failureCategory, 'unknown-sender');
+  assert.strictEqual(a2.latestConclusion.count, 2);
+  assert.match(a2.latestConclusion.firstLine, /\[未验 ×2·unknown-sender·/);
+  assert.match(MBView.aggregateLabel(v, { now: Date.parse(at(200)) }),
+    /未验 ×2/);
+  // Unverified bodies never earn the important badge (source-level).
+  assert.ok(html.includes(
+    "msg.decrypt === 'ok' && IMPORTANT_RE.test(msg.body)"));
+  // Caps: failed rows cap at 50 (oldest evicted); total cap 500
+  // evicts failed before verified ok/pending.
+  const vc = MBView.createViewModel({ members: ['mua', 'owner'] });
+  for (let i = 0; i < 60; i++)
+    MBView.ingest(vc, { from: 'evil', id: 'c' + i, ts: at(i * 61),
+      status: 'unknown-sender' });
+  assert.strictEqual(vc.messages.filter(
+    (m) => m.decrypt === 'failed').length, 50);
+  assert.strictEqual(vc.messages[0].mid, 'c10');
+  const vt = MBView.createViewModel({ members: ['mua', 'owner'] });
+  for (let i = 0; i < 490; i++)
+    MBView.ingest(vt, { from: 'mua', id: 'ok' + i, ts: at(i),
+      status: 'ok', inner: { type: 'msg', body: 'm' + i } });
+  for (let i = 0; i < 20; i++)
+    MBView.ingest(vt, { from: 'evil', id: 'f' + i,
+      ts: at(1000 + i * 61), status: 'unknown-sender' });
+  assert.strictEqual(vt.messages.length, 500);
+  assert.strictEqual(vt.messages.filter(
+    (m) => m.decrypt === 'ok').length, 490);
+  assert.strictEqual(vt.messages.filter(
+    (m) => m.decrypt === 'failed').length, 10);
 });
 
 (async () => {

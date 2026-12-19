@@ -452,6 +452,49 @@ const MBView = (() => {
   // oldest like the server instead of freezing at the first 10000.
   const MAX_VIEW_MEMBERS = 256, MAX_VIEW_JOIN_REQUESTS = 1000,
         MAX_VIEW_AUDIT = 10000, MAX_VIEW_ACKERS = 256;
+  // Unverified display merge (batch E3): decrypt=failed rows merge
+  // by failureCategory (never by the unauthenticated from) inside a
+  // fixed 60s window anchored at the first row (<=60s merges, >60s
+  // starts a new row; the window never slides). Later arrivals only
+  // bump count/lastTs — their bodies are never displayed. Pending
+  // placeholders (unknown-epoch/unconfigured, signed) never merge,
+  // so the E1 same-mid upgrade path stays intact. Failed rows are
+  // capped at 50 and evicted before verified ok/pending rows when
+  // the 500-row total cap trims.
+  const MAX_MESSAGES = 500, MAX_FAILED_ROWS = 50,
+        MERGE_WINDOW_MS = 60000;
+  // The five failed categories: plaintext-unsigned, not-for-owner,
+  // unknown-sender, signature-verify-failed, decrypt-failed.
+  function failureCategoryOf(ev) {
+    if (ev.status === 'plaintext') return 'plaintext-unsigned';
+    if (ev.status === 'not-for-owner') return 'not-for-owner';
+    if (ev.status === 'unknown-sender') return 'unknown-sender';
+    if (ev.status === 'group-unknown-epoch' ||
+        ev.status === 'group-unconfigured' ||
+        ev.status === 'ok' || ev.status === 'group-key' ||
+        ev.status === 'group-key-stale') return null;
+    const errText = String(ev.error || ev.status || 'unknown');
+    return /signature|验签/i.test(errText)
+      ? 'signature-verify-failed' : 'decrypt-failed';
+  }
+  function mergedLabel(msg) {
+    return '[未验 ×' + (msg.count || 1) + '·' +
+      (msg.failureCategory || 'failed') + '·' + (msg.ts || '?') +
+      '–' + (msg.lastTs || msg.ts || '?') + ']';
+  }
+  function trimMessages(vm) {
+    const dropOldestFailed = () => {
+      const i = vm.messages.findIndex((m) => m.decrypt === 'failed');
+      if (i < 0) return false;
+      vm.messages.splice(i, 1);
+      return true;
+    };
+    while (vm.messages.filter((m) => m.decrypt === 'failed').length >
+           MAX_FAILED_ROWS)
+      if (!dropOldestFailed()) break;
+    while (vm.messages.length > MAX_MESSAGES)
+      if (!dropOldestFailed()) vm.messages.shift();
+  }
   // Three-tier owner visibility (PROTOCOL §7.1); audit retention
   // default 30 days configurable, expired pruned, metadata only.
   function visibilityLabel(scope, ownerVisible) {
@@ -577,28 +620,70 @@ const MBView = (() => {
         const verifiedPlaceholder = existing.decrypt === 'pending';
         if (existing.decrypt !== 'ok' && ev.status === 'ok' &&
             ev.inner && ev.inner.type === 'msg' &&
-            (!verifiedPlaceholder || existing.from === ev.from))
+            (!verifiedPlaceholder || existing.from === ev.from) &&
+            !(existing.count > 1))
           upgrade = existing;
-        else return null;
+        else if (existing.count > 1 && ev.status === 'ok' &&
+                 ev.inner && ev.inner.type === 'msg') {
+          // A merged row (count>1) is never upgraded whole: the
+          // verified message starts its own row and the merged
+          // unverified count stays visible beside it.
+        } else return null;
       }
     }
-    const member = ensureMember(vm, ev.from);
-    if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
+    // E3 merge, before ensureMember: a merged arrival must not
+    // register its unauthenticated from or touch lastSeen, trigger
+    // ack/read association, or enter audit. The row's ts stays
+    // frozen at the first arrival; lastTs tracks the latest.
+    const failCat = failureCategoryOf(ev);
+    if (failCat && !upgrade) {
+      const evMs = Date.parse(ev.ts || '');
+      if (Number.isFinite(evMs)) {
+        for (let i = vm.messages.length - 1; i >= 0; i--) {
+          const row = vm.messages[i];
+          if (row.decrypt !== 'failed' ||
+              row.failureCategory !== failCat) continue;
+          const firstMs = Date.parse(row.ts || '');
+          if (!Number.isFinite(firstMs)) continue;
+          const delta = evMs - firstMs;
+          if (delta >= 0 && delta <= MERGE_WINDOW_MS) {
+            row.count = (row.count || 1) + 1;
+            if (!row.lastTs || evMs > Date.parse(row.lastTs))
+              row.lastTs = ev.ts;
+            return row;
+          }
+        }
+      }
+    }
+    // Failed rows never register a member: their from is
+    // unauthenticated (or, for not-for-owner, not a message to us),
+    // so it must not pollute the member list or lastSeen.
+    if (!failCat) {
+      const member = ensureMember(vm, ev.from);
+      if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
+    }
     const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
                    body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [],
-                   failureCategory: null };
+                   failureCategory: null, count: 1,
+                   lastTs: ev.ts || null };
     let msg;
     if (ev.status === 'ok' && ev.inner && ev.inner.type === 'ack') {
       msg = { ...base, kind: 'ack', ackFor: ev.inner.ackId || null,
               body: 'ack 已确认' };
-      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      // ack/read never attach to a failed (merged) row: skip it so a
+      // same-mid verified row later in the list still gets them.
+      const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.ackBy.length < MAX_VIEW_ACKERS &&
           !target.ackBy.includes(ev.from)) target.ackBy.push(ev.from);
     } else if (ev.status === 'ok' && ev.inner && ev.inner.type === 'read') {
       msg = { ...base, kind: 'read', ackFor: ev.inner.readId || null,
               body: 'read 已读' };
-      const target = vm.messages.find((m) => m.mid && midKey(m.mid) === midKey(msg.ackFor));
+      // ack/read never attach to a failed (merged) row: skip it so a
+      // same-mid verified row later in the list still gets them.
+      const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.readBy.length < MAX_VIEW_ACKERS &&
           !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
@@ -774,12 +859,11 @@ const MBView = (() => {
       msg = upgrade;
     } else {
       vm.messages.push(msg);
-      if (vm.messages.length > 500)
-        vm.messages.splice(0, vm.messages.length - 500);
+      trimMessages(vm);
     }
     // ack/read that arrived before their target (or while it was
     // a placeholder) backfill onto it now that it exists/upgraded.
-    if (msg.mid && msg.kind === 'msg') {
+    if (msg.mid && msg.kind === 'msg' && msg.decrypt !== 'failed') {
       for (const m of vm.messages) {
         if (!m.ackFor || midKey(m.ackFor) !== midKey(msg.mid)) continue;
         const list = m.kind === 'ack' ? msg.ackBy
@@ -1141,18 +1225,38 @@ const MBView = (() => {
     agg.degradedCount = agg.degraded.length;
     agg.supervisorAnomalyCount = agg.supervisorAnomalies.length;
     const agentIds = agents.map((m) => m.id);
+    let latestMs = -Infinity;
     for (const msg of vm.messages) {
       if (msg.kind !== 'msg') continue;
-      agg.messageCount++;
-      if (msg.decrypt !== 'ok') agg.undecryptableCount++;
+      // E3: counts are real message counts — a merged row adds its
+      // full count to messageCount/undecryptable, but merged (and
+      // any failed) rows never count as unacked/unread: nobody owes
+      // an ack for an unverified arrival.
+      const n = msg.count || 1;
+      agg.messageCount += n;
+      if (msg.decrypt !== 'ok') agg.undecryptableCount += n;
       // Latest conclusion, verbatim: most recent non-system group
       // message's time + sender + read count + first line. An
       // undecryptable latest message shows its placeholder and
-      // failure category — never an AI summary in its place.
-      agg.latestConclusion = { ts: msg.ts, from: msg.from,
-        readCount: msg.readBy.length, ackCount: msg.ackBy.length,
-        decrypt: msg.decrypt, failureCategory: msg.failureCategory || null,
-        firstLine: String(msg.body || '').split('\n')[0] };
+      // failure category — never an AI summary in its place. A
+      // merged row competes by lastTs (its ts is frozen at the
+      // first arrival) and carries the unverified mark + count.
+      const effMs = Date.parse(msg.lastTs || msg.ts || '');
+      if (!agg.latestConclusion ||
+          (Number.isFinite(effMs) ? effMs : -Infinity) >= latestMs) {
+        latestMs = Number.isFinite(effMs) ? effMs : -Infinity;
+        agg.latestConclusion = { ts: msg.ts, lastTs: msg.lastTs || msg.ts,
+          from: msg.from, count: n,
+          readCount: msg.readBy.length, ackCount: msg.ackBy.length,
+          decrypt: msg.decrypt,
+          failureCategory: msg.failureCategory || null,
+          firstLine: n > 1
+            ? mergedLabel(msg) +
+              (msg.failureCategory === 'plaintext-unsigned'
+                ? ' ' + String(msg.body || '').split('\n')[0] : '')
+            : String(msg.body || '').split('\n')[0] };
+      }
+      if (msg.decrypt === 'failed') continue;
       const expected = agentIds.filter((id) => id !== msg.from);
       if (expected.some((id) => !msg.ackBy.includes(id)))
         agg.unackedCount++;
@@ -1187,7 +1291,8 @@ const MBView = (() => {
       const l = a.latestConclusion;
       text += ' · 最新结论 ' + (l.ts || '?') + ' ' + l.from +
         ' 已读' + l.readCount + '：' + l.firstLine +
-        (l.failureCategory ? '［' + l.failureCategory + '］' : '');
+        (l.failureCategory ? '［' + l.failureCategory + '］' : '') +
+        (l.decrypt === 'failed' ? '［未验 ×' + (l.count || 1) + '］' : '');
     }
     return text;
   }
@@ -1210,7 +1315,8 @@ const MBView = (() => {
            setPresence, snapshot, createPresenceTracker,
            visibilityLabel, pruneAudit, supervisorLabel, presenceLabel,
            bindingLabel, pendingJoins, joinLabel,
-           aggregate, aggregateLabel, filterMessages, guardianSourceOf };
+           aggregate, aggregateLabel, filterMessages, guardianSourceOf,
+           mergedLabel };
 })();
 /* MB-VIEWMODEL-END */
 
@@ -1417,7 +1523,9 @@ function renderAggregate() {
       a.latestConclusion.readCount + '：' +
       a.latestConclusion.firstLine +
       (a.latestConclusion.failureCategory
-        ? '［' + a.latestConclusion.failureCategory + '］' : '')
+        ? '［' + a.latestConclusion.failureCategory + '］' : '') +
+      (a.latestConclusion.decrypt === 'failed'
+        ? '［未验 ×' + (a.latestConclusion.count || 1) + '］' : '')
     : '最新结论：暂无群消息。';
   bar.appendChild(latest);
 }
@@ -1522,13 +1630,17 @@ function renderShell() {
       fold.querySelector('summary').textContent = '系统事件（' + foldCount + '）';
       const line = document.createElement('div');
       line.className = 'sysline';
-      line.textContent = fmtTs(msg.ts) + ' · ' + msg.from + ' ' + msg.body;
+      line.textContent = fmtTs(msg.ts) + ' · ' + msg.from + ' ' +
+        ((msg.count || 1) > 1 ? MBView.mergedLabel(msg) + ' ' : '') +
+        msg.body;
       fold.appendChild(line);
       continue;
     }
     fold = null;
     const div = document.createElement('div');
-    const important = IMPORTANT_RE.test(msg.body);
+    // Unverified bodies never earn the important badge: a forged
+    // plaintext must not be able to shout ★重要 at the owner.
+    const important = msg.decrypt === 'ok' && IMPORTANT_RE.test(msg.body);
     div.className = 'msg' + (important ? ' important' : '');
     const meta = document.createElement('div');
     meta.className = 'meta';
@@ -1540,7 +1652,14 @@ function renderShell() {
     meta.appendChild(document.createTextNode(fmtTs(msg.ts) + ' · ' + msg.from));
     const body = document.createElement('div');
     if (msg.decrypt !== 'ok') body.className = msg.decrypt === 'pending' ? 'warn' : 'err';
-    body.textContent = msg.body; // textContent only: bodies are never HTML
+    // Merged unverified row: [未验 ×N·类别·首–末时间]; plaintext
+    // keeps its first body (with the unsigned mark) after the
+    // label, other categories show the label only.
+    body.textContent = (msg.count || 1) > 1
+      ? MBView.mergedLabel(msg) +
+        (msg.failureCategory === 'plaintext-unsigned'
+          ? ' ' + msg.body : '')
+      : msg.body; // textContent only: bodies are never HTML
     div.append(meta, body);
     if (msg.ackBy.length || msg.readBy.length) {
       const rb = document.createElement('div');
