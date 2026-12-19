@@ -180,11 +180,16 @@ test('persistence: chmod failure throws before rename, old ring untouched', () =
       members: xPubs('a', 'b'), reason: 'init' }), 'b');
     rb.save(file);
     const before = fs.readFileSync(file, 'utf8');
-    const realChmod = fs.chmodSync;
+    const realChmod = fs.chmodSync, realErr = console.error, lines = [];
     fs.chmodSync = () => { throw Object.assign(
       new Error('operation not permitted'), { code: 'EPERM' }); };
+    console.error = (s) => lines.push(String(s));
     try { assert.throws(() => rb.save(file), /operation not permitted/); }
-    finally { fs.chmodSync = realChmod; }
+    finally { fs.chmodSync = realChmod; console.error = realErr; }
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /含群密钥不降级落盘，旧 ring 不动/);
+    assert.ok(lines[0].includes(file), lines[0]);
+    assert.ok(!lines[0].includes(before), 'no key material in log');
     assert.equal(fs.readFileSync(file, 'utf8'), before,
       'old ring file unchanged');
     assert.deepEqual(fs.readdirSync(dir), ['room1-group.json'],

@@ -162,7 +162,12 @@ class GroupKeyRing {
     // the old ring file is untouched and the tmp (key material) is
     // removed, never left behind.
     try { fs.chmodSync(tmp, 0o600); }
-    catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+    catch (e) {
+      console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
+        ')，含群密钥不降级落盘，旧 ring 不动：' + e.message);
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
     fs.renameSync(tmp, file);
   }
   static load(file) {
