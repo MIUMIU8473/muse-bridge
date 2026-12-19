@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- queue 锁 write 清理 + docs 同步（PR #161–#162，main 43c96a1）：queue 锁 pid 写入失败删锁不留无 pid 锁、close 容错，新增 1 测试（#161）；STATUS/CHANGELOG 同步到 d37df1a/355、入账 #159/#160 与三端对齐（#162）；三端 pull 复测 356 ok 并重启运行 43c96a1（桃桃 15:56 合并后复测重启、Mua 15:57 重启、小MIUMIU 16:01:43 重连）；全套 npm test exit 0、356 ok
 - 锁 close 口径 + docs 同步（PR #159–#160，main d37df1a）：join withLock 与 daemon acquireSupervisorLock pid 写成功后 close 失败不抛错留锁，write 失败删锁不留无 pid 锁，新增 2 测试（#159）；STATUS/CHANGELOG 同步到 7641675/353、入账 #157/#158（#160）；三端 pull 复测 355 ok 并重启运行 d37df1a（Mua 15:49:12 重连对齐，安检暂留 dda9e0d 已解除）；全套 npm test exit 0、355 ok
 - owner close 口径 + docs 同步（PR #157–#158，main 7641675）：client/owner.js 与 owner/owner.js 两处 writeExclusive 与 #155 对齐，write+fsync 成功后 close 失败不删完整密钥集，write/fsync 失败仍清理 partial，新增 2 测试（#157）；STATUS/CHANGELOG 同步到 a140883/351、入账 #155/#156（#158）；桃桃/小MIUMIU pull 复测 353 ok 并重启运行 7641675，Mua 暂留 dda9e0d；全套 npm test exit 0、353 ok
 - durable close 口径 + docs 同步（PR #155–#156，main a140883）：writeExclusiveDurable/writeTmpExclusiveDurable write+fsync 成功后 close 失败不二次 close、不删已完整文件，write/fsync 失败仍删 partial/tmp 抛错；doctor crypto roundtrip tmp 目录改 finally 清理，一次性私钥失败路径不残留；新增 close 失败测试（#155）；STATUS/CHANGELOG 同步到 9546631/350、入账 #153/#154（#156）；桃桃/小MIUMIU pull 复测 351 ok 并重启运行 a140883，Mua 暂留 dda9e0d；全套 npm test exit 0、351 ok
