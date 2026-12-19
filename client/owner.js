@@ -241,6 +241,7 @@ function watch(opts = {}) {
   const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
   client.on('connect', () => client.subscribe(topic, {qos: 1}));
   client.on('message', (t, m) => {
+    if (m.length > 1024 * 1024) return; // inbound cap, same as daemon
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d.type === 'ack') return;
     try {

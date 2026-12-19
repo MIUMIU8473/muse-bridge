@@ -181,5 +181,11 @@ try {
       (e) => /invalid JSON/.test(e.message) &&
         !e.message.includes('pasted-secret'));
   });
+  check('owner watch inbound 1MB cap before parseEnvelope', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
+    const cap = src.indexOf('if (message.length > 1024 * 1024) return;');
+    const parse = src.indexOf('parseEnvelope(message.toString())');
+    assert.ok(cap >= 0 && parse > cap, 'owner 1MB cap before parse');
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
