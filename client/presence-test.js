@@ -476,4 +476,42 @@ check('peer enum errors name field only, raw values not echoed', () => {
   }
 });
 
+check('future ts >5min rejected (parse+apply+LWT), record not poisoned', () => {
+  const tr = new PresenceTracker({});
+  const sign = (bootId, seq, ts, extra = {}) => signPresence(
+    { room: 'muc-3', epoch: 5, from: 'mua', bootId, seq,
+      state: 'ready', ts: iso(ts), ...extra }, priv);
+  const mk = (bootId, seq, ts, now) => parsePresence(
+    sign(bootId, seq, ts), pub, { room: 'muc-3', now });
+  assert.ok(tr.apply(mk('b1', 1, T0, T0), T0));
+  // +1 year: parse rejects with injectable now...
+  assert.throws(() => mk('b1', 2, T0 + 365 * 86400000, T0 + 1000),
+    /ts in future/);
+  // ...and apply rejects a record built without the parse guard.
+  const raw = JSON.parse(sign('b1', 2, T0 + 365 * 86400000));
+  assert.ok(!tr.apply(raw, T0 + 1000));
+  assert.strictEqual(tr.evaluate('mua', T0 + 1000).lastSeen, iso(T0));
+  // A legit new boot afterwards is still accepted (not blocked).
+  assert.ok(tr.apply(mk('b2', 1, T0 + 2000, T0 + 2000), T0 + 2000));
+  // +4min skew within tolerance accepted.
+  assert.ok(tr.apply(mk('b2', 2, T0 + 242000, T0 + 2000), T0 + 2000));
+  // Future LWT rejected at parse and apply, does not mark suspect.
+  const lwtText = signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+    bootId: 'b2', seq: Number.MAX_SAFE_INTEGER, state: 'offline',
+    ts: iso(T0 + 365 * 86400000), lwt: true }, priv);
+  assert.throws(() => parsePresence(lwtText, pub,
+    { room: 'muc-3', now: T0 + 3000 }), /ts in future/);
+  assert.ok(!tr.apply(JSON.parse(lwtText), T0 + 3000));
+  assert.strictEqual(tr.evaluate('mua', T0 + 3000).degraded, false);
+  // epoch/ttlMs bounds: negative/fractional/huge rejected at parse.
+  for (const extra of [{ epoch: -1 }, { epoch: 1.5 },
+      { epoch: Number.MAX_SAFE_INTEGER + 1 }, { ttlMs: -1 },
+      { ttlMs: 25 * 60 * 60 * 1000 }, { ttlMs: 'x' }]) {
+    const text = signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
+      bootId: 'b2', seq: 9, state: 'ready', ts: iso(T0), ...extra }, priv);
+    assert.throws(() => parsePresence(text, pub,
+      { room: 'muc-3', now: T0 }), /invalid (epoch|ttlMs)/);
+  }
+});
+
 console.log(`presence-test: ${n} passed`);
