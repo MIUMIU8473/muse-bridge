@@ -37,12 +37,12 @@ check('three-tier visibility labels', () => {
 check('owner-view recorded metadata-only; body stripped', () => {
   const log = createAuditLog({ file, retentionDays: 30 });
   log.record({ type: 'owner-view', actor: 'owner', room: 'muc-3',
-               mid: 'm1', body: 'SECRET BODY' }, NOW);
+               mid: '11111111-1111-4111-8111-111111111111', body: 'SECRET BODY' }, NOW);
   const raw = fs.readFileSync(file, 'utf8');
   assert.ok(!raw.includes('SECRET BODY'));
   const [e] = log.list(NOW);
   assert.strictEqual(e.type, 'owner-view');
-  assert.strictEqual(e.mid, 'm1');
+  assert.strictEqual(e.mid, '11111111-1111-4111-8111-111111111111');
   assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
 });
 
@@ -177,7 +177,7 @@ check('whitelist: nested body/key/detail/ts never land, caps hold', () => {
     maxEntries: 3 });
   assert.strictEqual(log.retentionDays, 3650); // clamped
   const entry = log.record({ type: 'owner-view', actor: 'owner',
-    room: 'muc-3', mid: 'm9', ownerVisible: true,
+    room: 'muc-3', mid: '11111111-1111-4111-8111-111111111111', ownerVisible: true,
     ts: '2999-01-01T00:00:00.000Z', detail: 'SECRET DETAIL',
     nested: { body: 'SECRET BODY', key: 'SECRET KEY' },
     token: 'SECRET TOKEN', body: 'SECRET2' }, NOW);
@@ -193,13 +193,21 @@ check('whitelist: nested body/key/detail/ts never land, caps hold', () => {
   const second = log.list(NOW)[1];
   assert.strictEqual('actor' in second, false);
   assert.strictEqual('ownerVisible' in second, false);
+  // Value shapes: newline forgery in id fields, non-UUID mid and
+  // non-enum scope never land.
+  const forged = log.record({ type: 'owner-view',
+    actor: 'owner\n{"type":"forged"}', room: 'muc-3\nx',
+    from: 'a b', peer: '../etc', mid: 'not-a-uuid',
+    scope: 'everything' }, NOW);
+  assert.deepStrictEqual(Object.keys(forged).sort(), ['ts', 'type']);
+  assert.ok(!fs.readFileSync(f, 'utf8').includes('forged'));
   // Entry cap: newest kept.
   for (let i = 0; i < 5; i++)
-    log.record({ type: 'owner-view', actor: 'owner', mid: 'cap' + i },
+    log.record({ type: 'owner-view', actor: 'owner', mid: '11111111-1111-4111-8111-11111111111' + i },
       NOW + i);
   const capped = log.list(NOW + 10);
   assert.strictEqual(capped.length, 3);
-  assert.strictEqual(capped[2].mid, 'cap4');
+  assert.strictEqual(capped[2].mid, '11111111-1111-4111-8111-111111111114');
   // Pre-whitelist history is re-sanitized on the next write.
   fs.writeFileSync(f, JSON.stringify({ ts: new Date(NOW).toISOString(),
     type: 'owner-view', actor: 'owner',
