@@ -221,9 +221,9 @@ function publishMessage(envelope, opts = {}) {
     const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
     const timer = setTimeout(() => { client.end(true); reject(new Error('publish timed out')); }, 20000);
     client.on('connect', () => client.publish(topic, JSON.stringify(envelope), {qos: 1}, err => {
-      clearTimeout(timer); client.end(true); err ? reject(err) : resolve(envelope);
+      clearTimeout(timer); client.end(true); err ? reject(new Error('publish failed (' + require('./broker').brokerErrLabel(err) + ')')) : resolve(envelope);
     }));
-    client.on('error', e => { clearTimeout(timer); client.end(true); reject(e); });
+    client.on('error', e => { clearTimeout(timer); client.end(true); reject(new Error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）')); });
   });
 }
 

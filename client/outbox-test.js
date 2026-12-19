@@ -229,7 +229,7 @@ test('makePublish: resolves, rejects on error, rejects on timeout', async () => 
   const okClient = { publish: (t, m, o, cb) => cb(null) };
   await makePublish(okClient, 't', 100)({ from: 'a' });
   const errClient = { publish: (t, m, o, cb) => cb(new Error('nope')) };
-  await assert.rejects(makePublish(errClient, 't', 100)({}), /nope/);
+  await assert.rejects(makePublish(errClient, 't', 100)({}), /publish failed/);
   const hangClient = { publish: () => {} };
   await assert.rejects(makePublish(hangClient, 't', 20)({}), /publish timeout/);
 });
@@ -303,6 +303,14 @@ test('listen.js: broker unreachable -> exit 3, queued item untouched', () => {
   assert.equal(after.size, 1);
   assert.equal(after.peek().id, id);
   assert.equal(after.peek().attempts, 0, 'no flush round burned while broker down at startup');
+});
+
+test('makePublish rejects fixed wording, broker credentials not echoed', async () => {
+  const fakeClient = { publish: (t, m, o, cb) => cb(Object.assign(
+    new Error('wss://user:pasted-secret@host'), { code: 'ECONNRESET' })) };
+  await assert.rejects(makePublish(fakeClient, 'topic')({}),
+    (e) => /publish failed \(ECONNRESET\)/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
 });
 
 (async () => {
