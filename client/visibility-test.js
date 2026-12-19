@@ -161,4 +161,37 @@ check('chmod failure logs with context, save still lands; wide tmp fixed', () =>
     v.loadVisibilityState(file), 'miumiu', {}), true);
 });
 
+check('corrupt state logs once with path, throttled, default off, no content', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-corrupt-'));
+  const file = path.join(dir, 'visibility.json');
+  const lines = [];
+  const log = (s) => lines.push(String(s));
+  fs.writeFileSync(file, '{corrupt SECRET-CONTENT');
+  let state = v.loadVisibilityState(file, { log });
+  assert.strictEqual(v.ownerVisibleFor(state, 'miumiu', {}), false);
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes(file), lines[0]);
+  assert.ok(!lines[0].includes('SECRET-CONTENT'), lines[0]);
+  // same damage again: throttled, no spam on hot paths
+  v.loadVisibilityState(file, { log });
+  assert.strictEqual(lines.length, 1);
+  // damage changes (different size): logs again
+  fs.writeFileSync(file, '{corrupt SECRET-CONTENT longer!!');
+  v.loadVisibilityState(file, { log });
+  assert.strictEqual(lines.length, 2);
+  // parseable but wrong shape: also logged, still default off
+  fs.writeFileSync(file, JSON.stringify({ nope: true }));
+  state = v.loadVisibilityState(file, { log });
+  assert.strictEqual(v.ownerVisibleFor(state, 'miumiu', {}), false);
+  assert.strictEqual(lines.length, 3);
+  assert.match(lines[2], /结构不识别/);
+  // clean load resets throttle; missing file stays silent
+  v.saveVisibilityState(file, { peers: {} });
+  v.loadVisibilityState(file, { log });
+  fs.rmSync(file);
+  v.loadVisibilityState(file, { log });
+  assert.strictEqual(lines.length, 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`visibility-test: ${n} passed`);

@@ -36,6 +36,8 @@ function run(env) {
 const base = (f) => ({ MB_TOPIC: 'test-topic', MB_SELF: 'newmuse',
   MB_PEER: 'miumiu', MB_KEYS_DIR: f.keys,
   MB_QUEUE_FILE: path.join(f.dir, 'queue.json'),
+  MB_VISIBILITY_FILE: path.join(f.dir, 'visibility.json'),
+  MB_AUDIT_FILE: path.join(f.dir, 'audit.jsonl'), MB_AUDIT: '',
   MB_DEDUP_FILE: path.join(f.dir, 'dedup.json'),
   MB_DAEMON_SOCKET: path.join(f.dir, 'daemon.sock'),
   MB_ROOM: '', MB_MEMBERS: '', MB_PEERS: '', MB_BROKER: '',
@@ -181,6 +183,25 @@ check('legacy shared keys dir warn is counted in the summary', () => {
   const m = r.out.match(/硬检查全部通过，(\d+) 条 warn/);
   assert.ok(m, r.out);
   assert.strictEqual(Number(m[1]), printed, r.out);
+});
+
+check('corrupt visibility/audit files named with counts, not silent', () => {
+  const f = fixture();
+  let r = run(base(f));
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /visibility 状态文件不存在（默认关）/);
+  assert.match(r.out, /audit 文件不存在（尚无记录）/);
+  fs.writeFileSync(path.join(f.dir, 'visibility.json'), '{broken SECRET');
+  fs.writeFileSync(path.join(f.dir, 'audit.jsonl'),
+    JSON.stringify({ ts: new Date().toISOString(), type: 'owner-view' }) +
+    '\n{broken SECRET-LINE\n' +
+    JSON.stringify({ ts: 'nope', type: 'owner-view' }) + '\n');
+  r = run(base(f));
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL visibility 状态文件可解析/);
+  assert.match(r.out, /FAIL audit 文件可解析 \(3 条\)/);
+  assert.match(r.out, /损坏行 1、时间戳无效 1/);
+  assert.ok(!r.out.includes('SECRET'), r.out);
 });
 
 console.log(`doctor-test: ${n} passed`);

@@ -35,13 +35,46 @@ function visibilityFileFromEnv(env = process.env) {
 
 // State: {peers:{<peer>:{ownerVisible,updatedAt,by}}} — per-peer
 // project-private switch. Missing/corrupt file = all off (default),
-// never silently on.
-function loadVisibilityState(file) {
+// never silently on. Corrupt (non-ENOENT) must not be silent either:
+// the switch state is lost and nobody would know, so log with the
+// file path (never file content) and throttle repeats of the same
+// damage — loadVisibilityState runs on hot paths (daemon/send), so
+// one line per distinct damaged file state, reset on a clean load.
+const _visCorruptLogged = new Map(); // file -> damage signature
+function _visDamageSignature(file, e) {
+  let stamp = '';
+  try { const s = fs.statSync(file); stamp = s.mtimeMs + ':' + s.size; }
+  catch { /* stat failed too; error code alone still throttles */ }
+  return (e.code || e.name || 'corrupt') + '|' + stamp;
+}
+function loadVisibilityState(file, opts = {}) {
+  const log = opts.log || console.error;
   try {
     const d = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (d && typeof d === 'object' && d.peers &&
-        typeof d.peers === 'object') return { peers: { ...d.peers } };
-  } catch (e) { if (e.code !== 'ENOENT') { /* corrupt: default off */ } }
+        typeof d.peers === 'object') {
+      _visCorruptLogged.delete(file);
+      return { peers: { ...d.peers } };
+    }
+    const e = new Error('unrecognized visibility state shape');
+    const sig = _visDamageSignature(file, e);
+    if (_visCorruptLogged.get(file) !== sig) {
+      _visCorruptLogged.set(file, sig);
+      log('警告：visibility 状态文件损坏（结构不识别），ownerVisible ' +
+        '开关按默认关处理 (' + file + ')，请人工检查后修复或删除');
+    }
+  } catch (e) {
+    if (e.code === 'ENOENT') _visCorruptLogged.delete(file);
+    else {
+      const sig = _visDamageSignature(file, e);
+      if (_visCorruptLogged.get(file) !== sig) {
+        _visCorruptLogged.set(file, sig);
+        log('警告：visibility 状态文件损坏/不可读（' +
+          (e.code || e.name) + '），ownerVisible 开关按默认关处理 (' +
+          file + ')，请人工检查后修复或删除');
+      }
+    }
+  }
   return { peers: {} };
 }
 function saveVisibilityState(file, state) {
