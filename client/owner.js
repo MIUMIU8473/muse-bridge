@@ -42,6 +42,7 @@
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic} = require('./crypto');
 const {writeTmpExclusiveDurable, warnUnlink} = require('./atomic');
+const {Dedup} = require('./reliability');
 
 // Open 'wx' first and register the file as created before writing
 // (same口径 as owner/keygen): a mid-write failure still cleans up the
@@ -227,6 +228,45 @@ function publishMessage(envelope, opts = {}) {
   });
 }
 
+// Dedup gate for view --listen, same口径 as owner watch/web shell:
+// has() pre-check, record only after viewMessage verifies+decrypts
+// (it throws on unverified/not-recipient), UUID keys lowercase,
+// non-UUID ids never enter the bounded (1000) dedup but always
+// process. A forged same-UUID envelope therefore cannot squat
+// the slot and drop the real message; unverified retries are not
+// recorded and [skip] lines are throttled by label with a count.
+const WATCH_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function createSkipLogger(log = console.error) {
+  let last = null, suppressed = 0;
+  return (e) => {
+    const label = require('./broker').brokerErrLabel(e);
+    if (label === last) { suppressed++; return false; }
+    if (suppressed > 0)
+      log(`[skip] ${last} (x${suppressed} suppressed)`);
+    last = label; suppressed = 0;
+    log('[skip] ' + label);
+    return true;
+  };
+}
+function createWatchGate(dedup, view, logSkip) {
+  const skip = logSkip || createSkipLogger();
+  return {
+    // Returns the viewed message, or null for a suppressed
+    // duplicate / skipped unverified envelope.
+    process(d) {
+      const key = (d && typeof d.id === 'string' &&
+        WATCH_UUID_RE.test(d.id)) ? d.id.toLowerCase() : null;
+      if (key && dedup.has(key)) return null;
+      let v;
+      try { v = view(d); }
+      catch (e) { skip(e); return null; }
+      if (key) dedup.check(key);
+      return v;
+    },
+  };
+}
+
 // view --listen: print each decryptable message live. Never publishes.
 function watch(opts = {}) {
   const owner = loadOwner(opts);
@@ -239,17 +279,14 @@ function watch(opts = {}) {
     connOpts.wsOptions = {agent: new HttpsProxyAgent(process.env.HTTPS_PROXY)};
   }
   const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
+  const gate = createWatchGate(new Dedup(), (d) => viewMessage(d, opts));
   client.on('connect', () => client.subscribe(topic, {qos: 1}));
   client.on('message', (t, m) => {
     if (m.length > 1024 * 1024) return; // inbound cap, same as daemon
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d.type === 'ack') return;
-    try {
-      const v = viewMessage(d, opts);
-      console.log('[' + v.from + '] ' + v.text);
-    } catch (e) {
-      console.error('[skip] ' + require('./broker').brokerErrLabel(e));
-    }
+    const v = gate.process(d);
+    if (v) console.log('[' + v.from + '] ' + v.text);
   });
   client.on('error', e => { console.error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）'); process.exit(3); });
   if (opts.seconds) setTimeout(() => { client.end(true); process.exit(0); }, opts.seconds * 1000);
@@ -339,4 +376,4 @@ async function main(argv) {
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(e => { console.error(e.message); process.exit(1); });
-module.exports = {joinOwner, loadOwner, loadPublicKeys, viewMessage, sendMessage, publishMessage, watch};
+module.exports = {joinOwner, loadOwner, loadPublicKeys, viewMessage, sendMessage, publishMessage, watch, createWatchGate, createSkipLogger};
