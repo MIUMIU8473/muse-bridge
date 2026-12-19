@@ -718,7 +718,11 @@ function serve() {
     onAck: () => health.onAck(),
     extraControl: group ? (d => {
       const ctl = groupwire.groupControl(group, d);
-      if (ctl && ctl.kind === 'read') groupReadIds.add(ctl.id);
+      if (ctl && ctl.kind === 'read' && !groupReadIds.has(ctl.id)) {
+        while (groupReadIds.size >= 1024)
+          groupReadIds.delete(groupReadIds.values().next().value);
+        groupReadIds.add(ctl.id);
+      }
       return ctl;
     }) : null,
     onRead: (readId, from) => {

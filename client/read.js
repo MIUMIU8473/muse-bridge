@@ -87,7 +87,14 @@ class ReadTracker {
   }
   record(from, readId) {
     if (readId && this.required.includes(from)) {
-      if (!this.byId.has(readId)) this.byId.set(readId, new Set());
+      if (!this.byId.has(readId)) {
+        // Bounded: forged valid-UUID receipts must not grow this
+        // without limit; evict oldest past 1024 (its status then
+        // reads as unread again).
+        while (this.byId.size >= 1024)
+          this.byId.delete(this.byId.keys().next().value);
+        this.byId.set(readId, new Set());
+      }
       this.byId.get(readId).add(from);
     }
     return this.status(readId);

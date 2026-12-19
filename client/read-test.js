@@ -259,6 +259,19 @@ test('read_id UUID only: forged id/from never reach the log', () => {
   }
 });
 
+test('ReadTracker bounded at 1024, oldest evicted back to unread', () => {
+  const t = new ReadTracker(['a', 'b', 'owner'], { self: 'a' });
+  const first = c.randomUUID();
+  t.record('b', first);
+  assert.equal(t.count(first), 1);
+  for (let i = 0; i < 1024; i++) t.record('b', c.randomUUID());
+  assert.equal(t.byId.size, 1024);
+  assert.equal(t.count(first), 0, 'evicted status reads unread');
+  const id = c.randomUUID();
+  t.record('b', id); t.record('b', id);
+  assert.equal(t.count(id), 1, 'normal counting unchanged');
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
