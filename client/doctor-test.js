@@ -204,4 +204,24 @@ check('corrupt visibility/audit files named with counts, not silent', () => {
   assert.ok(!r.out.includes('SECRET'), r.out);
 });
 
+
+check('wide keys/inbox dirs warn (not FAIL), missing dir not double-reported', () => {
+  const f = fixture();
+  fs.chmodSync(f.keys, 0o755);
+  const inbox = path.join(f.dir, 'inbox');
+  fs.mkdirSync(inbox); fs.chmodSync(inbox, 0o755);
+  let r = run({ ...base(f), MB_INBOX: inbox });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn keys 目录权限过宽 \(755\)/);
+  assert.match(r.out, /warn MB_INBOX 目录权限过宽 \(755\)/);
+  assert.match(r.out, /chmod 700/);
+  fs.chmodSync(f.keys, 0o700); fs.chmodSync(inbox, 0o700);
+  r = run({ ...base(f), MB_INBOX: inbox });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.ok(!r.out.includes('权限过宽'), r.out);
+  r = run({ ...base(f), MB_INBOX: path.join(f.dir, 'nope') });
+  assert.match(r.out, /FAIL MB_INBOX 可写/);
+  assert.ok(!r.out.includes('MB_INBOX 目录权限过宽'), r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
