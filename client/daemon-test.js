@@ -8,7 +8,8 @@ const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
   readSupervisorStatus, readSupervisorStateFile,
-  parseSendArgs } = require('./daemon');
+  parseSendArgs, acquireSupervisorLock,
+  releaseSupervisorLock } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -44,6 +45,31 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.throws(() => parseSendArgs(['--bogus']), /未知参数/);
     assert.throws(() => parseSendArgs(['--rotate']), /--rotate/);
     assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
+  });
+
+  check('supervisor lock: close failure keeps lock, write failure cleans', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-lock-'));
+    try {
+      const lock = path.join(dir, 'daemon-supervisor.lock');
+      const realClose = fs.closeSync;
+      fs.closeSync = (fd) => { realClose(fd);
+        throw Object.assign(new Error('simulated close failure'),
+          { code: 'EIO' }); };
+      try { assert.strictEqual(acquireSupervisorLock(lock), true); }
+      finally { fs.closeSync = realClose; }
+      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
+        String(process.pid));
+      releaseSupervisorLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      const realWrite = fs.writeSync;
+      fs.writeSync = () => { throw Object.assign(
+        new Error('simulated write failure'), { code: 'EIO' }); };
+      try {
+        assert.throws(() => acquireSupervisorLock(lock),
+          /simulated write failure/);
+      } finally { fs.writeSync = realWrite; }
+      assert.ok(!fs.existsSync(lock), 'no pid-less lock left');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   check('socket path env override', () => {

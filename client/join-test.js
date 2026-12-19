@@ -371,4 +371,31 @@ check('fsync failure removes tmp, old records untouched', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+check('lock close failure does not strand lock, write failure cleans', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-lock-'));
+  try {
+    const file = path.join(dir, 'join.json');
+    const s = createJoinStore({ file });
+    const realClose = fs.closeSync;
+    fs.closeSync = (fd) => { realClose(fd);
+      throw Object.assign(new Error('simulated close failure'),
+        { code: 'EIO' }); };
+    try {
+      s.submit({ track: 'apply', candidateId: 'locky',
+        room: 'muc-3', publicKeys: keys });
+    } finally { fs.closeSync = realClose; }
+    assert.strictEqual(s.pendingCount(), 1);
+    assert.ok(!fs.existsSync(file + '.lock'), 'lock released');
+    const realWrite = fs.writeSync;
+    fs.writeSync = () => { throw Object.assign(
+      new Error('simulated write failure'), { code: 'EIO' }); };
+    try {
+      assert.throws(() => s.submit({ track: 'apply',
+        candidateId: 'locky2', room: 'muc-3', publicKeys: keys }),
+        /simulated write failure/);
+    } finally { fs.writeSync = realWrite; }
+    assert.ok(!fs.existsSync(file + '.lock'), 'no pid-less lock left');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 console.log(`join-test: ${passed} passed`);

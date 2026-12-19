@@ -187,7 +187,14 @@ function createJoinStore(opts) {
     for (;;) {
       try {
         const fd = fs.openSync(lock, 'wx', 0o600);
-        fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
+        try { fs.writeSync(fd, String(process.pid)); }
+        catch (e) { // no pid-less lock left to wedge the store
+          try { fs.closeSync(fd); } catch {}
+          try { fs.unlinkSync(lock); } catch {}
+          throw e;
+        }
+        // pid is in: close failure must not throw and strand the lock.
+        try { fs.closeSync(fd); } catch {}
         break;
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;

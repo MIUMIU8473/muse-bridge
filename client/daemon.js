@@ -207,8 +207,14 @@ function acquireSupervisorLock(lockPath) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeSync(fd, String(process.pid));
-      fs.closeSync(fd);
+      try { fs.writeSync(fd, String(process.pid)); }
+      catch (e) { // no pid-less lock left behind
+        try { fs.closeSync(fd); } catch {}
+        try { fs.unlinkSync(lockPath); } catch {}
+        throw e;
+      }
+      // pid is in: close failure must not throw and strand the lock.
+      try { fs.closeSync(fd); } catch {}
       return true;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
@@ -1324,4 +1330,5 @@ if (require.main === module) {
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
+  acquireSupervisorLock, releaseSupervisorLock,
   parseSendArgs };
