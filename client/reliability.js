@@ -35,8 +35,10 @@ class Dedup{
       this.file+')：',log);
     this._chmodErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态文件 chmod 0600 失败 ('+this.file+')：',log);
-    this._unlinkErrorLog=makeSameErrorLogger(
-      '警告：Dedup tmp 文件 unlink 失败 ('+this.file+')：',log);
+    // Throttle by error code, but log the actual tmp path: the tmp
+    // name is random per save, so keying on the message would never
+    // throttle, and logging only this.file leaves the tmp unfindable.
+    this._log=log;this._unlinkWarnedCode=null;
     this.seen=new Map();this._load();
   }
   _prune(){
@@ -76,9 +78,11 @@ class Dedup{
       fs.renameSync(tmp,this.file);
       this._saveErrorLog.reset();
     }catch(e){
-      if(tmp){try{fs.unlinkSync(tmp);this._unlinkErrorLog.reset();}
-        catch(err){if(err&&err.code!=='ENOENT')
-          this._unlinkErrorLog({message:err.code||err.message});}}
+      if(tmp){try{fs.unlinkSync(tmp);this._unlinkWarnedCode=null;}
+        catch(err){const code=err&&(err.code||err.message);
+          if(err&&err.code!=='ENOENT'&&code!==this._unlinkWarnedCode){
+            this._unlinkWarnedCode=code;
+            this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}
       this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
   has(id){ this._load(); return this.seen.has(id); }

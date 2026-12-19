@@ -463,7 +463,7 @@ test('Dedup tmp unlink failure: throttled warn, delivery unblocked', () => {
   } finally { fs.renameSync = realRename; fs.unlinkSync = realUnlink; }
   const ul = lines.filter((s) => s.includes('tmp 文件 unlink 失败'));
   assert.equal(ul.length, 1, 'same unlink error throttled: ' + lines);
-  assert.ok(ul[0].includes(file) && ul[0].includes('EPERM'), ul[0]);
+  assert.ok(ul[0].includes(file + '.tmp-') && ul[0].includes('EPERM'), ul[0]);
   assert.ok(!ul[0].includes('unlink-id'), 'no ids in log');
   for (const f of fs.readdirSync(dir)
     .filter((f) => f.startsWith('dedup-unlink.json.tmp-')))
