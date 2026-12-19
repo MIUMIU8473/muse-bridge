@@ -358,4 +358,27 @@ check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
   assert.strictEqual(after.status, 'approved');
 });
 
+check('mb writeFileAtomic: symlink tmp not followed, chmod failure throws', () => {
+  const { writeFileAtomic } = require('../cli/mb');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
+  const file = path.join(dir, 'a-x25519-private.pem');
+  const victim = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victim, 'original');
+  fs.symlinkSync(victim, file + '.tmp-' + process.pid);
+  writeFileAtomic(file, 'PRIVATE', 0o600);
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'original');
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+  // chmod failure: throws, old file untouched, no tmp left.
+  const realChmod = fs.chmodSync;
+  fs.chmodSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  try { assert.throws(() => writeFileAtomic(file, 'NEW', 0o600),
+    /operation not permitted/); }
+  finally { fs.chmodSync = realChmod; }
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'PRIVATE');
+  assert.deepStrictEqual(fs.readdirSync(dir).filter(
+    (n) => n.includes('.tmp-') && !n.endsWith('.tmp-' + process.pid)), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`register-test: ${passed} passed`);

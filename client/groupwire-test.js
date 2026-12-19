@@ -7,7 +7,7 @@ const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  openGroup, prepareGroupSend, handleGroupEnvelope,
+  openGroup, prepareGroupSend, handleGroupEnvelope, refresh, save,
   groupAckText, groupAckId, peekGroupPayload,
 } = require('./groupwire');
 const { AckTracker } = require('./outbox');
@@ -234,6 +234,30 @@ test('send.js group mode: distribution+message queued FIFO when broker down', ()
   handleGroupEnvelope(b, envelope('a', first.payload.text));
   assert.equal(handleGroupEnvelope(b, envelope('a', second.payload.text)).plain,
     'group secret hello');
+});
+
+test('corrupt ring: refresh/save log throttled, no key material, state kept', () => {
+  const a = ctx('a', { MB_MEMBERS: 'a,b' });
+  prepareGroupSend(a, 'seed', { rotate: 'init', members: 'a,b' });
+  const epoch = a.ring.currentEpoch;
+  fs.writeFileSync(a.file, '{corrupt SECRET-KEY-MATERIAL');
+  const lines = [], realErr = console.error;
+  console.error = (s) => lines.push(String(s));
+  try {
+    assert.equal(refresh(a), false);
+    assert.equal(refresh(a), false, 'same damage throttled');
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /group ring 文件损坏/);
+    assert.ok(lines[0].includes(a.file), lines[0]);
+    assert.ok(!lines.join('\n').includes('SECRET-KEY-MATERIAL'));
+    assert.equal(a.ring.currentEpoch, epoch, 'in-memory state kept');
+    assert.equal(save(a), true, 'save rewrites after logging');
+    assert.equal(lines.length, 2, 'save logs before overwriting');
+    assert.ok(!lines.join('\n').includes('SECRET-KEY-MATERIAL'));
+    // File is valid again; refresh is clean and silent.
+    assert.equal(refresh(a), false);
+    assert.equal(lines.length, 2);
+  } finally { console.error = realErr; }
 });
 
 test('send.js group mode without key/rotation fails before queueing', () => {
