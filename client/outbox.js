@@ -24,7 +24,7 @@ const { envInt, envBool } = require('./env-int');
 const { sendWithRetry } = require('./reliability');
 const { decryptText, keysForPeer } = require('./crypto');
 const { parseReadInner } = require('./read');
-const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
+const { UUID_RE, validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv } = require('./envelope');
 
 // A peer can be offline for a long time; at the queue's 60 s backoff
@@ -121,7 +121,7 @@ class AckTracker {
         // Inner ACK ts must be fresh: a replayed old ACK (even under a
         // fresh envelope) must not resolve a waiter / drop the queue.
         if (inner && inner.type === 'ack' && inner.from === sender &&
-            typeof inner.ack_id === 'string' && inner.ack_id &&
+            typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
             ackTsFresh(inner.ts, { now: this.now(), maxAgeMs: maxAgeFromEnv() }))
           ackId = inner.ack_id;
         else {
@@ -138,7 +138,15 @@ class AckTracker {
     if (!ackId) return false;
     if (this.onAck) this.onAck(ackId);
     if (this.waiters.has(ackId)) { this.waiters.get(ackId)(true); this.waiters.delete(ackId); }
-    else this.early.add(ackId);
+    else {
+      // Bounded: forged valid-UUID ACKs must not grow this without
+      // limit; evict oldest (insertion order) past 1024.
+      if (!this.early.has(ackId)) {
+        while (this.early.size >= 1024)
+          this.early.delete(this.early.values().next().value);
+        this.early.add(ackId);
+      }
+    }
     return true;
   }
   waitAck(id, ms) {
