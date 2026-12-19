@@ -224,4 +224,45 @@ check('wide keys/inbox dirs warn (not FAIL), missing dir not double-reported', (
   assert.ok(!r.out.includes('MB_INBOX 目录权限过宽'), r.out);
 });
 
+check('throwaway tmp: wx writes, rmSync failure warns path+code', () => {
+  const f = fixture();
+  // Preload patches fs in the doctor child: record writeFileSync
+  // flags for throwaway files, make rmSync of the throwaway dir
+  // fail EPERM (private keys would linger silently without warn).
+  const record = path.join(f.dir, 'record.json');
+  const preload = path.join(f.dir, 'preload.js');
+  fs.writeFileSync(preload, `
+    const fs = require('fs');
+    const rec = { writes: [], rmPath: null };
+    const realWrite = fs.writeFileSync, realRm = fs.rmSync;
+    fs.writeFileSync = (p, data, opts) => {
+      if (String(p).includes('mb-doctor-'))
+        rec.writes.push({ p: String(p), flag: opts && opts.flag });
+      return realWrite(p, data, opts);
+    };
+    fs.rmSync = (p, opts) => {
+      if (String(p).includes('mb-doctor-')) {
+        rec.rmPath = String(p);
+        realWrite(process.env.MB_TEST_RECORD, JSON.stringify(rec));
+        throw Object.assign(new Error('operation not permitted'),
+          { code: 'EPERM' });
+      }
+      return realRm(p, opts);
+    };
+  `);
+  const r = run({ ...base(f), MB_TEST_RECORD: record,
+    NODE_OPTIONS: '--require ' + preload });
+  assert.strictEqual(r.status, 0, r.out); // warn, not FAIL
+  const rec = JSON.parse(fs.readFileSync(record, 'utf8'));
+  assert.strictEqual(rec.writes.length, 6, JSON.stringify(rec));
+  assert.ok(rec.writes.every(w => w.flag === 'wx'),
+    JSON.stringify(rec.writes));
+  assert.ok(rec.rmPath && fs.existsSync(rec.rmPath),
+    'throwaway dir left behind by failed rmSync');
+  assert.match(r.out, /warn doctor throwaway tmp 清理失败/);
+  assert.ok(r.out.includes(rec.rmPath) && r.out.includes('EPERM'), r.out);
+  assert.match(r.out, /手动删除/);
+  fs.rmSync(rec.rmPath, { recursive: true, force: true });
+});
+
 console.log(`doctor-test: ${n} passed`);

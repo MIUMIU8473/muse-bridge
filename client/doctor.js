@@ -164,17 +164,24 @@ try{
   doctorTmpDir=dir;
   for(const name of ['a','b']){
     const x=c.generateKeyPairSync('x25519'),ed=c.generateKeyPairSync('ed25519');
-    fs.writeFileSync(path.join(dir,name+'-x25519-private.pem'),x.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
-    fs.writeFileSync(path.join(dir,name+'-ed25519-private.pem'),ed.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600});
+    // wx exclusive: never follow a pre-planted file/symlink in the
+    // throwaway dir, private keys above all.
+    fs.writeFileSync(path.join(dir,name+'-x25519-private.pem'),x.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600,flag:'wx'});
+    fs.writeFileSync(path.join(dir,name+'-ed25519-private.pem'),ed.privateKey.export({type:'pkcs8',format:'pem'}),{mode:0o600,flag:'wx'});
     fs.writeFileSync(path.join(dir,name+'-public-keys.json'),JSON.stringify({from:name,
       x25519:x.publicKey.export({type:'spki',format:'pem'}),
-      ed25519:ed.publicKey.export({type:'spki',format:'pem'})}));
+      ed25519:ed.publicKey.export({type:'spki',format:'pem'})}),{mode:0o600,flag:'wx'});
   }
   const wire=encryptText('doctor',loadKeys(dir,'a','b'),'a','b');
   ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
 }catch(e){ok('crypto roundtrip',false,e.message)}
-finally{ // throwaway private keys must not linger on failure either
-  if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}catch(e){}
+finally{ // throwaway private keys must not linger on failure either;
+  // a silent rmSync failure would leave private keys in tmp, so warn
+  // with path + error code (ENOENT = already gone, silent).
+  if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}
+  catch(e){if(e&&e.code!=='ENOENT')
+    warn('doctor throwaway tmp 清理失败',
+      doctorTmpDir+' '+(e.code||e.message)+'，含一次性私钥，请手动删除该目录')}
 }
 // Offline queue: opens cleanly, backlog/dead-letter counts, perms.
 // Contents are ciphertext and are never printed.
