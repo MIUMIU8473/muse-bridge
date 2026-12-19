@@ -442,4 +442,22 @@ check('setAgent whitespace blockedReason throws at set time', () => {
   assert.strictEqual(JSON.parse(pubr.payload(T0)).blockedReason, null);
 });
 
+
+check('illegal MB_ENDPOINT/MB_GUARDIAN_SOURCE warn named, values not logged', () => {
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  let cfg;
+  try {
+    cfg = configFromEnv({ MB_ENDPOINT: 'pasted-secret-ep2',
+      MB_GUARDIAN_SOURCE: 'pasted-secret-gs2' });
+  } finally { console.error = orig; }
+  assert.strictEqual(cfg.endpoint, 'resident');
+  assert.strictEqual(cfg.guardianSource, 'unknown');
+  assert.ok(errs.some(e => /MB_ENDPOINT 不是/.test(e)), errs.join('\n'));
+  assert.ok(errs.some(e => /invalid MB_GUARDIAN_SOURCE/.test(e)),
+    errs.join('\n'));
+  assert.ok(!errs.join('\n').includes('pasted-secret'), errs.join('\n'));
+});
+
 console.log(`presence-test: ${n} passed`);

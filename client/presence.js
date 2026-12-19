@@ -56,7 +56,7 @@ function endpointFromEnv(env) {
   if (ENDPOINTS.includes(raw)) return raw;
   if (!endpointWarned.has(raw)) {
     endpointWarned.add(raw);
-    console.error(`[env] MB_ENDPOINT=${JSON.stringify(raw)} 不是 ${ENDPOINTS.join('|')}，按 resident 处理`);
+    console.error(`[env] MB_ENDPOINT 不是 ${ENDPOINTS.join('|')}，按 resident 处理`);
   }
   return 'resident';
 }
@@ -152,7 +152,7 @@ function guardianSourceFromEnv(env) {
   const v = env.MB_GUARDIAN_SOURCE || null;
   if (v === null) return null;
   if (GUARDIAN_SOURCES.includes(v)) return v;
-  console.error('warning: invalid MB_GUARDIAN_SOURCE=' + v +
+  console.error('warning: invalid MB_GUARDIAN_SOURCE' +
     ', reporting guardianSource=unknown');
   return 'unknown';
 }
