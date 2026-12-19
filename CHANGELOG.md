@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- e.message 分类收尾 + docs 同步（PR #204–#205，main 0580465）：剩余 e.message 59 处分类，改 34 处（库传播固定文案、doctor label+提示、peer 面、fs、CLI 读、send/daemon、sameErrorLogger 节流键随 label），保留 25 处本地操作者面（启动配置/密钥加载/CLI 自家校验/IPC 本地回执，暴露远程面须改 label）+内部正则 3 处守卫锁 28，新增 1 测试（#204）；STATUS/CHANGELOG 同步到 ff61a88/412、入账 #202/#203（#205）；三端 pull 复测 413 ok 并重启运行 0580465 部署对齐；全套 npm test exit 0、413 ok
 - 队列/fs 标签 + docs 同步（PR #202–#203，main ff61a88）：队列/保存 e.message 5 处与 code||message 落日志回退 15 处改走白名单 label（全仓 code||message 清零、daemon cause 整体 label、reliability 去重注释），新增守卫 1 测试（#202）；STATUS/CHANGELOG 同步到 32f42aa/411、入账 #200/#201（#203）；三端 pull 复测 412 ok 并重启运行 ff61a88 部署对齐；全套 npm test exit 0、412 ok
 - keepalive/fs 标签白名单 + docs 同步（PR #200–#201，main 32f42aa）：keepalive lastError 两处与落日志自拼 code/name 7 处改走 brokerErrLabel 白名单（节流签名内部保留、合成名 InvalidShapeError），新增 1 测试（#200）；STATUS/CHANGELOG 同步到 b9e8cd6/410、入账 #198/#199（#201）；三端 pull 复测 411 ok 并重启运行 32f42aa 部署对齐；全套 npm test exit 0、411 ok
 - 入站错误不回显 + docs 同步（PR #198–#199，main b9e8cd6）：daemon 入站 7 处与 listen 镜像 6 处 catch 只报白名单 code/name（code 大写下划线形态 fs code 保留、name *Error 形态、不合规 unknown），源头 group/groupwire/crypto 固定文案不拼 peer room/epoch/member/from 原值，新增 4 测试含恶意换行标记串断言（#198）；STATUS/CHANGELOG 同步到 284dcbc/406、入账 #196/#197 并更正三端对齐（#199）；三端 pull 复测 410 ok 并重启运行 b9e8cd6 部署对齐；全套 npm test exit 0、410 ok
