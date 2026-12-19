@@ -199,6 +199,15 @@ function pidIsSupervisor(pid) {
     args.includes('supervise');
 }
 
+// A lock that cannot be unlinked stays behind and blocks the next
+// start; ENOENT just means someone else already cleaned it, anything
+// else must be diagnosable (path + error code, never lock contents).
+function warnLockUnlink(lockPath, err) {
+  if (err && err.code !== 'ENOENT')
+    console.error('[supervisor] 锁文件 unlink 失败 (' + lockPath +
+      ')：' + (err.code || err.message));
+}
+
 // Returns true if this process holds the supervisor lock. A lock left
 // by a dead supervisor (or a reused pid) is reclaimed; a live
 // supervisor is respected so two --autostart races cannot spawn two
@@ -210,7 +219,8 @@ function acquireSupervisorLock(lockPath) {
       try { fs.writeSync(fd, String(process.pid)); }
       catch (e) { // no pid-less lock left behind
         try { fs.closeSync(fd); } catch {}
-        try { fs.unlinkSync(lockPath); } catch {}
+        try { fs.unlinkSync(lockPath); }
+        catch (err) { warnLockUnlink(lockPath, err); }
         throw e;
       }
       // pid is in: close failure must not throw and strand the lock.
@@ -223,17 +233,22 @@ function acquireSupervisorLock(lockPath) {
       catch (err) {}
       if (holder === process.pid) return true;
       if (pidIsSupervisor(holder)) return false;
-      try { fs.unlinkSync(lockPath); } catch (err) {}
+      // Stale reclaim: warn, then keep the bounded retry (attempt 2
+      // re-checks; a lock that still cannot go returns false).
+      try { fs.unlinkSync(lockPath); }
+      catch (err) { warnLockUnlink(lockPath, err); }
     }
   }
   return false;
 }
 
 function releaseSupervisorLock(lockPath) {
-  try {
-    if (parseInt(fs.readFileSync(lockPath, 'utf8'), 10) === process.pid)
-      fs.unlinkSync(lockPath);
-  } catch (e) {}
+  let holder;
+  try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
+  catch (e) { return; } // already gone / unreadable: nothing to release
+  if (holder !== process.pid) return;
+  try { fs.unlinkSync(lockPath); }
+  catch (e) { warnLockUnlink(lockPath, e); } // never throw on release
 }
 
 async function supervise(env = process.env) {

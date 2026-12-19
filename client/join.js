@@ -30,6 +30,14 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const FP_RE = /^[0-9a-f]{64}$/i;
 const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
 
+// A lock that cannot be unlinked wedges the store; ENOENT means it is
+// already gone, anything else warns with path + error code only.
+function warnLockUnlink(lock, err) {
+  if (err && err.code !== 'ENOENT')
+    console.error('警告：join 锁文件 unlink 失败 (' + lock + ')：' +
+      (err.code || err.message));
+}
+
 const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
 // Canonical join fingerprint: domain-separated SHA-256 over BOTH
 // public keys' SPKI DER, Ed25519 first then X25519, each
@@ -184,13 +192,15 @@ function createJoinStore(opts) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const lock = file + '.lock';
     const deadline = Date.now() + 10000;
+    let staleWarned = false;
     for (;;) {
       try {
         const fd = fs.openSync(lock, 'wx', 0o600);
         try { fs.writeSync(fd, String(process.pid)); }
         catch (e) { // no pid-less lock left to wedge the store
           try { fs.closeSync(fd); } catch {}
-          try { fs.unlinkSync(lock); } catch {}
+          try { fs.unlinkSync(lock); }
+          catch (err) { warnLockUnlink(lock, err); }
           throw e;
         }
         // pid is in: close failure must not throw and strand the lock.
@@ -199,8 +209,13 @@ function createJoinStore(opts) {
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;
         try { // break a lock abandoned by a crashed holder
-          if (Date.now() - fs.statSync(lock).mtimeMs > 30000)
-            fs.unlinkSync(lock);
+          if (Date.now() - fs.statSync(lock).mtimeMs > 30000) {
+            try { fs.unlinkSync(lock); }
+            catch (err) { // warn once, keep waiting to the deadline
+              if (!staleWarned) { staleWarned = true;
+                warnLockUnlink(lock, err); }
+            }
+          }
         } catch {}
         if (Date.now() > deadline)
           throw new Error('join store lock timeout: ' + lock);
@@ -208,7 +223,8 @@ function createJoinStore(opts) {
       }
     }
     try { load(); return fn(); }
-    finally { try { fs.unlinkSync(lock); } catch {} }
+    finally { try { fs.unlinkSync(lock); }
+      catch (err) { warnLockUnlink(lock, err); } }
   }
   function transition(record, to, at, by, reason, extra) {
     const from = record.status;

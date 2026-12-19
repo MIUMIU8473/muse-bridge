@@ -72,6 +72,49 @@ const run = (args, env, input) => new Promise((resolve) => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
+  check('supervisor lock unlink failure warns path+code, ENOENT silent', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-unlink-'));
+    const lock = path.join(dir, 'daemon-supervisor.lock');
+    const lines = [], realErr = console.error, realUnlink = fs.unlinkSync;
+    console.error = (m) => lines.push(String(m));
+    try {
+      // Release: non-ENOENT warns, never throws.
+      fs.writeFileSync(lock, String(process.pid));
+      fs.unlinkSync = () => { throw Object.assign(
+        new Error('operation not permitted'), { code: 'EPERM' }); };
+      releaseSupervisorLock(lock);
+      assert.strictEqual(lines.length, 1);
+      assert.ok(lines[0].includes(lock) && lines[0].includes('EPERM'),
+        lines[0]);
+      // Release: ENOENT is already-gone, silent.
+      fs.unlinkSync = () => { throw Object.assign(
+        new Error('no such file'), { code: 'ENOENT' }); };
+      releaseSupervisorLock(lock);
+      assert.strictEqual(lines.length, 1);
+      // Stale reclaim: dead holder, unlink EPERM warns, bounded false.
+      fs.writeFileSync(lock, '999999');
+      fs.unlinkSync = () => { throw Object.assign(
+        new Error('operation not permitted'), { code: 'EPERM' }); };
+      assert.strictEqual(acquireSupervisorLock(lock), false);
+      assert.ok(lines.length >= 2 && lines[1].includes('EPERM'), lines);
+      // Write failure cleanup: warn, original write error still throws.
+      const before = lines.length, realWrite = fs.writeSync;
+      realUnlink(lock);
+      fs.writeSync = () => { throw Object.assign(
+        new Error('simulated write failure'), { code: 'EIO' }); };
+      try {
+        assert.throws(() => acquireSupervisorLock(lock),
+          /simulated write failure/);
+      } finally { fs.writeSync = realWrite; }
+      assert.strictEqual(lines.length, before + 1);
+      assert.ok(lines[before].includes(lock) &&
+        lines[before].includes('EPERM'), lines[before]);
+    } finally {
+      console.error = realErr; fs.unlinkSync = realUnlink;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   check('socket path env override', () => {
     assert.strictEqual(socketPathFromEnv({ MB_DAEMON_SOCKET: '/tmp/x.sock' }),
       '/tmp/x.sock');

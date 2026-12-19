@@ -15,6 +15,10 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto');
 const {writeTmpExclusiveDurable}=require('./atomic');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
+// A lock that cannot be unlinked blocks every queue op; ENOENT means
+// already gone, anything else warns path + error code, never payload.
+const warnLockUnlink=(log,lock,err)=>{ if(err&&err.code!=='ENOENT')
+  log('警告：离线队列锁文件 unlink 失败 ('+lock+')：'+(err.code||err.message)); };
 
 class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
@@ -83,14 +87,23 @@ class OfflineQueue{
         try{ fs.writeSync(fd,String(process.pid)); }
         catch(e){ // no pid-less lock left to wait out the stale window
           try{fs.closeSync(fd);}catch(e2){}
-          try{fs.unlinkSync(lock);}catch(e2){}
+          try{fs.unlinkSync(lock);}catch(e2){warnLockUnlink(this.log,lock,e2);}
           throw e;
         } }
       catch(e){
         if(e.code!=='EEXIST') throw e;
         // A lock left by a killed process must not block forever.
-        try{ if(Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs){ fs.unlinkSync(lock); continue; } }
+        let stale=false;
+        try{ stale=Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs; }
         catch(e2){ if(e2.code==='ENOENT') continue; throw e2; }
+        if(stale){
+          try{ fs.unlinkSync(lock); }
+          catch(e2){ if(e2.code==='ENOENT') continue;
+            // Stale reclaim failed: warn, then keep throwing (retrying
+            // here would spin until the lock timeout, spamming warns).
+            warnLockUnlink(this.log,lock,e2); throw e2; }
+          continue;
+        }
         if(Date.now()>=deadline){
           const err=new Error('offline queue lock timeout: '+lock);
           err.code='QUEUE_LOCK_TIMEOUT'; throw err;
@@ -99,7 +112,8 @@ class OfflineQueue{
       }
     }
     try{ return fn(); }
-    finally{ try{fs.closeSync(fd);}catch(e){} try{fs.unlinkSync(lock);}catch(e){} }
+    finally{ try{fs.closeSync(fd);}catch(e){}
+      try{fs.unlinkSync(lock);}catch(e){warnLockUnlink(this.log,lock,e);} }
   }
   // Reload + mutate + persist atomically w.r.t. other queue processes.
   _mutate(fn){ return this._withLock(()=>{ this._load(); return fn(); }); }
