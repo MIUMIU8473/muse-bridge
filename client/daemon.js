@@ -128,6 +128,32 @@ function supervisorPaths(socketPath, env = process.env) {
   };
 }
 
+// Read the supervisor state file. Missing file is normal (first run)
+// and stays silent; a corrupt/unreadable file silently resetting
+// restart/health counters is not -- warn with the path and error
+// class only (never file content), throttled per file+error because
+// readSupervisorStatus runs on every heartbeat/status, and reset on
+// the next successful read so a recurrence logs again. Never throws:
+// counters seed from defaults and the daemon/supervisor keep running.
+const supervisorStateLogSeen = new Map();
+function readSupervisorStateFile(statePath, log = console.error) {
+  try {
+    const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    supervisorStateLogSeen.delete(statePath);
+    return st;
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      const sig = e.code || e.name || 'Error';
+      if (supervisorStateLogSeen.get(statePath) !== sig) {
+        supervisorStateLogSeen.set(statePath, sig);
+        log('[supervisor] 状态文件读取失败 (' + statePath + ')：' +
+          sig + '，计数按默认重置，继续运行');
+      }
+    }
+    return null;
+  }
+}
+
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
@@ -196,13 +222,13 @@ async function supervise(env = process.env) {
   // Cumulative restart count survives supervisor restarts so the
   // on-disk record stays an honest history, not a per-run reset.
   let totalRestarts = 0, watchdogRestarts = 0;
-  try {
-    const prev = JSON.parse(fs.readFileSync(paths.state, 'utf8'));
+  const prev = readSupervisorStateFile(paths.state);
+  if (prev && typeof prev === 'object') {
     if (Number.isInteger(prev.totalRestarts)) totalRestarts = prev.totalRestarts;
     if (Number.isInteger(prev.watchdogRestarts)) {
       watchdogRestarts = prev.watchdogRestarts;
     }
-  } catch (e) {}
+  }
   const state = { supervisorPid: process.pid, childPid: null,
     startedAt: new Date().toISOString(), totalRestarts,
     consecutiveRestarts: 0, lastExit: null, nextRestartDelayMs: null,
@@ -429,11 +455,8 @@ function readSupervisorStatus(socketPath, env = process.env) {
     watchdogRestarts: null, lastWatchdog: null,
     updatedAt: null };
   if (env.MB_SUPERVISED !== '1') return base;
-  let st = null;
-  try {
-    st = JSON.parse(fs.readFileSync(
-      supervisorPaths(socketPath, env).state, 'utf8'));
-  } catch (e) {}
+  const st = readSupervisorStateFile(
+    supervisorPaths(socketPath, env).state);
   if (!st || typeof st !== 'object') return { ...base, supervised: true };
   const e = st.lastExit;
   return { supervised: true,
@@ -550,13 +573,11 @@ function serve() {
   // observability counts survive daemon restarts. Bad/missing
   // values seed 0; never trust non-integer or negative counts.
   let healthSeed = {};
-  try {
-    const st = JSON.parse(fs.readFileSync(
-      supervisorPaths(socketPath).state, 'utf8'));
-    if (st && st.health) healthSeed = {
-      disconnectCount: st.health.disconnectCount,
-      totalOutageMs: st.health.totalOutageMs };
-  } catch (e) {}
+  const seedState = readSupervisorStateFile(
+    supervisorPaths(socketPath).state);
+  if (seedState && seedState.health) healthSeed = {
+    disconnectCount: seedState.health.disconnectCount,
+    totalOutageMs: seedState.health.totalOutageMs };
   const health = new keepalive.HealthTracker(
     { endpoint: presenceCfg.endpoint, ...healthSeed });
   const syncConnected = () => { connected = health.healthy; };
@@ -1279,4 +1300,4 @@ if (require.main === module) {
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
-  readSupervisorStatus, keepalive, parseSendArgs };
+  readSupervisorStatus, readSupervisorStateFile, keepalive, parseSendArgs };

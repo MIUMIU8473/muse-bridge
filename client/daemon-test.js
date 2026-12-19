@@ -7,7 +7,7 @@ const { spawn, execFile } = require('child_process');
 const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
-  readSupervisorStatus, parseSendArgs } = require('./daemon');
+  readSupervisorStatus, readSupervisorStateFile, parseSendArgs } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -261,6 +261,26 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(!('childPid' in st.lastWatchdog));
     assert.ok(!('checkedAt' in st)); // reader must not freshen freshness
     assert.ok(!('supervisorPid' in st) && !('childPid' in st));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  check('supervisor state corrupt: warn once with path, ENOENT silent, reset on success', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-corrupt-'));
+    const file = path.join(dir, 'daemon-supervisor.json');
+    const lines = [];
+    const log = (m) => lines.push(String(m));
+    assert.strictEqual(readSupervisorStateFile(file, log), null);
+    assert.deepStrictEqual(lines, [], 'missing state file is silent');
+    fs.writeFileSync(file, '{broken SECRET-CONTENT');
+    assert.strictEqual(readSupervisorStateFile(file, log), null);
+    assert.strictEqual(readSupervisorStateFile(file, log), null);
+    assert.strictEqual(lines.length, 1, 'same error throttled, no spam');
+    assert.ok(lines[0].includes(file), 'log carries path');
+    assert.ok(!lines[0].includes('SECRET-CONTENT'), 'log carries no content');
+    fs.writeFileSync(file, JSON.stringify({ totalRestarts: 3 }));
+    assert.strictEqual(readSupervisorStateFile(file, log).totalRestarts, 3);
+    fs.writeFileSync(file, '{broken again');
+    assert.strictEqual(readSupervisorStateFile(file, log), null);
+    assert.strictEqual(lines.length, 2, 're-logged after successful read reset');
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-supervisor-test-'));
