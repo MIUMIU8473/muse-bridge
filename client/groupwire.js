@@ -350,11 +350,11 @@ function handleGroupEnvelope(ctx, d) {
   if (d.from === ctx.self) throw new Error('自己的消息回声');
   const peek = peekGroupPayload(d.text);
   if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key）');
-  if (peek.room !== ctx.room) throw new Error('房间不匹配：' + peek.room);
+  if (peek.room !== ctx.room) throw new Error('房间不匹配');
   if (peek.from !== d.from) throw new Error('信封 from 与签名内层 from 不一致');
   refresh(ctx);
   if (!isApproved(ctx, d.from))
-    throw new Error('发送者 ' + d.from + ' 不在批准成员名单内');
+    throw new Error('发送者不在批准成员名单内');
   const senderEd = loadPublicKeys(ctx, d.from).ed25519;
   if (peek.kind === 'group-key') {
     if (Number.isInteger(peek.epoch) && peek.epoch <= ctx.ring.currentEpoch &&

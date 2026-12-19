@@ -103,7 +103,7 @@ function scheduleFlush(){
   if(!queue||stopping||!connected)return;
   if(flushTimer)clearTimeout(flushTimer);
   let delay=null;
-  try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败：'+e.message)}
+  try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败（'+require('./broker').brokerErrLabel(e)+'）')}
   if(delay===null)return;
   flushTimer=setTimeout(()=>runFlush(),Math.min(delay,65000));
   flushTimer.unref&&flushTimer.unref();
@@ -120,7 +120,7 @@ function runFlush(){
         if(r.sent.length)console.error('[离线队列] 已重发并收到 ACK '+r.sent.length+' 条，剩余 '+r.remaining+' 条');
         if(r.dropped.length)console.error('[离线队列] '+r.dropped.length+' 条已进死信（重试耗尽或内容不合法），剩余 '+r.remaining+' 条');
       }while(flushAgain&&!stopping);
-    }catch(e){console.error('警告：离线队列重发失败：'+e.message)}
+    }catch(e){console.error('警告：离线队列重发失败（'+require('./broker').brokerErrLabel(e)+'）')}
     finally{flushing=null;scheduleFlush()}
   })();
   return flushing;
@@ -156,7 +156,7 @@ client.on('message',(t,m)=>{
   if(group)return handleGroup(d);
   let plain; try{plain=visibility.decryptPrivateMessage(d.text,{keys,self,from:d.from,
     meta:{id:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()}})}
-  catch(e){console.error('解密/验签失败，不回 ACK：'+e.message);return}
+  catch(e){console.error('解密/验签失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}
   try{const inner=JSON.parse(plain);
     if(inner&&(inner.type==='ack'||inner.type==='read'))return;
     if(inner&&inner.type==='visibility-change'){
@@ -169,12 +169,12 @@ client.on('message',(t,m)=>{
         {type:'visibility-change',actor:d.from,scope:ev.scope,
          ownerVisible:ev.ownerVisible,mid:d.id})}
       catch(e){console.error('警告：visibility-change 审计记录失败 (audit, actor='+
-        d.from+' scope='+ev.scope+' mid='+d.id+')：'+e.message)}
+        d.from+' scope='+ev.scope+' mid='+d.id+')（'+require('./broker').brokerErrLabel(e)+'）')}
       if(dedup.check(d.id))client.publish(topic,ackPayload(d),{qos:1});
       return;
     }
     if(inner&&inner.type==='msg')plain=inner.body;
-  }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK：'+e.message);return}}
+  }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}}
   if(!dedup.check(d.id)){
     client.publish(topic,ackPayload(d),{qos:1});
     if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
@@ -220,7 +220,7 @@ function handleGroup(d){
   }
   let r;
   try{r=groupwire.handleGroupEnvelope(group,d)}
-  catch(e){console.error('群消息处理失败，不回 ACK：'+e.message);return}
+  catch(e){console.error('群消息处理失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}
   if(r.kind==='ack'||r.kind==='read'){
     // tracker normally consumes these first; never ACK either.
     if(r.kind==='read')onReadReceipt(r.read_id,r.from);

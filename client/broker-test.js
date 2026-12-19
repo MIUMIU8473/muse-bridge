@@ -17,4 +17,23 @@ assert.ok(!brokerErrLabel(fake).includes('pasted-secret'));
 assert.strictEqual(brokerErrLabel(new Error('wss://user:pasted-secret@host')),
   'Error');
 console.log('ok - brokerErrLabel code/name only, credentials not echoed');
-console.log('broker-test: 2 passed');
+// Peer-built non-Error objects can carry arbitrary code/name strings:
+// off-format values report as 'unknown', fs codes stay visible.
+assert.strictEqual(brokerErrLabel(
+  { code: 'pasted-secret\n[daemon] fake', name: 'pasted-secret' }), 'unknown');
+assert.strictEqual(brokerErrLabel({ name: 'SyntaxError' }), 'SyntaxError');
+assert.strictEqual(brokerErrLabel(
+  Object.assign(new Error('x'), { code: 'ENOENT' })), 'ENOENT');
+assert.strictEqual(brokerErrLabel(null), 'unknown');
+assert.strictEqual(brokerErrLabel('pasted-secret'), 'unknown');
+console.log('ok - brokerErrLabel whitelist: off-format code/name -> unknown, fs code kept');
+// listen.js queue read/flush catches mirror daemon: label only.
+const listenSrc = require('fs').readFileSync(
+  require('path').join(__dirname, 'listen.js'), 'utf8');
+for (const label of ['读取离线队列失败', '离线队列重发失败']) {
+  const line = listenSrc.split('\n').find((l) => l.includes(label));
+  assert.ok(line && line.includes('brokerErrLabel(e)') &&
+    !line.includes('e.message'), line);
+}
+console.log('ok - listen queue catches log label only, no e.message');
+console.log('broker-test: 4 passed');

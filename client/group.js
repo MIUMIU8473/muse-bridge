@@ -31,7 +31,7 @@ const DEFAULT_MAX_MESSAGES = 10000;              // ...or every 10k messages
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
 function checkRoom(room) {
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(room || '')) throw new Error('invalid room name: ' + room);
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(room || '')) throw new Error('invalid room name');
   return room;
 }
 function aad(room, epoch, from) {
@@ -77,7 +77,7 @@ class GroupKeyRing {
   }
   // Install a key for `epoch`, make it current, prune beyond the transition window.
   install(epoch, key, members, now = Date.now()) {
-    if (!Number.isInteger(epoch) || epoch < 1) throw new Error('invalid epoch: ' + epoch);
+    if (!Number.isInteger(epoch) || epoch < 1) throw new Error('invalid epoch');
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('group key must be 32 bytes');
     this.keys.set(epoch, Buffer.from(key));
     if (epoch >= this.currentEpoch) {
@@ -202,7 +202,7 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
   const names = Object.keys(members || {});
   if (!names.length) throw new Error('rotation needs at least one member');
   names.forEach(checkName);
-  if (!names.includes(from)) throw new Error('rotator ' + from + ' must be in the new member set');
+  if (!names.includes(from)) throw new Error('rotator must be in the new member set');
   const epoch = ring.currentEpoch + 1;
   const key = c.randomBytes(32);
   const wraps = {};
@@ -221,7 +221,7 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
 function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now = Date.now(), expectId, requireBinding, maxAgeMs }) {
   checkName(selfName);
   const p = parseSigned(text, senderEd, 'group-key');
-  if (p.room !== ring.room) throw new Error('group-key room mismatch: ' + p.room);
+  if (p.room !== ring.room) throw new Error('group-key room mismatch');
   if (expectFrom && p.from !== expectFrom) throw new Error('group-key from mismatch');
   checkBinding(
     { mid: p.mid, mts: p.ts }, { expectId, requireBinding, maxAgeMs, now });
@@ -233,8 +233,8 @@ function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now 
   if (JSON.stringify(wrapNames) !== JSON.stringify([...p.members].sort()))
     throw new Error('group-key wraps do not match member list');
   if (!p.members.includes(selfName))
-    throw new Error('not a member of epoch ' + p.epoch + ' (removed, or distribution not for ' + selfName + ')');
-  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch: ' + p.epoch);
+    throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch');
   if (p.epoch <= ring.currentEpoch)
     throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + ring.currentEpoch + ')');
   const key = unwrapKey(p.wraps[selfName], selfX);
@@ -266,11 +266,11 @@ function encryptGroupMessage(ring, text, { from, selfEd, id, ts }) {
 // resynchronise (apply the latest distribution / ask for a resend).
 function decryptGroupMessage(ring, text, { senderEd, expectFrom, expectId, requireBinding, maxAgeMs, now } = {}) {
   const p = parseSigned(text, senderEd, 'group-msg');
-  if (p.room !== ring.room) throw new Error('group-msg room mismatch: ' + p.room);
+  if (p.room !== ring.room) throw new Error('group-msg room mismatch');
   checkName(p.from);
   if (expectFrom && p.from !== expectFrom) throw new Error('group-msg from mismatch');
   checkBinding(p, { expectId, requireBinding, maxAgeMs, now });
-  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch: ' + p.epoch);
+  if (!Number.isInteger(p.epoch) || p.epoch < 1) throw new Error('invalid epoch');
   const key = ring.keys.get(p.epoch);
   if (!key) throw new Error('unknown group epoch ' + p.epoch +
     ' (missed rotation or pruned; resync before decrypting)');

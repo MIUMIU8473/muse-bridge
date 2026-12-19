@@ -28,10 +28,17 @@ function resolveBrokerOrExit(env = process.env, explicit) {
   try { return resolveBroker(env, explicit); }
   catch (e) { console.error('错误：' + e.message); process.exit(1); }
 }
-// MQTT library errors can embed the broker URL (user:pass, topic);
-// logs/health only ever get the error code/name, never the message.
+// MQTT library errors can embed the broker URL (user:pass, topic),
+// and inbound peer errors can embed peer-controlled strings; logs and
+// health only ever get a whitelisted error code/name, never the
+// message. A peer-built non-Error can carry arbitrary code/name
+// strings, so anything off-format reports as 'unknown' (fs codes like
+// ENOENT/EACCES pass the code whitelist and stay visible).
 function brokerErrLabel(e) {
-  return (e && (e.code || e.name)) || 'Error';
+  const code = e && e.code, name = e && e.name;
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
+  if (typeof name === 'string' && /^[A-Za-z]*Error$/.test(name)) return name;
+  return 'unknown';
 }
 module.exports = { isPlaceholderBroker, brokerError, resolveBroker,
   resolveBrokerOrExit, DEFAULT_BROKER, brokerErrLabel };

@@ -118,7 +118,7 @@ test('join/leave rotation through send/listen wiring', () => {
   assert.equal(p.epoch, 3);
   handleGroupEnvelope(b, envelope('a', p.distributions[0]));
   assert.throws(() => handleGroupEnvelope(d, envelope('a', p.distributions[0])),
-    /not a member of epoch 3/);
+    /not a member of this epoch/);
   assert.throws(() => handleGroupEnvelope(d, envelope('a', p.text)),
     /unknown group epoch 3/);
   const fromD = prepareGroupSend(d, 'still here?');
@@ -296,6 +296,31 @@ test('corrupt peer public keys error carries no JSON excerpt', () => {
       (e) => /公钥文件/.test(e.message) &&
         !e.message.includes('pasted-secret'));
   } finally { fs.writeFileSync(pubFile, orig); }
+});
+
+
+test('peer room/from strings are never echoed in envelope errors', () => {
+  const b = ctx('b');
+  const marker = 'pasted-secret';
+  const evil = 'bad\n[daemon] ' + marker;
+  const noEcho = (fn, re) => {
+    let err = null;
+    try { fn(); } catch (e) { err = e; }
+    assert.ok(err && re.test(err.message), err && err.message);
+    assert.ok(!err.message.includes(marker), err.message);
+  };
+  // Unsigned peek room mismatch (pre-verification surface).
+  noEcho(() => handleGroupEnvelope(b, { from: 'a', id: 'x1',
+    ts: new Date().toISOString(),
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind: 'group-msg', room: evil, from: 'a', epoch: 1 }) }),
+    /房间不匹配/);
+  // Unapproved envelope from (pre-verification surface).
+  noEcho(() => handleGroupEnvelope(b, { from: evil, id: 'x2',
+    ts: new Date().toISOString(),
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind: 'group-msg', room: 'room1', from: evil, epoch: 1 }) }),
+    /不在批准成员名单/);
 });
 
 (async () => {

@@ -70,7 +70,7 @@ test('leave rotation: leaver cannot read post-leave traffic or apply distributio
     from: 'a', selfEd: members.a.edPriv, members: xPubs('a', 'b'), reason: 'leave',
   });
   apply(rb, dist2, 'b');
-  assert.throws(() => apply(rd, dist2, 'd'), /not a member of epoch 2/);
+  assert.throws(() => apply(rd, dist2, 'd'), /not a member of this epoch/);
   assert.throws(() => recv(rd, send(ra, 'after d left')), /unknown group epoch 2/);
   assert.equal(recv(rb, send(ra, 'still here')), 'still here');
 });
@@ -268,6 +268,51 @@ test('peer enum errors name field only, raw values not echoed', () => {
   assert.ok(err && /unexpected payload kind/.test(err.message),
     err && err.message);
   assert.ok(!err.message.includes('pasted-secret'), err.message);
+});
+
+
+test('peer room/epoch strings are never echoed in errors', () => {
+  const marker = 'pasted-secret';
+  const evil = 'bad\n[daemon] ' + marker;
+  const signPayload = (obj) => {
+    obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)),
+      members.a.edPriv).toString('base64');
+    return 'payload=' + JSON.stringify(obj);
+  };
+  const noEcho = (fn, re) => {
+    let err = null;
+    try { fn(); } catch (e) { err = e; }
+    assert.ok(err && re.test(err.message), err && err.message);
+    assert.ok(!err.message.includes(marker), err.message);
+    assert.ok(!err.message.includes('\n'), err.message);
+  };
+  const rb = new GroupKeyRing('room1');
+  // Malicious room in signed group-key / group-msg payloads.
+  noEcho(() => apply(rb, signPayload({ v: 1, kind: 'group-key',
+    room: evil, epoch: 1, from: 'a', members: ['a', 'b'],
+    reason: 'init', wraps: { a: 'x', b: 'y' } }), 'b'),
+    /group-key room mismatch/);
+  noEcho(() => recv(rb, signPayload({ v: 1, kind: 'group-msg',
+    room: evil, epoch: 1, from: 'a' })), /group-msg room mismatch/);
+  // Malicious epoch: not-a-member fires before epoch validation, and
+  // invalid-epoch after it; neither may echo the peer string.
+  noEcho(() => apply(rb, signPayload({ v: 1, kind: 'group-key',
+    room: 'room1', epoch: evil, from: 'a', members: ['a'],
+    reason: 'init', wraps: { a: 'x' } }), 'b'), /not a member/);
+  noEcho(() => apply(rb, signPayload({ v: 1, kind: 'group-key',
+    room: 'room1', epoch: evil, from: 'a', members: ['a', 'b'],
+    reason: 'init', wraps: { a: 'x', b: 'y' } }), 'b'), /invalid epoch/);
+  noEcho(() => recv(rb, signPayload({ v: 1, kind: 'group-msg',
+    room: 'room1', epoch: evil, from: 'a' })), /invalid epoch/);
+  // Malicious member name (p.members / p.from via checkName).
+  noEcho(() => apply(rb, signPayload({ v: 1, kind: 'group-key',
+    room: 'room1', epoch: 1, from: 'a', members: ['a', evil],
+    reason: 'init', wraps: {} }), 'b'), /invalid member name/);
+  noEcho(() => recv(rb, signPayload({ v: 1, kind: 'group-msg',
+    room: 'room1', epoch: 1, from: evil })), /invalid member name/);
+  // Local consistency: install/checkRoom fixed wording too.
+  noEcho(() => rb.install(evil, Buffer.alloc(32), ['a']), /invalid epoch/);
+  noEcho(() => new GroupKeyRing(evil), /invalid room name/);
 });
 
 (async () => {
