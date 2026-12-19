@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { isPlaceholderBroker, brokerError, resolveBroker, DEFAULT_BROKER, brokerErrLabel } = require('./broker');
+const { isPlaceholderBroker, brokerError, resolveBroker, DEFAULT_BROKER, brokerErrLabel, stackLabel } = require('./broker');
 for (const [broker, placeholder] of require('./broker-vectors'))
   assert.strictEqual(isPlaceholderBroker(broker), placeholder, broker);
 assert.ok(brokerError('wss://broker.example.com/mqtt'));
@@ -66,4 +66,20 @@ console.log('ok - queue/group-key catches log label only, no e.message');
   assert.strictEqual(count, 28);
 }
 console.log('ok - e.message sites = 25 retained + 3 internal regex');
-console.log('broker-test: 6 passed');
+// Crash stack: label + frame lines only; multi-line message
+// continuations and non-Error throws never echo the raw string.
+{
+  const multi = new Error('pasted-secret first\npasted-secret second');
+  const out = stackLabel(multi);
+  assert.ok(!out.includes('pasted-secret'), out);
+  assert.ok(out.startsWith('Error\n'), out);
+  assert.ok(/^\s+at\s/m.test(out), out);
+  assert.strictEqual(stackLabel('pasted-secret'), 'unknown');
+  assert.strictEqual(stackLabel(null), 'unknown');
+  const src = require('fs').readFileSync(
+    require('path').join(__dirname, 'daemon.js'), 'utf8');
+  assert.ok(!src.includes('e.stack || e'), 'raw stack fallback remains');
+  assert.ok(src.includes('stackLabel(e)'), 'stackLabel not wired');
+}
+console.log('ok - crash stack label only, frames kept, no echo');
+console.log('broker-test: 7 passed');

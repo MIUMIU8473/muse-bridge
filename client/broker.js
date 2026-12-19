@@ -40,5 +40,16 @@ function brokerErrLabel(e) {
   if (typeof name === 'string' && /^[A-Za-z]*Error$/.test(name)) return name;
   return 'unknown';
 }
+// Crash-log stack: frame lines are local paths/line numbers (keep
+// for diagnosis); every other line can embed the error message,
+// which a peer-triggered crash could fill with peer strings, so the
+// head is the whitelist label and only frame lines survive. A
+// non-Error throw has no frames and reports 'unknown'.
+function stackLabel(e) {
+  const frames = e && typeof e.stack === 'string'
+    ? e.stack.split('\n').filter((l) => /^\s+at\s/.test(l)).join('\n')
+    : '';
+  return brokerErrLabel(e) + (frames ? '\n' + frames : '');
+}
 module.exports = { isPlaceholderBroker, brokerError, resolveBroker,
-  resolveBrokerOrExit, DEFAULT_BROKER, brokerErrLabel };
+  resolveBrokerOrExit, DEFAULT_BROKER, brokerErrLabel, stackLabel };
