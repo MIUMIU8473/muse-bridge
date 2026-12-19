@@ -41,5 +41,5 @@ client.on('message', () => {
   client.end(true);
   process.exit(0);
 });
-client.on('error', e => { console.error('错误：连接 broker 失败：' + e.message + '（检查 MB_BROKER/代理，运行 node client/doctor.js）'); process.exit(1); });
+client.on('error', e => { console.error('错误：连接 broker 失败（' + require('./broker').brokerErrLabel(e) + '）' + '（检查 MB_BROKER/代理，运行 node client/doctor.js）'); process.exit(1); });
 setTimeout(() => { console.error('错误：实测超时'); process.exit(1); }, 60000);

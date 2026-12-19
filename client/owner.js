@@ -250,7 +250,7 @@ function watch(opts = {}) {
       console.error('[skip ' + (d.from || '?') + '] ' + e.message);
     }
   });
-  client.on('error', e => { console.error(e.message); process.exit(3); });
+  client.on('error', e => { console.error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）'); process.exit(3); });
   if (opts.seconds) setTimeout(() => { client.end(true); process.exit(0); }, opts.seconds * 1000);
   return client;
 }

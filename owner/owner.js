@@ -29,7 +29,7 @@ const os = require('os');
 const path = require('path');
 const nodeCrypto = require('crypto');
 const { topicError } = require('../client/topic');
-const { brokerError } = require('../client/broker');
+const { brokerError, brokerErrLabel } = require('../client/broker');
 
 // ---------------------------------------------------------------- config ---
 
@@ -556,7 +556,7 @@ function watch(cfg) {
   client.on('connect', () => {
     client.subscribe(cfg.topic, { qos: 1 }, (err) => {
       if (err) {
-        console.error('subscribe failed:', err.message);
+        console.error('subscribe failed:', brokerErrLabel(err));
         process.exit(1);
       }
       console.error(
@@ -584,7 +584,7 @@ function watch(cfg) {
     console.log(formatResult(result,
       { color: !!process.stdout.isTTY && !process.env.NO_COLOR }));
   });
-  client.on('error', (e) => console.error('mqtt error:', e.message));
+  client.on('error', (e) => console.error('mqtt error:', brokerErrLabel(e)));
   process.on('SIGINT', () => client.end(true, () => process.exit(0)));
 }
 
@@ -617,7 +617,7 @@ function send(cfg, body, toList, groupSend) {
       clearTimeout(timer);
       client.end(true);
       if (err) {
-        console.error('publish failed:', err.message);
+        console.error('publish failed:', brokerErrLabel(err));
         process.exit(1);
       }
       console.error(`sent to ${Object.keys(recipients).join(', ')}`);
@@ -626,7 +626,7 @@ function send(cfg, body, toList, groupSend) {
   });
   client.on('error', (e) => {
     clearTimeout(timer);
-    console.error('mqtt error:', e.message);
+    console.error('mqtt error:', brokerErrLabel(e));
     process.exit(1);
   });
 }
@@ -660,11 +660,11 @@ function sendGroup(cfg, body, members) {
       process.exit(0);
     } catch (e) {
       clearTimeout(timer); client.end(true);
-      console.error('publish failed:', e.message); process.exit(1);
+      console.error('publish failed:', brokerErrLabel(e)); process.exit(1);
     }
   });
   client.on('error', (e) => {
-    clearTimeout(timer); console.error('mqtt error:', e.message); process.exit(1);
+    clearTimeout(timer); console.error('mqtt error:', brokerErrLabel(e)); process.exit(1);
   });
 }
 

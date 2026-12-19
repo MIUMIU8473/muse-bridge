@@ -28,5 +28,10 @@ function resolveBrokerOrExit(env = process.env, explicit) {
   try { return resolveBroker(env, explicit); }
   catch (e) { console.error('错误：' + e.message); process.exit(1); }
 }
+// MQTT library errors can embed the broker URL (user:pass, topic);
+// logs/health only ever get the error code/name, never the message.
+function brokerErrLabel(e) {
+  return (e && (e.code || e.name)) || 'Error';
+}
 module.exports = { isPlaceholderBroker, brokerError, resolveBroker,
-  resolveBrokerOrExit, DEFAULT_BROKER };
+  resolveBrokerOrExit, DEFAULT_BROKER, brokerErrLabel };

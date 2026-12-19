@@ -153,7 +153,7 @@ class HealthTracker {
   onDisconnected(err) {
     if (!this.brokerConnected && !this.subscribed &&
         this.disconnectedSince !== null) {
-      if (err) this.lastError = String(err.message || err);
+      if (err) this.lastError = String((err && (err.code || err.name)) || 'Error');
       return;
     }
     this.brokerConnected = false;
@@ -163,7 +163,7 @@ class HealthTracker {
     this.disconnectedSince = this.now();
     this.disconnectCount++;
     this._outagePending = true;
-    if (err) this.lastError = String(err.message || err);
+    if (err) this.lastError = String((err && (err.code || err.name)) || 'Error');
   }
   onReconnectAttempt() {
     this.reconnectAttempts++;
