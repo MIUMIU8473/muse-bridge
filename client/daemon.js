@@ -758,7 +758,7 @@ function serve() {
             console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
               ' 条，剩余 ' + r.remaining + ' 条');
         } while (flushAgain);
-      } catch (e) { console.error('警告：离线队列重发失败：' + e.message); }
+      } catch (e) { console.error('警告：离线队列重发失败（' + require('./broker').brokerErrLabel(e) + '）'); }
       finally { flushing = null; }
     })();
     return flushing;
@@ -902,7 +902,7 @@ function serve() {
     }
     let r;
     try { r = groupwire.handleGroupEnvelope(group, d); }
-    catch (e) { console.error('群消息处理失败，不回 ACK：' + e.message); return; }
+    catch (e) { console.error('群消息处理失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
     // Stale distribution is signature-verified but not unwrapped, so
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true);
@@ -1000,7 +1000,7 @@ function serve() {
           meta: { id: d.id, requireBinding: requireBindingFromEnv(),
             maxAgeMs: innerMaxAgeFromEnv() } });
     } catch (e) {
-      console.error('解密/验签失败，不回 ACK：' + e.message); return;
+      console.error('解密/验签失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return;
     }
     notePeerBinding(d, false, true);
     try {
@@ -1016,14 +1016,14 @@ function serve() {
         try { audit.record({ type: 'visibility-change', actor: d.from,
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
         catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
-          d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')：' + e.message); }
+          d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
         if (dedup.check(d.id)) client.publish(topic, ackPayload(d), { qos: 1 });
         return;
       }
       if (inner && inner.type === 'msg') plain = inner.body;
     } catch (e) {
       if (e && /visibility-change/.test(e.message)) {
-        console.error('visibility-change 不合法，不回 ACK：' + e.message);
+        console.error('visibility-change 不合法，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）');
         return;
       }
     }
@@ -1054,7 +1054,7 @@ function serve() {
       try {
         for (const item of items) enqueueMessage(queue, item);
         queued = true;
-      } catch (e) { console.error('警告：入队失败，直接发送：' + e.message); }
+      } catch (e) { console.error('警告：入队失败，直接发送（' + require('./broker').brokerErrLabel(e) + '）'); }
     }
     if (!connected) {
       return { ok: true, acked: false, queued, id: mainId,
@@ -1151,7 +1151,7 @@ function serve() {
     // enqueue happens before any publish, so saving now cannot lose
     // the only distribution copy.
     try { groupwire.save(group); }
-    catch (e) { console.error('警告：保存群密钥状态失败：' + e.message); }
+    catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     const r = await run;
     return { ...r, group: { room: group.room, epoch: prepared.epoch,
       members: group.ring.members } };

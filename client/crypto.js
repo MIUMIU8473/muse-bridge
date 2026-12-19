@@ -1,7 +1,7 @@
 // muse-bridge v1 crypto: X25519 ephemeral + HKDF-SHA256 + AES-256-GCM, Ed25519 signed.
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
-function checkName(n){if(!/^[A-Za-z0-9_-]+$/.test(n||''))throw new Error('invalid member name: '+n);return n}
+function checkName(n){if(!/^[A-Za-z0-9_-]+$/.test(n||''))throw new Error('invalid member name');return n}
 // Parse keys at load: swapped/corrupt private PEMs or a malformed peer
 // public-keys file otherwise fail obscurely at first encrypt/decrypt.
 function loadPrivate(dir,self,kind){
