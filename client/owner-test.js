@@ -210,6 +210,45 @@ try {
     assert.ok(cap >= 0 && parse > cap, 'owner watch 1MB cap before parse');
     console.log('ok - owner watch inbound 1MB cap guard');
   }
+  // Watch dedup gate: forged (view throws) first must not squat
+  // the UUID; real message shows once, case-flipped replay
+  // suppressed, non-UUID always processes, bound evicts oldest.
+  {
+    const { createWatchGate, createSkipLogger } = require('./owner');
+    const { Dedup } = require('./reliability');
+    const skips = [];
+    const gate = createWatchGate(new Dedup(),
+      (d) => { if (d.bad) throw new Error('verify failed');
+               return { from: 'mua', text: 'hi' }; },
+      createSkipLogger((l) => skips.push(l)));
+    const id = '123e4567-e89b-42d3-a456-426614174000';
+    assert.strictEqual(gate.process({ id, bad: true }), null);
+    assert.strictEqual(gate.process({ id }).text, 'hi');
+    assert.strictEqual(gate.process({ id }), null);
+    assert.strictEqual(gate.process({ id: id.toUpperCase() }), null);
+    assert.strictEqual(gate.process({ id: 'x' }).text, 'hi');
+    assert.strictEqual(gate.process({ id: 'x' }).text, 'hi');
+    // [skip] throttle: same label suppressed with count on change.
+    let failKind = 0;
+    const g2 = createWatchGate(new Dedup(),
+      () => { throw failKind ? new TypeError('bad shape')
+                              : new Error('verify failed'); },
+      createSkipLogger((l) => skips.push(l)));
+    const u = (n) => '123e4567-e89b-42d3-a456-' +
+      String(n).padStart(12, '0');
+    g2.process({ id: u(1) }); g2.process({ id: u(2) });
+    g2.process({ id: u(3) });
+    failKind = 1; g2.process({ id: u(4) });
+    assert.ok(skips.some(l => /\(x2 suppressed\)/.test(l)),
+      skips.join('\n'));
+    // Bound: 1001st verified id evicts the oldest (replay shows).
+    const g3 = createWatchGate(new Dedup(),
+      () => ({ from: 'mua', text: 'hi' }), () => {});
+    for (let i = 0; i <= 1000; i++) g3.process({ id: u(i) });
+    assert.strictEqual(g3.process({ id: u(1000) }), null);
+    assert.strictEqual(g3.process({ id: u(0) }).text, 'hi');
+    console.log('ok - owner watch dedup gate + skip throttle');
+  }
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});
