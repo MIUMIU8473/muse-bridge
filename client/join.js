@@ -20,7 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { writeTmpExclusiveDurable } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 
 const TRACKS = ['invite', 'apply']; // 'self' accepted as alias of apply
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -179,7 +179,8 @@ function createJoinStore(opts) {
     }
     try { fs.renameSync(tmp, file); }
     catch (e) {
-      try { fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(tmp); }
+      catch (err) { warnUnlink(tmp, err, 'join tmp 文件'); }
       throw e;
     }
   }

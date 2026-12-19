@@ -23,7 +23,7 @@
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { wrapKey, unwrapKey, checkName, checkBinding } = require('./crypto');
-const { writeTmpExclusiveDurable } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
@@ -172,7 +172,8 @@ class GroupKeyRing {
       }
       fs.renameSync(tmp, file);
     } catch (e) {
-      try { fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(tmp); }
+      catch (err) { warnUnlink(tmp, err, 'group ring tmp 文件'); }
       throw e;
     }
   }

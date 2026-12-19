@@ -12,7 +12,7 @@
 // overwrite the other's enqueue/ack. The lock is held only for the
 // synchronous reload-mutate-persist step, never across network waits.
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
-const {writeTmpExclusiveDurable}=require('./atomic');
+const {writeTmpExclusiveDurable,warnUnlink}=require('./atomic');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 // A lock that cannot be unlinked blocks every queue op; ENOENT means
@@ -76,7 +76,8 @@ class OfflineQueue{
     catch(e){ this.log('警告：离线队列文件 chmod 0600 失败 ('+this.file+
       ')：'+e.message); }
     try{ fs.renameSync(tmp,this.file); }
-    catch(e){ try{fs.unlinkSync(tmp);}catch(e2){} throw e; }
+    catch(e){ try{fs.unlinkSync(tmp);}
+      catch(e2){warnUnlink(tmp,e2,'离线队列 tmp 文件',this.log);} throw e; }
   }
   _withLock(fn){
     fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});

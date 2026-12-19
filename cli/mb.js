@@ -25,7 +25,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { fingerprintOf, createJoinStore } = require('../client/join');
-const { writeTmpExclusiveDurable } = require('../client/atomic');
+const { writeTmpExclusiveDurable, warnUnlink } = require('../client/atomic');
 const register = require('../client/register');
 
 const DEFAULT_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
@@ -170,7 +170,8 @@ function writeFileAtomic(file, data, mode) {
     }
     fs.renameSync(tmp, file);
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.unlinkSync(tmp); }
+    catch (err) { warnUnlink(tmp, err, 'tmp 文件'); }
     throw e;
   }
 }

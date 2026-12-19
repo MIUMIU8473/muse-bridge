@@ -35,6 +35,8 @@ class Dedup{
       this.file+')：',log);
     this._chmodErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态文件 chmod 0600 失败 ('+this.file+')：',log);
+    this._unlinkErrorLog=makeSameErrorLogger(
+      '警告：Dedup tmp 文件 unlink 失败 ('+this.file+')：',log);
     this.seen=new Map();this._load();
   }
   _prune(){
@@ -74,7 +76,9 @@ class Dedup{
       fs.renameSync(tmp,this.file);
       this._saveErrorLog.reset();
     }catch(e){
-      if(tmp){try{fs.unlinkSync(tmp);}catch{}}
+      if(tmp){try{fs.unlinkSync(tmp);this._unlinkErrorLog.reset();}
+        catch(err){if(err&&err.code!=='ENOENT')
+          this._unlinkErrorLog({message:err.code||err.message});}}
       this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
   has(id){ this._load(); return this.seen.has(id); }

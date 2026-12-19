@@ -16,7 +16,7 @@
 // carry only scope/switch/time metadata, no body) so the owner sees
 // both the opening and the closing; body traffic follows the switch.
 const fs = require('fs'), os = require('os'), path = require('path');
-const { writeTmpExclusiveDurable } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
@@ -95,7 +95,8 @@ function saveVisibilityState(file, state) {
   }
   try { fs.renameSync(tmp, file); }
   catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.unlinkSync(tmp); }
+    catch (err) { warnUnlink(tmp, err, 'visibility tmp 文件'); }
     throw e;
   }
 }

@@ -5,7 +5,7 @@
 // pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
 // itself an auditable event (owner-view), as are visibility changes.
 const fs = require('fs');
-const { writeTmpExclusiveDurable } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 const { envBool } = require('./env-int');
 const os = require('os');
 const path = require('path');
@@ -104,7 +104,8 @@ function createAuditLog(opts = {}) {
     }
     try { fs.renameSync(tmp, file); }
     catch (e) {
-      try { fs.unlinkSync(tmp); } catch {}
+      try { fs.unlinkSync(tmp); }
+      catch (err) { warnUnlink(tmp, err, 'audit tmp 文件'); }
       throw e;
     }
   }
