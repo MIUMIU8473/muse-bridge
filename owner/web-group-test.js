@@ -120,6 +120,67 @@ const cap = html.indexOf('if (payload.length > 1024 * 1024) return;');
 const decode = html.indexOf('this.onMessage(new TextDecoder().decode(payload)');
 assert.ok(cap >= 0 && decode > cap, 'web 1MB cap before decode');
 });
+
+await check('web feed bounds: oversize declared length / varint closes', async () => {
+const cls = html.match(/class MqttWsClient \{[\s\S]*?\n\}\n/);
+assert.ok(cls, 'MqttWsClient class not found');
+const helpers = html.match(/function mqttEncodeLength[\s\S]*?function mqttString\(s\) \{[\s\S]*?\n\}\n/);
+assert.ok(helpers, 'mqtt helpers not found');
+const sb = { TextEncoder, TextDecoder, console, setInterval, clearInterval };
+vm.createContext(sb);
+vm.runInContext(helpers[0] + cls[0] +
+  '\n;globalThis.__MqttWsClient = MqttWsClient;', sb);
+const mk = () => {
+  const states = [], msgs = [];
+  const c = new sb.__MqttWsClient('wss://x', 't',
+    (m) => msgs.push(m), (st, msg) => states.push([st, msg]));
+  let closed = false;
+  c.ws = { readyState: 1, send() {}, close() { closed = true; } };
+  return { c, states, msgs, closed: () => closed };
+};
+// Declared remaining-length 2MB (> cap) closes before buffering it.
+{
+  const { c, states, closed } = mk();
+  // PUBLISH header + varint(2*1024*1024) = 0x80 0x80 0x80 0x01
+  c.feed(new Uint8Array([0x30, 0x80, 0x80, 0x80, 0x01]));
+  assert.strictEqual(closed(), true);
+  assert.ok(states.some(([st, m]) => st === 'error' && /超过上限/.test(m)),
+    JSON.stringify(states));
+  assert.strictEqual(c.buf.length, 0);
+  // fail() records the reason so onclose cannot overwrite it with
+  // the generic close wording.
+  assert.ok(/超过上限/.test(c.feedError), c.feedError);
+  assert.ok(html.includes('if (this.feedError)'),
+    'onclose preserves feedError');
+  // Reconnecting clears the stale reason: a later normal close must
+  // report 'closed', not the previous oversize error.
+  sb.WebSocket = class { constructor() { this.readyState = 1; } send() {} close() {} };
+  const before = states.length;
+  c.connect();
+  assert.strictEqual(c.feedError, null);
+  c.ws.onclose();
+  assert.ok(states.slice(before).some(([st]) => st === 'closed'),
+    JSON.stringify(states.slice(before)));
+  assert.ok(!states.slice(before).some(([, m]) => /超过上限/.test(m || '')),
+    JSON.stringify(states.slice(before)));
+}
+// Varint longer than 4 bytes closes.
+{
+  const { c, closed } = mk();
+  c.feed(new Uint8Array([0x30, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]));
+  assert.strictEqual(closed(), true);
+}
+// A normal small PUBLISH still delivers.
+{
+  const { c, msgs, closed } = mk();
+  const topic = [0, 1, 0x74]; // len 1, 't'
+  const payload = [...new TextEncoder().encode('hi')];
+  const body = [...topic, ...payload];
+  c.feed(new Uint8Array([0x30, body.length, ...body]));
+  assert.strictEqual(closed(), false);
+  assert.deepEqual(msgs, ['hi']);
+}
+});
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
 })().catch((e) => { console.error(e); process.exit(1);});

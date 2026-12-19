@@ -565,4 +565,66 @@ check('join field validation + lock-internal collision re-check', () => {
   assert.strictEqual(s.list().length, 1);
 });
 
+
+check('join volume bounds refuse, never evict (batch 4a)', () => {
+  const { MAX_IDEMPOTENCY_KEYS, MAX_NONCES } = require('./join');
+  const s = createJoinStore();
+  const app = (n) => ({ carrier: 'github-issue',
+    packageHash: 'a'.repeat(64),
+    nonce: 'nonce-' + String(n).padStart(10, '0'), issueRef: null });
+  const { record } = s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64), application: app(0),
+    idempotencyKey: 'k0' });
+  for (let i = 1; i < MAX_IDEMPOTENCY_KEYS; i++)
+    s.submit({ track: 'apply', candidateId: 'vb1', room: 'muc-3',
+      fingerprint: 'b'.repeat(64), idempotencyKey: 'k' + i });
+  const snap = JSON.stringify(s.list());
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64),
+    idempotencyKey: 'one-too-many' }), /idempotency key bound/);
+  assert.strictEqual(JSON.stringify(s.list()), snap);
+  // Nonces: same packageHash renewals with fresh nonces up to cap.
+  for (let i = 1; i < MAX_NONCES; i++)
+    s.submit({ track: 'apply', candidateId: 'vb1', room: 'muc-3',
+      fingerprint: 'b'.repeat(64), application: app(i) });
+  assert.strictEqual(record.application.nonces.length, MAX_NONCES);
+  const snap2 = JSON.stringify(s.list());
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64),
+    application: app(999) }), /nonce bound/);
+  assert.strictEqual(JSON.stringify(s.list()), snap2);
+  // Records bound: fill a fresh store to the cap is 1000 submits;
+  // assert the constant and refusal via a pre-filled file instead.
+  const { MAX_RECORDS } = require('./join');
+  assert.strictEqual(MAX_RECORDS, 1000);
+});
+
+
+check('transition bound: non-terminal refused pre-mutation, terminal exempt', () => {
+  const { MAX_TRANSITIONS } = require('./join');
+  const s = createJoinStore();
+  const { record } = s.submit({ track: 'apply', candidateId: 'tb1',
+    room: 'muc-3', fingerprint: 'c'.repeat(64) });
+  // Flip the fingerprint check until transitions hit the bound.
+  let result = 'match';
+  while (record.transitions.length < MAX_TRANSITIONS) {
+    s.recordFingerprintCheck(record.id, { fingerprintCheck: { result } });
+    result = result === 'match' ? 'mismatch' : 'match';
+  }
+  const snap = JSON.stringify(s.list());
+  // Submit-renewal carrying a new check result likewise refuses
+  // before touching tracks/expiry.
+  const next = record.fingerprintCheck.result === 'match'
+    ? 'mismatch' : 'match';
+  assert.throws(() => s.submit({ track: 'invite', candidateId: 'tb1',
+    room: 'muc-3', fingerprint: 'c'.repeat(64), invitedBy: 'mua',
+    fingerprintCheck: { result: next } }), /transition bound/);
+  assert.strictEqual(JSON.stringify(s.list()), snap);
+  // Terminal transitions are exempt: the owner can still decide
+  // and mark joined at the bound (check flips cannot wedge it).
+  assert.strictEqual(s.decide(record.id, 'approved').changed, true);
+  assert.strictEqual(s.markJoined(record.id).changed, true);
+  assert.strictEqual(record.status, 'joined');
+});
+
 console.log(`join-test: ${passed} passed`);

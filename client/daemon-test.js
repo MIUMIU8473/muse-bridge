@@ -768,5 +768,33 @@ const run = (args, env, input) => new Promise((resolve) => {
     const lc = listen.indexOf('if(onWritten)onWritten();', lw);
     assert.ok(lw >= 0 && lc > lw, 'listen dedup callback after write');
   });
+
+  check('daemon.log rotation: size cap, bounded retention', () => {
+    const { rotateLogFile } = require('./daemon');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-logrot-'));
+    try {
+      const log = path.join(dir, 'daemon.log');
+      const env = { MB_DAEMON_LOG_MAX_BYTES: '1024',
+        MB_DAEMON_LOG_KEEP: '2' };
+      assert.strictEqual(rotateLogFile(log, env), false); // missing
+      fs.writeFileSync(log, 'x'.repeat(100));
+      assert.strictEqual(rotateLogFile(log, env), false); // under cap
+      fs.writeFileSync(log, 'y'.repeat(2048));
+      assert.strictEqual(rotateLogFile(log, env), true);
+      assert.strictEqual(fs.existsSync(log), false);
+      assert.strictEqual(fs.statSync(log + '.1').size, 2048);
+      fs.writeFileSync(log, 'z'.repeat(2048));
+      assert.strictEqual(rotateLogFile(log, env), true);
+      assert.strictEqual(fs.readFileSync(log + '.1', 'utf8')[0], 'z');
+      assert.strictEqual(fs.readFileSync(log + '.2', 'utf8')[0], 'y');
+      assert.strictEqual(fs.existsSync(log + '.3'), false);
+      // keep=0 truncates instead of rotating.
+      fs.writeFileSync(log, 'w'.repeat(2048));
+      assert.strictEqual(rotateLogFile(log,
+        { MB_DAEMON_LOG_MAX_BYTES: '1024', MB_DAEMON_LOG_KEEP: '0' }),
+        true);
+      assert.strictEqual(fs.statSync(log).size, 0);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

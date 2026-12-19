@@ -29,6 +29,13 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // never a fingerprint a record or expectedFingerprint may carry.
 const FP_RE = /^[0-9a-f]{64}$/i;
 const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
+// Volume bounds (batch 4a): full means REFUSE, never evict —
+// evicting idempotency keys / nonces would reopen replay, and
+// evicting records would rewrite decision history.
+const MAX_RECORDS = 1000;
+const MAX_IDEMPOTENCY_KEYS = 50;
+const MAX_NONCES = 50;
+const MAX_TRANSITIONS = 100;
 
 // A lock that cannot be unlinked wedges the store; ENOENT means it is
 // already gone, anything else warns with path + error code only.
@@ -257,7 +264,18 @@ function createJoinStore(opts) {
     finally { try { fs.unlinkSync(lock); }
       catch (err) { warnLockUnlink(lock, err); } }
   }
+  function checkTransitionBound(record) {
+    if (Array.isArray(record.transitions) &&
+        record.transitions.length >= MAX_TRANSITIONS)
+      throw new Error('join record transition bound reached');
+  }
   function transition(record, to, at, by, reason, extra) {
+    // Terminal transitions (owner decision / joined) are EXEMPT
+    // from the bound: fingerprint-check flips must never be able
+    // to fill the log and permanently block the owner's decision.
+    // The bound only refuses non-terminal appends.
+    if (!['approved', 'rejected', 'joined'].includes(to))
+      checkTransitionBound(record);
     const from = record.status;
     record.status = to;
     record.updatedAt = at;
@@ -290,6 +308,7 @@ function createJoinStore(opts) {
     const previous = (record.fingerprintCheck &&
       record.fingerprintCheck.result) || 'unchecked';
     if (previous === check.result) return false;
+    checkTransitionBound(record);
     record.fingerprintCheck = check;
     transition(record, record.status, check.checkedAt || ts,
       check.checkedBy || null, 'fingerprint-check',
@@ -379,6 +398,23 @@ function createJoinStore(opts) {
       r.fingerprint === v.fingerprint);
     if (existing) {
       checkFrozen(existing, v);
+      // Volume bounds are checked before ANY mutation, like the
+      // freeze: a refused renewal leaves the store unchanged.
+      if (v.idempotencyKey &&
+          !(existing.idempotencyKeys || []).includes(v.idempotencyKey) &&
+          (existing.idempotencyKeys || []).length >=
+            MAX_IDEMPOTENCY_KEYS)
+        throw new Error('join idempotency key bound reached');
+      if (v.application && existing.application &&
+          !(existing.application.nonces || [])
+            .includes(v.application.nonce) &&
+          (existing.application.nonces || []).length >= MAX_NONCES)
+        throw new Error('join application nonce bound reached');
+      if (v.fingerprintCheck.result !== 'unchecked' &&
+          v.fingerprintCheck.result !==
+            ((existing.fingerprintCheck &&
+              existing.fingerprintCheck.result) || 'unchecked'))
+        checkTransitionBound(existing);
       let changed = false;
       if (!existing.tracks.includes(v.track)) {
         existing.tracks.push(v.track); changed = true;
@@ -398,9 +434,12 @@ function createJoinStore(opts) {
       // recorded match/mismatch.
       if (applyFingerprintCheck(existing, v.fingerprintCheck, ts))
         changed = true;
-      if (v.idempotencyKey) {
+      if (v.idempotencyKey &&
+          !(existing.idempotencyKeys || []).includes(v.idempotencyKey)) {
         if (!Array.isArray(existing.idempotencyKeys))
           existing.idempotencyKeys = [];
+        if (existing.idempotencyKeys.length >= MAX_IDEMPOTENCY_KEYS)
+          throw new Error('join idempotency key bound reached');
         existing.idempotencyKeys.push(v.idempotencyKey); changed = true;
       }
       // A renewed application package updates the linkage and adds
@@ -416,6 +455,8 @@ function createJoinStore(opts) {
           if (!Array.isArray(existing.application.nonces))
             existing.application.nonces = [];
           if (!existing.application.nonces.includes(v.application.nonce)) {
+            if (existing.application.nonces.length >= MAX_NONCES)
+              throw new Error('join application nonce bound reached');
             existing.application.nonces.push(v.application.nonce);
             changed = true;
           }
@@ -487,6 +528,9 @@ function createJoinStore(opts) {
                       by: v.invitedBy || v.candidateId,
                       reason: v.track }],
     };
+    if (records.length >= MAX_RECORDS)
+      throw new Error('join record bound reached (' + MAX_RECORDS +
+        '); archive decided records before accepting new ones');
     records.push(record);
     persist();
     return { record, created: true };
@@ -618,4 +662,6 @@ function createJoinStore(opts) {
   };
 }
 
-module.exports = { TRACKS, FINGERPRINT_DOMAIN, fingerprintOf, createJoinStore };
+module.exports = { TRACKS, FINGERPRINT_DOMAIN, fingerprintOf,
+  createJoinStore, MAX_RECORDS, MAX_IDEMPOTENCY_KEYS, MAX_NONCES,
+  MAX_TRANSITIONS };

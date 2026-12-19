@@ -1,0 +1,13 @@
+# logrotate for the systemd path (StandardOutput=append:daemon.log).
+# copytruncate keeps the open append fd valid. Replace the path with
+# your MB state dir (~/.muse-bridge by default) and install into
+# /etc/logrotate.d/ or ~/.config/logrotate/ with a user timer.
+__MB_STATE_DIR__/daemon.log {
+    size 10M
+    rotate 3
+    copytruncate
+    missingok
+    notifempty
+    compress
+    delaycompress
+}

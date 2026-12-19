@@ -530,6 +530,28 @@ test('paths: fresh readdir non-ENOENT warns once, fallback unchanged', () => {
   }
 });
 
+
+test('inbox quota: file/byte bounds refuse new, delete nothing', () => {
+  const { inboxUsage, assertInboxQuota } = require('./paths');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-inbox-quota-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), '12345');
+    fs.writeFileSync(path.join(dir, 'b.txt'), '123');
+    assert.deepEqual(inboxUsage(dir), { files: 2, bytes: 8 });
+    const env = { MB_INBOX_MAX_FILES: '2', MB_INBOX_MAX_BYTES: '100' };
+    assert.throws(() => assertInboxQuota(dir, 1, env),
+      (e) => e.code === 'INBOX_QUOTA' && /nothing deleted/.test(String(e)));
+    const env2 = { MB_INBOX_MAX_FILES: '10', MB_INBOX_MAX_BYTES: '10' };
+    assert.throws(() => assertInboxQuota(dir, 3, env2),
+      (e) => e.code === 'INBOX_QUOTA');
+    assert.ok(assertInboxQuota(dir, 2, env2));
+    // Refusal deleted nothing.
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['a.txt', 'b.txt']);
+    assert.deepEqual(inboxUsage(path.join(dir, 'missing')),
+      { files: 0, bytes: 0 });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 (async () => {
   let failed = 0;
   try {

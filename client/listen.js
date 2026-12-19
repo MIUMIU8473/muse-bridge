@@ -27,7 +27,7 @@ const mqtt=require('mqtt'),fs=require('fs'),os=require('os'),path=require('path'
 const {loadKeysMulti,peersFromEnv,keysForPeer,decryptText,encryptText}=require('./crypto');
 const visibility=require('./visibility');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
-const {keysDirFromEnv,inboxFromEnv}=require('./paths');
+const {keysDirFromEnv,inboxFromEnv,assertInboxQuota}=require('./paths');
 const {Dedup}=require('./reliability');
 const {writeExclusiveDurable}=require('./atomic');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger}=require('./outbox');
@@ -196,6 +196,10 @@ function deliver(from,plain,makeAck,makeRead,onWritten){
   const name=group?`${from}-group-${group.room}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
     :`${from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
   fs.mkdirSync(inbox,{recursive:true,mode:0o700});
+  // Inbox quota (batch 4a): over quota refuse loudly, no ACK, no
+  // silent deletion; sender queue retries/dead-letters.
+  try{assertInboxQuota(inbox,Buffer.byteLength(plain)+1)}
+  catch(e){console.error('inbox 配额已满，拒收不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(0);return}
   // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
   writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
   if(onWritten)onWritten();
