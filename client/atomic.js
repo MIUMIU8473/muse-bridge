@@ -57,12 +57,14 @@ function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
-    fs.closeSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
   }
+  // Contents are complete and fsynced: a close failure here must
+  // not delete the finished file or trigger a second close.
+  try { fs.closeSync(fd); } catch {}
   return tmp;
 }
 
@@ -77,12 +79,14 @@ function writeExclusiveDurable(file, data, mode = 0o600) {
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
-    fs.closeSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(file); } catch {}
     throw e;
   }
+  // Complete + fsynced: close failure keeps the file (caller may
+  // ACK), and there is no second close.
+  try { fs.closeSync(fd); } catch {}
   return file;
 }
 
