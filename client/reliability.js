@@ -5,13 +5,33 @@ const crypto=require('crypto'),fs=require('fs'),path=require('path');
 // restarted listener still suppresses replays; entries older than
 // maxAgeMs (default 7 days, matching the inner-binding window) are
 // pruned on load/check. A corrupt file is ignored (start empty)
-// rather than blocking delivery. Reload-before-check merges ids a
-// concurrent listener recorded.
+// rather than blocking delivery, but load/save failures are logged
+// with file context (never ids): silent persistence failure would
+// mean replay suppression quietly stops surviving restarts. Both
+// paths are high-frequency (every check), so the same error logs
+// once until it changes or a success resets it. Reload-before-check
+// merges ids a concurrent listener recorded.
+// Same-error throttling equivalent to outbox.makeSameErrorLogger;
+// kept local because outbox.js requires this module (circular).
+function makeSameErrorLogger(prefix,log){
+  let last=null;
+  const report=(e)=>{const msg=(e&&e.message)||String(e);
+    if(msg===last)return false;last=msg;log(prefix+msg);return true;};
+  report.reset=()=>{last=null;};
+  return report;
+}
 class Dedup{
   constructor(max=1000,opts={}){
     this.max=max;this.file=opts.file||null;
     this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000:opts.maxAgeMs;
     this.now=opts.now||(()=>Date.now());
+    const log=opts.log||console.error;
+    this._loadErrorLog=makeSameErrorLogger(
+      '警告：Dedup 状态文件读取/解析失败，重启后重放抑制可能失效 ('+
+      this.file+')：',log);
+    this._saveErrorLog=makeSameErrorLogger(
+      '警告：Dedup 状态落盘失败，重启后重放抑制可能失效 ('+
+      this.file+')：',log);
     this.seen=new Map();this._load();
   }
   _prune(){
@@ -23,10 +43,17 @@ class Dedup{
     if(!this.file)return;
     try{
       const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
-      if(Array.isArray(rows)) for(const r of rows)
+      if(!Array.isArray(rows)) throw new Error('dedup file is not a JSON array');
+      for(const r of rows)
         if(Array.isArray(r)&&typeof r[0]==='string'&&Number.isFinite(r[1]))
           if(!this.seen.has(r[0])) this.seen.set(r[0],r[1]);
-    }catch(e){/* missing/corrupt: keep in-memory state */}
+      this._loadErrorLog.reset();
+    }catch(e){
+      // Missing file is the normal first-run state; anything else
+      // (corrupt JSON, wrong shape, unreadable) must be visible.
+      if(e&&e.code==='ENOENT') this._loadErrorLog.reset();
+      else this._loadErrorLog(e); /* keep in-memory state, do not block */
+    }
     this._prune();
   }
   _save(){
@@ -36,7 +63,8 @@ class Dedup{
       const tmp=this.file+'.tmp-'+process.pid;
       fs.writeFileSync(tmp,JSON.stringify([...this.seen]),{mode:0o600});
       fs.renameSync(tmp,this.file);
-    }catch(e){/* persistence is best-effort; delivery must not block */}
+      this._saveErrorLog.reset();
+    }catch(e){this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
   has(id){ this._load(); return this.seen.has(id); }
   check(id){ this._load(); if(this.seen.has(id)) return false;
