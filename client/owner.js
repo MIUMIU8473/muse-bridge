@@ -41,6 +41,20 @@
 //                       allowSend:true});       // -> MQTT envelope object
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic} = require('./crypto');
+const {writeTmpExclusiveDurable} = require('./atomic');
+
+// Open 'wx' first and register the file as created before writing
+// (same口径 as owner/keygen): a mid-write failure still cleans up the
+// partial file, while an EEXIST refusal (pre-existing file/symlink)
+// registers nothing and never unlinks someone else's file.
+function writeExclusive(file, data, mode, created) {
+  const fd = fs.openSync(file, 'wx', mode);
+  created.push(file);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
 
 function checkName(name) {
   if (!/^[A-Za-z0-9_-]+$/.test(name || '')) throw new Error('invalid member name: ' + name);
@@ -79,7 +93,22 @@ function loadOwner(opts = {}) {
     if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
       throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
   } else {
-    fs.writeFileSync(p.pub, JSON.stringify(derived, null, 2) + '\n'); // recover lost public file
+    // Recover the lost public file atomically: durable exclusive tmp,
+    // then link into place (link refuses EEXIST, so a pub that
+    // appeared meanwhile is never overwritten and no partial pub can
+    // linger to wedge the next load). On EEXIST, verify the winner.
+    const tmp = writeTmpExclusiveDurable(p.pub,
+      JSON.stringify(derived, null, 2) + '\n', 0o644);
+    try {
+      fs.linkSync(tmp, p.pub);
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8'));
+      if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
+        throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
+    } finally {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
   }
   return {name, keysDir: dir, created: false, publicKeys, publicKeysPath: p.pub, keys: {selfX, selfEd}};
 }
@@ -90,15 +119,25 @@ function joinOwner(opts = {}) {
   if (fs.existsSync(p.xPriv) || fs.existsSync(p.edPriv) || fs.existsSync(p.pub)) return loadOwner(opts);
   fs.mkdirSync(dir, {recursive: true, mode: 0o700});
   const x = c.generateKeyPairSync('x25519'), ed = c.generateKeyPairSync('ed25519');
-  // 'wx': fail rather than overwrite if a key appeared in the meantime.
-  fs.writeFileSync(p.xPriv, x.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600, flag: 'wx'});
-  fs.writeFileSync(p.edPriv, ed.privateKey.export({type: 'pkcs8', format: 'pem'}), {mode: 0o600, flag: 'wx'});
   const publicKeys = {
     from: name,
     x25519: x.publicKey.export({type: 'spki', format: 'pem'}),
     ed25519: ed.publicKey.export({type: 'spki', format: 'pem'}),
   };
-  fs.writeFileSync(p.pub, JSON.stringify(publicKeys, null, 2) + '\n', {flag: 'wx'});
+  // 'wx': fail rather than overwrite if a key appeared in the meantime.
+  // Any failure removes only the files this run created: a partial
+  // set left behind would make loadOwner report incomplete forever.
+  const created = [];
+  try {
+    writeExclusive(p.xPriv, x.privateKey.export({type: 'pkcs8', format: 'pem'}), 0o600, created);
+    writeExclusive(p.edPriv, ed.privateKey.export({type: 'pkcs8', format: 'pem'}), 0o600, created);
+    writeExclusive(p.pub, JSON.stringify(publicKeys, null, 2) + '\n', 0o644, created);
+  } catch (e) {
+    for (const file of created) {
+      try { fs.unlinkSync(file); } catch {}
+    }
+    throw e;
+  }
   return {...loadOwner(opts), created: true};
 }
 
