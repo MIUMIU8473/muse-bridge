@@ -348,6 +348,21 @@ const dedupKeyFor = (id) => {
 // a spammer can always mint fresh UUIDs anyway.
 const DEDUP_RECORD_STATUSES = new Set(['ok', 'group-key', 'group-key-stale']);
 const shouldRecordDedup = (status) => DEDUP_RECORD_STATUSES.has(status);
+// The watch dedup gate as a unit: has() pre-check, decrypt via the
+// injected function, record only on a verified outcome. Returns
+// null for a suppressed duplicate, else the decrypt result.
+function createDedupGate(dedup) {
+  return {
+    process(envelope, decrypt) {
+      const dedupKey = dedupKeyFor(envelope.id);
+      if (dedupKey && dedup.has(dedupKey)) return null;
+      const result = decrypt(envelope);
+      if (dedupKey && shouldRecordDedup(result.status))
+        dedup.check(dedupKey);
+      return result;
+    },
+  };
+}
 function decodeInner(plain) {
   try {
     const d = JSON.parse(plain);
@@ -563,6 +578,7 @@ function watch(cfg) {
   const cryptoImpl = require('../client/crypto');
   const { Dedup } = require('../client/reliability');
   const dedup = new Dedup();
+  const dedupGate = createDedupGate(dedup);
   const group = openOwnerGroup(cfg, members);
   const ctx = { ownerName: cfg.ownerName, ownerKeys, members, group };
   const { createAuditLog } = require('../client/audit');
@@ -592,16 +608,13 @@ function watch(cfg) {
     if (message.length > 1024 * 1024) return; // inbound cap, same as daemon
     const envelope = parseEnvelope(message.toString());
     if (!envelope) return;
-    // Dedup order (aligned with web shell seenIds): has() pre-check
-    // only, decrypt/verify, then record solely on a verified
-    // outcome — never record before verification (see dedupKeyFor).
-    const dedupKey = dedupKeyFor(envelope.id);
-    if (dedupKey && dedup.has(dedupKey)) return;
+    // Dedup gate: has() pre-check, decrypt/verify, record only on
+    // a verified outcome (see createDedupGate).
+    const result = dedupGate.process(envelope,
+      (e) => decryptForOwner(e, ctx, cryptoImpl));
+    if (!result) return;
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
-    const result = decryptForOwner(envelope, ctx, cryptoImpl);
-    if (dedupKey && shouldRecordDedup(result.status))
-      dedup.check(dedupKey);
     if (result.status === 'ok' && result.inner &&
         result.inner.type === 'msg') {
       // Owner viewing is itself audited (metadata only, no body).
@@ -833,6 +846,7 @@ module.exports = {
   decryptForOwner,
   dedupKeyFor,
   shouldRecordDedup,
+  createDedupGate,
   formatResult,
   formatTimestamp,
   isImportant,

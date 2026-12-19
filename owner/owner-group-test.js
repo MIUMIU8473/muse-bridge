@@ -193,12 +193,14 @@ try {
     // plus behavioral checks on the exported helpers. A forged
     // same-UUID envelope must not squat the slot before verify.
     const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
-    const pre = src.indexOf('if (dedupKey && dedup.has(dedupKey)) return;');
-    const decrypt = src.indexOf('decryptForOwner(envelope', pre);
+    const pre = src.indexOf('if (dedupKey && dedup.has(dedupKey)) return null;');
+    const decrypt = src.indexOf('const result = decrypt(envelope);', pre);
     const record = src.indexOf(
       'if (dedupKey && shouldRecordDedup(result.status))', decrypt);
     assert.ok(pre >= 0 && decrypt > pre && record > decrypt,
       'has pre-check -> decrypt -> verified-only record');
+    assert.ok(src.includes('dedupGate.process(envelope,'),
+      'watch runs the gate, not a copy of it');
     assert.ok(!src.includes('!dedup.check(envelope.id)'),
       'no pre-verify dedup.check on raw id');
     // Key normalization: case-flipped replay hits the same slot,
@@ -215,6 +217,26 @@ try {
     for (const st of ['unknown-sender', 'not-for-owner', 'plaintext',
         'error', 'group-unconfigured'])
       assert.strictEqual(owner.shouldRecordDedup(st), false, st);
+    // Behavioral, through the real gate + Dedup: a forged envelope
+    // (verify fails) squatting the UUID first must not drop the
+    // real message; the real replay (even case-flipped) shows once.
+    const { Dedup } = require('../client/reliability');
+    const gate = owner.createDedupGate(new Dedup());
+    const id = '123e4567-e89b-42d3-a456-426614174000';
+    const forged = gate.process({ id }, () => ({ status: 'error' }));
+    assert.strictEqual(forged.status, 'error');
+    const real = gate.process({ id }, () => ({ status: 'ok' }));
+    assert.strictEqual(real.status, 'ok');
+    assert.strictEqual(gate.process({ id }, () => ({ status: 'ok' })),
+      null);
+    assert.strictEqual(
+      gate.process({ id: id.toUpperCase() }, () => ({ status: 'ok' })),
+      null);
+    // Non-UUID ids always process (undeduped, still displayed).
+    assert.strictEqual(gate.process({ id: 'x' },
+      () => ({ status: 'ok' })).status, 'ok');
+    assert.strictEqual(gate.process({ id: 'x' },
+      () => ({ status: 'ok' })).status, 'ok');
   });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
