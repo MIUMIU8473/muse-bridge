@@ -1307,7 +1307,8 @@ function parseSendArgs(args) {
         throw new Error('--rotate 需要 ' + ROTATE_REASONS.join('|'));
       out.rotate = v;
       out.group = true;
-    } else throw new Error('未知参数：' + a);
+    } else throw new Error('未知参数：' +
+      (a.startsWith('--') ? a.split('=')[0] : '(非 flag 参数)'));
   }
   return out;
 }
@@ -1324,8 +1325,8 @@ const DAEMON_USAGE = '用法: node client/daemon.js [supervise|ping|status|stop'
 // a supervisor/serve process or stop reaches a running daemon).
 function rejectExtraArgs(cmd, extra) {
   if (!extra.length) return;
-  console.error('错误：daemon.js ' + cmd + ' 多余参数：' +
-    extra.join(' ') + '。' + DAEMON_USAGE);
+  console.error('错误：daemon.js ' + cmd + ' 多余参数 ' +
+    extra.length + ' 个。' + DAEMON_USAGE);
   process.exit(1);
 }
 

@@ -285,7 +285,7 @@ async function main(argv) {
   const flags = {}, bools = new Set(['allow-send', 'dry-run', 'listen', 'help']);
   const values = new Set(['keys-dir', 'name', 'sender', 'seconds', 'to']);
   for (let i = 0; i < rest.length; i++) {
-    if (!rest[i].startsWith('--')) throw new Error('unexpected argument: ' + rest[i]);
+    if (!rest[i].startsWith('--')) throw new Error('unexpected argument');
     const eq = rest[i].indexOf('=');
     const k = eq === -1 ? rest[i].slice(2) : rest[i].slice(2, eq);
     const inline = eq === -1 ? undefined : rest[i].slice(eq + 1);

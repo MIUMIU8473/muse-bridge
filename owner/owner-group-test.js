@@ -158,6 +158,9 @@ try {
   check('parseSendArgs unknown flag fails, -- separator keeps body', () => {
     assert.throws(() => owner.parseSendArgs(['--grup', 'hi']),
       /unknown flag --grup \(did you mean --group\?\)/);
+    assert.throws(() => owner.parseSendArgs(['--bogus=pasted-secret']),
+      (e) => /unknown flag --bogus/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
     assert.throws(() => owner.parseSendArgs(['--to', '--group', 'hi']),
       /--to needs/);
     assert.deepStrictEqual(owner.parseSendArgs(['--', '--grup', 'hi']),

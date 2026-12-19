@@ -22,7 +22,8 @@
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
 set -u
 if [ $# -gt 0 ]; then
-  echo "错误：未知参数 $1（用法：bash deploy/guardian-reinstall.sh，无参数）" >&2; exit 2
+  case "$1" in --*) _flag="${1%%=*}" ;; *) _flag="(非 flag 参数)" ;; esac
+  echo "错误：未知参数 $_flag（用法：bash deploy/guardian-reinstall.sh，无参数）" >&2; exit 2
 fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"

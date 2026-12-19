@@ -11,7 +11,7 @@
 # MB_HEARTBEAT_AGE_S (seconds; default: age of supervisor state file).
 set -u
 if [ "$#" -gt 0 ]; then
-  echo "错误：guardian-check.sh 不接受参数：$*。用法: guardian-check.sh（无参数，配置走 MB_* 环境变量）" >&2
+  echo "错误：guardian-check.sh 不接受参数（$# 个）。用法: guardian-check.sh（无参数，配置走 MB_* 环境变量）" >&2
   exit 2
 fi
 UNIT_FILE="${MB_UNIT_FILE:-/etc/systemd/system/muse-bridge.service}"
