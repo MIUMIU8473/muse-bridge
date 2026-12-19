@@ -135,4 +135,30 @@ check('non-boolean ownerVisible never turns visibility on', () => {
     { peers: { miumiu: { ownerVisible: true } } }, 'miumiu', {}), true);
 });
 
+check('chmod failure logs with context, save still lands; wide tmp fixed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-chmod-'));
+  const file = path.join(dir, 'visibility.json');
+  const state = { peers: {} };
+  v.setOwnerVisible(state, 'miumiu', true, 'mua');
+  // Pre-existing wide tmp must be tightened before rename.
+  const wideTmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(wideTmp, 'stale', { mode: 0o644 });
+  fs.chmodSync(wideTmp, 0o644);
+  v.saveVisibilityState(file, state);
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+  // Simulated chmod failure: visible log with path, no throw, state
+  // still saved.
+  const lines = [], realChmod = fs.chmodSync, realErr = console.error;
+  fs.chmodSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  console.error = (s) => lines.push(String(s));
+  try { v.saveVisibilityState(file, state); }
+  finally { fs.chmodSync = realChmod; console.error = realErr; }
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /visibility 文件 chmod 0600 失败/);
+  assert.ok(lines[0].includes(file), lines[0]);
+  assert.strictEqual(v.ownerVisibleFor(
+    v.loadVisibilityState(file), 'miumiu', {}), true);
+});
+
 console.log(`visibility-test: ${n} passed`);

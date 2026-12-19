@@ -326,4 +326,28 @@ check('corrupt join records file rejected clearly, left untouched', () => {
   }
 });
 
+check('chmod failure logs with context, record still persists', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-chmod-'));
+  const file = path.join(dir, 'join-records.json');
+  const s = createJoinStore({ file });
+  const lines = [], realChmod = fs.chmodSync, realErr = console.error;
+  fs.chmodSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  console.error = (msg) => lines.push(String(msg));
+  try {
+    s.submit({ track: 'apply', candidateId: 'chmod1', room: 'muc-3',
+      fingerprint: 'c'.repeat(64) });
+  } finally { fs.chmodSync = realChmod; console.error = realErr; }
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /join 记录文件 chmod 0600 失败/);
+  assert.ok(lines[0].includes(file), lines[0]);
+  // No throw and the record landed despite the chmod failure.
+  assert.strictEqual(createJoinStore({ file }).list().length, 1);
+  // Normal save keeps the file at 0600.
+  const s2 = createJoinStore({ file });
+  s2.submit({ track: 'apply', candidateId: 'chmod2', room: 'muc-3',
+    fingerprint: 'd'.repeat(64) });
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+});
+
 console.log(`join-test: ${passed} passed`);
