@@ -228,9 +228,41 @@ function acquireSupervisorLock(lockPath) {
       return true;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      let holder = NaN;
+      let holder = NaN, readErr = null;
       try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
-      catch (err) {}
+      catch (err) {
+        if (err && err.code === 'ENOENT') continue; // lock just vanished
+        readErr = err;
+      }
+      if (readErr || !Number.isInteger(holder) || holder <= 0) {
+        // Unreadable/non-integer holder may be a live supervisor whose
+        // pid is not written yet: never reclaim blind (two supervisors
+        // would fight over the socket). One age gate for both: fresh
+        // (<=30s) is held; older is crash residue and reclaimable, so
+        // a persistent read error cannot wedge acquire forever.
+        const cause = readErr
+          ? ((readErr.code || readErr.message) || readErr)
+          : 'holder 非整数';
+        let ageMs;
+        try { ageMs = Date.now() - fs.statSync(lockPath).mtimeMs; }
+        catch (err) {
+          if (err && err.code === 'ENOENT') continue;
+          console.error('[supervisor] 锁 stat 失败 (' + lockPath +
+            ')：' + ((err && (err.code || err.message)) || err) +
+            '，按有人持有不回收');
+          return false;
+        }
+        if (!(ageMs > 30000)) {
+          console.error('[supervisor] 锁 holder 不可判读 (' + lockPath +
+            ')：' + cause + '，锁龄未超 30s 不回收');
+          return false;
+        }
+        console.error('[supervisor] 锁 holder 不可判读 (' + lockPath +
+          ')：' + cause + '，锁龄超 30s 回收陈旧锁');
+        try { fs.unlinkSync(lockPath); }
+        catch (err) { warnLockUnlink(lockPath, err); return false; }
+        continue;
+      }
       if (holder === process.pid) return true;
       if (pidIsSupervisor(holder)) return false;
       // Stale reclaim: warn, then keep the bounded retry (attempt 2
@@ -245,7 +277,13 @@ function acquireSupervisorLock(lockPath) {
 function releaseSupervisorLock(lockPath) {
   let holder;
   try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
-  catch (e) { return; } // already gone / unreadable: nothing to release
+  catch (e) { // ENOENT already gone; anything else leaves a lock behind
+    // whose origin acquire-side age reclaim cannot explain: warn.
+    if (e && e.code !== 'ENOENT')
+      console.error('[supervisor] 释放锁时 holder 读取失败 (' + lockPath +
+        ')：' + (e.code || e.message) + '，锁可能残留');
+    return;
+  }
   if (holder !== process.pid) return;
   try { fs.unlinkSync(lockPath); }
   catch (e) { warnLockUnlink(lockPath, e); } // never throw on release

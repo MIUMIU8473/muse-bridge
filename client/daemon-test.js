@@ -115,6 +115,78 @@ const run = (args, env, input) => new Promise((resolve) => {
     }
   });
 
+  check('supervisor lock unreadable/NaN holder: 30s age gate', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-age-'));
+    const lock = path.join(dir, 'daemon-supervisor.lock');
+    const lines = [], realErr = console.error;
+    const realRead = fs.readFileSync, realStat = fs.statSync;
+    console.error = (m) => lines.push(String(m));
+    const old = new Date(Date.now() - 60000);
+    try {
+      // Fresh pid-less (NaN) lock: may be mid-write, never reclaim.
+      fs.writeFileSync(lock, '');
+      assert.strictEqual(acquireSupervisorLock(lock), false);
+      assert.ok(fs.existsSync(lock));
+      assert.ok(lines.at(-1).includes(lock), lines);
+      // Stale NaN lock: crash residue, reclaim and acquire.
+      fs.utimesSync(lock, old, old);
+      assert.strictEqual(acquireSupervisorLock(lock), true);
+      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
+        String(process.pid));
+      releaseSupervisorLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      // Fresh read error: held, not reclaimed.
+      fs.writeFileSync(lock, '12345');
+      fs.readFileSync = (f, ...a) => {
+        if (f === lock) throw Object.assign(
+          new Error('permission denied'), { code: 'EACCES' });
+        return realRead(f, ...a);
+      };
+      assert.strictEqual(acquireSupervisorLock(lock), false);
+      assert.ok(fs.existsSync(lock));
+      assert.ok(lines.at(-1).includes('EACCES'), lines);
+      // Stale read error: reclaim, so EACCES cannot wedge forever.
+      fs.utimesSync(lock, old, old);
+      assert.strictEqual(acquireSupervisorLock(lock), true);
+      fs.readFileSync = realRead;
+      releaseSupervisorLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      // Stat failure: age unknowable, treat as fresh/held.
+      fs.writeFileSync(lock, '');
+      fs.statSync = (f, ...a) => {
+        if (f === lock) throw Object.assign(
+          new Error('operation not permitted'), { code: 'EPERM' });
+        return realStat(f, ...a);
+      };
+      assert.strictEqual(acquireSupervisorLock(lock), false);
+      assert.ok(fs.existsSync(lock));
+      assert.ok(lines.at(-1).includes('EPERM'), lines);
+      fs.statSync = realStat;
+      // Release read error warns path+code; ENOENT stays silent.
+      fs.readFileSync = (f, ...a) => {
+        if (f === lock) throw Object.assign(
+          new Error('permission denied'), { code: 'EACCES' });
+        return realRead(f, ...a);
+      };
+      const before = lines.length;
+      releaseSupervisorLock(lock);
+      assert.strictEqual(lines.length, before + 1);
+      assert.ok(lines.at(-1).includes(lock) &&
+        lines.at(-1).includes('EACCES'), lines);
+      fs.readFileSync = (f, ...a) => {
+        if (f === lock) throw Object.assign(
+          new Error('no such file'), { code: 'ENOENT' });
+        return realRead(f, ...a);
+      };
+      releaseSupervisorLock(lock);
+      assert.strictEqual(lines.length, before + 1);
+    } finally {
+      console.error = realErr; fs.readFileSync = realRead;
+      fs.statSync = realStat;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   check('socket path env override', () => {
     assert.strictEqual(socketPathFromEnv({ MB_DAEMON_SOCKET: '/tmp/x.sock' }),
       '/tmp/x.sock');

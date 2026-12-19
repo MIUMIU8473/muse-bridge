@@ -505,6 +505,31 @@ test('paths: default ~/.muse-bridge, legacy fallback only if it exists', () => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
+test('paths: fresh readdir non-ENOENT warns once, fallback unchanged', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-home-warn-'));
+  const fresh = path.join(home, '.muse-bridge', 'keys');
+  const legacy = path.join(home, 'workspace', 'muse-bridge-shared', 'keys');
+  fs.mkdirSync(fresh, { recursive: true });
+  fs.mkdirSync(legacy, { recursive: true });
+  const lines = [], realErr = console.error, realRead = fs.readdirSync;
+  console.error = (m) => lines.push(String(m));
+  fs.readdirSync = (f, ...a) => {
+    if (f === fresh) throw Object.assign(
+      new Error('permission denied'), { code: 'EACCES' });
+    return realRead(f, ...a);
+  };
+  try {
+    assert.equal(keysDirFromEnv({}, home), legacy);
+    assert.equal(keysDirFromEnv({}, home), legacy);
+    assert.equal(lines.length, 1, 'throttled across hot-path calls');
+    assert.ok(lines[0].includes(fresh) && lines[0].includes('EACCES'),
+      lines[0]);
+  } finally {
+    console.error = realErr; fs.readdirSync = realRead;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 (async () => {
   let failed = 0;
   try {

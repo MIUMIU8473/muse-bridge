@@ -457,4 +457,32 @@ check('lock unlink failure warns path+code, ENOENT silent, stale warns once', ()
   }
 });
 
+check('lock stat failure warns once, timeout carries cause', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-stat-'));
+  const file = path.join(dir, 'join.json'), lock = file + '.lock';
+  const s = createJoinStore({ file });
+  fs.writeFileSync(lock, '999999');
+  const lines = [], realErr = console.error, realStat = fs.statSync;
+  console.error = (m) => lines.push(String(m));
+  fs.statSync = (f, ...a) => {
+    if (f === lock) throw Object.assign(
+      new Error('operation not permitted'), { code: 'EPERM' });
+    return realStat(f, ...a);
+  };
+  const realNow = Date.now; let t = realNow();
+  Date.now = () => (t += 6000) - 6000;
+  try {
+    assert.throws(() => s.submit({ track: 'apply',
+      candidateId: 'stat1', room: 'muc-3',
+      fingerprint: 'e'.repeat(64) }), /lock timeout.*EPERM/);
+    assert.strictEqual(lines.length, 1);
+    assert.ok(lines[0].includes(lock) && lines[0].includes('EPERM'),
+      lines[0]);
+    assert.ok(fs.existsSync(lock), 'stat failure never reclaims');
+  } finally {
+    Date.now = realNow; console.error = realErr; fs.statSync = realStat;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 console.log(`join-test: ${passed} passed`);
