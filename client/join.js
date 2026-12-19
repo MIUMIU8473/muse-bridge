@@ -20,7 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { writeTmpExclusive } = require('./atomic');
+const { writeTmpExclusiveDurable } = require('./atomic');
 
 const TRACKS = ['invite', 'apply']; // 'self' accepted as alias of apply
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -157,7 +157,9 @@ function createJoinStore(opts) {
   function persist() {
     if (!file) return;
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = writeTmpExclusive(file,
+    // Durable tmp (wx+fsync): crash cannot land a torn record file;
+    // any failure removes the tmp and leaves the old file untouched.
+    const tmp = writeTmpExclusiveDurable(file,
       JSON.stringify({ records }, null, 2), 0o600);
     // chmod before rename (see audit.js): a pre-existing wide tmp must
     // not land at the final path wide; failure logs with context
@@ -167,7 +169,11 @@ function createJoinStore(opts) {
       console.error('警告：join 记录文件 chmod 0600 失败 (' + file +
         ')：' + e.message);
     }
-    fs.renameSync(tmp, file);
+    try { fs.renameSync(tmp, file); }
+    catch (e) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
   }
   // Cross-process lock: several surfaces (desktop / phone export /
   // chat tooling) share one record file, so every mutation re-reads

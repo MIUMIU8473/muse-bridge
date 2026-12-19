@@ -350,4 +350,25 @@ check('chmod failure logs with context, record still persists', () => {
   assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
 });
 
+check('fsync failure removes tmp, old records untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-fsync-'));
+  const file = path.join(dir, 'join-records.json');
+  const s = createJoinStore({ file });
+  s.submit({ track: 'apply', candidateId: 'fsync1', room: 'muc-3',
+    fingerprint: 'e'.repeat(64) });
+  const before = fs.readFileSync(file, 'utf8');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try {
+    assert.throws(() => s.submit({ track: 'apply',
+      candidateId: 'fsync2', room: 'muc-3',
+      fingerprint: 'f'.repeat(64) }), /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  assert.deepStrictEqual(
+    fs.readdirSync(dir).filter(f => f.includes('.tmp-')), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`join-test: ${passed} passed`);

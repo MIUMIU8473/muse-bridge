@@ -194,4 +194,24 @@ check('corrupt state logs once with path, throttled, default off, no content', (
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+check('fsync failure removes tmp, old state untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-fsync-'));
+  const file = path.join(dir, 'visibility.json');
+  const state = { peers: {} };
+  v.setOwnerVisible(state, 'miumiu', true, 'mua');
+  v.saveVisibilityState(file, state);
+  const before = fs.readFileSync(file, 'utf8');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try {
+    assert.throws(() => v.saveVisibilityState(file, { peers: {} }),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  assert.deepStrictEqual(
+    fs.readdirSync(dir).filter(f => f.includes('.tmp-')), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`visibility-test: ${n} passed`);
