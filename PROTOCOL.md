@@ -81,7 +81,7 @@ Environment variables used by the reference client:
 | `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
 | `MB_GUARDIAN_SOURCE` | Explicit guardian source reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`; unset = null (shown unknown), illegal env degrades to unknown with a warning, illegal wire values rejected, never inferred (§6.6) | — |
-| `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period; stale past 3 cycles (§6.5) | `15000` |
+| `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period, clamped to 1000..60000 (legal out-of-range values pull to the bound, illegal literals fall back to default); stale past 3 cycles (§6.5) | `15000` |
 | `MB_SUPERVISOR_WATCHDOG_MS` / `MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS` | Watchdog: unhealthy this long with no recovery attempt advancing restarts the daemon (§6.5); `0` disables | `90000` / `60000` |
 
 ## 2. Outer envelope

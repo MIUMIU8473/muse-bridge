@@ -101,6 +101,16 @@ function normalizeSupervisor(sup) {
       throw new Error('invalid supervisor timestamp');
     return new Date(v).toISOString();
   };
+  // Clamped, not rejected: 0/null = unknown cadence (null), a
+  // legal positive integer is pulled into 1000..60000 so an
+  // absurd claim cannot mask staleness; negative/non-integer
+  // still throws.
+  const supHeartbeat = (v) => {
+    if (v === null || v === undefined || v === 0) return null;
+    if (!Number.isInteger(v) || v < 0)
+      throw new Error('invalid supervisor heartbeatMs');
+    return Math.min(60000, Math.max(1000, v));
+  };
   let lastExit = null;
   if (sup.lastExit !== null && sup.lastExit !== undefined) {
     const e = sup.lastExit;
@@ -122,7 +132,7 @@ function normalizeSupervisor(sup) {
     intentionalStop: !!sup.intentionalStop,
     stopReason: typeof sup.stopReason === 'string' && sup.stopReason
       ? sup.stopReason : null,
-    heartbeatMs: count(sup.heartbeatMs), lastExit,
+    heartbeatMs: supHeartbeat(sup.heartbeatMs), lastExit,
     updatedAt: stamp(sup.updatedAt) };
 }
 
@@ -409,6 +419,11 @@ class PresenceTracker {
       presenceHeartbeatMs: p.presenceHeartbeatMs, lwtAt: null, deadBoot: null });
     return true;
   }
+  // Roster leave: drop the presence record so a later rejoin's
+  // fresh heartbeat (new boot, low seq) is not rejected against
+  // the stale record. Read receipts (ReadTracker.byId) are a
+  // separate record and are NOT touched here.
+  forget(member) { return this.records.delete(member); }
   evaluate(member, now = Date.now()) {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
@@ -458,7 +473,8 @@ class PresenceTracker {
     // (default 45s + 45s = 90s, aligned with suspectMs). Old peers
     // without the field fall back to the default interval.
     const staleMs = normalizePresenceHeartbeatMs(r.presenceHeartbeatMs) +
-      3 * (sup && sup.heartbeatMs > 0 ? sup.heartbeatMs : 15000);
+      3 * (sup && Number.isInteger(sup.heartbeatMs) && sup.heartbeatMs > 0
+        ? Math.min(60000, Math.max(1000, sup.heartbeatMs)) : 15000);
     // A future updatedAt beyond clock tolerance (5s) must not mask
     // staleness: flag stale + clock skew instead of looking fresh
     // until wall-clock catches up.

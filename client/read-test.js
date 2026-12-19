@@ -272,6 +272,25 @@ test('ReadTracker bounded at 1024, oldest evicted back to unread', () => {
   assert.equal(t.count(id), 1, 'normal counting unchanged');
 });
 
+test('ReadTracker setMembers: required follows roster, byId preserved', () => {
+  const t = new ReadTracker(['a', 'b', 'owner'], { self: 'a' });
+  const id = c.randomUUID();
+  t.record('b', id);
+  assert.equal(t.count(id), 1);
+  // b leaves, d joins: b's old read no longer counts toward
+  // required, d is now pending, byId itself is not wiped.
+  t.setMembers(['a', 'd', 'owner']);
+  assert.deepEqual(t.required, ['d']);
+  assert.equal(t.count(id), 0);
+  assert.equal(t.status(id).complete, false);
+  t.record('d', id);
+  assert.equal(t.status(id).complete, true);
+  // b rejoins: the preserved byId read counts again.
+  t.setMembers(['a', 'b', 'd', 'owner']);
+  assert.equal(t.count(id), 2);
+  assert.equal(t.status(id).complete, true);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
