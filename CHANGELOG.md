@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- docs 同步（PR #216，main ffec4be）：STATUS/CHANGELOG 同步到 e3cd82a/418、入账 #214/#215；owner 三面 1MB 入站上限批定版（桃桃双领 fix+docs、Mua 复核、截止 2026-12-19 22:55 AEDT），fix #217 待复核、web feed 缓冲无界记下一候选；全套 npm test exit 0、418 ok
 - 有界化 + docs 同步（PR #214–#215，main e3cd82a）：ReadTracker.byId 与 daemon groupReadIds 上限 1024 删最旧、淘汰后 status 回未读，新增 1 测试（#214）；STATUS/CHANGELOG 同步到 1cb313d/417、入账 #212/#213（#215）；三端 pull 复测 418 ok 并重启运行 e3cd82a 部署对齐；全套 npm test exit 0、418 ok
 - ack_id UUID 校验 + docs 同步（PR #212–#213，main 1cb313d）：groupwire 两处+outbox 一处 ack_id 严格 UUID、owner.js 与 web 两份 decodeInner ackId/readId UUID-or-null、early Set 上限 1024 删最旧，新增 2 测试（#212）；STATUS/CHANGELOG 同步到 ec3bec8/415、入账 #210/#211（#213）；三端 pull 复测 417 ok 并重启运行 1cb313d 部署对齐；全套 npm test exit 0、417 ok
 - read_id UUID 校验 + docs 同步（PR #210–#211，main ec3bec8）：parseReadInner 严格 UUID、readLogLine 中心 helper 非 UUID 不打日志/from 非批准名单 unknown、daemon/listen/send 三处全走 helper，新增 1 测试（#210）；STATUS/CHANGELOG 同步到 9d808d7/414、入账 #208/#209（#211）；三端 pull 复测 415 ok 并重启运行 ec3bec8 部署对齐；全套 npm test exit 0、415 ok
