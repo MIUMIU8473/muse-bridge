@@ -377,7 +377,44 @@ test('Dedup persistence: restart still suppresses, perms, prune, corrupt', () =>
   assert.equal(d4.check('old'), true, 'pruned after maxAgeMs');
   // Corrupt file: start empty, do not throw.
   fs.writeFileSync(file2, 'not json');
-  assert.equal(new Dedup(1000, { file: file2 }).check('y'), true);
+  assert.equal(new Dedup(1000, { file: file2, log: () => {} }).check('y'), true);
+});
+
+test('Dedup save failure: logs once per same error, reset on success', () => {
+  const file = path.join(dir, 'dedup-save-fail.json');
+  const tmp = file + '.tmp-' + process.pid;
+  fs.mkdirSync(tmp); // writeFileSync(tmp) fails EISDIR on every save
+  const lines = [];
+  const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
+  assert.equal(d.check('s1'), true, 'delivery not blocked by save failure');
+  assert.equal(d.check('s2'), true);
+  const saveLines = () => lines.filter((s) => s.includes('落盘失败'));
+  assert.equal(saveLines().length, 1, 'same save error not spammed');
+  assert.ok(saveLines()[0].includes(file), 'log carries file context');
+  assert.ok(!saveLines()[0].includes('s1'), 'log carries no message ids');
+  fs.rmdirSync(tmp);
+  assert.equal(d.check('s3'), true, 'save succeeds again (reset)');
+  fs.mkdirSync(tmp);
+  assert.equal(d.check('s4'), true);
+  assert.equal(saveLines().length, 2, 'same error re-logged after reset');
+  fs.rmdirSync(tmp);
+});
+
+test('Dedup corrupt file: logs with context, no spam, delivery unblocked', () => {
+  const file = path.join(dir, 'dedup-corrupt.json');
+  fs.writeFileSync(file, 'not json');
+  const lines = [];
+  const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
+  assert.equal(lines.length, 1, 'corrupt file is logged, not silent');
+  assert.ok(lines[0].includes(file), 'log carries file context');
+  d.has('c1'); d.has('c1');
+  assert.equal(lines.length, 1, 'same load error throttled across checks');
+  assert.equal(d.check('c1'), true, 'delivery not blocked by corrupt file');
+  // Valid JSON with the wrong shape is corrupt too, not silently empty.
+  fs.writeFileSync(file, '{}');
+  const lines2 = [];
+  new Dedup(1000, { file, log: (s) => lines2.push(s) });
+  assert.equal(lines2.length, 1, 'non-array dedup file is logged');
 });
 
 test('paths: default ~/.muse-bridge, legacy fallback only if it exists', () => {
