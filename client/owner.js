@@ -260,14 +260,50 @@ const USAGE = [
   'owner is read-only by default; send requires --allow-send.',
 ].join('\n');
 
+function suggestFlagName(name, known) {
+  let best = null, bestDist = 3;
+  for (const k of known) {
+    const d = Array.from({ length: k.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= name.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= k.length; j++) {
+        const cur = d[j];
+        d[j] = Math.min(d[j] + 1, d[j - 1] + 1,
+          prev + (name[i - 1] === k[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+    }
+    if (d[k.length] < bestDist) { bestDist = d[k.length]; best = k; }
+  }
+  return best;
+}
 async function main(argv) {
   const [cmd, ...rest] = argv;
+  // Unknown flags fail by name: a typo (--keys-dri/--allow-sned)
+  // used to be silently swallowed, running with the wrong dir or
+  // reporting only that --allow-send was missing.
   const flags = {}, bools = new Set(['allow-send', 'dry-run', 'listen', 'help']);
+  const values = new Set(['keys-dir', 'name', 'sender', 'seconds', 'to']);
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith('--')) throw new Error('unexpected argument: ' + rest[i]);
-    const k = rest[i].slice(2);
-    flags[k] = bools.has(k) ? true : rest[++i];
-    if (!bools.has(k) && flags[k] === undefined) throw new Error('--' + k + ' needs a value');
+    const eq = rest[i].indexOf('=');
+    const k = eq === -1 ? rest[i].slice(2) : rest[i].slice(2, eq);
+    const inline = eq === -1 ? undefined : rest[i].slice(eq + 1);
+    if (bools.has(k)) {
+      if (inline !== undefined)
+        throw new Error('--' + k + ' is a boolean flag, takes no value');
+      flags[k] = true;
+    } else if (values.has(k)) {
+      flags[k] = inline !== undefined ? inline : rest[++i];
+      if (flags[k] === undefined ||
+          (inline === undefined && flags[k].startsWith('--')))
+        throw new Error('--' + k + ' needs a value' +
+          ' (use --' + k + '=<value> if the value starts with --)');
+    } else {
+      const hint = suggestFlagName(k, [...bools, ...values]);
+      throw new Error('unknown flag --' + k +
+        (hint ? ' (did you mean --' + hint + '?)' : ''));
+    }
   }
   const opts = {keysDir: flags['keys-dir'], name: flags.name};
   if (cmd === 'join') {

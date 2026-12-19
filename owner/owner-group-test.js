@@ -155,5 +155,16 @@ try {
     assert.throws(() => owner.loadOwnerKeys(keysDir, 'owner2'),
       /Owner name is "owner2"/);
   });
+  check('parseSendArgs unknown flag fails, -- separator keeps body', () => {
+    assert.throws(() => owner.parseSendArgs(['--grup', 'hi']),
+      /unknown flag --grup \(did you mean --group\?\)/);
+    assert.throws(() => owner.parseSendArgs(['--to', '--group', 'hi']),
+      /--to needs/);
+    assert.deepStrictEqual(owner.parseSendArgs(['--', '--grup', 'hi']),
+      { body: '--grup hi', toList: [], group: false });
+    assert.deepStrictEqual(
+      owner.parseSendArgs(['--group', '--to', 'mua,miumiu', 'hi']),
+      { body: 'hi', toList: ['mua', 'miumiu'], group: true });
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
