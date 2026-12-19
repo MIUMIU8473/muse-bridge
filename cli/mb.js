@@ -146,10 +146,19 @@ function validatePublicKeys(obj, label) {
 }
 
 function writeFileAtomic(file, data, mode) {
-  const tmp = file + '.tmp-' + process.pid;
+  // Random suffix: a pid-only tmp is predictable, so a pre-planted
+  // symlink/wide tmp could redirect or widen a private-key write.
+  // chmod BEFORE rename and keep throwing (group-ring口径): this is
+  // the private-key/config entry point, a wide landing is worse than
+  // a failed write; on failure the old file is untouched and the tmp
+  // (key material) is removed.
+  const tmp = file + '.tmp-' + process.pid + '-' +
+    c.randomBytes(6).toString('hex');
   fs.writeFileSync(tmp, data, { mode });
+  try {
+    if (mode !== undefined) fs.chmodSync(tmp, mode);
+  } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
   fs.renameSync(tmp, file);
-  if (mode !== undefined) fs.chmodSync(file, mode);
 }
 
 function publicKeysPath(dir, id) {
@@ -557,6 +566,7 @@ function cmdVerifyStatus(opts) {
 
 // ---------- main ----------
 
+if (require.main === module) {
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
   usage();
@@ -572,3 +582,5 @@ try {
 } catch (e) {
   fail(e.message);
 }
+}
+module.exports = { writeFileAtomic };

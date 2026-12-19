@@ -146,6 +146,23 @@ function isApproved(ctx, name) {
   return !!approved && approved.includes(name);
 }
 
+// Corrupt-ring logging, throttled per file+damage signature: refresh
+// runs on hot paths, so the same damage logs once; changed damage
+// (mtime/size) logs again. Path + error class only, never ring
+// content/key material (parse errors can echo input fragments).
+const _ringCorruptLogged = new Map();
+function logRingCorrupt(ctx, where, e) {
+  let stamp = '';
+  try { const s = fs.statSync(ctx.file); stamp = s.mtimeMs + ':' + s.size; }
+  catch {}
+  const sig = where + '|' + (e.code || e.name || 'corrupt') + '|' + stamp;
+  if (_ringCorruptLogged.get(ctx.file) === sig) return;
+  _ringCorruptLogged.set(ctx.file, sig);
+  console.error('警告：group ring 文件损坏/不可读（' + where + '，' +
+    (e.code || e.name) + '）(' + ctx.file +
+    ')，请人工检查；日志不含密钥材料');
+}
+
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
 function refresh(ctx) {
@@ -156,7 +173,12 @@ function refresh(ctx) {
       ctx.ring = disk;
       return true;
     }
-  } catch (e) { /* unreadable ring: keep in-memory state, save() will surface errors */ }
+    _ringCorruptLogged.delete(ctx.file);
+  } catch (e) {
+    // Keep in-memory state, but never silently: a corrupt ring on
+    // disk means rotations/distributions may not persist.
+    logRingCorrupt(ctx, 'refresh 保留内存态', e);
+  }
   return false;
 }
 
@@ -171,7 +193,11 @@ function save(ctx) {
         return false;
       }
     }
-  } catch (e) { /* fall through and rewrite */ }
+  } catch (e) {
+    // Rewriting over a corrupt ring destroys the evidence (and any
+    // recoverable keys) — log first, throttled, then rewrite.
+    logRingCorrupt(ctx, 'save 覆盖损坏文件前', e);
+  }
   ctx.ring.save(ctx.file);
   return true;
 }
