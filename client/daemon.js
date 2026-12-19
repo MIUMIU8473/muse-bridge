@@ -155,7 +155,7 @@ function readSupervisorStateFile(statePath, where, log = console.error) {
       return st;
     }
     const e = new Error('unrecognized supervisor state shape');
-    e.name = 'InvalidShape';
+    e.name = 'InvalidShapeError';
     throw e;
   } catch (e) {
     if (e.code === 'ENOENT') {
@@ -171,7 +171,7 @@ function readSupervisorStateFile(statePath, where, log = console.error) {
     if (_supStateCorruptLogged.get(key) !== sig) {
       _supStateCorruptLogged.set(key, sig);
       log('警告：supervisor 状态文件损坏/不可读（' + where + '，' +
-        (e.code || e.name) + '）(' + statePath +
+        require('./broker').brokerErrLabel(e) + '）(' + statePath +
         ')，按无状态/计数重置处理、不阻断运行，请人工检查；' +
         '日志不含文件内容');
     }

@@ -184,7 +184,7 @@ class GroupKeyRing {
       // Name the file and recovery path; never echo key material, and
       // never delete/overwrite/reset a corrupt ring automatically.
       throw new Error('cannot load group ring ' + file + ' (' +
-        (e.code || e.name) + ')' +
+        require('./broker').brokerErrLabel(e) + ')' +
         ' (restore from backup or ask a peer to re-distribute; file left untouched)');
     }
   }

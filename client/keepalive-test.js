@@ -206,4 +206,13 @@ check('health lastError stores code/name only, no broker credentials', () => {
   assert.ok(!JSON.stringify(h.snapshot()).includes('pasted-secret'));
 });
 
+check('health lastError whitelist: off-format code/name -> unknown', () => {
+  const h = new HealthTracker({});
+  h.onBrokerConnected(); h.onSubscribed();
+  h.onDisconnected({ code: 'pasted-secret\n[daemon] fake',
+    name: 'pasted-secret', message: 'pasted-secret' });
+  assert.strictEqual(h.snapshot().lastError, 'unknown');
+  assert.ok(!JSON.stringify(h.snapshot()).includes('pasted-secret'));
+});
+
 console.log(`keepalive-test: ${n} passed`);

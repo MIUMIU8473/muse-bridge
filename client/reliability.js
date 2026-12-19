@@ -59,7 +59,7 @@ class Dedup{
       // Missing file is the normal first-run state; anything else
       // (corrupt JSON, wrong shape, unreadable) must be visible.
       if(e&&e.code==='ENOENT') this._loadErrorLog.reset();
-      else this._loadErrorLog(new Error(e.code || e.name || 'corrupt'));
+      else this._loadErrorLog(new Error(require('./broker').brokerErrLabel(e)));
       /* keep in-memory state, do not block; code/name only, JSON
          parse errors can echo file fragments (ids) */
     }

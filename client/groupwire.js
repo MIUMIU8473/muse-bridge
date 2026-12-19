@@ -74,7 +74,7 @@ function loadPublicKeys(ctx, name) {
   const file = path.join(ctx.keysDir, name + '-public-keys.json');
   let pub = null;
   try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-    if (name !== ctx.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + (e.code || e.name) + '）');
+    if (name !== ctx.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + require('./broker').brokerErrLabel(e) + '）');
   }
   if (name === ctx.self) {
     const derived = {
@@ -159,7 +159,7 @@ function logRingCorrupt(ctx, where, e) {
   if (_ringCorruptLogged.get(ctx.file) === sig) return;
   _ringCorruptLogged.set(ctx.file, sig);
   console.error('警告：group ring 文件损坏/不可读（' + where + '，' +
-    (e.code || e.name) + '）(' + ctx.file +
+    require('./broker').brokerErrLabel(e) + '）(' + ctx.file +
     ')，请人工检查；日志不含密钥材料');
 }
 
