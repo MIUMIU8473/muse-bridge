@@ -69,6 +69,11 @@ class OfflineQueue{
       fs.writeSync(fd,JSON.stringify({version:1,items:this.items,dead:this.dead}));
       fs.fsyncSync(fd);
     }finally{ fs.closeSync(fd); }
+    // chmod before rename; failure logs with context, never throws
+    // (queue payloads are ciphertext; blocking send is worse).
+    try{ fs.chmodSync(tmp,0o600); }
+    catch(e){ this.log('警告：离线队列文件 chmod 0600 失败 ('+this.file+
+      ')：'+e.message); }
     fs.renameSync(tmp,this.file);
   }
   _withLock(fn){

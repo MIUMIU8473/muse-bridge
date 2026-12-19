@@ -154,10 +154,21 @@ class GroupKeyRing {
   save(file) {
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = file + '.tmp-' + c.randomBytes(4).toString('hex');
+    const tmp = file + '.tmp-' + process.pid + '-' +
+      c.randomBytes(6).toString('hex');
     fs.writeFileSync(tmp, JSON.stringify(this.toJSON()), { mode: 0o600 });
+    // chmod BEFORE rename and keep throwing: the ring holds group
+    // keys, so a wide landing is worse than a failed save. On failure
+    // the old ring file is untouched and the tmp (key material) is
+    // removed, never left behind.
+    try { fs.chmodSync(tmp, 0o600); }
+    catch (e) {
+      console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
+        ')，含群密钥不降级落盘，旧 ring 不动：' + e.message);
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
     fs.renameSync(tmp, file);
-    fs.chmodSync(file, 0o600);
   }
   static load(file) {
     try {

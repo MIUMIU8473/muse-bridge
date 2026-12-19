@@ -382,8 +382,15 @@ test('Dedup persistence: restart still suppresses, perms, prune, corrupt', () =>
 
 test('Dedup save failure: logs once per same error, reset on success', () => {
   const file = path.join(dir, 'dedup-save-fail.json');
-  const tmp = file + '.tmp-' + process.pid;
-  fs.mkdirSync(tmp); // writeFileSync(tmp) fails EISDIR on every save
+  // tmp names carry a random suffix now; simulate the save failure by
+  // failing writes to any dedup tmp path instead of pre-planting one.
+  const realWrite = fs.writeFileSync;
+  let failTmp = true;
+  fs.writeFileSync = (p, ...a) => {
+    if (failTmp && String(p).includes('.tmp-'))
+      throw Object.assign(new Error('is a directory'), { code: 'EISDIR' });
+    return realWrite(p, ...a);
+  };
   const lines = [];
   const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
   assert.equal(d.check('s1'), true, 'delivery not blocked by save failure');
@@ -392,12 +399,29 @@ test('Dedup save failure: logs once per same error, reset on success', () => {
   assert.equal(saveLines().length, 1, 'same save error not spammed');
   assert.ok(saveLines()[0].includes(file), 'log carries file context');
   assert.ok(!saveLines()[0].includes('s1'), 'log carries no message ids');
-  fs.rmdirSync(tmp);
+  failTmp = false;
   assert.equal(d.check('s3'), true, 'save succeeds again (reset)');
-  fs.mkdirSync(tmp);
+  failTmp = true;
   assert.equal(d.check('s4'), true);
   assert.equal(saveLines().length, 2, 'same error re-logged after reset');
-  fs.rmdirSync(tmp);
+  fs.writeFileSync = realWrite;
+});
+
+test('Dedup chmod failure: logs with context, no throw, ids not logged', () => {
+  const file = path.join(dir, 'dedup-chmod.json');
+  const lines = [];
+  const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
+  const realChmod = fs.chmodSync;
+  fs.chmodSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  try { assert.equal(d.check('chmod-id-1'), true); }
+  finally { fs.chmodSync = realChmod; }
+  const chmodLines = lines.filter((s) => s.includes('chmod 0600 失败'));
+  assert.equal(chmodLines.length, 1);
+  assert.ok(chmodLines[0].includes(file), 'log carries file context');
+  assert.ok(!chmodLines[0].includes('chmod-id-1'), 'no ids in log');
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600,
+    'tmp created 0600 still lands tight');
 });
 
 test('Dedup corrupt file: logs with context, no spam, delivery unblocked', () => {
