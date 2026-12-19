@@ -144,10 +144,16 @@ function createPresenceLedger(opts = {}) {
     // pending token is invalidated — the subscribed ledger is
     // untouched — and the topic becomes subscribable again on
     // the same sync. Returns the expired topics.
-    expirePending(now = Date.now()) {
+    expirePending(now = Date.now(), desired = null) {
       const expired = [];
       for (const [t, entry] of pending)
-        if (now - entry.since >= pendingTimeoutMs) {
+        // Undesired pending is left for removals(): expiring it
+        // here would erase the ledger entry removals needs to
+        // unsubscribe at the broker, and the late SUBACK is
+        // token-ignored — a ledger-less broker subscription
+        // would leak until disconnect.
+        if (desired && !desired.has(t)) continue;
+        else if (now - entry.since >= pendingTimeoutMs) {
           pending.delete(t);
           expired.push(t);
         }
@@ -898,7 +904,7 @@ function serve() {
     if (!presenceCfg.enabled || !health.brokerConnected) return;
     // F1 SUBACK timeout: expire stale pending first so this same
     // sync retries them; log throttled, count only (no topics).
-    const expired = presenceLedger.expirePending();
+    const expired = presenceLedger.expirePending(Date.now(), desired);
     if (expired.length)
       failLog.report('presence|suback-timeout',
         '警告：presence SUBACK 超时 ' + expired.length +

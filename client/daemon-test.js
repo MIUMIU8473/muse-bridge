@@ -1288,6 +1288,17 @@ const run = (args, env, input) => new Promise((resolve) => {
     l2.beginSubscribe('t-fresh', 900);
     assert.deepStrictEqual(l2.expirePending(1000), ['t-old']);
     assert.ok(l2.pending.has('t-fresh'));
+    // Undesired pending is not expired: removals must still see
+    // it and unsubscribe at the broker (no ledger-less leak).
+    const l3 = createPresenceLedger();
+    l3.beginSubscribe('t-gone', 0);
+    l3.beginSubscribe('t-want', 0);
+    assert.deepStrictEqual(
+      l3.expirePending(15000, new Set(['t-want'])), ['t-want']);
+    assert.ok(l3.pending.has('t-gone'));
+    const [r3] = l3.removals(new Set(['t-want']));
+    assert.strictEqual(r3.topic, 't-gone');
+    assert.strictEqual(r3.wasPending, true);
   });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
