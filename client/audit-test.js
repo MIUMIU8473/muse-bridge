@@ -116,6 +116,16 @@ check('corrupt lines + invalid ts logged with count before write-back drop', () 
   // write-back dropped the damage: next read is clean and silent
   assert.strictEqual(log.list(NOW).length, 1);
   assert.strictEqual(lines.length, 2);
+  // log failure must not silently drop data: if the warning cannot
+  // be emitted, list throws before writeAll and the file is untouched
+  const damaged = JSON.stringify(
+    { ts: new Date(NOW).toISOString(), type: 'owner-view' }) +
+    '\n{broken again\n';
+  fs.writeFileSync(f4, damaged);
+  const badLog = createAuditLog({ file: f4, retentionDays: 30,
+    log: () => { throw new Error('log sink down'); } });
+  assert.throws(() => badLog.list(NOW), /log sink down/);
+  assert.strictEqual(fs.readFileSync(f4, 'utf8'), damaged);
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });
