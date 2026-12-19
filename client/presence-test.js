@@ -551,4 +551,32 @@ check('future ts >5min rejected (parse+apply+LWT), record not poisoned', () => {
   }
 });
 
+check('suspect relation: whole group falls back, legal custom kept', () => {
+  const dflt = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
+  const pick = (c) => ({ heartbeatMs: c.heartbeatMs,
+    suspectMs: c.suspectMs, offlineMs: c.offlineMs });
+  // heartbeat clamped high alone breaks the relation -> whole group.
+  assert.deepStrictEqual(
+    pick(configFromEnv({ MB_PRESENCE_HEARTBEAT_MS: '300000' })), dflt);
+  // suspect <= heartbeat, offline <= suspect, equal bounds: fallback.
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_SUSPECT_MS: '45000' })), dflt);
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_OFFLINE_MS: '90000' })), dflt);
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '10000', MB_PRESENCE_SUSPECT_MS: '20000',
+      MB_PRESENCE_OFFLINE_MS: '20000' })), dflt);
+  // Legal custom triple is kept as-is.
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '10000', MB_PRESENCE_SUSPECT_MS: '20000',
+      MB_PRESENCE_OFFLINE_MS: '40000' })),
+    { heartbeatMs: 10000, suspectMs: 20000, offlineMs: 40000 });
+  // Illegal literal falls back per-field first; defaults satisfy
+  // the relation, so no group fallback disturbs the other values.
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '10000', MB_PRESENCE_SUSPECT_MS: 'abc',
+      MB_PRESENCE_OFFLINE_MS: '120000' })),
+    { heartbeatMs: 10000, suspectMs: 90000, offlineMs: 120000 });
+});
+
 console.log(`presence-test: ${n} passed`);

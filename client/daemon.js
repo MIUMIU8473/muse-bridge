@@ -87,6 +87,43 @@ const IPC_MAX_BYTES = 4 * 1024 * 1024;
 // Bounds the serialized send chain: pending count + queued body bytes.
 // tryEnter returns a release fn, or null when full (caller refuses
 // without enqueueing, so FIFO order of accepted sends is unchanged).
+// Presence subscription ledger: subscribed + pending (SUBACK in
+// flight) topic sets. A topic removed while pending may already
+// be subscribed at the broker, so a failed unsubscribe must
+// restore it to the ledger (as subscribed) or no later sync ever
+// retries and the subscription leaks until disconnect. A topic
+// back in the desired set is never restored for unsubscribe.
+function createPresenceLedger() {
+  const subscribed = new Set();
+  const pending = new Set();
+  return {
+    subscribed, pending,
+    clear() { subscribed.clear(); pending.clear(); },
+    toSubscribe(desired) {
+      return [...desired].filter(
+        (t) => !subscribed.has(t) && !pending.has(t));
+    },
+    beginSubscribe(t) { pending.add(t); },
+    subscribeDone(t, ok) {
+      pending.delete(t);
+      if (ok) subscribed.add(t);
+    },
+    removals(desired) {
+      const out = [];
+      for (const t of [...subscribed, ...pending]) {
+        if (desired.has(t)) continue;
+        out.push({ topic: t, wasSubscribed: subscribed.delete(t),
+                   wasPending: pending.delete(t) });
+      }
+      return out;
+    },
+    unsubscribeFailed(r, stillDesired) {
+      if ((r.wasSubscribed || r.wasPending) && !stillDesired)
+        subscribed.add(r.topic);
+    },
+  };
+}
+
 function createSendGate(maxPending = 100, maxBytes = 16 * 1024 * 1024) {
   let pending = 0, bytes = 0;
   return {
@@ -791,41 +828,39 @@ function serve() {
   // re-subscribes the full desired set — the roster-change-during-
   // outage fallback. Generation guard: a pending callback from a
   // dead connection must not mark a topic subscribed.
-  const subscribedTopics = new Set();
-  const pendingTopics = new Set();
+  const presenceLedger = createPresenceLedger();
   let subscribeGen = 0;
   function syncPresenceSubscriptions() {
     // Roster/ReadTracker refresh runs even with presence disabled;
     // only the wire subscribe/unsubscribe ops are gated.
     const desired = new Set(refreshPresenceTopics());
     if (!presenceCfg.enabled || !health.brokerConnected) return;
-    for (const t of desired) {
-      if (subscribedTopics.has(t) || pendingTopics.has(t)) continue;
-      pendingTopics.add(t);
+    for (const t of presenceLedger.toSubscribe(desired)) {
+      presenceLedger.beginSubscribe(t);
       const gen = subscribeGen;
       try {
         client.subscribe(t, { qos: 1 }, (err, granted) => {
-          pendingTopics.delete(t);
           // granted qos 128 is a broker refusal with err null;
           // a topic removed while pending must not land subscribed.
           const refused = granted && granted[0] && granted[0].qos === 128;
-          if (!err && !refused && gen === subscribeGen &&
-              presenceTopics.has(t)) subscribedTopics.add(t);
+          presenceLedger.subscribeDone(t,
+            !err && !refused && gen === subscribeGen &&
+            presenceTopics.has(t));
         });
-      } catch (e) { pendingTopics.delete(t); }
+      } catch (e) { presenceLedger.subscribeDone(t, false); }
     }
-    for (const t of [...subscribedTopics, ...pendingTopics]) {
-      if (desired.has(t)) continue;
-      const wasSubscribed = subscribedTopics.delete(t);
-      pendingTopics.delete(t);
+    for (const r of presenceLedger.removals(desired)) {
       try {
-        client.unsubscribe(t, (err) => {
+        client.unsubscribe(r.topic, (err) => {
           // Broker still holds it: restore the ledger entry so
-          // the next sync retries the unsubscribe.
-          if (err && wasSubscribed && !presenceTopics.has(t))
-            subscribedTopics.add(t);
+          // the next sync retries the unsubscribe (pending topics
+          // included — see createPresenceLedger).
+          if (err) presenceLedger.unsubscribeFailed(
+            r, presenceTopics.has(r.topic));
         });
-      } catch (e) { if (wasSubscribed) subscribedTopics.add(t); }
+      } catch (e) {
+        presenceLedger.unsubscribeFailed(r, presenceTopics.has(r.topic));
+      }
     }
   }
   // Broker reconnect is daemon-owned (reconnectPeriod 0): independent
@@ -986,7 +1021,7 @@ function serve() {
     // Broker-side subscriptions die with the connection: clear
     // subscribed (and invalidate pending callbacks) so reconnect
     // re-subscribes the full desired roster set.
-    subscribedTopics.clear(); pendingTopics.clear(); subscribeGen++;
+    presenceLedger.clear(); subscribeGen++;
     const was = health.brokerConnected || health.subscribed;
     health.onDisconnected(err); syncConnected();
     if (was) console.error(new Date().toISOString() +
@@ -1624,7 +1659,7 @@ if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
-  IPC_MAX_BYTES, createSendGate,
+  IPC_MAX_BYTES, createSendGate, createPresenceLedger,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,

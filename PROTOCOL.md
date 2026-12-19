@@ -636,7 +636,14 @@ and the same boot reconnecting and heartbeating again clears
 suspect. Legacy payloads with no `connId` on either side keep the
 older ts rule; a pair where only one side has a `connId` cannot
 prove same connection and the LWT is rejected.
-Silence past 90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with
+The three intervals must satisfy heartbeat < suspect < offline
+(`MB_PRESENCE_HEARTBEAT_MS`/`MB_PRESENCE_SUSPECT_MS`/
+`MB_PRESENCE_OFFLINE_MS`); a combination that breaks the relation
+falls back as a whole group to 45000/90000/180000 ms with a
+once-per-process warning naming the variables (raw values never
+logged) — raising suspect/offline instead would drag offline
+detection to many minutes when heartbeat is clamped high. Legal
+custom triples are kept. Silence past 90 s (`MB_PRESENCE_SUSPECT_MS`) is suspect/yellow with
 last state kept; past 180 s (`MB_PRESENCE_OFFLINE_MS`) a
 **resident** endpoint (`MB_ENDPOINT=resident`, default) is offline
 with `lastSeen`, while a **mobile** endpoint times out to

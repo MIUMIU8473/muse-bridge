@@ -9,6 +9,7 @@ const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
   readSupervisorStatus, readSupervisorStateFile,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES, createSendGate,
+  createPresenceLedger,
   releaseSupervisorLock } = require('./daemon');
 
 function genKeys(dir, name) {
@@ -1076,6 +1077,36 @@ const run = (args, env, input) => new Promise((resolve) => {
         true);
       assert.strictEqual(fs.statSync(log).size, 0);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  check('presence ledger: pending unsubscribe failure restores for retry', () => {
+    const l = createPresenceLedger();
+    // Topic pending (SUBACK not back), removed, unsubscribe fails:
+    // restored as subscribed so the next sync retries; success
+    // then clears it for good.
+    l.beginSubscribe('t-pending');
+    let [r] = l.removals(new Set());
+    assert.deepStrictEqual(r,
+      { topic: 't-pending', wasSubscribed: false, wasPending: true });
+    l.unsubscribeFailed(r, false);
+    assert.ok(l.subscribed.has('t-pending'));
+    [r] = l.removals(new Set());
+    assert.strictEqual(r.wasSubscribed, true);
+    assert.strictEqual(l.subscribed.size + l.pending.size, 0);
+    // Subscribed topic, unsubscribe fails: restored too.
+    l.beginSubscribe('t-sub'); l.subscribeDone('t-sub', true);
+    [r] = l.removals(new Set());
+    l.unsubscribeFailed(r, false);
+    assert.ok(l.subscribed.has('t-sub'));
+    // Topic back in desired: failure must not restore it for
+    // unsubscribe (no mistaken teardown of a wanted topic).
+    l.clear(); l.beginSubscribe('t-back');
+    [r] = l.removals(new Set());
+    l.unsubscribeFailed(r, true);
+    assert.strictEqual(l.subscribed.size + l.pending.size, 0);
+    // Desired topics are never removals; pending is not re-subscribed.
+    l.beginSubscribe('t-keep');
+    assert.deepStrictEqual(l.removals(new Set(['t-keep'])), []);
+    assert.deepStrictEqual(l.toSubscribe(new Set(['t-keep'])), []);
   });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

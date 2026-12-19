@@ -60,18 +60,42 @@ function endpointFromEnv(env) {
   }
   return 'resident';
 }
+let relationWarned = false;
 function configFromEnv(env = process.env) {
   const int = (name, d) => envInt(env, name, d, { min: 1 });
+  // Clamped to the wire range [1000,300000]: an out-of-range env
+  // value must not crash PresencePublisher construction. 0 and
+  // illegal literals fall back to the default; wire sign/parse
+  // validation stays strict.
+  let heartbeatMs = envInt(env, 'MB_PRESENCE_HEARTBEAT_MS',
+    DEFAULTS.heartbeatMs, { min: 1, clampMin: 1000, clampMax: 300000 });
+  let suspectMs = int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs);
+  let offlineMs = int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs);
+  // Relation guard: heartbeat < suspect < offline must hold, else
+  // suspect is unreachable (offline <= suspect) or fires inside a
+  // normal heartbeat gap (suspect <= heartbeat). Whole group falls
+  // back to defaults — raising suspect/offline instead would drag
+  // offline detection to many minutes when heartbeat is clamped
+  // high. Warn once per process, naming the variables only (raw
+  // values never logged); single-value literal fallback above
+  // already warned on its own, this adds no second warning for it
+  // because defaults satisfy the relation.
+  if (!(heartbeatMs < suspectMs && suspectMs < offlineMs)) {
+    if (!relationWarned) {
+      relationWarned = true;
+      console.error('[env] MB_PRESENCE_HEARTBEAT_MS/MB_PRESENCE_SUSPECT_MS/' +
+        'MB_PRESENCE_OFFLINE_MS 关系不满足 heartbeat<suspect<offline，' +
+        '整组回退默认 45000/90000/180000');
+    }
+    heartbeatMs = DEFAULTS.heartbeatMs;
+    suspectMs = DEFAULTS.suspectMs;
+    offlineMs = DEFAULTS.offlineMs;
+  }
   return {
     enabled: envBool(env, 'MB_PRESENCE', true),
-    // Clamped to the wire range [1000,300000]: an out-of-range env
-    // value must not crash PresencePublisher construction. 0 and
-    // illegal literals fall back to the default; wire sign/parse
-    // validation stays strict.
-    heartbeatMs: envInt(env, 'MB_PRESENCE_HEARTBEAT_MS',
-      DEFAULTS.heartbeatMs, { min: 1, clampMin: 1000, clampMax: 300000 }),
-    suspectMs: int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs),
-    offlineMs: int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs),
+    heartbeatMs,
+    suspectMs,
+    offlineMs,
     endpoint: endpointFromEnv(env),
     // Explicit deployment config only (e.g. system unit sets
     // MB_GUARDIAN_SOURCE=systemd-system); never inferred from

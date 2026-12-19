@@ -148,8 +148,13 @@ t('four config clamps wired (presence/queue/supervisor/broker)', () => {
     require('./keepalive');
   assert.strictEqual(configFromEnv(
     { MB_PRESENCE_HEARTBEAT_MS: '1' }).heartbeatMs, 1000);
+  // Clamp isolated with a legal suspect/offline pair; heartbeat
+  // clamped high alone breaks heartbeat<suspect and the whole
+  // group falls back (batch B relation guard, presence-test).
   assert.strictEqual(configFromEnv(
-    { MB_PRESENCE_HEARTBEAT_MS: '9999999' }).heartbeatMs, 300000);
+    { MB_PRESENCE_HEARTBEAT_MS: '9999999',
+      MB_PRESENCE_SUSPECT_MS: '400000',
+      MB_PRESENCE_OFFLINE_MS: '500000' }).heartbeatMs, 300000);
   assert.strictEqual(configFromEnv(
     { MB_PRESENCE_HEARTBEAT_MS: '0' }).heartbeatMs, 45000);
   assert.strictEqual(configFromEnv(
