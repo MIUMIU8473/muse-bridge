@@ -7,7 +7,8 @@ const { spawn, execFile } = require('child_process');
 const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
   supervisorConfigFromEnv, restartDelayMs,
-  readSupervisorStatus, parseSendArgs } = require('./daemon');
+  readSupervisorStatus, readSupervisorStateFile,
+  parseSendArgs } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -52,6 +53,43 @@ const run = (args, env, input) => new Promise((resolve) => {
       .endsWith(path.join('a', 'daemon.sock')));
   });
 
+  check('readSupervisorStateFile: ENOENT silent, corrupt warns path-only, throttled, resets', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-state-'));
+    const file = path.join(dir, 'daemon-supervisor.json');
+    const logs = [];
+    const log = (m) => logs.push(m);
+    // Missing file is first-run normal: null, no log, no throw.
+    assert.strictEqual(readSupervisorStateFile(file, 'test', log), null);
+    assert.deepStrictEqual(logs, []);
+    // Corrupt: warn once per call site with path, never the content.
+    fs.writeFileSync(file, 'SECRET-CONTENT{');
+    assert.strictEqual(readSupervisorStateFile(file, 'test', log), null);
+    assert.strictEqual(readSupervisorStateFile(file, 'test', log), null);
+    assert.strictEqual(logs.length, 1);
+    assert.ok(logs[0].includes(file) && logs[0].includes('test'), logs[0]);
+    assert.ok(!logs[0].includes('SECRET-CONTENT'), logs[0]);
+    // A different call site warns for itself once.
+    assert.strictEqual(readSupervisorStateFile(file, 'other', log), null);
+    assert.strictEqual(logs.length, 2);
+    // Clean load returns the state and re-arms the warning.
+    fs.writeFileSync(file, JSON.stringify({ totalRestarts: 3 }));
+    assert.strictEqual(
+      readSupervisorStateFile(file, 'test', log).totalRestarts, 3);
+    fs.writeFileSync(file, 'SECRET-CONTENT{');
+    assert.strictEqual(readSupervisorStateFile(file, 'test', log), null);
+    assert.strictEqual(logs.length, 3);
+    // Parseable but unrecognized shape (array/scalar) is corrupt too.
+    fs.writeFileSync(file, '[1,2]');
+    assert.strictEqual(readSupervisorStateFile(file, 'shape', log), null);
+    assert.strictEqual(logs.length, 4);
+    assert.ok(logs[3].includes('InvalidShape'), logs[3]);
+    // Unreadable (a directory): warn with error class, still null.
+    assert.strictEqual(readSupervisorStateFile(dir, 'dir', log), null);
+    assert.strictEqual(logs.length, 5);
+    assert.ok(logs[4].includes(dir), logs[4]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-daemon-test-'));
   const keysDir = path.join(root, 'keys');
   fs.mkdirSync(keysDir, { recursive: true });
@@ -70,8 +108,12 @@ const run = (args, env, input) => new Promise((resolve) => {
     // (regression: it used to be swallowed by catch(e){}).
     MB_AUDIT_FILE: root,
     MB_VISIBILITY_FILE: path.join(root, 'visibility.json'),
+    // Corrupt supervisor state: the health-seed read must warn
+    // (path only) and seed 0, never block daemon startup.
+    MB_SUPERVISOR_STATE: path.join(root, 'daemon-supervisor.json'),
     MB_BROKER_RECONNECT_UNIT_MS: '50' };
   delete env.MB_ROOM;
+  fs.writeFileSync(env.MB_SUPERVISOR_STATE, 'HEALTH-SEED-SECRET{');
 
   const daemon = spawn(process.execPath,
     [path.join(__dirname, 'daemon.js')], { env });
@@ -82,6 +124,15 @@ const run = (args, env, input) => new Promise((resolve) => {
       await new Promise(r => setTimeout(r, 100));
     check('daemon starts and answers ping', () => {
       assert.ok(daemonErr.includes('[daemon]'), daemonErr);
+    });
+    for (let i = 0; i < 30 &&
+      !daemonErr.includes('health 种子'); i++)
+      await new Promise(r => setTimeout(r, 100));
+    check('corrupt supervisor state: health seed warns path-only, daemon still up', () => {
+      assert.ok(daemonErr.includes('supervisor 状态文件损坏/不可读' +
+        '（health 种子，SyntaxError）(' + env.MB_SUPERVISOR_STATE + ')'),
+        daemonErr);
+      assert.ok(!daemonErr.includes('HEALTH-SEED-SECRET'), daemonErr);
     });
     const status = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
     check('status shape + split health (broker down)', () => {
@@ -98,6 +149,7 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(Number.isFinite(h.monotonicMs));
       assert.ok(h.updatedAt);
       assert.strictEqual(h.endpoint, 'resident');
+      assert.strictEqual(h.disconnectCount, 0); // corrupt seed -> 0
     });
     const sent = await run(['send'], env, 'hello daemon');
     check('send with broker down queues (exit 4)', () => {
@@ -263,6 +315,34 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(!('supervisorPid' in st) && !('childPid' in st));
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  check('readSupervisorStatus: ENOENT silent, corrupt warns path-only once', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-corrupt-'));
+    const sock = path.join(dir, 'daemon.sock');
+    const stateFile = path.join(dir, 'daemon-supervisor.json');
+    const logs = [];
+    const origError = console.error;
+    console.error = (m) => logs.push(String(m));
+    try {
+      const missing = readSupervisorStatus(sock, { MB_SUPERVISED: '1' });
+      assert.strictEqual(missing.supervised, true);
+      assert.strictEqual(missing.totalRestarts, null);
+      assert.deepStrictEqual(logs, []); // ENOENT stays silent
+      fs.writeFileSync(stateFile, 'STATUS-SECRET{');
+      const corrupt = readSupervisorStatus(sock, { MB_SUPERVISED: '1' });
+      assert.strictEqual(corrupt.supervised, true);
+      assert.strictEqual(corrupt.totalRestarts, null);
+      assert.strictEqual(logs.length, 1);
+      assert.ok(logs[0].includes(stateFile) &&
+        logs[0].includes('supervisor status'), logs[0]);
+      assert.ok(!logs[0].includes('STATUS-SECRET'), logs[0]);
+      // Presence-heartbeat repeats of the same damage stay throttled.
+      readSupervisorStatus(sock, { MB_SUPERVISED: '1' });
+      assert.strictEqual(logs.length, 1);
+    } finally {
+      console.error = origError;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-supervisor-test-'));
   const keys2 = path.join(root2, 'keys');
   fs.mkdirSync(keys2, { recursive: true });
@@ -275,9 +355,13 @@ const run = (args, env, input) => new Promise((resolve) => {
     MB_QUEUE_FILE: path.join(root2, 'queue.json'),
     MB_DEDUP_FILE: path.join(root2, 'dedup.json'),
     MB_SUPERVISOR_BACKOFF_MS: '50', MB_SUPERVISOR_MAX_BACKOFF_MS: '100',
+    MB_SUPERVISOR_STATE: path.join(root2, 'daemon-supervisor.json'),
     MB_SUPERVISOR_HEARTBEAT_MS: '200' };
   delete senv.MB_ROOM;
   const statePath = path.join(root2, 'daemon-supervisor.json');
+  // Corrupt prior state: supervise seed must warn (path only),
+  // reset counters to 0 and still bring the daemon up.
+  fs.writeFileSync(statePath, 'SUPERVISE-SEED-SECRET{');
   const readState = () => JSON.parse(fs.readFileSync(statePath, 'utf8'));
   const waitFor = async (fn, ms = 8000) => {
     const deadline = Date.now() + ms;
@@ -298,6 +382,15 @@ const run = (args, env, input) => new Promise((resolve) => {
     check('supervised daemon reports supervised=true', () => {
       assert.strictEqual(st1.supervised, true);
       assert.ok(readState().childPid > 0);
+    });
+    assert.ok(await waitFor(() => supErr.includes('supervise 计数种子')),
+      'supervise seed warn: ' + supErr);
+    check('corrupt supervisor state: supervise seed warns path-only, counters reset', () => {
+      assert.ok(supErr.includes('supervisor 状态文件损坏/不可读' +
+        '（supervise 计数种子，SyntaxError）(' + statePath + ')'), supErr);
+      assert.ok(!supErr.includes('SUPERVISE-SEED-SECRET'), supErr);
+      assert.strictEqual(readState().totalRestarts, 0);
+      assert.strictEqual(readState().watchdogRestarts, 0);
     });
     const hb1 = readState().updatedAt;
     await new Promise(r => setTimeout(r, 550));
