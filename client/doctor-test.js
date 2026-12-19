@@ -292,4 +292,15 @@ check('read/stat failures carry cause, not silent (3 spots)', () => {
   assert.ok(!r.out.includes('stat 失败'), r.out);
 });
 
+check('unknown MB_* vars warn by name, known shell vars do not', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_ROOMM: 'muc-3', MB_TOPCI: 'x',
+    MB_UNIT_NAME: 'muc-daemon.service', MB_TEST_RECORD: '' });
+  assert.strictEqual(r.status, 0, r.out); // warn only, never FAIL
+  assert.match(r.out, /warn 未知环境变量 MB_ROOMM/);
+  assert.match(r.out, /warn 未知环境变量 MB_TOPCI/);
+  assert.ok(!r.out.includes('未知环境变量 MB_UNIT_NAME'), r.out);
+  assert.ok(!r.out.includes('未知环境变量 MB_TEST_RECORD'), r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
