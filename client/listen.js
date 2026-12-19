@@ -31,7 +31,7 @@ const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
 const {writeExclusiveDurable}=require('./atomic');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger}=require('./outbox');
-const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
+const {readReceiptsEnabled,pairwiseReadText,ReadTracker,readLogLine}=require('./read');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
 const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
@@ -76,8 +76,9 @@ function onReadReceipt(readId,from){
     if(!readTracker)readTracker=new ReadTracker(
       groupwire.approvedMembers(group)||[],{self});
     const s=readTracker.record(from,readId);
-    console.error('[已读] '+from+' 已读 '+readId+'，群已读人数 '+s.readCount+'/'+s.total);
-  }else console.error('[已读] '+from+' 已读 '+readId);
+    const line=readLogLine(from,readId,{approved:groupwire.approvedMembers(group)||[],count:[s.readCount,s.total]});
+    if(line)console.error(line);
+  }else{const line=readLogLine(from,readId,{approved:peers});if(line)console.error(line);}
 }
 // Persisted dedup (MB_DEDUP_FILE, MB_DEDUP=0 disables): a restarted
 // listener must still suppress replays of already-delivered ids.

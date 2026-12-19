@@ -6,6 +6,7 @@ const c = require('crypto'), fs = require('fs'), os = require('os'), path = requ
 const { spawnSync } = require('child_process');
 const {
   readReceiptsEnabled, readFor, parseReadInner, pairwiseReadText, ReadTracker,
+  readLogLine,
 } = require('./read');
 const { AckTracker } = require('./outbox');
 const {
@@ -114,8 +115,8 @@ test('pairwise: plaintext outer / stale / wrong-from receipts rejected', () => {
   }), false);
   assert.deepEqual(seen, []);
   // parseReadInner unit checks.
-  assert.equal(parseReadInner({ type: 'read', from: 'b', read_id: 'x', ts: now }, { from: 'b' }), 'x');
-  assert.equal(parseReadInner({ type: 'read', from: 'd', read_id: 'x', ts: now }, { from: 'b' }), null);
+  assert.equal(parseReadInner({ type: 'read', from: 'b', read_id: msgId, ts: now }, { from: 'b' }), msgId);
+  assert.equal(parseReadInner({ type: 'read', from: 'd', read_id: msgId, ts: now }, { from: 'b' }), null);
   assert.equal(parseReadInner({ type: 'ack', from: 'b', ack_id: 'x', ts: now }, { from: 'b' }), null);
 });
 
@@ -233,6 +234,29 @@ test('owner: watch silent by default, MB_OWNER_READ=1 receipts, global off wins'
   const sent = ownerSend(loud, 'instruction');
   assert.ok(sent.readTracker);
   assert.deepEqual(sent.readTracker.status(sent.id).pending, ['a', 'b']);
+});
+
+test('read_id UUID only: forged id/from never reach the log', () => {
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  assert.equal(parseReadInner(
+    { from: 'b', type: 'read', read_id: id, ts }, { from: 'b' }), id);
+  for (const bad of ['x\n[已读] forged-marker', 'forged-marker', '', 42])
+    assert.equal(parseReadInner(
+      { from: 'b', type: 'read', read_id: bad, ts }, { from: 'b' }), null);
+  assert.equal(readLogLine('b', 'x\nforged-marker', { approved: ['b'] }), null);
+  const line = readLogLine('evil\nforged-marker', id,
+    { approved: ['b'], count: [1, 2] });
+  assert.ok(!line.includes('forged-marker'), line);
+  assert.ok(line.includes('unknown 已读 ' + id), line);
+  assert.ok(line.includes('群已读人数 1/2'), line);
+  assert.equal(readLogLine('b', id, { approved: ['b'] }),
+    '[已读] b 已读 ' + id);
+  // Guard: all three log sites go through readLogLine.
+  for (const f of ['daemon.js', 'listen.js', 'send.js']) {
+    const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
+    assert.ok(src.includes('readLogLine('), f);
+    assert.ok(!/\[已读\][^\n]*readId/.test(src), f);
+  }
 });
 
 (async () => {
