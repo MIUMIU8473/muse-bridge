@@ -35,6 +35,7 @@ const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
 const groupwire=require('./groupwire');
 const crypto=require('crypto');
 const {envInt:strictEnvInt}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
+if(process.argv.length>3){console.error('错误：listen.js 多余参数：'+process.argv.slice(3).join(' ')+'。用法: node client/listen.js [timeout-seconds]');process.exit(1)}
 const {cliInt}=require('./env-int');const secs=cliInt(process.argv[2]||'240',{min:1,max:86400});if(secs===null){console.error('错误：监听秒数必须是1-86400的整数');process.exit(1)}
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 // Multi-peer pairwise: MB_PEERS allowlist (verify by sender,

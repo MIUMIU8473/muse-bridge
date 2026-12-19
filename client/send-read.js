@@ -20,6 +20,9 @@ const topic = process.env.MB_TOPIC, self = process.env.MB_SELF || 'mua',
   peer = process.env.MB_PEER || 'miumiu';
 const keysDir = keysDirFromEnv();
 const readId = process.argv[2];
+if (process.argv.length > 3) { console.error('错误：send-read.js 多余参数：' +
+  process.argv.slice(3).join(' ') +
+  '。用法: node client/send-read.js <message-id UUID>'); process.exit(1); }
 const _te = require('./topic').topicError(topic); if (_te) { console.error('错误：' + _te); process.exit(1); }
 if (!readId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(readId)) {
   console.error('错误：用法 node client/send-read.js <message-id UUID>');
