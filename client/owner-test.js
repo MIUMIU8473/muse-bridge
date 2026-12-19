@@ -168,6 +168,25 @@ try {
     console.log('ok - loadOwner pub recovery atomic, failure leaves nothing partial');
   } finally { fs.rmSync(dir2, {recursive: true, force: true}); }
 
+  { // unknown CLI flag fails by name instead of silent swallow
+    const {spawnSync} = require('child_process');
+    const run = (args) => spawnSync(process.execPath,
+      [path.join(__dirname, 'owner.js'), ...args],
+      {encoding: 'utf8', input: ''});
+    let r = run(['send', '--allow-sned', '--to', 'mua']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /unknown flag --allow-sned \(did you mean --allow-send\?\)/);
+    r = run(['join', '--keys-dri', dir]);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /unknown flag --keys-dri \(did you mean --keys-dir\?\)/);
+    r = run(['view', '--listen=true']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /--listen is a boolean flag/);
+    r = run(['join', '--name', '--force']);
+    assert.strictEqual(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /--name needs a value/);
+    console.log('ok - owner CLI unknown flag fails by name');
+  }
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});

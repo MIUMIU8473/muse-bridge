@@ -692,16 +692,43 @@ Config (env vars, or owner.config.json — see owner/README.md):
   MB_AUDIT=0      disable audit log
 `;
 
+function suggestFlagName(name, known) {
+  let best = null, bestDist = 3;
+  for (const k of known) {
+    const d = Array.from({ length: k.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= name.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= k.length; j++) {
+        const cur = d[j];
+        d[j] = Math.min(d[j] + 1, d[j - 1] + 1,
+          prev + (name[i - 1] === k[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+    }
+    if (d[k.length] < bestDist) { bestDist = d[k.length]; best = k; }
+  }
+  return best;
+}
 function parseSendArgs(args) {
   const toList = [];
   let group = false;
   const words = [];
+  let literal = false;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--group') {
+    if (!literal && args[i] === '--') {
+      literal = true; // everything after is message body, even --xxx
+    } else if (!literal && args[i] === '--group') {
       group = true;
-    } else if (args[i] === '--to') {
-      if (!args[i + 1]) throw new Error('--to needs a comma-separated member list');
+    } else if (!literal && args[i] === '--to') {
+      if (!args[i + 1] || args[i + 1].startsWith('--'))
+        throw new Error('--to needs a comma-separated member list');
       toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
+    } else if (!literal && args[i].startsWith('--')) {
+      // A mistyped flag (--grup) used to be sent as message body.
+      const hint = suggestFlagName(args[i].slice(2), ['group', 'to']);
+      throw new Error('unknown flag ' + args[i] +
+        (hint ? ' (did you mean --' + hint + '?)' : '') +
+        '; use -- before a body that starts with --, or - for stdin');
     } else {
       words.push(args[i]);
     }
