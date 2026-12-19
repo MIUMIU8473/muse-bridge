@@ -62,7 +62,7 @@ if(!self){
     // EACCES/ENOTDIR is not mistaken for "no keys yet".
     self='mua';
     warn('MB_SELF 未设置且推断失败','读取 keys 目录 '+keysDir+' 失败（'+
-      (inferErr.code||inferErr.message)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
+      require('./broker').brokerErrLabel(inferErr)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
   }else if(inferred.length===1){
     self=inferred[0];
     warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+self+'；正式运行先 source env.sh 或设置 MB_SELF='+self);
@@ -123,7 +123,7 @@ if(peer===self)
       notDir=!fs.statSync(inbox).isDirectory();writable=!notDir}
     catch(e){inboxErr=e}
     ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
-      (inboxErr?'（错误码 '+(inboxErr.code||inboxErr.message)+'）':
+      (inboxErr?'（错误码 '+require('./broker').brokerErrLabel(inboxErr)+'）':
         notDir?'（该路径不是目录）':''));
   }
   if(process.env.MB_ROOM){
@@ -146,7 +146,7 @@ for(const [label,dir] of [['keys 目录',keysDir],
     // ENOENT already named by key/inbox checks; anything else must
     // not silently skip the permission check.
     if(e&&e.code!=='ENOENT')
-      warn(label+' stat 失败','stat '+dir+' 失败（'+(e.code||e.message)+
+      warn(label+' stat 失败','stat '+dir+' 失败（'+require('./broker').brokerErrLabel(e)+
         '），已跳过权限检查；修好路径/权限后重跑 doctor');
   }
   if(st&&st.isDirectory()&&(st.mode&0o077)!==0)
@@ -231,7 +231,7 @@ finally{ // throwaway private keys must not linger on failure either;
   if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}
   catch(e){if(e&&e.code!=='ENOENT')
     warn('doctor throwaway tmp 清理失败',
-      doctorTmpDir+' '+(e.code||e.message)+'，含一次性私钥，请手动删除该目录')}
+      doctorTmpDir+' '+require('./broker').brokerErrLabel(e)+'，含一次性私钥，请手动删除该目录')}
 }
 // Offline queue: opens cleanly, backlog/dead-letter counts, perms.
 // Contents are ciphertext and are never printed.

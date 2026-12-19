@@ -20,7 +20,7 @@ function pick(envVal, home, name) {
     if (e && e.code !== 'ENOENT' && !warnedPick.has(fresh)) {
       warnedPick.add(fresh);
       console.error('警告：读取目录失败 (' + fresh + ')：' +
-        (e.code || e.message) + '，按空目录回退判定');
+        require('./broker').brokerErrLabel(e) + '，按空目录回退判定');
     }
   }
   if (!freshHas && fs.existsSync(legacy)) return legacy;

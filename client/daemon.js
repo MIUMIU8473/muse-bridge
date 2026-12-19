@@ -210,7 +210,7 @@ function pidIsSupervisor(pid) {
 function warnLockUnlink(lockPath, err) {
   if (err && err.code !== 'ENOENT')
     console.error('[supervisor] 锁文件 unlink 失败 (' + lockPath +
-      ')：' + (err.code || err.message));
+      ')：' + require('./broker').brokerErrLabel(err));
 }
 
 // Returns true if this process holds the supervisor lock. A lock left
@@ -246,14 +246,14 @@ function acquireSupervisorLock(lockPath) {
         // (<=30s) is held; older is crash residue and reclaimable, so
         // a persistent read error cannot wedge acquire forever.
         const cause = readErr
-          ? ((readErr.code || readErr.message) || readErr)
+          ? require('./broker').brokerErrLabel(readErr)
           : 'holder 非整数';
         let ageMs;
         try { ageMs = Date.now() - fs.statSync(lockPath).mtimeMs; }
         catch (err) {
           if (err && err.code === 'ENOENT') continue;
           console.error('[supervisor] 锁 stat 失败 (' + lockPath +
-            ')：' + ((err && (err.code || err.message)) || err) +
+            ')：' + require('./broker').brokerErrLabel(err) +
             '，按有人持有不回收');
           return false;
         }
@@ -286,7 +286,7 @@ function releaseSupervisorLock(lockPath) {
     // whose origin acquire-side age reclaim cannot explain: warn.
     if (e && e.code !== 'ENOENT')
       console.error('[supervisor] 释放锁时 holder 读取失败 (' + lockPath +
-        ')：' + (e.code || e.message) + '，锁可能残留');
+        ')：' + require('./broker').brokerErrLabel(e) + '，锁可能残留');
     return;
   }
   if (holder !== process.pid) return;
@@ -640,7 +640,7 @@ function serve() {
   const audit = require('./audit').createAuditLog({});
   let queue = null;
   try { queue = openQueue(process.env, keysDir); }
-  catch (e) { console.error('警告：离线队列不可用：' + e.message); }
+  catch (e) { console.error('警告：离线队列不可用（' + require('./broker').brokerErrLabel(e) + '）'); }
   const readEnabled = readReceiptsEnabled(process.env);
   const dedup = new Dedup(1000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
     { file: process.env.MB_DEDUP_FILE ||

@@ -36,4 +36,19 @@ for (const label of ['读取离线队列失败', '离线队列重发失败']) {
     !line.includes('e.message'), line);
 }
 console.log('ok - listen queue catches log label only, no e.message');
-console.log('broker-test: 4 passed');
+// Queue/group-key state catches in send/listen/daemon: label only.
+for (const [file, labels] of [
+  ['send.js', ['离线队列不可用', '保存群密钥状态失败', '核查离线队列状态失败']],
+  ['listen.js', ['离线队列不可用']],
+  ['daemon.js', ['离线队列不可用']],
+]) {
+  const src = require('fs').readFileSync(
+    require('path').join(__dirname, file), 'utf8');
+  for (const label of labels) {
+    const line = src.split('\n').find((l) => l.includes(label));
+    assert.ok(line && line.includes('brokerErrLabel(e)') &&
+      !line.includes('e.message'), file + ': ' + line);
+  }
+}
+console.log('ok - queue/group-key catches log label only, no e.message');
+console.log('broker-test: 5 passed');

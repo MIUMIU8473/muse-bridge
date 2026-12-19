@@ -57,7 +57,7 @@ else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误�
 let queue=null;
 try{
   queue=openQueue(process.env,keysDir);
-}catch(e){console.error('警告：离线队列不可用（'+e.message+'），本次监听不重发队列消息');queue=null}
+}catch(e){console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），本次监听不重发队列消息');queue=null}
 function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
   return JSON.stringify({from:self,id,ts,text:encryptText(inner,keysForPeer(keys,d.from),self,d.from,{id,ts})})}

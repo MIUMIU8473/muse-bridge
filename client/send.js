@@ -87,13 +87,13 @@ try{
     queued=true;
   }
 }catch(e){
-  console.error('警告：离线队列不可用（'+e.message+'），改为直接发送，失败不入队');
+  console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），改为直接发送，失败不入队');
   queue=null;queued=false;
 }
 // Persist the (possibly rotated) ring only after the distribution is
 // queued, so a crash cannot advance the epoch while losing it. In
 // direct mode this still happens before publishing.
-if(group){try{groupwire.save(group)}catch(e){console.error('警告：保存群密钥状态失败：'+e.message)}}
+if(group){try{groupwire.save(group)}catch(e){console.error('警告：保存群密钥状态失败（'+require('./broker').brokerErrLabel(e)+'）')}}
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),opts);
@@ -120,7 +120,7 @@ function finish(acked,reason,fatal){
       const dead=queue.deadLetters().some(i=>i.id===mainId);
       if(!stillQueued&&!dead)acked=true;
       if(dead)queued=false;
-    }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告：'+e.message)}
+    }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告（'+require('./broker').brokerErrLabel(e)+'）')}
   }
   try{client.end(true)}catch(e){}
   if(acked){console.log('acked');process.exit(0)}

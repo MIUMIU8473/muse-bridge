@@ -18,7 +18,7 @@ const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms
 // A lock that cannot be unlinked blocks every queue op; ENOENT means
 // already gone, anything else warns path + error code, never payload.
 const warnLockUnlink=(log,lock,err)=>{ if(err&&err.code!=='ENOENT')
-  log('警告：离线队列锁文件 unlink 失败 ('+lock+')：'+(err.code||err.message)); };
+  log('警告：离线队列锁文件 unlink 失败 ('+lock+')：'+require('./broker').brokerErrLabel(err)); };
 
 class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
