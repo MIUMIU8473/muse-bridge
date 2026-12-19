@@ -145,6 +145,23 @@ try{
   assert.strictEqual(new OfflineQueue(lockFile).size,1);
   ok('stale lock broken, fresh lock times out');
 
+  // chmod failure before rename: logged with context, no throw,
+  // item still lands.
+  const chmodFile=path.join(dir,'queue-chmod.json');
+  const lines=[];
+  const chmodQ=new OfflineQueue(chmodFile,{log:(s)=>lines.push(String(s))});
+  const realChmod=fs.chmodSync;
+  fs.chmodSync=()=>{throw Object.assign(
+    new Error('operation not permitted'),{code:'EPERM'});};
+  try{ chmodQ.enqueue({text:'cipher-k'},{id:'k1'}); }
+  finally{ fs.chmodSync=realChmod; }
+  assert.strictEqual(lines.length,1);
+  assert.match(lines[0],/离线队列文件 chmod 0600 失败/);
+  assert.ok(lines[0].includes(chmodFile),lines[0]);
+  assert.ok(!lines[0].includes('cipher-k'),lines[0]);
+  assert.strictEqual(chmodQ.size,1);
+  ok('chmod failure logs with context, enqueue still lands');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

@@ -32,6 +32,8 @@ class Dedup{
     this._saveErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态落盘失败，重启后重放抑制可能失效 ('+
       this.file+')：',log);
+    this._chmodErrorLog=makeSameErrorLogger(
+      '警告：Dedup 状态文件 chmod 0600 失败 ('+this.file+')：',log);
     this.seen=new Map();this._load();
   }
   _prune(){
@@ -60,8 +62,14 @@ class Dedup{
     if(!this.file)return;
     try{
       fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
-      const tmp=this.file+'.tmp-'+process.pid;
+      const tmp=this.file+'.tmp-'+process.pid+'-'+
+        crypto.randomBytes(6).toString('hex');
       fs.writeFileSync(tmp,JSON.stringify([...this.seen]),{mode:0o600});
+      // chmod before rename: a pre-planted wide tmp/symlink target must
+      // not land wide. Failure logs with context, never throws and
+      // never carries ids; delivery must not block on dedup hygiene.
+      try{fs.chmodSync(tmp,0o600);this._chmodErrorLog.reset();}
+      catch(e){this._chmodErrorLog(e);}
       fs.renameSync(tmp,this.file);
       this._saveErrorLog.reset();
     }catch(e){this._saveErrorLog(e);/* best-effort; delivery must not block */}

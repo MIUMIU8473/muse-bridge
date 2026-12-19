@@ -128,5 +128,18 @@ check('corrupt lines + invalid ts logged with count before write-back drop', () 
   assert.strictEqual(fs.readFileSync(f4, 'utf8'), damaged);
 });
 
+check('pre-planted pid-tmp symlink/wide tmp not followed (random suffix)', () => {
+  const f5 = path.join(tmp, 'audit-symlink.jsonl');
+  const victim = path.join(tmp, 'victim.txt');
+  fs.writeFileSync(victim, 'original');
+  fs.symlinkSync(victim, f5 + '.tmp-' + process.pid);
+  const log = createAuditLog({ file: f5, retentionDays: 30 });
+  log.record({ type: 'owner-view', actor: 'owner' }, NOW);
+  assert.strictEqual(fs.readFileSync(victim, 'utf8'), 'original',
+    'symlink target untouched');
+  assert.strictEqual(fs.statSync(f5).mode & 0o777, 0o600);
+  assert.strictEqual(log.list(NOW).length, 1);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`audit-test: ${passed} passed`);

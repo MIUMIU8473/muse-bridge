@@ -171,6 +171,27 @@ test('persistence: save/load roundtrip, 0600, transition keys survive restart', 
   }
 });
 
+test('persistence: chmod failure throws before rename, old ring untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-group-chmod-'));
+  try {
+    const file = path.join(dir, 'room1-group.json');
+    const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+    apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+      members: xPubs('a', 'b'), reason: 'init' }), 'b');
+    rb.save(file);
+    const before = fs.readFileSync(file, 'utf8');
+    const realChmod = fs.chmodSync;
+    fs.chmodSync = () => { throw Object.assign(
+      new Error('operation not permitted'), { code: 'EPERM' }); };
+    try { assert.throws(() => rb.save(file), /operation not permitted/); }
+    finally { fs.chmodSync = realChmod; }
+    assert.equal(fs.readFileSync(file, 'utf8'), before,
+      'old ring file unchanged');
+    assert.deepEqual(fs.readdirSync(dir), ['room1-group.json'],
+      'no tmp with key material left behind');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('persistence: corrupt ring fields rejected clearly', () => {
   const k = Buffer.alloc(32).toString('base64');
   const base = { v: 1, room: 'room1', keys: { 1: k }, currentEpoch: 1, members: ['a'] };

@@ -219,9 +219,17 @@ async function supervise(env = process.env) {
   const persist = () => {
     state.updatedAt = new Date().toISOString();
     try {
-      const tmp = paths.state + '.tmp-' + process.pid;
+      const tmp = paths.state + '.tmp-' + process.pid + '-' +
+        crypto.randomBytes(6).toString('hex');
       fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
         { mode: 0o600 });
+      // chmod before rename; failure logs with context, state still
+      // lands (supervisor must not die on hygiene).
+      try { fs.chmodSync(tmp, 0o600); }
+      catch (e) {
+        console.error('[supervisor] 状态文件 chmod 0600 失败 (' +
+          paths.state + ')：' + e.message);
+      }
       fs.renameSync(tmp, paths.state);
     } catch (e) {
       console.error('[supervisor] 状态落盘失败：' + e.message);

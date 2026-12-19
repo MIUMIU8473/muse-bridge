@@ -16,6 +16,7 @@
 // carry only scope/switch/time metadata, no body) so the owner sees
 // both the opening and the closing; body traffic follows the switch.
 const fs = require('fs'), os = require('os'), path = require('path');
+const crypto = require('crypto');
 const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
@@ -79,7 +80,8 @@ function loadVisibilityState(file, opts = {}) {
 }
 function saveVisibilityState(file, state) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = file + '.tmp-' + process.pid;
+  const tmp = file + '.tmp-' + process.pid + '-' +
+    crypto.randomBytes(6).toString('hex');
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
     { mode: 0o600 });
   // chmod before rename (see audit.js): a pre-existing wide tmp must
