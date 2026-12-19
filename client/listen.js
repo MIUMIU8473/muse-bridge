@@ -29,6 +29,7 @@ const visibility=require('./visibility');
 const {validateEnvelope,maxAgeFromEnv,innerMaxAgeFromEnv,requireBindingFromEnv}=require('./envelope');
 const {keysDirFromEnv,inboxFromEnv}=require('./paths');
 const {Dedup}=require('./reliability');
+const {writeExclusiveDurable}=require('./atomic');
 const {AckTracker,flushQueue,openQueue,makePublish,nextFlushDelayMs,makeSameErrorLogger}=require('./outbox');
 const {readReceiptsEnabled,pairwiseReadText,ReadTracker}=require('./read');
 const groupwire=require('./groupwire');
@@ -187,7 +188,8 @@ function deliver(from,plain,makeAck,makeRead){
   const name=group?`${from}-group-${group.room}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
     :`${from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
   fs.mkdirSync(inbox,{recursive:true,mode:0o700});
-  fs.writeFileSync(path.join(inbox,name),plain+'\n',{mode:0o600,flag:'wx'});
+  // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
+  writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
   console.log(name);
   // ACK first, then the read receipt (§5.1) when enabled; exit after
   // both publish callbacks (bounded by the 5 s safety timer).

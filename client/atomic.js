@@ -66,6 +66,27 @@ function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
   return tmp;
 }
 
+// Durable exclusive write at the final path (inbox delivery): 'wx'
+// refuses an existing file, contents are fsynced before return so a
+// caller that ACKs after this returns cannot lose the message to a
+// crash between ACK and flush. Failure after creation removes the
+// partial file and rethrows (no ACK, sender retries); an EEXIST
+// leaves the existing file untouched.
+function writeExclusiveDurable(file, data, mode = 0o600) {
+  const fd = fs.openSync(file, 'wx', mode);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+  } catch (e) {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(file); } catch {}
+    throw e;
+  }
+  return file;
+}
+
 module.exports = {
   writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
+  writeExclusiveDurable,
 };

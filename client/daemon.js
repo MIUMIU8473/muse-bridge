@@ -66,7 +66,8 @@ const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
-const { writeTmpExclusiveDurable } = require('./atomic');
+const { writeTmpExclusiveDurable, writeExclusiveDurable } =
+  require('./atomic');
 
 function socketPathFromEnv(env = process.env) {
   if (env.MB_DAEMON_SOCKET) return env.MB_DAEMON_SOCKET;
@@ -813,8 +814,9 @@ function serve() {
       ? `${from}-group-${groupRoom}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
       : `${from}-realtime-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`;
     fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(inbox, name), plain + '\n',
-      { mode: 0o600, flag: 'wx' });
+    // fsync before the ACK that follows: an ACKed message must
+    // survive a crash, or the sender drops it from its queue.
+    writeExclusiveDurable(path.join(inbox, name), plain + '\n', 0o600);
     received++;
     console.error('[daemon] 收到消息 ' + name);
     return name;
