@@ -29,9 +29,9 @@ const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./ou
 const groupwire=require('./groupwire');
 const {ReadTracker}=require('./read');
 const {keysDirFromEnv}=require('./paths');
-const t0=Date.now(),timing=process.env.MB_TIMING==='1';
+const t0=Date.now();
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
-const {envInt:strictEnvInt}=require('./env-int');const envInt=(name,d)=>strictEnvInt(process.env,name,d,{min:1});
+const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d)=>strictEnvInt(process.env,name,d,{min:1});const timing=envBool(process.env,'MB_TIMING',false);
 const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
 let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
 if(!peers.includes(peer))peers.unshift(peer);
