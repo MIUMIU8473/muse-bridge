@@ -299,7 +299,7 @@ function handleGroup(d){
     return;
   }
   if(wasDuplicate){
-    const entry={acked:true,read:readEnabled};
+    const entry={acked:true,read:false}; // backfill ack only
     dupGate.record(d.id,d.from,d.text,entry);
     replyGroupDuplicate(d,entry);
     failLog.reset('listen-group|');

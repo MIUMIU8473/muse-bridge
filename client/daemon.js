@@ -1210,7 +1210,9 @@ function serve() {
     if (wasDuplicate) {
       // Verified duplicate (digest miss / restart): reply only,
       // never re-deliver; backfill the digest entry first.
-      const entry = { acked: true, read: readEnabled };
+      // Backfill ack only: a read receipt the original delivery
+      // may never have sent must not be invented here.
+      const entry = { acked: true, read: false };
       dupGate.record(d.id, d.from, d.text, entry);
       replyGroupDuplicate(d, entry);
       failLog.reset('daemon-group|');
