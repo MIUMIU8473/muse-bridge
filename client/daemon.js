@@ -44,6 +44,10 @@
 //                                    bound+decrypted, false = verified
 //                                    but unbound/mismatched/expired)
 //   node client/daemon.js stop       ask the daemon to exit
+//   node client/daemon.js presence <state> [blockedReason]
+//                                    set own presence via IPC
+//   node client/daemon.js visibility on|off|status [peer]
+//                                    owner-visibility switch / status
 //   echo msg | node client/daemon.js send [--autostart]
 //                                    send via daemon; prints
 //                                    acked/queued/no-ack like send.js
@@ -1306,12 +1310,33 @@ function parseSendArgs(args) {
   return out;
 }
 
+// Full usage, named in every extra-argument failure so a mistyped
+// invocation (e.g. `stop` followed by a comment-like token) fails
+// loudly instead of silently running the subcommand.
+const DAEMON_USAGE = '用法: node client/daemon.js [supervise|ping|status|stop' +
+  '|presence ready|working|blocked|transport-only [blockedReason]' +
+  '|visibility on|off|status [peer]' +
+  '|send [--autostart] [--group] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
+// Extra positional arguments are an error, never silently dropped:
+// checked before any action (in particular before supervise starts
+// a supervisor/serve process or stop reaches a running daemon).
+function rejectExtraArgs(cmd, extra) {
+  if (!extra.length) return;
+  console.error('错误：daemon.js ' + cmd + ' 多余参数：' +
+    extra.join(' ') + '。' + DAEMON_USAGE);
+  process.exit(1);
+}
+
 async function cli() {
   const cmd = process.argv[2];
   const socketPath = socketPathFromEnv();
   if (!cmd) return serve();
-  if (cmd === 'supervise') process.exit(await supervise());
+  if (cmd === 'supervise') {
+    rejectExtraArgs(cmd, process.argv.slice(3));
+    process.exit(await supervise());
+  }
   if (cmd === 'ping' || cmd === 'status' || cmd === 'stop') {
+    rejectExtraArgs(cmd, process.argv.slice(3));
     try {
       const r = await request(socketPath, { cmd }, 5000);
       console.log(JSON.stringify(r));
@@ -1321,6 +1346,7 @@ async function cli() {
     }
   }
   if (cmd === 'presence') {
+    rejectExtraArgs(cmd, process.argv.slice(5));
     const state = process.argv[3];
     if (!state) { console.error('用法: daemon.js presence ready|working|blocked|transport-only [blockedReason]'); process.exit(1); }
     const r = await request(socketPath, { cmd: 'presence', state,
@@ -1328,6 +1354,7 @@ async function cli() {
     console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
   }
   if (cmd === 'visibility') {
+    rejectExtraArgs(cmd, process.argv.slice(5));
     const arg = process.argv[3];
     if (arg === 'status' || !arg) {
       const r = await request(socketPath, { cmd: 'status' }, 5000);
@@ -1378,7 +1405,7 @@ async function cli() {
     if (r.queued) { console.log('queued'); process.exit(4); }
     console.log('no-ack'); process.exit(4);
   }
-  console.error('用法: node client/daemon.js [supervise|ping|status|stop|send [--autostart] [--group] [--rotate init|join|leave|periodic|compromise]]');
+  console.error(DAEMON_USAGE);
   process.exit(1);
 }
 
@@ -1389,4 +1416,4 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
-  parseSendArgs };
+  parseSendArgs, DAEMON_USAGE };

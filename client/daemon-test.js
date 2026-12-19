@@ -47,6 +47,46 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
   });
 
+  // Extra positional args must fail naming the extra token + full
+  // usage (incl. presence/visibility), before any action: supervise
+  // must not start a supervisor/serve process, stop must not reach
+  // a daemon. run() resolving at all proves supervise exited.
+  const extraDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-daemon-extra-'));
+  const extraEnv = { ...process.env,
+    MB_DAEMON_SOCKET: path.join(extraDir, 'daemon.sock'),
+    MB_SUPERVISOR_STATE: path.join(extraDir, 'daemon-supervisor.json') };
+  const extraRuns = {};
+  for (const [name, args] of Object.entries({
+    ping: ['ping', 'bogus-extra'],
+    status: ['status', 'bogus-extra'],
+    stop: ['stop', 'bogus-extra'],
+    supervise: ['supervise', 'bogus-extra'],
+    presence: ['presence', 'ready', 'reason', 'bogus-extra'],
+    visibility: ['visibility', 'status', 'peer', 'bogus-extra'],
+    unknown: ['bogus-cmd'],
+  })) extraRuns[name] = await run(args, extraEnv);
+  check('CLI extra args: fail naming token + full usage, supervise starts nothing', () => {
+    for (const name of ['ping', 'status', 'stop', 'supervise',
+      'presence', 'visibility']) {
+      const r = extraRuns[name];
+      assert.strictEqual(r.code, 1, name + ': ' + r.stdout + r.stderr);
+      assert.ok(r.stderr.includes('多余参数：bogus-extra'),
+        name + ': ' + r.stderr);
+      assert.ok(r.stderr.includes('presence ready|working|blocked'),
+        name + ': ' + r.stderr);
+      assert.ok(r.stderr.includes('visibility on|off|status'),
+        name + ': ' + r.stderr);
+    }
+    assert.strictEqual(extraRuns.unknown.code, 1);
+    assert.ok(extraRuns.unknown.stderr.includes('presence ready|working|blocked'));
+    assert.ok(extraRuns.unknown.stderr.includes('visibility on|off|status'));
+    // No supervisor/serve was started by the rejected supervise:
+    // neither its state file nor a daemon socket appeared.
+    assert.ok(!fs.existsSync(extraEnv.MB_SUPERVISOR_STATE));
+    assert.ok(!fs.existsSync(extraEnv.MB_DAEMON_SOCKET));
+    fs.rmSync(extraDir, { recursive: true, force: true });
+  });
+
   check('supervisor lock: close failure keeps lock, write failure cleans', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-lock-'));
     try {
