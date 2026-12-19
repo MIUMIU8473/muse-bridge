@@ -401,7 +401,7 @@ function handleGroupEnvelope(ctx, d) {
     const readId = parseReadInner(inner,
       { from: d.from, maxAgeMs: maxAgeFromEnv() });
     if (readId) return { kind: 'read', from: d.from, read_id: readId };
-    throw new Error('不合法或已过期的群 ' + inner.type + ' 控制消息，不回 ACK');
+    throw new Error('不合法或已过期的群控制消息（type 字段），不回 ACK');
   }
   return { kind: 'msg', from: d.from, plain };
 }

@@ -245,6 +245,27 @@ test('persistence: corrupt ring fields rejected clearly', () => {
   assert.equal(fs.readFileSync(file, 'utf8'), corrupt);
 });
 
+
+test('peer enum errors name field only, raw values not echoed', () => {
+  const ra = new GroupKeyRing('room1');
+  let err = null;
+  try {
+    rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+      members: xPubs('a'), reason: 'pasted-secret-reason' });
+  } catch (e) { err = e; }
+  assert.ok(err && /invalid rotation reason/.test(err.message),
+    err && err.message);
+  assert.ok(!err.message.includes('pasted-secret'), err.message);
+  err = null;
+  try {
+    recv(ra, 'payload=' + JSON.stringify(
+      { v: 1, kind: 'pasted-secret-kind', sig_b64: 'AAAA' }));
+  } catch (e) { err = e; }
+  assert.ok(err && /unexpected payload kind/.test(err.message),
+    err && err.message);
+  assert.ok(!err.message.includes('pasted-secret'), err.message);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

@@ -47,7 +47,7 @@ function parseSigned(text, senderEd25519Pem, kind) {
   if (i < 0) throw new Error('plaintext rejected: encrypted payload required');
   let p; try { p = JSON.parse(text.slice(i + 8).trim()); } catch (e) { throw new Error('invalid payload JSON'); }
   if (!p || p.v !== 1) throw new Error('unsupported payload version');
-  if (p.kind !== kind) throw new Error('unexpected payload kind: ' + p.kind);
+  if (p.kind !== kind) throw new Error('unexpected payload kind');
   if (typeof p.sig_b64 !== 'string' || Buffer.from(p.sig_b64, 'base64').length !== 64)
     throw new Error('invalid signature length');
   const { sig_b64, ...unsigned } = p;
@@ -197,7 +197,7 @@ class GroupKeyRing {
 // signing key (the caller supplies that key, as elsewhere in §4).
 function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now = Date.now(), id }) {
   checkName(from);
-  if (!REASONS.includes(reason)) throw new Error('invalid rotation reason: ' + reason);
+  if (!REASONS.includes(reason)) throw new Error('invalid rotation reason');
   const names = Object.keys(members || {});
   if (!names.length) throw new Error('rotation needs at least one member');
   names.forEach(checkName);
@@ -224,7 +224,7 @@ function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now 
   if (expectFrom && p.from !== expectFrom) throw new Error('group-key from mismatch');
   checkBinding(
     { mid: p.mid, mts: p.ts }, { expectId, requireBinding, maxAgeMs, now });
-  if (!REASONS.includes(p.reason)) throw new Error('invalid rotation reason: ' + p.reason);
+  if (!REASONS.includes(p.reason)) throw new Error('invalid rotation reason');
   if (!Array.isArray(p.members) || !p.members.length) throw new Error('group-key missing members');
   p.members.forEach(checkName);
   if (!p.wraps || typeof p.wraps !== 'object') throw new Error('group-key missing wraps');

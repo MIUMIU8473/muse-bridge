@@ -214,4 +214,12 @@ check('fsync failure removes tmp, old state untouched', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+
+check('invalid scope error names field only, raw value not echoed', () => {
+  let err = null;
+  try { v.normalizeScope('pasted-secret-scope'); } catch (e) { err = e; }
+  assert.ok(err && /invalid scope/.test(err.message), err && err.message);
+  assert.ok(!err.message.includes('pasted-secret'), err.message);
+});
+
 console.log(`visibility-test: ${n} passed`);

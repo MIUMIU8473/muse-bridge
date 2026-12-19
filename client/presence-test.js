@@ -460,4 +460,20 @@ check('illegal MB_ENDPOINT/MB_GUARDIAN_SOURCE warn named, values not logged', ()
   assert.ok(!errs.join('\n').includes('pasted-secret'), errs.join('\n'));
 });
 
+
+check('peer enum errors name field only, raw values not echoed', () => {
+  const base = { v: 1, kind: 'presence', from: 'mua', room: null,
+    state: 'ready', bootId: 'b1', seq: 1, ts: new Date(T0).toISOString() };
+  for (const [patch, re] of [
+    [{ state: 'pasted-secret-state' }, /invalid presence state/],
+    [{ guardianSource: 'pasted-secret-gs' }, /invalid guardianSource/],
+  ]) {
+    let err = null;
+    try { parsePresence(JSON.stringify({ ...base, ...patch }), pub); }
+    catch (e) { err = e; }
+    assert.ok(err && re.test(err.message), err && err.message);
+    assert.ok(!err.message.includes('pasted-secret'), err.message);
+  }
+});
+
 console.log(`presence-test: ${n} passed`);

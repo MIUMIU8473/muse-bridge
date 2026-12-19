@@ -160,7 +160,7 @@ function guardianSourceFromEnv(env) {
 function normalizeGuardianSource(v) {
   if (v === null || v === undefined) return null;
   if (GUARDIAN_SOURCES.includes(v)) return v;
-  throw new Error('invalid guardianSource: ' + v);
+  throw new Error('invalid guardianSource');
 }
 
 function normalizeEndpoint(v) {
@@ -260,7 +260,7 @@ function signPresence(fields, selfEdPem) {
     lwt: !!fields.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
-    throw new Error('invalid presence state: ' + obj.state);
+    throw new Error('invalid presence state');
   if (obj.state === 'blocked' && !obj.blockedReason)
     throw new Error('blocked presence requires blockedReason');
   obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem)
@@ -281,7 +281,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if ((p.room || null) !== (opts.room || null))
     throw new Error('presence room mismatch');
   if (!PRESENCE_STATES.includes(p.state))
-    throw new Error('invalid presence state: ' + p.state);
+    throw new Error('invalid presence state');
   normalizeBlockedReason(p.state, p.blockedReason);
   normalizeQueuePending(p.queuePending);
   if (typeof p.bootId !== 'string' || !p.bootId)
