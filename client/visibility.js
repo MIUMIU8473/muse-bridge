@@ -16,7 +16,7 @@
 // carry only scope/switch/time metadata, no body) so the owner sees
 // both the opening and the closing; body traffic follows the switch.
 const fs = require('fs'), os = require('os'), path = require('path');
-const { writeTmpExclusive } = require('./atomic');
+const { writeTmpExclusiveDurable } = require('./atomic');
 const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
@@ -80,7 +80,9 @@ function loadVisibilityState(file, opts = {}) {
 }
 function saveVisibilityState(file, state) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = writeTmpExclusive(file,
+  // Durable tmp (wx+fsync): crash cannot land a torn state file;
+  // any failure removes the tmp and leaves the old file untouched.
+  const tmp = writeTmpExclusiveDurable(file,
     JSON.stringify(state, null, 2) + '\n', 0o600);
   // chmod before rename (see audit.js): a pre-existing wide tmp must
   // not land at the final path wide; failure logs with context
@@ -91,7 +93,11 @@ function saveVisibilityState(file, state) {
     console.error('警告：visibility 文件 chmod 0600 失败 (' + file +
       ')：' + e.message);
   }
-  fs.renameSync(tmp, file);
+  try { fs.renameSync(tmp, file); }
+  catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
 }
 function ownerVisibleFor(state, peer, env = process.env) {
   const raw = env.MB_OWNER_VISIBLE;
