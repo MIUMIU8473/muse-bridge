@@ -26,6 +26,31 @@ function envInt(env, name, fallback, opts = {}) {
   // requires the exact string, anything else fails closed.
   if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) { warn(); return fallback; }
   const n = Number(raw);
+  // Clamp bounds (clampMin/clampMax): a legal positive integer
+  // outside the bound is pulled to it, not rejected — config
+  // typos must not crash the daemon or overflow a timer. Zero
+  // keeps its per-field meaning first: allowZero fields return 0
+  // (disabled), min>0 fields fall back to the default; zero is
+  // never clamped up. Negatives are not legal literals and fall
+  // back above. Clamp check precedes the safe/max rejection so
+  // absurd magnitudes clamp instead of falling back. Warn once
+  // per variable+raw, naming the variable and clamped value only.
+  if (n === 0) {
+    if (opts.allowZero) return 0;
+    if (min > 0) { warn(); return fallback; }
+  }
+  const warnClamp = (clamped) => {
+    const key = 'clamp:' + name + '=' + String(raw) + '->' + clamped;
+    if (warned.has(key)) return;
+    warned.add(key);
+    console.error(`[env] ${name} 超出允许范围，已钳制为 ${clamped}`);
+  };
+  if (opts.clampMin !== undefined && n < opts.clampMin) {
+    warnClamp(opts.clampMin); return opts.clampMin;
+  }
+  if (opts.clampMax !== undefined && n > opts.clampMax) {
+    warnClamp(opts.clampMax); return opts.clampMax;
+  }
   if (!Number.isSafeInteger(n) || n < min || n > max) { warn(); return fallback; }
   return n;
 }

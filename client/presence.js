@@ -64,7 +64,12 @@ function configFromEnv(env = process.env) {
   const int = (name, d) => envInt(env, name, d, { min: 1 });
   return {
     enabled: envBool(env, 'MB_PRESENCE', true),
-    heartbeatMs: int('MB_PRESENCE_HEARTBEAT_MS', DEFAULTS.heartbeatMs),
+    // Clamped to the wire range [1000,300000]: an out-of-range env
+    // value must not crash PresencePublisher construction. 0 and
+    // illegal literals fall back to the default; wire sign/parse
+    // validation stays strict.
+    heartbeatMs: envInt(env, 'MB_PRESENCE_HEARTBEAT_MS',
+      DEFAULTS.heartbeatMs, { min: 1, clampMin: 1000, clampMax: 300000 }),
     suspectMs: int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs),
     offlineMs: int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs),
     endpoint: endpointFromEnv(env),

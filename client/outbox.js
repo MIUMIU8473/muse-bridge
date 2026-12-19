@@ -35,6 +35,13 @@ const DEFAULT_MAX_RETRIES = 100;
 function positiveInt(env, name, fallback) {
   return envInt(env, name, fallback, { min: 1 });
 }
+// Shared by daemon+listen: poll interval clamped [250,300000]
+// (1ms busy-loop and timer overflow both impossible), literal 0
+// keeps its documented meaning: polling disabled.
+function queuePollMsFromEnv(env = process.env) {
+  return envInt(env, 'MB_QUEUE_POLL_MS', 5000,
+    { clampMin: 250, clampMax: 300000, allowZero: true });
+}
 
 function queueEnabled(env = process.env) { return envBool(env, 'MB_QUEUE', true); }
 
@@ -258,6 +265,6 @@ function makeSameErrorLogger(prefix, log = console.error) {
 module.exports = {
   AckTracker, flushQueue, enqueueMessage, isQueuedMessage, makePublish,
   openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
-  makeSameErrorLogger,
+  makeSameErrorLogger, queuePollMsFromEnv,
   DEFAULT_MAX_RETRIES,
 };
