@@ -146,10 +146,25 @@ function validatePublicKeys(obj, label) {
 }
 
 function writeFileAtomic(file, data, mode) {
-  const tmp = file + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, data, { mode });
+  // Random suffix: a predictable tmp name can be pre-planted as a
+  // symlink so the write lands elsewhere; 'wx' refuses any existing
+  // tmp outright instead of following it.
+  const tmp = file + '.tmp-' + process.pid + '-' +
+    c.randomBytes(6).toString('hex');
+  fs.writeFileSync(tmp, data, { mode, flag: 'wx' });
+  // chmod BEFORE rename and keep throwing: this writes private keys
+  // and config, so a wide landing is worse than a failed write. On
+  // failure the old file is untouched and the tmp is removed.
+  if (mode !== undefined) {
+    try { fs.chmodSync(tmp, mode); }
+    catch (e) {
+      console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
+        file + ')，不降级落盘，旧文件不动：' + e.message);
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
+  }
   fs.renameSync(tmp, file);
-  if (mode !== undefined) fs.chmodSync(file, mode);
 }
 
 function publicKeysPath(dir, id) {
@@ -557,6 +572,7 @@ function cmdVerifyStatus(opts) {
 
 // ---------- main ----------
 
+if (require.main === module) {
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
   usage();
@@ -572,3 +588,6 @@ try {
 } catch (e) {
   fail(e.message);
 }
+}
+
+module.exports = { writeFileAtomic };

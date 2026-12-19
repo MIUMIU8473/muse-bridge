@@ -8,7 +8,7 @@ const c = require('crypto'), fs = require('fs'), os = require('os'), path = requ
 const { spawnSync } = require('child_process');
 const {
   openGroup, prepareGroupSend, handleGroupEnvelope,
-  groupAckText, groupAckId, peekGroupPayload,
+  groupAckText, groupAckId, peekGroupPayload, refresh, save,
 } = require('./groupwire');
 const { AckTracker } = require('./outbox');
 const { OfflineQueue } = require('./queue');
@@ -246,6 +246,41 @@ test('send.js group mode without key/rotation fails before queueing', () => {
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /还没有群密钥/);
   assert.ok(!fs.existsSync(queueFile));
+});
+
+test('corrupt ring: refresh/save log with path, no key material, throttled', () => {
+  const a = openGroup({ MB_ROOM: 'room-corrupt' },
+    { keysDir: keysDirs.a, self: 'a' });
+  prepareGroupSend(a, '', { rotate: 'init', members: ['a', 'b'] });
+  const epoch = a.ring.currentEpoch;
+  assert.ok(epoch >= 1);
+  // Corrupt the ring file with marker "key material" inside.
+  const marker = 'SECRET-EPOCH-KEY-MARKER';
+  fs.writeFileSync(a.file, '{"keys":"' + marker + '",broken');
+  const lines = [], realErr = console.error;
+  console.error = (m) => lines.push(String(m));
+  try {
+    assert.equal(refresh(a), false, 'refresh keeps in-memory state');
+    assert.equal(refresh(a), false);
+    assert.equal(a.ring.currentEpoch, epoch, 'memory ring untouched');
+    assert.equal(lines.length, 1, 'same corrupt error throttled to one line');
+    assert.ok(lines[0].includes(a.file), 'log carries path');
+    assert.ok(!lines[0].includes(marker), 'log carries no key material');
+    // save logs before overwriting the corrupt file, then rewrites.
+    assert.equal(save(a), true);
+    assert.equal(lines.length, 2, 'save overwrite is not silent');
+    assert.ok(lines[1].includes(a.file));
+    assert.ok(!lines[1].includes(marker));
+    const disk = JSON.parse(fs.readFileSync(a.file, 'utf8'));
+    assert.ok(disk && typeof disk === 'object', 'ring rewritten parseable');
+    // Clean load resets throttle: corrupting again logs again.
+    assert.equal(refresh(a), false, 'clean ring, nothing newer');
+    assert.equal(lines.length, 2, 'clean load logs nothing');
+    fs.writeFileSync(a.file, 'not json ' + marker);
+    assert.equal(refresh(a), false);
+    assert.equal(lines.length, 3, 'recurrence after clean load logs again');
+    assert.ok(!lines[2].includes(marker));
+  } finally { console.error = realErr; }
 });
 
 (async () => {

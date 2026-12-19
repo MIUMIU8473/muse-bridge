@@ -146,17 +146,36 @@ function isApproved(ctx, name) {
   return !!approved && approved.includes(name);
 }
 
+// A corrupt/unreadable ring file must be visible in the log, never
+// silent — but the log carries only the path and error kind: a JSON
+// parse error message can embed a content snippet, and the ring
+// file holds epoch keys. Throttled per ctx: same file+kind logs
+// once until a clean load resets it (refresh runs on a poll path).
+function warnCorruptRing(ctx, where, e) {
+  const kind = (e && (e.code || e.name)) || 'Error';
+  const sig = where + '|' + ctx.file + '|' + kind;
+  if (ctx._ringWarnSig === sig) return;
+  ctx._ringWarnSig = sig;
+  console.error('警告：group ring 文件损坏/不可读 (' + ctx.file +
+    '，' + where + '，' + kind + ')，请人工检查（恢复备份或请成员重新分发）');
+}
+
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
 function refresh(ctx) {
   try {
     if (!fs.existsSync(ctx.file)) return false;
     const disk = GroupKeyRing.load(ctx.file);
+    ctx._ringWarnSig = null;
     if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
       ctx.ring = disk;
       return true;
     }
-  } catch (e) { /* unreadable ring: keep in-memory state, save() will surface errors */ }
+  } catch (e) {
+    // Keep in-memory state, but say so: silently running on a stale
+    // ring while the file is corrupt hides a real problem.
+    warnCorruptRing(ctx, 'refresh 保留内存态', e);
+  }
   return false;
 }
 
@@ -166,12 +185,17 @@ function save(ctx) {
   try {
     if (fs.existsSync(ctx.file)) {
       const disk = GroupKeyRing.load(ctx.file);
+      ctx._ringWarnSig = null;
       if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
         ctx.ring = disk;
         return false;
       }
     }
-  } catch (e) { /* fall through and rewrite */ }
+  } catch (e) {
+    // Log BEFORE overwriting the corrupt file, so the overwrite is
+    // never silent; then fall through and rewrite from memory.
+    warnCorruptRing(ctx, 'save 将覆盖损坏文件', e);
+  }
   ctx.ring.save(ctx.file);
   return true;
 }
