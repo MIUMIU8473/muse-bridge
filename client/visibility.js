@@ -57,6 +57,11 @@ function loadVisibilityState(file, opts = {}) {
       _visCorruptLogged.delete(file);
       return { peers: { ...d.peers } };
     }
+    // Strict mode (visibility-change apply path): a corrupt state
+    // must throw instead of defaulting to all-off — defaulting would
+    // erase the stored eventTs monotonic guard and let a replayed
+    // old event flip the switch, then ACK it as applied.
+    if (opts.strict) throw new Error('visibility state corrupt');
     const e = new Error('unrecognized visibility state shape');
     const sig = _visDamageSignature(file, e);
     if (_visCorruptLogged.get(file) !== sig) {
@@ -65,6 +70,7 @@ function loadVisibilityState(file, opts = {}) {
         '开关按默认关处理 (' + file + ')，请人工检查后修复或删除');
     }
   } catch (e) {
+    if (opts.strict && e.code !== 'ENOENT') throw e;
     if (e.code === 'ENOENT') _visCorruptLogged.delete(file);
     else {
       const sig = _visDamageSignature(file, e);
@@ -134,18 +140,40 @@ function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
   lines.push('personal-private: 永不含 owner（owner 不可读）');
   return lines.join('\n');
 }
-function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now()) {
+function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
+    eventTs) {
   checkName(peer);
   state.peers[peer] = { ownerVisible: !!ownerVisible,
-    updatedAt: new Date(now).toISOString(), by: by || null };
+    updatedAt: new Date(now).toISOString(), by: by || null,
+    // eventTs is the monotonic replay guard for remote events; a
+    // local set stamps its own time so an older remote replay
+    // cannot undo it either.
+    eventTs: eventTs || new Date(now).toISOString() };
   return state.peers[peer];
+}
+
+// Apply a remote visibility-change event monotonically: an event at
+// or before the stored eventTs is a replay/stale copy — caller ACKs
+// it without touching state (never flips ON back to OFF). Returns
+// 'applied' or 'stale'; persistence is the caller's job, before ACK.
+function applyVisibilityChange(state, peer, ev, now = Date.now()) {
+  checkName(peer);
+  const prev = state.peers[peer];
+  const prevTs = prev && prev.eventTs ? Date.parse(prev.eventTs) : NaN;
+  if (Number.isFinite(prevTs) && Date.parse(ev.ts) <= prevTs)
+    return 'stale';
+  setOwnerVisible(state, peer, ev.ownerVisible, peer, now, ev.ts);
+  return 'applied';
 }
 
 // Who gets a wrap for body traffic. Personal-private never includes
 // the owner; project-private only when the switch is on.
 function bodyRecipients({ scope, peer, ownerName, ownerVisible }) {
   const s = normalizeScope(scope);
-  if (s === 'project-private' && ownerVisible && ownerName &&
+  // Strict true only, same rule as ownerVisibleFor: a truthy
+  // "false"/1 from a hand-edited state or caller bug must never
+  // add the owner (privacy fail-open).
+  if (s === 'project-private' && ownerVisible === true && ownerName &&
       ownerName !== peer) return [peer, ownerName];
   return [peer];
 }
@@ -158,11 +186,18 @@ function buildVisibilityChange({ scope, ownerVisible, peer, ts }) {
     ownerVisible: !!ownerVisible, peer: peer || null,
     ts: ts || new Date().toISOString() };
 }
-function parseVisibilityChange(inner) {
+function parseVisibilityChange(inner, opts = {}) {
   if (!inner || inner.type !== 'visibility-change') return null;
   if (inner.scope !== 'project-private' ||
       typeof inner.ownerVisible !== 'boolean')
     throw new Error('invalid visibility-change event');
+  // ts drives the monotonic replay guard, so it must be a real
+  // timestamp and not future-poisoned (>5min ahead would block
+  // every later legit event as "stale"). opts.now injectable.
+  const ts = Date.parse(inner.ts);
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  if (!Number.isFinite(ts) || ts - now > 5 * 60 * 1000)
+    throw new Error('invalid visibility-change ts');
   return inner;
 }
 
@@ -240,6 +275,7 @@ function unwrapInnerBody(plain) {
 module.exports = { SCOPES, normalizeScope, visibilityFileFromEnv,
   loadVisibilityState, saveVisibilityState, ownerVisibleFor,
   formatVisibilityStatus,
-  setOwnerVisible, bodyRecipients, buildVisibilityChange,
+  setOwnerVisible, applyVisibilityChange, bodyRecipients,
+  buildVisibilityChange,
   parseVisibilityChange, encryptPrivateMessage,
   encryptVisibilityChange, decryptPrivateMessage, unwrapInnerBody };

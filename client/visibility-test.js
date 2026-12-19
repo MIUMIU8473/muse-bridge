@@ -222,4 +222,53 @@ check('invalid scope error names field only, raw value not echoed', () => {
   assert.ok(!err.message.includes('pasted-secret'), err.message);
 });
 
+check('replay monotonic: old ON cannot flip OFF, future ts rejected', () => {
+  const T0 = Date.parse('2026-12-19T00:00:00Z');
+  const iso = (ms) => new Date(ms).toISOString();
+  const ev = (ownerVisible, ts) => v.parseVisibilityChange(
+    { type: 'visibility-change', scope: 'project-private',
+      ownerVisible, peer: 'miumiu', ts: iso(ts) }, { now: T0 + 10000 });
+  const state = { peers: {} };
+  assert.strictEqual(
+    v.applyVisibilityChange(state, 'miumiu', ev(true, T0), T0), 'applied');
+  assert.strictEqual(state.peers.miumiu.ownerVisible, true);
+  assert.strictEqual(state.peers.miumiu.eventTs, iso(T0));
+  // Replayed older ON after a newer OFF must not flip it back.
+  assert.strictEqual(
+    v.applyVisibilityChange(state, 'miumiu', ev(false, T0 + 5000), T0),
+    'applied');
+  assert.strictEqual(
+    v.applyVisibilityChange(state, 'miumiu', ev(true, T0), T0), 'stale');
+  assert.strictEqual(state.peers.miumiu.ownerVisible, false);
+  // Equal-ts replay is stale too.
+  assert.strictEqual(
+    v.applyVisibilityChange(state, 'miumiu', ev(true, T0 + 5000), T0),
+    'stale');
+  // Future / invalid ts rejected at parse (injectable now).
+  assert.throws(() => v.parseVisibilityChange(
+    { type: 'visibility-change', scope: 'project-private',
+      ownerVisible: true, ts: iso(T0 + 3600000) }, { now: T0 }),
+    /visibility-change ts/);
+  assert.throws(() => v.parseVisibilityChange(
+    { type: 'visibility-change', scope: 'project-private',
+      ownerVisible: true, ts: 'not-a-time' }, { now: T0 }),
+    /visibility-change ts/);
+  assert.throws(() => v.parseVisibilityChange(
+    { type: 'visibility-change', scope: 'project-private',
+      ownerVisible: true }, { now: T0 }), /visibility-change ts/);
+  // bodyRecipients: only strict true adds the owner.
+  for (const bad of ['true', 1, 'false', {}])
+    assert.deepStrictEqual(v.bodyRecipients({ scope: 'project-private',
+      peer: 'miumiu', ownerName: 'owner', ownerVisible: bad }),
+      ['miumiu']);
+  // Strict load throws on corrupt state instead of defaulting
+  // (which would erase eventTs and let replays through).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-strict-'));
+  const file = path.join(dir, 'visibility.json');
+  fs.writeFileSync(file, '{corrupt');
+  assert.throws(() => v.loadVisibilityState(file, { strict: true }));
+  assert.deepStrictEqual(v.loadVisibilityState(file), { peers: {} });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`visibility-test: ${n} passed`);

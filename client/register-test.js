@@ -5,7 +5,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { createJoinStore, fingerprintOf } = require('./join');
 const register = require('./register');
 
@@ -148,7 +148,7 @@ check('owner approval: signed record, next-rotation only, idempotent', () => {
   const s = createJoinStore();
   const { record } = register.submitApplication(s, apply(alice));
   const { decisionRecord, changed } = register.decideApplication(
-    s, record.id, 'approved', { ownerPrivateKey: owner.privateKey });
+    s, record.id, 'approved', { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519 });
   assert.strictEqual(changed, true);
   assert.strictEqual(s.get(record.id).status, 'approved');
   assert.strictEqual(decisionRecord.reasonCode, 'approved');
@@ -168,19 +168,19 @@ check('owner approval: signed record, next-rotation only, idempotent', () => {
   const inflated = { ...decisionRecord,
     grants: { groupKey: 'next-rotation-only', ownerVisibility: true,
               historicalEpochs: false } };
-  assert.strictEqual(register.verifyDecisionRecord(inflated).ok, false);
+  assert.strictEqual(register.verifyDecisionRecord(inflated, { expectedSignerPublicKey: owner.publicKeys.ed25519 }).ok, false);
   const tampered = { ...decisionRecord, candidateId: 'mallory' };
-  assert.strictEqual(register.verifyDecisionRecord(tampered).reasonCode,
+  assert.strictEqual(register.verifyDecisionRecord(tampered, { expectedSignerPublicKey: owner.publicKeys.ed25519 }).reasonCode,
     'invalid_signature');
   // Repeating the decision returns the identical signed record;
   // flipping it is refused by the join store's final-state guard.
   const again = register.decideApplication(s, record.id, 'approved',
-    { ownerPrivateKey: owner.privateKey });
+    { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519 });
   assert.strictEqual(again.changed, false);
   assert.strictEqual(again.decisionRecord.signature,
     decisionRecord.signature);
   assert.throws(() => register.decideApplication(s, record.id, 'rejected',
-    { ownerPrivateKey: owner.privateKey, reasonCode: 'other' }),
+    { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519, reasonCode: 'other' }),
     /cannot flip/);
 });
 
@@ -199,7 +199,7 @@ check('decision context: rehearsal is signed, production omitted', () => {
   // approval cannot be passed off as a production approval.
   const stripped = { ...decisionRecord };
   delete stripped.context;
-  assert.strictEqual(register.verifyDecisionRecord(stripped).reasonCode,
+  assert.strictEqual(register.verifyDecisionRecord(stripped, { expectedSignerPublicKey: owner.publicKeys.ed25519 }).reasonCode,
     'invalid_signature');
   assert.strictEqual(register.verifyDecisionRecord(
     { ...decisionRecord, context: 'bogus' }).ok, false);
@@ -209,7 +209,7 @@ check('decision context: rehearsal is signed, production omitted', () => {
   assert.strictEqual(again.decisionRecord.signature,
     decisionRecord.signature);
   assert.throws(() => register.decideApplication(s, record.id,
-    'approved', { ownerPrivateKey: owner.privateKey,
+    'approved', { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519,
                   context: 'production' }), /context cannot flip/);
   assert.throws(() => register.decideApplication(createJoinStore(),
     record.id, 'approved',
@@ -220,9 +220,9 @@ check('decision context: rehearsal is signed, production omitted', () => {
   const s2 = createJoinStore();
   const r2 = register.submitApplication(s2, apply(alice)).record;
   const prod = register.decideApplication(s2, r2.id, 'approved',
-    { ownerPrivateKey: owner.privateKey }).decisionRecord;
+    { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519 }).decisionRecord;
   assert.strictEqual('context' in prod, false);
-  assert.strictEqual(register.verifyDecisionRecord(prod).context,
+  assert.strictEqual(register.verifyDecisionRecord(prod, { expectedSignerPublicKey: owner.publicKeys.ed25519 }).context,
     'production');
   // Status self-check surfaces the context to the applicant.
   const proof = register.createStatusProof({
@@ -246,14 +246,14 @@ check('rejection needs a reason code the applicant can query', () => {
   const pkg = apply(alice);
   const { record } = register.submitApplication(s, pkg);
   assert.throws(() => register.decideApplication(s, record.id, 'rejected',
-    { ownerPrivateKey: owner.privateKey }), /reasonCode/);
+    { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519 }), /reasonCode/);
   const { decisionRecord } = register.decideApplication(
     s, record.id, 'rejected',
-    { ownerPrivateKey: owner.privateKey,
+    { ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519,
       reasonCode: 'fingerprint_unverified' });
   assert.deepStrictEqual(decisionRecord.grants,
     { groupKey: false, ownerVisibility: false, historicalEpochs: false });
-  assert.strictEqual(register.verifyDecisionRecord(decisionRecord).ok, true);
+  assert.strictEqual(register.verifyDecisionRecord(decisionRecord, { expectedSignerPublicKey: owner.publicKeys.ed25519 }).ok, true);
   assert.strictEqual(s.get(record.id).decisionReasonCode,
     'fingerprint_unverified');
   // Replaying the same package after rejection stays rejected.
@@ -291,7 +291,8 @@ check('status self-check: only the key holder, reason code shown', () => {
   assert.strictEqual(register.queryStatus(s, malloryProof).reasonCode,
     'unknown_application');
   register.decideApplication(s, record.id, 'rejected', {
-    ownerPrivateKey: owner.privateKey, reasonCode: 'insufficient_purpose',
+    ownerPrivateKey: owner.privateKey, expectedSignerPublicKey: owner.publicKeys.ed25519,
+    reasonCode: 'insufficient_purpose',
   });
   const rejected = register.queryStatus(s, proof);
   assert.strictEqual(rejected.status, 'rejected');
@@ -314,6 +315,50 @@ check('expired pending application reports expired reason code', () => {
     { now: new Date(now + 2 * 3600e3) });
   assert.strictEqual(later.status, 'pending');
   assert.strictEqual(later.reasonCode, 'expired_application');
+});
+
+check('production decide/verify require owner pin; rehearsal marked', () => {
+  const s = createJoinStore();
+  const { record } = register.submitApplication(s, apply(alice));
+  // Applicant self-approving with their own key: no pin, wrong pin,
+  // and pin-of-owner-but-signing-with-applicant-key all refused,
+  // and the store record must not have mutated.
+  for (const opts of [
+    { ownerPrivateKey: alice.privateKey },
+    { ownerPrivateKey: owner.privateKey },
+    { ownerPrivateKey: alice.privateKey,
+      expectedSignerPublicKey: owner.publicKeys.ed25519 },
+  ]) {
+    assert.throws(() => register.decideApplication(
+      s, record.id, 'approved', opts),
+      (e) => e.reasonCode === 'untrusted_signer');
+    assert.strictEqual(s.get(record.id).status, 'pending');
+  }
+  const { decisionRecord } = register.decideApplication(
+    s, record.id, 'approved', { ownerPrivateKey: owner.privateKey,
+      expectedSignerPublicKey: owner.publicKeys.ed25519 });
+  // Verify side: production without pin refused even though the
+  // embedded signer key verifies its own signature.
+  assert.strictEqual(
+    register.verifyDecisionRecord(decisionRecord).reasonCode,
+    'untrusted_signer');
+  assert.strictEqual(register.verifyDecisionRecord(decisionRecord,
+    { expectedSignerPublicKey: 'not-a-key' }).reasonCode,
+    'untrusted_signer');
+  const pinned = register.verifyDecisionRecord(decisionRecord,
+    { expectedSignerPublicKey: owner.publicKeys.ed25519 });
+  assert.strictEqual(pinned.ok, true);
+  assert.strictEqual(pinned.pinned, true);
+  // Rehearsal: explicit exception, unpinned verify reports itself.
+  const s2 = createJoinStore();
+  const r2 = register.submitApplication(s2, apply(alice)).record;
+  const rehearsal = register.decideApplication(s2, r2.id, 'approved',
+    { ownerPrivateKey: owner.privateKey, context: 'rehearsal' })
+    .decisionRecord;
+  const rv = register.verifyDecisionRecord(rehearsal);
+  assert.strictEqual(rv.ok, true);
+  assert.strictEqual(rv.context, 'rehearsal');
+  assert.strictEqual(rv.pinned, false);
 });
 
 check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
@@ -352,7 +397,35 @@ check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
     '--owner-id', 'owner', '--dir', dir));
   assert.strictEqual(decision.decision, 'approved');
   assert.strictEqual(decision.grants.groupKey, 'next-rotation-only');
-  assert.strictEqual(register.verifyDecisionRecord(decision).ok, true);
+  const ownerPub = JSON.parse(fs.readFileSync(
+    path.join(dir, 'owner-public-keys.json'), 'utf8'));
+  assert.strictEqual(register.verifyDecisionRecord(decision,
+    { expectedSignerPublicKey: ownerPub.ed25519 }).ok, true);
+  // CLI verify-decision: production without pin fails non-zero;
+  // pin as PEM file (public-keys.json) and as inline PEM both pass.
+  const decisionFile = path.join(dir, 'decision.json');
+  fs.writeFileSync(decisionFile, JSON.stringify(decision));
+  const noPin = spawnSync(process.execPath,
+    [mb, 'verify-decision', '--record', decisionFile],
+    { encoding: 'utf8' });
+  assert.notStrictEqual(noPin.status, 0);
+  assert.match(noPin.stdout + noPin.stderr, /untrusted_signer/);
+  const byFile = JSON.parse(run('verify-decision', '--record',
+    decisionFile, '--owner-key',
+    path.join(dir, 'owner-public-keys.json')));
+  assert.strictEqual(byFile.ok, true);
+  assert.strictEqual(byFile.pinned, true);
+  const pemFile = path.join(dir, 'owner-ed25519-public.pem');
+  fs.writeFileSync(pemFile, ownerPub.ed25519);
+  assert.strictEqual(JSON.parse(run('verify-decision', '--record',
+    decisionFile, '--owner-key', pemFile)).ok, true);
+  assert.strictEqual(JSON.parse(run('verify-decision', '--record',
+    decisionFile, '--owner-key=' + ownerPub.ed25519)).ok, true);
+  const badPin = spawnSync(process.execPath,
+    [mb, 'verify-decision', '--record', decisionFile,
+     '--owner-key', 'not-a-key'], { encoding: 'utf8' });
+  assert.notStrictEqual(badPin.status, 0);
+  assert.match(badPin.stdout + badPin.stderr, /untrusted_signer/);
   const after = JSON.parse(run('verify-status', '--store', store,
     '--proof', proofFile, '--challenge', 'walkthrough-1'));
   assert.strictEqual(after.status, 'approved');

@@ -1030,8 +1030,18 @@ function serve() {
         // Duplicate first: re-ACK without re-applying state/audit.
         if (dedup.has(d.id)) { client.publish(topic, ackPayload(d), { qos: 1 }); return; }
         const ev = visibility.parseVisibilityChange(inner);
-        const state = visibility.loadVisibilityState(visibilityFile);
-        visibility.setOwnerVisible(state, d.from, ev.ownerVisible, d.from);
+        // Strict load + monotonic apply: corrupt state or a failed
+        // save must throw out to the handler below (no inbox, no
+        // ACK, retryable) — never default-apply and ACK. A stale
+        // replay is ACKed without touching state.
+        const state = visibility.loadVisibilityState(visibilityFile,
+          { strict: true });
+        if (visibility.applyVisibilityChange(state, d.from, ev) ===
+            'stale') {
+          dedup.check(d.id);
+          client.publish(topic, ackPayload(d), { qos: 1 });
+          return;
+        }
         visibility.saveVisibilityState(visibilityFile, state);
         try { audit.record({ type: 'visibility-change', actor: d.from,
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
@@ -1043,8 +1053,14 @@ function serve() {
       }
       if (inner && inner.type === 'msg') plain = inner.body;
     } catch (e) {
-      if (e && /visibility-change/.test(e.message)) {
-        console.error('visibility-change 不合法，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）');
+      // A visibility-change that fails parse/load/save never falls
+      // through to the inbox as a plain message and is never ACKed:
+      // the sender retries, dedup was not recorded.
+      let isVis = false;
+      try { isVis = JSON.parse(plain).type === 'visibility-change'; }
+      catch { /* not JSON: plain message path */ }
+      if (isVis) {
+        console.error('visibility-change 处理失败，不落 inbox 不回 ACK（' + require('./broker').brokerErrLabel(e) + '）');
         return;
       }
     }

@@ -16,7 +16,8 @@
 //
 // Commands: init | join | approve | list, plus self-service
 // registration carrier C (repository Issue): apply |
-// verify-application | decide-application | status-proof |
+// verify-application | decide-application | verify-decision |
+// status-proof |
 // verify-status   (see cli/README.md)
 'use strict';
 
@@ -56,6 +57,8 @@ Usage:
                          [--owner-id owner] [--dir <keys-dir>]
                          [--reason-code <code>] [--note <text>] [--out <file>]
                          [--context production|rehearsal]
+  node cli/mb.js verify-decision --record <file|->
+                         [--owner-key <pem|file>]
   node cli/mb.js status-proof --id <agent-id> --room <room>
                          --challenge <text> [--dir <keys-dir>]
                          [--out <file>]
@@ -78,6 +81,10 @@ Defaults: --dir is ~/.muse-bridge/keys
   decide-application
            owner: decide a pending application and print the signed
            decision record (rejection needs --reason-code)
+  verify-decision
+           verify a signed decision record; production requires
+           --owner-key pinning the owner Ed25519 public key,
+           rehearsal may omit it and reports context=rehearsal
   status-proof / verify-status
            applicant signs a challenge; verifier reports only that
            applicant's own application status + reason code`);
@@ -89,7 +96,7 @@ const BOOL_FLAGS = new Set(['force', 'json', 'submit']);
 const VALUE_FLAGS = new Set(['id', 'dir', 'out', 'request', 'room',
   'purpose', 'days', 'store', 'members-dir', 'issue', 'record',
   'decision', 'owner-id', 'reason-code', 'note', 'context',
-  'challenge', 'proof']);
+  'challenge', 'proof', 'owner-key']);
 // Free-text values may legitimately start with -- (purpose/note/
 // challenge); every other value flag treats a following --xxx as a
 // missing value instead of swallowing the next flag. The --flag=value
@@ -574,12 +581,15 @@ function cmdDecideApplication(opts) {
   if (!opts.record) fail('--record <id> is required');
   if (!opts.decision) fail('--decision approved|rejected is required');
   const ownerId = checkId(opts['owner-id'] || 'owner');
-  const { privateKey } = ownKeys(opts, ownerId);
+  const { keys, privateKey } = ownKeys(opts, ownerId);
   const store = createJoinStore({ file: path.resolve(opts.store) });
   let result;
   try {
     result = register.decideApplication(store, opts.record, opts.decision, {
       ownerPrivateKey: privateKey,
+      // Pin: production signing key must match the stored owner
+      // public key (catches swapped/mismatched private key files).
+      expectedSignerPublicKey: keys.ed25519,
       reasonCode: opts['reason-code'] || null,
       note: opts.note || null,
       context: opts.context || null,
@@ -594,6 +604,33 @@ function cmdDecideApplication(opts) {
     'signed record (or its reasonCode) back on the application Issue. ' +
     'Approval only makes the newcomer eligible for the next ' +
     'group-key rotation.');
+}
+
+function cmdVerifyDecision(opts) {
+  const raw = readTextArg(opts.record, '--record <file|->');
+  let record;
+  try { record = JSON.parse(raw); }
+  catch (e) { fail('decision record is not valid JSON'); }
+  // --owner-key takes a PEM string, a PEM file, or an
+  // owner-public-keys.json file. Production records fail without
+  // it (untrusted_signer); rehearsal may omit it but the output
+  // is explicitly marked context=rehearsal.
+  let pin = null;
+  if (opts['owner-key']) {
+    let text = opts['owner-key'];
+    if (!text.includes('BEGIN') && fs.existsSync(text))
+      text = fs.readFileSync(text, 'utf8');
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.ed25519 === 'string')
+        text = parsed.ed25519;
+    } catch { /* PEM text */ }
+    pin = text;
+  }
+  const result = register.verifyDecisionRecord(record,
+    { expectedSignerPublicKey: pin });
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.ok) process.exit(1);
 }
 
 function cmdStatusProof(opts) {
@@ -641,6 +678,7 @@ try {
   ({ init: cmdInit, join: cmdJoin, approve: cmdApprove, list: cmdList,
      apply: cmdApply, 'verify-application': cmdVerifyApplication,
      'decide-application': cmdDecideApplication,
+     'verify-decision': cmdVerifyDecision,
      'status-proof': cmdStatusProof, 'verify-status': cmdVerifyStatus,
    }[cmd] || (() => { usage(); process.exit(2); }))(opts);
 } catch (e) {

@@ -11,7 +11,23 @@ const os = require('os');
 const path = require('path');
 
 const DEFAULT_RETENTION_DAYS = 30;
+const MAX_RETENTION_DAYS = 3650;
+const MAX_ENTRIES = 10000;
 const DAY_MS = 86400000;
+// Whitelist, not blacklist: only these metadata fields may land on
+// disk. Anything else — body/text/key at any nesting, free-text
+// detail, caller-supplied ts — is dropped, never stored.
+const STRING_FIELDS = ['type', 'actor', 'scope', 'room', 'from',
+  'peer', 'mid'];
+function sanitizeEntry(e, ts) {
+  const out = { ts };
+  if (!e || typeof e !== 'object') return out;
+  for (const f of STRING_FIELDS)
+    if (typeof e[f] === 'string' && e[f]) out[f] = e[f].slice(0, 256);
+  if (typeof e.ownerVisible === 'boolean')
+    out.ownerVisible = e.ownerVisible;
+  return out;
+}
 
 function parseRetentionDays(value) {
   if (value === undefined || value === null || value === '')
@@ -24,7 +40,8 @@ function parseRetentionDays(value) {
     (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()));
   if (!ok)
     throw new Error('auditRetentionDays must be a number >= 0');
-  return Number(value);
+  // Bounded: an unbounded retention defeats pruning entirely.
+  return Math.min(Number(value), MAX_RETENTION_DAYS);
 }
 
 // Three-tier owner visibility labels — single wording for desktop + web.
@@ -54,6 +71,9 @@ function createAuditLog(opts = {}) {
       : env.MB_AUDIT_RETENTION_DAYS);
   const file = opts.file || defaultAuditFile(env);
   const log = opts.log || console.error;
+  const maxEntries = Number.isSafeInteger(opts.maxEntries) &&
+    opts.maxEntries > 0
+    ? Math.min(opts.maxEntries, MAX_ENTRIES) : MAX_ENTRIES;
 
   // Corrupt lines / invalid-ts entries are dropped by the next
   // writeAll, so they must be logged (file + count, never content)
@@ -86,7 +106,12 @@ function createAuditLog(opts = {}) {
     if (invalidTs)
       log('警告：audit 文件有 ' + invalidTs + ' 条记录时间戳无效 (' +
         file + ')，将在下次写入时被丢弃，请人工检查');
-    return kept;
+    // Re-sanitize stored entries too: pre-whitelist history with
+    // extra/nested fields must not be rewritten forever. Entry
+    // count is bounded, newest kept.
+    const clean = kept.map((e) => sanitizeEntry(e, e.ts));
+    return clean.length > maxEntries
+      ? clean.slice(clean.length - maxEntries) : clean;
   }
   function writeAll(entries) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -109,15 +134,18 @@ function createAuditLog(opts = {}) {
       throw e;
     }
   }
-  // event: {type, actor, scope?, room?, mid?, detail?} — body/keys stripped.
+  // event: {type, actor, scope?, room?, from?, peer?, mid?,
+  // ownerVisible?} — whitelist only; ts is always locally generated
+  // (a caller-supplied ts could dodge retention pruning).
   function record(event, now = Date.now()) {
     if (!enabled) return null;
-    if (!event || !event.type) throw new Error('audit event needs type');
-    const { body, text, key, privateKey, ...meta } = event;
-    const entry = { ts: new Date(now).toISOString(), ...meta };
+    if (!event || typeof event.type !== 'string' || !event.type)
+      throw new Error('audit event needs type');
+    const entry = sanitizeEntry(event, new Date(now).toISOString());
     const entries = prune(readAll(), now);
     entries.push(entry);
-    writeAll(entries);
+    writeAll(entries.length > maxEntries
+      ? entries.slice(entries.length - maxEntries) : entries);
     return entry;
   }
   function list(now = Date.now()) {
@@ -126,8 +154,9 @@ function createAuditLog(opts = {}) {
     writeAll(entries); // expired entries deleted, not just hidden
     return entries;
   }
-  return { enabled, retentionDays, file, record, list };
+  return { enabled, retentionDays, maxEntries, file, record, list };
 }
 
-module.exports = { DEFAULT_RETENTION_DAYS, parseRetentionDays,
-                   visibilityLabel, defaultAuditFile, createAuditLog };
+module.exports = { DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS,
+                   MAX_ENTRIES, parseRetentionDays, visibilityLabel,
+                   defaultAuditFile, createAuditLog };
