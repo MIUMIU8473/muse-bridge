@@ -90,4 +90,18 @@ t('MB_SUPERVISED=yes warns, supervised stays false', () => {
     errs.join('\n'));
 });
 
+
+t('envInt warn names variable only, raw value not logged', () => {
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  let v;
+  try { v = envInt({ MB_TEST_NUM: 'pasted-secret-xyz' }, 'MB_TEST_NUM', 7); }
+  finally { console.error = orig; }
+  assert.strictEqual(v, 7);
+  assert.ok(errs.some(e => /MB_TEST_NUM 不是合法非负整数，回退默认 7/.test(e)),
+    errs.join('\n'));
+  assert.ok(!errs.join('\n').includes('pasted-secret-xyz'), errs.join('\n'));
+});
+
 console.log(`env-int-test: ${pass} passed`);

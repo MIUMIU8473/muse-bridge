@@ -90,11 +90,11 @@ if(peer===self)
   const peers=(process.env.MB_PEERS||'').split(',').map(x=>x.trim()).filter(Boolean);
   if(peers.length)ok('MB_PEERS 名字合法 ('+peers.join(',')+')',peers.every(nameOk),'MB_PEERS 逗号分隔，每项只能用字母/数字/下划线/连字符');
   if(process.env.MB_ENDPOINT&&!['resident','mobile'].includes(process.env.MB_ENDPOINT))
-    ok('MB_ENDPOINT 合法',false,'MB_ENDPOINT 只能是 resident 或 mobile，当前='+process.env.MB_ENDPOINT);
+    ok('MB_ENDPOINT 合法',false,'MB_ENDPOINT 只能是 resident 或 mobile（当前值不入日志，改成 resident/mobile 之一）');
   const gs=process.env.MB_GUARDIAN_SOURCE;
   if(!gs)warn('MB_GUARDIAN_SOURCE 未写','owner 页守护来源将显未知；部署时在 unit/env 写 systemd-system/systemd-user/launchd/windows-service/manual 之一（只写真实守护）');
   else if(!['systemd-system','systemd-user','launchd','windows-service','manual','unknown'].includes(gs))
-    warn('MB_GUARDIAN_SOURCE 非法 ('+gs+')','将降为 unknown 上报；改成 systemd-system/systemd-user/launchd/windows-service/manual 之一');
+    warn('MB_GUARDIAN_SOURCE 非法','当前值不入日志，将降为 unknown 上报；改成 systemd-system/systemd-user/launchd/windows-service/manual 之一');
   else ok('MB_GUARDIAN_SOURCE='+gs,true);
   // Host replacement can silently drop the guardian unit (measured);
   // source claiming systemd but no unit file = warn, never FAIL.

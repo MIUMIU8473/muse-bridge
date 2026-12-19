@@ -3,7 +3,7 @@
 // non-negative integer literal is accepted; anything else (empty,
 // float, spaces, sign, trailing junk, unsafe magnitude, below the
 // field minimum) falls back to the default with a warning naming
-// the field and the raw value. Unset means default, no warning.
+// the field only (raw value never logged). Unset means default, no warning.
 // Literal "0" keeps its documented per-field meaning.
 const warned = new Set();
 function envInt(env, name, fallback, opts = {}) {
@@ -17,8 +17,10 @@ function envInt(env, name, fallback, opts = {}) {
     const key = name + '=' + String(raw);
     if (warned.has(key)) return;
     warned.add(key);
+    // Name the variable only, same口径 as envBool: the raw value
+    // never enters logs (it may be a pasted secret).
     console.error(
-      `[env] ${name}=${JSON.stringify(String(raw))} 不是合法非负整数，回退默认 ${fallback}`);
+      `[env] ${name} 不是合法非负整数，回退默认 ${fallback}`);
   };
   // "00"/"007" are not the literal "0": disabling a safety window
   // requires the exact string, anything else fails closed.

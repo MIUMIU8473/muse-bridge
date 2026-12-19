@@ -64,7 +64,9 @@ check('env hard errors FAIL with plain-language hints', () => {
   assert.match(r.out, /FAIL MB_MEMBERS 含自己/);
   assert.match(r.out, /FAIL MB_ENDPOINT 合法/);
   // bare systemd is illegal enum: warn-degrade, not a hard fail by itself
-  assert.match(r.out, /warn MB_GUARDIAN_SOURCE 非法 \(systemd\)/);
+  assert.match(r.out, /warn MB_GUARDIAN_SOURCE 非法/);
+  assert.ok(!r.out.includes('(systemd)'), r.out); // raw value not logged
+  assert.ok(!r.out.includes('当前=phone'), r.out);
 });
 
 check('missing/corrupt member public keys named, not silent', () => {
@@ -301,6 +303,17 @@ check('unknown MB_* vars warn by name, known shell vars do not', () => {
   assert.match(r.out, /warn 未知环境变量 MB_TOPCI/);
   assert.ok(!r.out.includes('未知环境变量 MB_UNIT_NAME'), r.out);
   assert.ok(!r.out.includes('未知环境变量 MB_TEST_RECORD'), r.out);
+});
+
+
+check('illegal MB_ENDPOINT/MB_GUARDIAN_SOURCE named, values not logged', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_ENDPOINT: 'pasted-secret-ep',
+    MB_GUARDIAN_SOURCE: 'pasted-secret-gs' });
+  assert.match(r.out, /MB_ENDPOINT 合法/);
+  assert.match(r.out, /MB_GUARDIAN_SOURCE 非法/);
+  assert.ok(!r.out.includes('pasted-secret-ep'), r.out);
+  assert.ok(!r.out.includes('pasted-secret-gs'), r.out);
 });
 
 console.log(`doctor-test: ${n} passed`);
