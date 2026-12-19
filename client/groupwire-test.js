@@ -434,6 +434,45 @@ test('refresh stamp cache + approval before load (batch 4d)', () => {
   } finally { GroupKeyRing.load = orig; }
 });
 
+test('quiet room: new member retry converges via throttled refresh', () => {
+  const { GroupKeyRing } = require('./group');
+  const room = { MB_ROOM: 'room4d-quiet' };
+  const a = openGroup(room, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ ...room, MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  let p = prepareGroupSend(a, 'before join', { rotate: 'init', members: 'a,b' });
+  handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  // d joins via a; an external b process picks it up and writes the
+  // epoch2 ring. This b process sees no approved traffic after that.
+  p = prepareGroupSend(a, 'welcome d', { rotate: 'join', members: 'a,b,d' });
+  const d = openGroup({ ...room, MB_MEMBERS: 'a,b,d' },
+    { keysDir: keysDirs.d, self: 'd' });
+  handleGroupEnvelope(d, envelope('a', p.distributions[0]));
+  const bExternal = openGroup({ ...room, MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  handleGroupEnvelope(bExternal, envelope('a', p.distributions[0]));
+  const later = new Date(Date.now() + 2000);
+  fs.utimesSync(b.file, later, later);
+  const dMsg = envelope('d', prepareGroupSend(d, 'hello from d').text);
+
+  let loads = 0; const orig = GroupKeyRing.load;
+  GroupKeyRing.load = (...args) => { loads++; return orig(...args); };
+  try {
+    // Inside the throttle window: refused, zero loads.
+    b._lastUnapprovedRefreshAt = Date.now();
+    assert.throws(() => handleGroupEnvelope(b, dMsg), /不在批准成员名单/);
+    assert.equal(loads, 0);
+    assert.equal(b.ring.currentEpoch, 1);
+    // Retry after the window: throttled stat sees the stamp change,
+    // loads once, adopts epoch2, and d's message goes through --
+    // with no approved traffic in between.
+    b._lastUnapprovedRefreshAt = Date.now() - 60001;
+    assert.equal(handleGroupEnvelope(b, dMsg).plain, 'hello from d');
+    assert.equal(loads, 1);
+    assert.equal(b.ring.currentEpoch, 2);
+  } finally { GroupKeyRing.load = orig; }
+});
+
 (async () => {
   let failed = 0;
   try {

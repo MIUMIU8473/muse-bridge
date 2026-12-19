@@ -323,13 +323,34 @@ function groupReadText(ctx, d, readEnvId) {
 // If envelope d is a verified group ACK or read receipt for us,
 // return {kind:'ack'|'read', id, from}, else null. Used by the
 // offline-queue AckTracker (outbox.js extraControl).
+// Unapproved-path fallback (batch 4d): a brand-new member's first
+// message to a process whose in-memory list predates the join is
+// refused, and its queue retry is itself unapproved traffic -- in a
+// quiet room nothing else would ever refresh the list and the new
+// member would be stuck forever. So an unapproved envelope may
+// trigger refresh at most once per 60s: stamp stat only when the
+// ring is unchanged, a load only when it actually changed. The
+// amplification bound stays (<=1 stat/min from unapproved traffic).
+function throttledUnapprovedRefresh(ctx) {
+  const now = Date.now();
+  const windowMs = ctx._unapprovedRefreshMs === undefined
+    ? 60000 : ctx._unapprovedRefreshMs;
+  if (now - (ctx._lastUnapprovedRefreshAt || 0) < windowMs) return;
+  ctx._lastUnapprovedRefreshAt = now;
+  refresh(ctx);
+}
+
 function groupControl(ctx, d) {
   try {
     // Approved check before refresh (batch 4d): peek fields are
     // unauthenticated, so unapproved traffic must not amplify into
     // ring disk IO. Recheck after refresh so a leaver adopted from
     // disk drops out immediately.
-    if (!d || d.from === ctx.self || !isApproved(ctx, d.from)) return null;
+    if (!d || d.from === ctx.self) return null;
+    if (!isApproved(ctx, d.from)) {
+      throttledUnapprovedRefresh(ctx);
+      if (!isApproved(ctx, d.from)) return null;
+    }
     refresh(ctx);
     if (!isApproved(ctx, d.from)) return null;
     const peek = peekGroupPayload(d.text);
@@ -386,12 +407,14 @@ function handleGroupEnvelope(ctx, d) {
   // Two-stage approval (batch 4d): in-memory list first so
   // unapproved envelopes trigger zero ring loads, refresh, then
   // recheck so a leaver in the adopted ring is refused at once.
-  // Tradeoff: a brand-new member's first message to a process whose
-  // in-memory list predates the join is refused (no ACK); the
-  // sender queue retries and any approved traffic/send/status
-  // refresh in between lets the retry through.
-  if (!isApproved(ctx, d.from))
-    throw new Error('发送者不在批准成员名单内');
+  // A brand-new member whose join this process has not picked up
+  // yet gets the throttled-refresh fallback (see
+  // throttledUnapprovedRefresh) so quiet-room retries converge.
+  if (!isApproved(ctx, d.from)) {
+    throttledUnapprovedRefresh(ctx);
+    if (!isApproved(ctx, d.from))
+      throw new Error('发送者不在批准成员名单内');
+  }
   refresh(ctx);
   if (!isApproved(ctx, d.from))
     throw new Error('发送者不在批准成员名单内');
