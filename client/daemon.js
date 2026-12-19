@@ -917,16 +917,22 @@ function serve() {
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true);
     if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
-    dedup.check(d.id);
+    // Dedup is recorded only after the inbox write below succeeds:
+    // recording first would turn a crash/write failure into silent
+    // loss (retry seen as duplicate, ACKed, never delivered).
     if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
       console.error('[群模式] 房间 ' + group.room + ' ' + (r.kind === 'group-key'
         ? '已应用 epoch ' + r.epoch + ' 群密钥（' + r.reason +
           '，成员 ' + r.members.join(',') + '）'
         : '已持有 epoch ' + r.epoch + ' 群密钥，重复分发'));
-      if (r.kind === 'group-key')
-        writeInbox(r.from, '[group-key] room=' + group.room + ' epoch=' +
-          r.epoch + ' reason=' + r.reason + ' members=' +
-          r.members.join(','), group.room);
+      if (r.kind === 'group-key') {
+        try {
+          writeInbox(r.from, '[group-key] room=' + group.room + ' epoch=' +
+            r.epoch + ' reason=' + r.reason + ' members=' +
+            r.members.join(','), group.room);
+        } catch (e) { console.error('群密钥通知写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+      }
+      dedup.check(d.id);
       client.publish(topic, groupAckPayload(d), { qos: 1 });
       if (presenceCfg.enabled && connected) {
         for (const t of refreshPresenceTopics())
@@ -935,7 +941,9 @@ function serve() {
       }
       return;
     }
-    writeInbox(r.from, r.plain, group.room);
+    try { writeInbox(r.from, r.plain, group.room); }
+    catch (e) { console.error('群消息写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+    dedup.check(d.id);
     client.publish(topic, groupAckPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
@@ -1019,6 +1027,8 @@ function serve() {
       if (inner && inner.type === 'visibility-change') {
         // Signed switch event: update per-peer state + audit
         // metadata, ACK, never write to inbox as a message.
+        // Duplicate first: re-ACK without re-applying state/audit.
+        if (dedup.has(d.id)) { client.publish(topic, ackPayload(d), { qos: 1 }); return; }
         const ev = visibility.parseVisibilityChange(inner);
         const state = visibility.loadVisibilityState(visibilityFile);
         visibility.setOwnerVisible(state, d.from, ev.ownerVisible, d.from);
@@ -1027,7 +1037,8 @@ function serve() {
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
         catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
           d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
-        if (dedup.check(d.id)) client.publish(topic, ackPayload(d), { qos: 1 });
+        dedup.check(d.id);
+        client.publish(topic, ackPayload(d), { qos: 1 });
         return;
       }
       if (inner && inner.type === 'msg') plain = inner.body;
@@ -1037,14 +1048,18 @@ function serve() {
         return;
       }
     }
-    if (!dedup.check(d.id)) {
+    if (dedup.has(d.id)) {
       client.publish(topic, ackPayload(d), { qos: 1 });
       if (readEnabled)
         try { client.publish(topic, readPayload(d), { qos: 1 }); }
         catch (e) { console.error('警告：发送已读回执失败 (pairwise read, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
       return;
     }
-    writeInbox(d.from, plain, null);
+    // Record dedup only after the inbox write succeeds (see group
+    // path): a failed write must stay retryable, never ACKed away.
+    try { writeInbox(d.from, plain, null); }
+    catch (e) { console.error('消息写 inbox 失败，不回 ACK（' + require('./broker').brokerErrLabel(e) + '）'); return; }
+    dedup.check(d.id);
     client.publish(topic, ackPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d), { qos: 1 }); }

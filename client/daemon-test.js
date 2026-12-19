@@ -751,5 +751,22 @@ const run = (args, env, input) => new Promise((resolve) => {
   }
   fs.rmSync(root2, { recursive: true, force: true });
 
+  check('dedup recorded only after inbox write (daemon+listen)', () => {
+    const daemon = fs.readFileSync(path.join(__dirname, 'daemon.js'), 'utf8');
+    // group + pairwise: every writeInbox call precedes its dedup.check,
+    // and no dedup.check gates delivery via !dedup.check anymore.
+    assert.ok(!daemon.includes('if (!dedup.check(d.id))'), 'daemon pairwise dedup-first gone');
+    const gw = daemon.indexOf('writeInbox(r.from, r.plain, group.room)');
+    const gc = daemon.indexOf('dedup.check(d.id);', gw);
+    assert.ok(gw >= 0 && gc > gw, 'daemon group write before dedup');
+    const pw = daemon.indexOf('writeInbox(d.from, plain, null)');
+    const pc = daemon.indexOf('dedup.check(d.id);', pw);
+    assert.ok(pw >= 0 && pc > pw, 'daemon pairwise write before dedup');
+    const listen = fs.readFileSync(path.join(__dirname, 'listen.js'), 'utf8');
+    assert.ok(!listen.includes('if(!dedup.check(d.id))'), 'listen dedup-first gone');
+    const lw = listen.indexOf('writeExclusiveDurable(path.join(inbox,name)');
+    const lc = listen.indexOf('if(onWritten)onWritten();', lw);
+    assert.ok(lw >= 0 && lc > lw, 'listen dedup callback after write');
+  });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

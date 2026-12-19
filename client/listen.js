@@ -161,6 +161,7 @@ client.on('message',(t,m)=>{
   try{const inner=JSON.parse(plain);
     if(inner&&(inner.type==='ack'||inner.type==='read'))return;
     if(inner&&inner.type==='visibility-change'){
+      if(dedup.has(d.id)){client.publish(topic,ackPayload(d),{qos:1});return}
       const ev=visibility.parseVisibilityChange(inner);
       const file=visibility.visibilityFileFromEnv();
       const state=visibility.loadVisibilityState(file);
@@ -171,19 +172,21 @@ client.on('message',(t,m)=>{
          ownerVisible:ev.ownerVisible,mid:d.id})}
       catch(e){console.error('警告：visibility-change 审计记录失败 (audit, actor='+
         d.from+' scope='+ev.scope+' mid='+d.id+')（'+require('./broker').brokerErrLabel(e)+'）')}
-      if(dedup.check(d.id))client.publish(topic,ackPayload(d),{qos:1});
+      dedup.check(d.id);client.publish(topic,ackPayload(d),{qos:1});
       return;
     }
     if(inner&&inner.type==='msg')plain=inner.body;
   }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');return}}
-  if(!dedup.check(d.id)){
+  if(dedup.has(d.id)){
     client.publish(topic,ackPayload(d),{qos:1});
     if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
     return;
   }
-  deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null);
+  // Dedup recorded inside deliver after the inbox write succeeds:
+  // recording first would ACK away a crash/write failure as a dup.
+  deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null,()=>dedup.check(d.id));
 });
-function deliver(from,plain,makeAck,makeRead){
+function deliver(from,plain,makeAck,makeRead,onWritten){
   stopping=true; // flush finishes its current round, starts no new item
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
@@ -192,6 +195,7 @@ function deliver(from,plain,makeAck,makeRead){
   fs.mkdirSync(inbox,{recursive:true,mode:0o700});
   // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
   writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
+  if(onWritten)onWritten();
   console.log(name);
   // ACK first, then the read receipt (§5.1) when enabled; exit after
   // both publish callbacks (bounded by the 5 s safety timer).
@@ -227,18 +231,18 @@ function handleGroup(d){
     if(r.kind==='read')onReadReceipt(r.read_id,r.from);
     return;
   }
-  dedup.check(d.id);
   if(r.kind==='group-key'||r.kind==='group-key-stale'){
     // Distribution applied+persisted (or already held): ACK so the
     // rotator's queue drops it, then keep listening for a message.
     console.error('[群模式] 房间 '+group.room+' '+(r.kind==='group-key'
       ?'已应用 epoch '+r.epoch+' 群密钥（'+r.reason+'，成员 '+r.members.join(',')+'）'
       :'已持有 epoch '+r.epoch+' 群密钥，重复分发'));
+    dedup.check(d.id);
     client.publish(topic,groupAckPayload(d),{qos:1});
     return;
   }
   deliver(r.from,r.plain,()=>groupAckPayload(d),
-    readEnabled?()=>groupReadPayload(d):null);
+    readEnabled?()=>groupReadPayload(d):null,()=>dedup.check(d.id));
 }
 client.on('error',e=>{
   if(!connected){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}

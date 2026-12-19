@@ -127,6 +127,29 @@ test('join/leave rotation through send/listen wiring', () => {
   assert.equal(handleGroupEnvelope(b, envelope('a', p.text)).plain, 'after d left');
 });
 
+test('stale retry persists ring before ACKable return after save failure', () => {
+  const a = openGroup({ MB_ROOM: 'room-stale-save' }, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ MB_ROOM: 'room-stale-save', MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  const p = prepareGroupSend(a, 'x', { rotate: 'init', members: 'a,b' });
+  const dist = envelope('a', p.distributions[0]);
+  // First apply: ring advances in memory but save cannot land
+  // (parent path is a regular file), so handling must throw, no ACK.
+  const blocker = path.join(dir, 'blocker-file');
+  fs.writeFileSync(blocker, 'x');
+  const realFile = b.file;
+  b.file = path.join(blocker, 'ring.json');
+  assert.throws(() => handleGroupEnvelope(b, dist));
+  assert.equal(b.ring.currentEpoch, p.epoch, 'applied in memory only');
+  // Retry once the path works: stale branch must persist before
+  // returning ACKable, or a restart would lose the ACKed key.
+  b.file = realFile;
+  const again = handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  assert.equal(again.kind, 'group-key-stale');
+  const disk = JSON.parse(fs.readFileSync(realFile, 'utf8'));
+  assert.equal(disk.currentEpoch, p.epoch, 'ring persisted on stale retry');
+});
+
 test('stale distribution is ACKable, tampered/unapproved/wrong-room rejected', () => {
   const a = ctx('a'), b = ctx('b');
   const p = prepareGroupSend(a, 'x', { rotate: 'periodic', members: 'a,b,owner' });
