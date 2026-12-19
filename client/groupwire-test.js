@@ -285,6 +285,19 @@ test('invalid group control inner.type error names field only, raw values not ec
   assert.ok(!err.message.includes('pasted-secret'), err.message);
 });
 
+test('corrupt peer public keys error carries no JSON excerpt', () => {
+  const a = ctx('a');
+  const pubFile = path.join(keysDirs.a, 'b-public-keys.json');
+  const orig = fs.readFileSync(pubFile, 'utf8');
+  fs.writeFileSync(pubFile, '{pasted-secret');
+  try {
+    assert.throws(
+      () => prepareGroupSend(a, 'x', { rotate: 'join', members: 'a,b' }),
+      (e) => /公钥文件/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
+  } finally { fs.writeFileSync(pubFile, orig); }
+});
+
 (async () => {
   let failed = 0;
   try {

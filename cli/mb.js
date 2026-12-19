@@ -239,7 +239,7 @@ function readJsonFile(file, label) {
   try { raw = fs.readFileSync(file, 'utf8'); }
   catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + e.message); }
   try { return JSON.parse(raw); }
-  catch (e) { fail(label + ' (' + file + ') is not valid JSON: ' + e.message); }
+  catch (e) { fail(label + ' (' + file + ') is not valid JSON'); }
 }
 
 // ---------- commands ----------
@@ -347,7 +347,7 @@ function cmdApprove(opts) {
   }
   let req;
   try { req = JSON.parse(raw); }
-  catch (e) { fail('join request is not valid JSON: ' + e.message); }
+  catch (e) { fail('join request is not valid JSON'); }
 
   // Accept a join request, or a bare <id>-public-keys.json ({from, ...}).
   const id = checkId(req.id || req.from);
@@ -620,7 +620,7 @@ function cmdVerifyStatus(opts) {
   const raw = readTextArg(opts.proof, '--proof <file|->');
   let proof;
   try { proof = JSON.parse(raw); }
-  catch (e) { fail('status proof is not valid JSON: ' + e.message); }
+  catch (e) { fail('status proof is not valid JSON'); }
   const store = createJoinStore({ file: path.resolve(opts.store) });
   const result = register.queryStatus(store, proof,
     { expectedChallenge: opts.challenge });

@@ -94,7 +94,8 @@ function loadOwner(opts = {}) {
   const derived = {from: name, x25519: publicFromPrivate(selfX), ed25519: publicFromPrivate(selfEd)};
   let publicKeys = derived;
   if (hasPub) {
-    publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8'));
+    try { publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8')); }
+    catch (e) { throw new Error('cannot parse ' + p.pub + ' (invalid JSON)'); }
     if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
       throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
   } else {
@@ -108,7 +109,8 @@ function loadOwner(opts = {}) {
       fs.linkSync(tmp, p.pub);
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8'));
+      try { publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8')); }
+      catch (err) { throw new Error('cannot parse ' + p.pub + ' (invalid JSON)'); }
       if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
         throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
     } finally {
@@ -164,7 +166,9 @@ function parseWire(input) {
   }
   if (typeof wire !== 'string' || wire.indexOf('payload=') < 0)
     throw new Error('not an encrypted muse-bridge payload');
-  const payload = JSON.parse(wire.slice(wire.indexOf('payload=') + 8).trim());
+  let payload;
+  try { payload = JSON.parse(wire.slice(wire.indexOf('payload=') + 8).trim()); }
+  catch (e) { throw new Error('cannot parse payload (invalid JSON)'); }
   return {wire, payload, envelopeFrom};
 }
 

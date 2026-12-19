@@ -155,7 +155,7 @@ function createJoinStore(opts) {
     if (!fs.existsSync(file)) { records = []; return; }
     let parsed;
     try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (e) { throw new Error('cannot parse join records ' + file + ': ' + e.message); }
+    catch (e) { throw new Error('cannot parse join records ' + file + ' (invalid JSON)'); }
     if (!parsed || !Array.isArray(parsed.records) ||
         parsed.records.some(r => !r || typeof r !== 'object' || Array.isArray(r)))
       throw new Error('join records ' + file + ' must be {records:[...]} (file left untouched)');

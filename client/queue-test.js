@@ -268,6 +268,16 @@ try{
     fs.unlinkSync(path.join(dir,f));
   ok('rename+tmp unlink failure warns, old queue untouched');
 
+  { // Dedup corrupt state log: code/name only, no JSON excerpt/ids
+    const {Dedup}=require('./reliability');
+    const f=path.join(dir,'dedup-corrupt.json');
+    fs.writeFileSync(f,'{pasted-secret');
+    const lines=[];
+    new Dedup(10,{file:f,log:m=>lines.push(m)});
+    assert.strictEqual(lines.length,1);
+    assert.ok(!lines[0].includes('pasted-secret'),lines[0]);
+    ok('dedup corrupt state logs code/name only, no excerpt');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

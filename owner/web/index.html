@@ -1433,7 +1433,9 @@ async function collectInputs() {
   if (!privPem) throw new Error('请导入或粘贴主人 X25519 私钥 PEM');
   const members = new Map();
   const addMember = (jsonText, label) => {
-    const d = JSON.parse(jsonText);
+    let d;
+    try { d = JSON.parse(jsonText); }
+    catch { throw new Error(label + ' 不是合法 JSON'); }
     if (!d || typeof d.x25519 !== 'string' || typeof d.ed25519 !== 'string') {
       throw new Error(label + ' 缺少 x25519/ed25519 公钥');
     }

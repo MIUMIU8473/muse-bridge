@@ -243,6 +243,10 @@ test('persistence: corrupt ring fields rejected clearly', () => {
     e => e.message.includes(file) && !e.message.includes(k) &&
       /re-distribute/.test(e.message));
   assert.equal(fs.readFileSync(file, 'utf8'), corrupt);
+  fs.writeFileSync(file, '{pasted-secret');
+  assert.throws(() => GroupKeyRing.load(file),
+    (e) => /cannot load group ring/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
 });
 
 

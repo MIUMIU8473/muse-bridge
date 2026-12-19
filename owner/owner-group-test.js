@@ -169,5 +169,17 @@ try {
       owner.parseSendArgs(['--group', '--to', 'mua,miumiu', 'hi']),
       { body: 'hi', toList: ['mua', 'miumiu'], group: true });
   });
+  check('corrupt config/members JSON errors carry no excerpt', () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-cfg-'));
+    const cfg = path.join(d, 'owner.config.json');
+    fs.writeFileSync(cfg, '{pasted-secret');
+    assert.throws(() => owner.loadConfig({ MB_CONFIG: cfg }),
+      (e) => /invalid JSON/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
+    fs.writeFileSync(path.join(d, 'mua-public-keys.json'), '{pasted-secret');
+    assert.throws(() => owner.loadMembers(d),
+      (e) => /invalid JSON/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
