@@ -247,7 +247,7 @@ function watch(opts = {}) {
       const v = viewMessage(d, opts);
       console.log('[' + v.from + '] ' + v.text);
     } catch (e) {
-      console.error('[skip ' + (d.from || '?') + '] ' + e.message);
+      console.error('[skip] ' + require('./broker').brokerErrLabel(e));
     }
   });
   client.on('error', e => { console.error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）'); process.exit(3); });

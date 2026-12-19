@@ -16,7 +16,7 @@ const {writeTmpExclusiveDurable}=require('./atomic');
 // kept local because outbox.js requires this module (circular).
 function makeSameErrorLogger(prefix,log){
   let last=null;
-  const report=(e)=>{const msg=(e&&e.message)||String(e);
+  const report=(e)=>{const msg=require('./broker').brokerErrLabel(e);
     if(msg===last)return false;last=msg;log(prefix+msg);return true;};
   report.reset=()=>{last=null;};
   return report;

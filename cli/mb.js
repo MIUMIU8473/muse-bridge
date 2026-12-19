@@ -169,7 +169,7 @@ function fingerprint(pem) {
 function checkPublicKey(pem, expectedType, label) {
   let key;
   try { key = c.createPublicKey(pem); }
-  catch (e) { fail(label + ' is not a valid public key PEM: ' + e.message); }
+  catch (e) { fail(label + ' is not a valid public key PEM'); }
   if (key.asymmetricKeyType !== expectedType) {
     fail(label + ' must be ' + expectedType + ', got ' + key.asymmetricKeyType);
   }
@@ -214,7 +214,7 @@ function writeFileAtomic(file, data, mode) {
       if (mode !== undefined) fs.chmodSync(tmp, mode);
     } catch (e) {
       console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
-        file + ')，不降级落盘，旧文件不动：' + e.message);
+        file + ')，不降级落盘，旧文件不动：' + require('../client/broker').brokerErrLabel(e));
       throw e;
     }
     fs.renameSync(tmp, file);
@@ -237,7 +237,7 @@ function publicKeysJson(id, keys) {
 function readJsonFile(file, label) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); }
-  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + e.message); }
+  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
   try { return JSON.parse(raw); }
   catch (e) { fail(label + ' (' + file + ') is not valid JSON'); }
 }
@@ -343,7 +343,7 @@ function cmdApprove(opts) {
   if (opts.request === '-') raw = fs.readFileSync(0, 'utf8');
   else {
     try { raw = fs.readFileSync(opts.request, 'utf8'); }
-    catch (e) { fail('cannot read join request: ' + e.message); }
+    catch (e) { fail('cannot read join request: ' + require('../client/broker').brokerErrLabel(e)); }
   }
   let req;
   try { req = JSON.parse(raw); }
@@ -472,7 +472,7 @@ function readTextArg(file, label) {
   if (!file) fail(label + ' is required');
   if (file === '-') return fs.readFileSync(0, 'utf8');
   try { return fs.readFileSync(file, 'utf8'); }
-  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + e.message); }
+  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
 }
 
 function ownKeys(opts, id) {

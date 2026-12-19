@@ -167,7 +167,7 @@ class GroupKeyRing {
       try { fs.chmodSync(tmp, 0o600); }
       catch (e) {
         console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
-          ')，含群密钥不降级落盘，旧 ring 不动：' + e.message);
+          ')，含群密钥不降级落盘，旧 ring 不动：' + require('./broker').brokerErrLabel(e));
         throw e;
       }
       fs.renameSync(tmp, file);

@@ -47,7 +47,7 @@ try {
     text = pairwiseReadText({ keys, self, peer, readId, id, ts });
   }
   var envelope = { from: self, id, ts, text };
-} catch (e) { console.error('错误：加密已读回执失败：' + e.message); process.exit(1); }
+} catch (e) { console.error('错误：加密已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); process.exit(1); }
 
 const opts = { connectTimeout: 8000, reconnectPeriod: 0, keepalive: 30 };
 if (process.env.HTTPS_PROXY) {

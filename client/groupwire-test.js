@@ -268,7 +268,7 @@ test('send.js group mode without key/rotation fails before queueing', () => {
     MB_QUEUE_FILE: queueFile, MB_ROOM: 'nokeyroom',
   }, 'hi');
   assert.equal(r.status, 1, r.stderr);
-  assert.match(r.stderr, /还没有群密钥/);
+  assert.match(r.stderr, /加密\/轮换失败（Error，检查群密钥/);
   assert.ok(!fs.existsSync(queueFile));
 });
 

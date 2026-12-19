@@ -55,7 +55,7 @@ function fingerprintOf(publicKeys) {
                              ['x25519', publicKeys.x25519]]) {
     let key;
     try { key = crypto.createPublicKey(pem); }
-    catch (e) { throw new Error('invalid ' + type + ' public key: ' + e.message); }
+    catch (e) { throw new Error('invalid ' + type + ' public key'); }
     if (key.asymmetricKeyType !== type)
       throw new Error(type + ' public key must be ' + type +
         ', got ' + key.asymmetricKeyType);
@@ -175,7 +175,7 @@ function createJoinStore(opts) {
     try { fs.chmodSync(tmp, 0o600); }
     catch (e) {
       console.error('警告：join 记录文件 chmod 0600 失败 (' + file +
-        ')：' + e.message);
+        ')：' + require('./broker').brokerErrLabel(e));
     }
     try { fs.renameSync(tmp, file); }
     catch (e) {

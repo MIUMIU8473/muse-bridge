@@ -74,7 +74,7 @@ try{
       text:visibility.encryptPrivateMessage({body:input,scope,peer,
         ownerVisible,keys,self,meta:{id:mid,ts:new Date().toISOString()}})}];
   }
-}catch(e){console.error('错误：加密/轮换失败：'+e.message);process.exit(1)}
+}catch(e){console.error('错误：加密/轮换失败（'+require('./broker').brokerErrLabel(e)+'，检查群密钥/轮换配置或运行 node client/doctor.js 自检）');process.exit(1)}
 const mainId=items[items.length-1].id;
 const currentIds=new Set(items.map(i=>i.id));
 // Write-ahead enqueue. If the queue is disabled, full, or broken, fall
@@ -167,6 +167,6 @@ client.once('connect',()=>{
         if(!r.acked)acked=false;
       }
       finish(acked);
-    }catch(e){finish(false,e.message)}
+    }catch(e){finish(false,require('./broker').brokerErrLabel(e))}
   });
 });

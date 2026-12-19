@@ -234,7 +234,9 @@ function makePublish(client, topic, timeoutMs = 6000) {
 function makeSameErrorLogger(prefix, log = console.error) {
   let last = null;
   const report = (e) => {
-    const msg = (e && e.message) || String(e);
+    // Label only: caller errors can embed paths/payload fragments;
+    // the throttle key is the label (prefix distinguishes the file).
+    const msg = require('./broker').brokerErrLabel(e);
     if (msg === last) return false;
     last = msg;
     log(prefix + msg);
