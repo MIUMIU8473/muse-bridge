@@ -1263,13 +1263,13 @@ function serve() {
   process.on('uncaughtException', (e) => {
     console.error('[daemon] 退出 reason=uncaughtException code=1 pid=' +
       process.pid + ' ' + new Date().toISOString() + '\n' +
-      (e && e.stack || e));
+      require('./broker').stackLabel(e));
     process.exit(1);
   });
   process.on('unhandledRejection', (e) => {
     console.error('[daemon] 退出 reason=unhandledRejection code=1 pid=' +
       process.pid + ' ' + new Date().toISOString() + '\n' +
-      (e && e.stack || e));
+      require('./broker').stackLabel(e));
     process.exit(1);
   });
 
