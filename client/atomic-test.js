@@ -2,7 +2,8 @@
 // Tests for client/atomic.js exclusive tmp creation.
 const assert = require('assert'), fs = require('fs'),
   os = require('os'), path = require('path');
-const { writeTmpExclusive, openTmpExclusive } = require('./atomic');
+const { writeTmpExclusive, openTmpExclusive,
+  writeTmpExclusiveDurable } = require('./atomic');
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
@@ -51,6 +52,23 @@ check('openTmpExclusive: exclusive fd, EEXIST retry', () => {
   fs.closeSync(fd);
   assert.strictEqual(fs.readFileSync(tmp, 'utf8'), 'Q');
   assert.strictEqual(fs.statSync(tmp).mode & 0o777, 0o600);
+  fs.unlinkSync(tmp);
+});
+
+check('durable: fsync failure removes tmp and throws', () => {
+  const file = path.join(dir, 'ring.json');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try {
+    assert.throws(() => writeTmpExclusiveDurable(file, 'KEY', 0o600),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  const leftovers = fs.readdirSync(dir)
+    .filter((n) => n.startsWith('ring.json.tmp-'));
+  assert.deepStrictEqual(leftovers, [], 'no tmp with key material left');
+  const tmp = writeTmpExclusiveDurable(file, 'KEY', 0o600);
+  assert.strictEqual(fs.readFileSync(tmp, 'utf8'), 'KEY');
   fs.unlinkSync(tmp);
 });
 

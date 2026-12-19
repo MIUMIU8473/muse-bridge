@@ -25,6 +25,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { fingerprintOf, createJoinStore } = require('../client/join');
+const { writeTmpExclusiveDurable } = require('../client/atomic');
 const register = require('../client/register');
 
 const DEFAULT_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
@@ -152,20 +153,26 @@ function writeFileAtomic(file, data, mode) {
   // the private-key/config entry point, a wide landing is worse than
   // a failed write; on failure the old file is untouched and the tmp
   // (key material) is removed.
-  const tmp = file + '.tmp-' + process.pid + '-' +
-    c.randomBytes(6).toString('hex');
-  // 'wx' refuses any existing tmp outright instead of following a
-  // pre-planted symlink or racing another writer onto the same name.
-  fs.writeFileSync(tmp, data, { mode, flag: 'wx' });
+  // Durable exclusive tmp ('wx' + fsync before rename, EEXIST
+  // retries with a fresh name); a write/fsync failure already
+  // removed the tmp inside the helper.
+  const tmp = writeTmpExclusiveDurable(file, data,
+    mode === undefined ? 0o600 : mode);
+  // On ANY failure (chmod or rename) the old file is untouched and
+  // the tmp (key material) is removed, never left behind.
   try {
-    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    try {
+      if (mode !== undefined) fs.chmodSync(tmp, mode);
+    } catch (e) {
+      console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
+        file + ')，不降级落盘，旧文件不动：' + e.message);
+      throw e;
+    }
+    fs.renameSync(tmp, file);
   } catch (e) {
-    console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
-      file + ')，不降级落盘，旧文件不动：' + e.message);
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
   }
-  fs.renameSync(tmp, file);
 }
 
 function publicKeysPath(dir, id) {

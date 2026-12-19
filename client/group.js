@@ -23,7 +23,7 @@
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { wrapKey, unwrapKey, checkName, checkBinding } = require('./crypto');
-const { writeTmpExclusive } = require('./atomic');
+const { writeTmpExclusiveDurable } = require('./atomic');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
@@ -155,20 +155,26 @@ class GroupKeyRing {
   save(file) {
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = writeTmpExclusive(file, JSON.stringify(this.toJSON()),
-      0o600);
+    // Durable tmp (wx + fsync before rename); a write/fsync failure
+    // already removed the tmp inside the helper.
+    const tmp = writeTmpExclusiveDurable(file,
+      JSON.stringify(this.toJSON()), 0o600);
     // chmod BEFORE rename and keep throwing: the ring holds group
-    // keys, so a wide landing is worse than a failed save. On failure
-    // the old ring file is untouched and the tmp (key material) is
-    // removed, never left behind.
-    try { fs.chmodSync(tmp, 0o600); }
-    catch (e) {
-      console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
-        ')，含群密钥不降级落盘，旧 ring 不动：' + e.message);
+    // keys, so a wide landing is worse than a failed save. On ANY
+    // failure (chmod or rename) the old ring file is untouched and
+    // the tmp (key material) is removed, never left behind.
+    try {
+      try { fs.chmodSync(tmp, 0o600); }
+      catch (e) {
+        console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
+          ')，含群密钥不降级落盘，旧 ring 不动：' + e.message);
+        throw e;
+      }
+      fs.renameSync(tmp, file);
+    } catch (e) {
       try { fs.unlinkSync(tmp); } catch {}
       throw e;
     }
-    fs.renameSync(tmp, file);
   }
   static load(file) {
     try {
