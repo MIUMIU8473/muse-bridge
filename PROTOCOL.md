@@ -841,6 +841,12 @@ application window; longer is refused with reasonCode
 `expiry_window_too_long` before any store mutation, so a failed
 renewal never changes the old deadline). Past deadlines still submit;
 approval requires a track deadline strictly after the decision time.
+Idempotent replay passes the same deadline validation: a legacy
+client replaying without `expiresAt` is refused until it adds one,
+after which the same candidate/room/fingerprint returns the original
+record. Records stored before this policy with `expiresAt: null`
+keep never-expiring semantics (grandfathered); the policy binds new
+submissions only.
 
 1. **Generate locally.** A prospective member generates its X25519 and
    Ed25519 keypairs on its own computer. Private keys are stored as
