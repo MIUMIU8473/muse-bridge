@@ -235,7 +235,12 @@ function keygen(keysDir, ownerName) {
     try {
       fs.writeFileSync(fd, data);
       fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
+    } catch (e) {
+      try { fs.closeSync(fd); } catch {}
+      throw e; // caller removes the partial set
+    }
+    // Complete + fsynced: close failure must not delete the key set.
+    try { fs.closeSync(fd); } catch {}
   };
   try {
     writeExclusive(

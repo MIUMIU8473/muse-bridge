@@ -109,6 +109,21 @@ try {
     assert.strictEqual(joinOwner({keysDir: dir2}).created, true, 'retry joins cleanly');
     console.log('ok - joinOwner mid-write failure removes partial set, retry works');
 
+    // Close failure after write+fsync: complete key set is kept.
+    const dirClose = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-close-'));
+    try {
+      const realClose = fs.closeSync;
+      fs.closeSync = (fd) => { realClose(fd);
+        throw Object.assign(new Error('simulated close failure'), {code: 'EIO'}); };
+      let joinedClose;
+      try { joinedClose = joinOwner({keysDir: dirClose}); }
+      finally { fs.closeSync = realClose; }
+      assert.strictEqual(joinedClose.created, true);
+      assert.strictEqual(fs.readdirSync(dirClose).length, 3,
+        'complete key set kept despite close failure');
+      console.log('ok - joinOwner close failure after fsync keeps key set');
+    } finally { fs.rmSync(dirClose, {recursive: true, force: true}); }
+
     // EEXIST race: a file appearing mid-join is never unlinked, only
     // this run's own created files are cleaned up.
     const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-race-'));

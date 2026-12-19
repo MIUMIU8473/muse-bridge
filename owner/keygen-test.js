@@ -94,4 +94,18 @@ check('new keys dir is created 0700', () => {
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
+check('close failure after fsync keeps complete key set', () => {
+  const dir = tmpDir();
+  try {
+    const realClose = fs.closeSync;
+    fs.closeSync = (fd) => { realClose(fd);
+      throw Object.assign(new Error('simulated close failure'),
+        { code: 'EIO' }); };
+    let files;
+    try { files = keygen(dir, 'owner'); }
+    finally { fs.closeSync = realClose; }
+    for (const f of Object.values(files)) assert.ok(fs.existsSync(f), f);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 console.log(`keygen-test: ${passed} passed`);
