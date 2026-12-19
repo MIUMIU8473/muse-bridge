@@ -51,6 +51,7 @@ function openQueue(env = process.env, keysDir) {
   if (!queueEnabled(env)) return null;
   return new OfflineQueue(queueFileFromEnv(env, keysDir), {
     max: positiveInt(env, 'MB_QUEUE_MAX', 1000),
+    maxBytes: positiveInt(env, 'MB_QUEUE_MAX_BYTES', 64 * 1024 * 1024),
     maxRetries: positiveInt(env, 'MB_QUEUE_MAX_RETRIES', DEFAULT_MAX_RETRIES),
   });
 }

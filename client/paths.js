@@ -77,6 +77,48 @@ function assertInboxQuota(dir, incomingBytes, env, usage) {
   }
   return u;
 }
+// Quota refusal is identified by code only, never by message text:
+// a real fs error (EACCES/ENOSPC/...) must not be mislabeled as quota.
+function isInboxQuotaError(e) { return !!e && e.code === 'INBOX_QUOTA'; }
+// Cached inbox usage for the quota check (batch 4b): rescanning up
+// to 10k files per message is wasteful, so cache for ttlMs and count
+// our own writes via noteWrite. External writes are detected by the
+// directory stamp (mtime:ctime:size changes on add/remove/rename):
+// a stamp change forces a rescan inside the TTL, so an external
+// writer cannot bypass the quota by filling the inbox between
+// scans. In-place size changes do not move the directory stamp and
+// are caught by the TTL refresh; that limit is accepted (inbox
+// files are write-once by every writer in this codebase).
+function makeInboxUsageCache(dir, opts = {}) {
+  const ttlMs = opts.ttlMs === undefined ? 60000 : opts.ttlMs;
+  const now = opts.now || Date.now;
+  const scan = opts.scan || inboxUsage;
+  let cache = null, cacheAt = 0, cacheStamp;
+  const stamp = () => {
+    try {
+      const st = fs.statSync(dir);
+      return st.mtimeMs + ':' + st.ctimeMs + ':' + st.size;
+    } catch (e) { return e && e.code === 'ENOENT' ? null : undefined; }
+  };
+  return {
+    usage() {
+      // Stamp before scanning: an external write during the scan
+      // then differs from the stored stamp and rescans next time,
+      // instead of being absorbed unseen.
+      const st = stamp();
+      if (!cache || now() - cacheAt > ttlMs || st !== cacheStamp) {
+        cache = scan(dir); cacheAt = now(); cacheStamp = st;
+      }
+      return { ...cache };
+    },
+    noteWrite(bytes) {
+      if (!cache) return; // next usage() scans and includes it
+      cache.files++; cache.bytes += bytes;
+      cacheStamp = stamp(); // our own write must not force a rescan
+    },
+  };
+}
 module.exports = { keysDirFromEnv, inboxFromEnv, isLegacyDir,
-  inboxLimits, inboxUsage, assertInboxQuota,
+  inboxLimits, inboxUsage, assertInboxQuota, isInboxQuotaError,
+  makeInboxUsageCache,
   INBOX_MAX_FILES_DEFAULT, INBOX_MAX_BYTES_DEFAULT };

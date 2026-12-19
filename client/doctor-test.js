@@ -316,4 +316,17 @@ check('illegal MB_ENDPOINT/MB_GUARDIAN_SOURCE named, values not logged', () => {
   assert.ok(!r.out.includes('pasted-secret-gs'), r.out);
 });
 
+check('placeholder MB_* values warn by name only, never FAIL or echo', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_STATE_DIR: '__MB_STATE_DIR__',
+    MB_UNIT_FILE: '<your-unit>.service' });
+  assert.strictEqual(r.status, 0, r.out); // warn only
+  assert.match(r.out, /warn 环境变量 MB_STATE_DIR 仍是模板占位符/);
+  assert.match(r.out, /warn 环境变量 MB_UNIT_FILE 仍是模板占位符/);
+  assert.ok(!r.out.includes('__MB_STATE_DIR__'), r.out);
+  assert.ok(!r.out.includes('<your-unit>'), r.out);
+  const clean = run(base(f));
+  assert.ok(!clean.out.includes('仍是模板占位符'), clean.out);
+});
+
 console.log(`doctor-test: ${n} passed`);

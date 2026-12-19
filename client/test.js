@@ -552,6 +552,53 @@ test('inbox quota: file/byte bounds refuse new, delete nothing', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('inbox quota error split by code; usage cache stamp/TTL', () => {
+  const { isInboxQuotaError, makeInboxUsageCache } = require('./paths');
+  assert.strictEqual(isInboxQuotaError({ code: 'INBOX_QUOTA' }), true);
+  assert.strictEqual(isInboxQuotaError({ code: 'EACCES' }), false);
+  assert.strictEqual(isInboxQuotaError(null), false);
+  assert.strictEqual(
+    isInboxQuotaError(new Error('inbox quota exceeded')), false);
+  // listen splits on the helper: quota exit 0, real error exit 1.
+  const listenSrc = fs.readFileSync(path.join(__dirname, 'listen.js'), 'utf8');
+  assert.ok(listenSrc.includes('isInboxQuotaError(e)'));
+  assert.ok(listenSrc.includes('写 inbox 失败，不回 ACK'));
+  assert.ok(listenSrc.includes('exitOnce(1)'));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-inbox-cache-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), '12345');
+    let scans = 0, t = 1000000;
+    const { inboxUsage } = require('./paths');
+    const cache = makeInboxUsageCache(dir, { ttlMs: 60000,
+      now: () => t, scan: (d) => { scans++; return inboxUsage(d); } });
+    assert.deepEqual(cache.usage(), { files: 1, bytes: 5 });
+    assert.deepEqual(cache.usage(), { files: 1, bytes: 5 });
+    assert.strictEqual(scans, 1); // TTL hit
+    // Own write counted without a rescan.
+    fs.writeFileSync(path.join(dir, 'b.txt'), '123');
+    cache.noteWrite(3);
+    assert.deepEqual(cache.usage(), { files: 2, bytes: 8 });
+    assert.strictEqual(scans, 1);
+    // External write inside the TTL: directory stamp forces rescan.
+    fs.writeFileSync(path.join(dir, 'c.txt'), '12');
+    const later = new Date(Date.now() + 2000);
+    fs.utimesSync(dir, later, later);
+    assert.deepEqual(cache.usage(), { files: 3, bytes: 10 });
+    assert.strictEqual(scans, 2);
+    // External delete likewise.
+    fs.unlinkSync(path.join(dir, 'c.txt'));
+    const later2 = new Date(Date.now() + 4000);
+    fs.utimesSync(dir, later2, later2);
+    assert.deepEqual(cache.usage(), { files: 2, bytes: 8 });
+    assert.strictEqual(scans, 3);
+    // TTL expiry rescans even with no stamp change.
+    t += 60001;
+    cache.usage();
+    assert.strictEqual(scans, 4);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 (async () => {
   let failed = 0;
   try {

@@ -61,6 +61,39 @@ try{
   assert.strictEqual(capped.size,2);
   ok('queue size cap enforced with QUEUE_FULL');
 
+  // Byte cap mirrors the count cap: refuse whole with QUEUE_FULL and
+  // zero mutation (a same-id dead letter is not revived/cleared by a
+  // refused enqueue); freeing bytes helps; UTF-8 bytes, not chars.
+  {
+    const bf=path.join(dir,'bytes.json');
+    const probe=new OfflineQueue(path.join(dir,'probe.json'));
+    const one=probe.enqueue('桃'.repeat(100),{id:'b1'});
+    const oneBytes=Buffer.byteLength(JSON.stringify(one));
+    const bq=new OfflineQueue(bf,{maxBytes:oneBytes*2});
+    bq.enqueue('桃'.repeat(100),{id:'b1'});
+    bq.enqueue('桃'.repeat(100),{id:'b2'});
+    assert.throws(()=>bq.enqueue('x',{id:'b3'}),e=>e.code==='QUEUE_FULL');
+    assert.strictEqual(bq.size,2);
+    // Duplicate id at byte-full still returns the existing item.
+    assert.strictEqual(bq.enqueue('桃'.repeat(100),{id:'b1'}).id,'b1');
+    bq.dequeue();
+    bq.enqueue('x',{id:'b3'});
+    assert.strictEqual(bq.size,2);
+    // A single item larger than maxBytes is refused even when empty.
+    const tiny=new OfflineQueue(path.join(dir,'tiny.json'),{maxBytes:10});
+    assert.throws(()=>tiny.enqueue('x'),e=>e.code==='QUEUE_FULL');
+    assert.strictEqual(tiny.size,0);
+    // Dead letters trim by bytes too, keeping the newest.
+    const dq=new OfflineQueue(path.join(dir,'deadbytes.json'),
+      {maxBytes:oneBytes,maxRetries:1});
+    dq.enqueue('桃'.repeat(100),{id:'d1'});
+    dq.recordFailure('d1');
+    dq.enqueue('桃'.repeat(100),{id:'d2'});
+    dq.recordFailure('d2');
+    assert.deepEqual(dq.deadLetters().map(i=>i.id),['d2']);
+  }
+  ok('queue byte cap QUEUE_FULL zero-mutation, dead trim by bytes');
+
   // Exhausting retries moves the item to persisted dead letters;
   // re-enqueueing the same id revives it with a fresh counter.
   const retryFile=path.join(dir,'retry.json');

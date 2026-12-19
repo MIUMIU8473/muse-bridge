@@ -18,15 +18,15 @@ const warn=(n,hint)=>{console.log('warn '+n+'  -> '+hint);warns++};
 const KNOWN_MB_VARS=new Set([
   'MB_ACK_TIMEOUT_MS','MB_AUDIT','MB_AUDIT_FILE','MB_AUDIT_RETENTION_DAYS',
   'MB_BROKER','MB_BROKER_RECONNECT_UNIT_MS','MB_CONFIG','MB_CONNECT_TIMEOUT_MS',
-  'MB_DAEMON','MB_DAEMON_PING','MB_DAEMON_SOCKET','MB_DAEMON_STATUS_CMD',
+  'MB_DAEMON','MB_DAEMON_LOG_KEEP','MB_DAEMON_SEND_MAX_PENDING','MB_DAEMON_LOG_MAX_BYTES','MB_DAEMON_PING','MB_DAEMON_SOCKET','MB_DAEMON_STATUS_CMD',
   'MB_DEDUP','MB_DEDUP_FILE','MB_ENDPOINT','MB_ENV_FILE',
   'MB_GROUP_AUTO_ROTATE','MB_GROUP_FILE','MB_GROUP_ROTATE','MB_GUARDIAN_SOURCE',
-  'MB_HEARTBEAT_AGE_S','MB_INBOX','MB_INNER_MAX_AGE_MS','MB_KEYS_DIR',
+  'MB_HEARTBEAT_AGE_S','MB_INBOX','MB_INBOX_MAX_BYTES','MB_INBOX_MAX_FILES','MB_INNER_MAX_AGE_MS','MB_KEYS_DIR',
   'MB_MAX_AGE_MS','MB_MEMBERS','MB_NODE_BIN','MB_OWNER',
   'MB_OWNER_ACK','MB_OWNER_KEYS_DIR','MB_OWNER_NAME','MB_OWNER_READ',
   'MB_OWNER_VISIBLE','MB_PEER','MB_PEERS','MB_PRESENCE',
   'MB_PRESENCE_HEARTBEAT_MS','MB_PRESENCE_OFFLINE_MS','MB_PRESENCE_SUSPECT_MS','MB_QUEUE',
-  'MB_QUEUE_FILE','MB_QUEUE_FLUSH_MS','MB_QUEUE_MAX','MB_QUEUE_MAX_RETRIES',
+  'MB_QUEUE_FILE','MB_QUEUE_FLUSH_MS','MB_QUEUE_MAX','MB_QUEUE_MAX_BYTES','MB_QUEUE_MAX_RETRIES',
   'MB_QUEUE_POLL_MS','MB_READ_RECEIPTS','MB_REQUIRE_INNER_BINDING','MB_ROOM',
   'MB_SCOPE','MB_SELF','MB_STATE_DIR','MB_SUPERVISED',
   'MB_SUPERVISOR','MB_SUPERVISOR_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS',
@@ -39,6 +39,17 @@ const KNOWN_MB_VARS=new Set([
 for(const k of Object.keys(process.env).sort())
   if(k.startsWith('MB_')&&!KNOWN_MB_VARS.has(k))
     warn('未知环境变量 '+k,'不在已知 MB_* 清单内，多半是拼写错误（如 MB_ROOM/MB_TOPIC 写错会被静默忽略）；确认拼写，或新版本变量可忽略此 warn');
+// Template placeholders copied verbatim (env.example /home/YOU/...,
+// __MB_*__ render tokens, <your-unit>.service) otherwise surface as
+// downstream "directory missing" symptoms without naming the cause.
+// Warn by variable name only, never echo the value; MB_TOPIC and
+// MB_BROKER already FAIL on placeholders below, so skip them here.
+for(const k of Object.keys(process.env).sort()){
+  if(!k.startsWith('MB_')||k==='MB_TOPIC'||k==='MB_BROKER') continue;
+  const v=process.env[k];
+  if(typeof v==='string'&&/__MB_[A-Z_]+__|<[^>]+>|\/home\/YOU(\/|$)|replace-with/i.test(v))
+    warn('环境变量 '+k+' 仍是模板占位符','把占位符替换成你的真实值（见 deploy/muse-bridge.env.example / install-systemd.sh 渲染），doctor 只点名不回显值');
+}
 ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新版本（见 INSTALL.md）');
 for(const dep of ['mqtt','https-proxy-agent']){
   try{require.resolve(dep);ok('dependency '+dep,true)}catch(e){ok('dependency '+dep,false,'运行 bash install.sh 或 npm install')}
