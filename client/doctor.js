@@ -1,6 +1,7 @@
 // muse-bridge self-check: node client/doctor.js
 // Verifies local setup without printing secrets (topic/keys never shown).
 const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto');
+const {envBool}=require('./env-int');
 if(process.argv.length>2){console.error('错误：doctor.js 不接受参数：'+process.argv.slice(2).join(' ')+'。用法: node client/doctor.js（无参数，配置走 MB_* 环境变量）');process.exit(1)}
 let fail=0,warns=0;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
@@ -251,7 +252,7 @@ try{
 try{
   const {Dedup}=require('./reliability');
   const dedupFile=process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json');
-  if(process.env.MB_DEDUP==='0')ok('dedup persistence disabled (MB_DEDUP=0)',true);
+  if(!envBool(process.env,'MB_DEDUP',true))ok('dedup persistence disabled (MB_DEDUP=0)',true);
   else{const dd=new Dedup(1000,{file:dedupFile});
     ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
     if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
@@ -273,7 +274,7 @@ try{
   }
 }catch(e){ok('visibility 状态文件可解析',false,e.message)}
 try{
-  if(process.env.MB_AUDIT==='0')ok('audit disabled (MB_AUDIT=0)',true);
+  if(!envBool(process.env,'MB_AUDIT',true))ok('audit disabled (MB_AUDIT=0)',true);
   else{
     const {defaultAuditFile}=require('./audit');
     const afile=defaultAuditFile(process.env);

@@ -46,7 +46,9 @@ function envBool(env, name, defaultValue) {
   const key = name + '=' + String(raw);
   if (!warned.has(key)) {
     warned.add(key);
-    console.error(`[env] ${name}=${JSON.stringify(String(raw))} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
+    // Name the variable only: the raw value never enters logs
+    // (it may be a pasted secret, and the name is what to fix).
+    console.error(`[env] ${name} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
   }
   return defaultValue;
 }

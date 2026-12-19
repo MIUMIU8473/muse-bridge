@@ -30,4 +30,64 @@ t('cliInt out of range null', () => assert.strictEqual(cliInt('101', { min: 1, m
 t('envBool false stays default-on with warning', () => assert.strictEqual(envBool({ X: 'false' }, 'X', true), true));
 t('envBool literal 0 off', () => assert.strictEqual(envBool({ X: '0' }, 'X', true), false));
 t('envBool true stays default-off', () => assert.strictEqual(envBool({ X: 'true' }, 'X', false), false));
+
+// Direct-read boolean vars (MB_TIMING/DEDUP/SUPERVISED/SUPERVISOR/
+// DAEMON + doctor DEDUP/AUDIT) go through envBool: illegal values
+// warn once and keep the documented default, never silently flip.
+const { spawnSync } = require('child_process');
+const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+const spawn = (file, args, env) => {
+  const r = spawnSync(process.execPath,
+    [path2.join(__dirname, file), ...args],
+    { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8',
+      input: 'hi', timeout: 30000 });
+  return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
+};
+const tmpSock = path2.join(fs2.mkdtempSync(
+  path2.join(os2.tmpdir(), 'mb-envbool-')), 'daemon.sock');
+t('MB_DAEMON=false warns, stays enabled (not disabled msg)', () => {
+  const r = spawn('daemon.js', ['send'],
+    { MB_DAEMON: 'false', MB_DAEMON_SOCKET: tmpSock });
+  assert.strictEqual(r.code, 1, r.out + r.err);
+  assert.match(r.err, /MB_DAEMON 不是 1\/0，按默认 1\(开\)/);
+  assert.ok(!r.err.includes('false'), r.err); // raw value not logged
+  assert.match(r.err, /daemon 未运行/);
+  assert.ok(!r.err.includes('daemon 已禁用'), r.err);
+  const off = spawn('daemon.js', ['send'],
+    { MB_DAEMON: '0', MB_DAEMON_SOCKET: tmpSock });
+  assert.match(off.err, /daemon 已禁用（MB_DAEMON=0）/);
+  assert.ok(!off.err.includes('不是 1/0'), off.err);
+});
+t('MB_TIMING=yes warns in send.js, stays off', () => {
+  const r = spawn('send.js', [], { MB_TIMING: 'yes' });
+  assert.strictEqual(r.code, 1, r.out + r.err);
+  assert.match(r.err, /MB_TIMING 不是 1\/0，按默认 0\(关\)/);
+  assert.ok(!r.err.includes('yes'), r.err);
+});
+t('doctor MB_DEDUP=false/MB_AUDIT=off warn, stay enabled', () => {
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'mb-envbool-doc-'));
+  const r = spawn('doctor.js', [], { MB_TOPIC: 'test-topic',
+    MB_KEYS_DIR: path2.join(dir, 'keys'),
+    MB_DAEMON_SOCKET: path2.join(dir, 'daemon.sock'),
+    MB_DEDUP: 'false', MB_AUDIT: 'off', HOME: dir });
+  assert.match(r.err, /MB_DEDUP 不是 1\/0，按默认 1\(开\)/);
+  assert.match(r.err, /MB_AUDIT 不是 1\/0，按默认 1\(开\)/);
+  assert.ok(!r.err.includes('false') && !r.err.includes('"off"'), r.err);
+  assert.ok(!r.out.includes('dedup persistence disabled'), r.out);
+  assert.ok(!r.out.includes('audit disabled'), r.out);
+});
+t('MB_SUPERVISED=yes warns, supervised stays false', () => {
+  const { readSupervisorStatus } = require('./daemon');
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  let st;
+  try { st = readSupervisorStatus(tmpSock, { MB_SUPERVISED: 'yes' }); }
+  finally { console.error = orig; }
+  assert.strictEqual(st.supervised, false);
+  assert.ok(errs.some(e => /MB_SUPERVISED 不是 1\/0/.test(e) &&
+    !e.includes('yes')),
+    errs.join('\n'));
+});
+
 console.log(`env-int-test: ${pass} passed`);

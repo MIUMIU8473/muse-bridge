@@ -70,6 +70,7 @@ const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
+const { envBool } = require('./env-int');
 const { writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
   require('./atomic');
 
@@ -540,7 +541,7 @@ function readSupervisorStatus(socketPath, env = process.env) {
     stopReason: null, heartbeatMs: null, lastExit: null,
     watchdogRestarts: null, lastWatchdog: null,
     updatedAt: null };
-  if (env.MB_SUPERVISED !== '1') return base;
+  if (!envBool(env, 'MB_SUPERVISED', false)) return base;
   const st = readSupervisorStateFile(
     supervisorPaths(socketPath, env).state, 'supervisor status');
   if (!st) return { ...base, supervised: true };
@@ -576,7 +577,8 @@ async function autostart(socketPath, env = process.env) {
   const logPath = path.join(path.dirname(socketPath), 'daemon.log');
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   const log = fs.openSync(logPath, 'a', 0o600);
-  const args = env.MB_SUPERVISOR === '0' ? [__filename] : [__filename, 'supervise'];
+  const args = envBool(env, 'MB_SUPERVISOR', true)
+    ? [__filename, 'supervise'] : [__filename];
   const child = spawn(process.execPath, args, {
     detached: true, stdio: ['ignore', log, log], env,
   });
@@ -640,7 +642,7 @@ function serve() {
   try { queue = openQueue(process.env, keysDir); }
   catch (e) { console.error('警告：离线队列不可用：' + e.message); }
   const readEnabled = readReceiptsEnabled(process.env);
-  const dedup = new Dedup(1000, process.env.MB_DEDUP === '0' ? {} :
+  const dedup = new Dedup(1000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
     { file: process.env.MB_DEDUP_FILE ||
       path.join(path.dirname(keysDir), 'dedup.json') });
   const socketPath = socketPathFromEnv();
@@ -1170,7 +1172,7 @@ function serve() {
         if (req.cmd === 'status') return reply({ ok: true, connected,
           health: health.snapshot(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
-          supervised: process.env.MB_SUPERVISED === '1',
+          supervised: envBool(process.env, 'MB_SUPERVISED', false),
           // Self-reported guardian source as loaded at boot, so a
           // local reinstall check verifies the daemon's actual
           // value instead of re-reading the env file.
@@ -1382,7 +1384,7 @@ async function cli() {
       process.exit(1);
     }
     const body = fs.readFileSync(0, 'utf8');
-    if (process.env.MB_DAEMON === '0') {
+    if (!envBool(process.env, 'MB_DAEMON', true)) {
       console.error('daemon 已禁用（MB_DAEMON=0）'); process.exit(1);
     }
     if (!(await daemonRunning(socketPath))) {
@@ -1399,7 +1401,7 @@ async function cli() {
     if (!r || !r.ok) {
       console.error('错误：daemon 发送失败：' + (r && r.error)); process.exit(1);
     }
-    if (process.env.MB_TIMING === '1')
+    if (envBool(process.env, 'MB_TIMING', false))
       console.error('[耗时] daemon 发送 ' + r.ms + 'ms');
     if (r.acked) { console.log('acked'); process.exit(0); }
     if (r.queued) { console.log('queued'); process.exit(4); }
