@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- docs 同步 + Dedup 日志（PR #122–#123，main 2986e90）：STATUS/CHANGELOG 同步到 d120e24/310、#120/#121 入账、桃桃 guardian 自动重装真实证据与小MIUMIU手动切换分开写（#122）；reliability Dedup 落盘/损坏静默改带文件上下文日志、不带消息 id、不抛错投递不阻断，同错只打首次/成功 reset、ENOENT 不报警告，补落盘失败不刷屏与损坏文件出日志测试（#123）；合并顺序先 #122 后 #123，合并后三端 pull 复测并重启 daemon 运行 2986e90 部署对齐；全套 npm test exit 0、312 ok 三端对齐
 - 状态文件 chmod 日志 + docs 同步（PR #120–#121，main d120e24）：audit/join/visibility 三处 chmod 0600 改 rename 前收紧（预存宽 tmp 不宽权限落盘）、失败带文件上下文日志不带正文不抛错，daemon socket chmod 第四处同处理，group ring 含群密钥保持抛错分开说明，补模拟 chmod 失败可见/宽 tmp 收紧测试（#120）；STATUS/CHANGELOG 同步到 28f1828/307、#118 与小MIUMIU unit 手动切换三检入账（#121）；合并顺序先 #121 后 #120，合并后三端 pull 复测并重启 daemon 运行 d120e24 部署对齐；桃桃端 11:12 AEDT 宿主替换 unit 丢失后 guardian 自动重装 verdict=reinstalled、11:15:45 AEDT 重连（hook 自动重装真实证据），与小MIUMIU端手动切换分开写，不夸大为三端都自动；全套 npm test exit 0、310 ok 三端对齐
 - 静默 catch 收尾 + docs 同步（PR #117–#118，main 28f1828）：STATUS/CHANGELOG 同步到 e75f301/306（#117）、send 队列核查与 daemon/listen 轮询三处静默 catch 改带上下文日志不带正文、轮询同错只打首次/变错再打/成功 reset 并补不刷屏断言（#118）；合并后三端重启 daemon 运行 28f1828 部署对齐，小MIUMIU unit 丢失手动切换恢复三检 ok；全套 npm test exit 0、307 ok 三端对齐
 - docs 同步 + 部署核对 + doctor warn 计数（PR #113/#115–#116，main e75f301）：STATUS/CHANGELOG 同步到 be112b5/305（#113）、DEVELOPMENT 新增合并后 pull 不等于部署、须核 daemon 启动时间/运行版本三端报版本（#115）、doctor 旧共享目录 warn 改走 warn() 汇总不再少算 1 并补回归断言（#116）；全套 npm test exit 0、306 ok 三端对齐
