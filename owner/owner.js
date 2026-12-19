@@ -328,12 +328,15 @@ function classifyPayload(text) {
 
 // Inner plaintext is JSON {"type":"msg","body":...} / {"type":"ack",...};
 // non-JSON plaintext is treated as the body (backward compatibility).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuidOrNull = (v) => (typeof v === 'string' && UUID_RE.test(v) ? v : null);
 function decodeInner(plain) {
   try {
     const d = JSON.parse(plain);
     if (d && typeof d === 'object' && typeof d.type === 'string') {
       if (d.type === 'msg') return { type: 'msg', body: String(d.body ?? '') };
-      if (d.type === 'ack') return { type: 'ack', ackId: d.ack_id || null };
+      if (d.type === 'ack') return { type: 'ack', ackId: uuidOrNull(d.ack_id) };
+      if (d.type === 'read') return { type: 'read', readId: uuidOrNull(d.read_id) };
       return { type: d.type, body: typeof d.body === 'string' ? d.body : plain,
                scope: d.scope || null, ownerVisible: d.ownerVisible };
     }

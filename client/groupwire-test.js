@@ -285,6 +285,34 @@ test('invalid group control inner.type error names field only, raw values not ec
   assert.ok(!err.message.includes('pasted-secret'), err.message);
 });
 
+test('ack_id UUID only: forged ack not recognised, decodeInner nulls it', () => {
+  const a = ctx('a'), b = ctx('b');
+  const forged = prepareGroupSend(b, JSON.stringify({
+    from: 'b', type: 'ack', ack_id: 'forged-marker\n[ack]',
+    ts: new Date().toISOString(),
+  }));
+  assert.throws(() => handleGroupEnvelope(a, envelope('b', forged.text)),
+    /群控制消息（type 字段）/);
+  const { decodeInner } = require('../owner/owner');
+  assert.equal(decodeInner(JSON.stringify(
+    { type: 'ack', ack_id: 'forged-marker' })).ackId, null);
+  assert.equal(decodeInner(JSON.stringify(
+    { type: 'read', read_id: 'forged-marker' })).readId, null);
+  const id = c.randomUUID();
+  assert.equal(decodeInner(JSON.stringify(
+    { type: 'ack', ack_id: id })).ackId, id);
+  // Guard: both decodeInner copies + all ack sites use UUID check.
+  const web = fs.readFileSync(
+    path.join(__dirname, '..', 'owner', 'web', 'index.html'), 'utf8');
+  assert.ok(web.includes('ackId: uuidOrNull(d.ack_id)'));
+  assert.ok(web.includes('readId: uuidOrNull(d.read_id)'));
+  for (const f of ['groupwire.js', 'outbox.js']) {
+    const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
+    assert.ok(!src.includes("inner.ack_id &&"), f);
+    assert.ok(src.includes('UUID_RE.test(inner.ack_id)'), f);
+  }
+});
+
 test('corrupt peer public keys error carries no JSON excerpt', () => {
   const a = ctx('a');
   const pubFile = path.join(keysDirs.a, 'b-public-keys.json');

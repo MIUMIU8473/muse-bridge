@@ -317,6 +317,24 @@ test('makePublish rejects fixed wording, broker credentials not echoed', async (
       !e.message.includes('pasted-secret'));
 });
 
+test('early ACK set bounded at 1024, oldest evicted, hit still works', async () => {
+  const c = require('crypto');
+  const tracker = new AckTracker({
+    keys: null, self: 'a', peer: 'b',
+    extraControl: (d) => ({ kind: 'ack', id: d.text, from: 'b' }),
+  });
+  const feed = (id) => tracker.handle(
+    { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(), text: id });
+  const first = c.randomUUID(), ids = [first];
+  feed(first); feed(first);
+  assert.equal(tracker.early.size, 1, 'duplicate add does not grow');
+  for (let i = 0; i < 1024; i++) { const id = c.randomUUID(); ids.push(id); feed(id); }
+  assert.equal(tracker.early.size, 1024);
+  assert.ok(!tracker.early.has(first), 'oldest evicted');
+  assert.equal(await tracker.waitAck(ids[ids.length - 1], 10), true);
+  assert.equal(tracker.early.size, 1023, 'hit deletes');
+});
+
 (async () => {
   let failed = 0;
   try {

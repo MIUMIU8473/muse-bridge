@@ -39,7 +39,7 @@
 // distinct members who read a message (群已读人数).
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { envBool } = require('./env-int');
-const { innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
+const { UUID_RE, innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
   requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
@@ -311,7 +311,7 @@ function groupControl(ctx, d) {
     });
     const inner = JSON.parse(plain);
     if (inner && inner.type === 'ack' && inner.from === d.from &&
-        typeof inner.ack_id === 'string' && inner.ack_id &&
+        typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
       return { kind: 'ack', id: inner.ack_id, from: d.from };
     const readId = parseReadInner(inner,
@@ -395,7 +395,7 @@ function handleGroupEnvelope(ctx, d) {
     // are dropped (throw -> caller does not ACK or deliver them as
     // a room message).
     if (inner.type === 'ack' && inner.from === d.from &&
-        typeof inner.ack_id === 'string' && inner.ack_id &&
+        typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
       return { kind: 'ack', from: d.from, ack_id: inner.ack_id };
     const readId = parseReadInner(inner,
