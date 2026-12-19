@@ -3,7 +3,8 @@
 const assert = require('assert'), fs = require('fs'),
   os = require('os'), path = require('path');
 const { writeTmpExclusive, openTmpExclusive,
-  writeTmpExclusiveDurable } = require('./atomic');
+  writeTmpExclusiveDurable, writeExclusiveDurable } =
+  require('./atomic');
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
@@ -70,6 +71,24 @@ check('durable: fsync failure removes tmp and throws', () => {
   const tmp = writeTmpExclusiveDurable(file, 'KEY', 0o600);
   assert.strictEqual(fs.readFileSync(tmp, 'utf8'), 'KEY');
   fs.unlinkSync(tmp);
+});
+
+check('exclusive durable: fsync failure removes partial, EEXIST keeps old', () => {
+  const file = path.join(dir, 'inbox-msg.txt');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try {
+    assert.throws(() => writeExclusiveDurable(file, 'PLAIN', 0o600),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  assert.strictEqual(fs.existsSync(file), false, 'no partial inbox file');
+  writeExclusiveDurable(file, 'PLAIN', 0o600);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'PLAIN');
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+  assert.throws(() => writeExclusiveDurable(file, 'OTHER', 0o600),
+    (e) => e.code === 'EEXIST');
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'PLAIN');
 });
 
 fs.rmSync(dir, { recursive: true, force: true });

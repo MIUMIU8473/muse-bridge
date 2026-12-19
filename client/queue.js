@@ -12,7 +12,7 @@
 // overwrite the other's enqueue/ack. The lock is held only for the
 // synchronous reload-mutate-persist step, never across network waits.
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
-const {openTmpExclusive}=require('./atomic');
+const {writeTmpExclusiveDurable}=require('./atomic');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 
@@ -64,17 +64,15 @@ class OfflineQueue{
   }
   _persist(){
     fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
-    const {tmp,fd}=openTmpExclusive(this.file,0o600);
-    try{
-      fs.writeSync(fd,JSON.stringify({version:1,items:this.items,dead:this.dead}));
-      fs.fsyncSync(fd);
-    }finally{ fs.closeSync(fd); }
+    const tmp=writeTmpExclusiveDurable(this.file,
+      JSON.stringify({version:1,items:this.items,dead:this.dead}),0o600);
     // chmod before rename; failure logs with context, never throws
     // (queue payloads are ciphertext; blocking send is worse).
     try{ fs.chmodSync(tmp,0o600); }
     catch(e){ this.log('警告：离线队列文件 chmod 0600 失败 ('+this.file+
       ')：'+e.message); }
-    fs.renameSync(tmp,this.file);
+    try{ fs.renameSync(tmp,this.file); }
+    catch(e){ try{fs.unlinkSync(tmp);}catch(e2){} throw e; }
   }
   _withLock(fn){
     fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});

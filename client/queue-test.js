@@ -169,6 +169,22 @@ try{
   assert.strictEqual(fs.statSync(path.dirname(nestedFile)).mode&0o777,0o700);
   ok('new queue directory created 0700');
 
+  // Rename failure: tmp removed, old queue file untouched, throws.
+  const renameFile=path.join(dir,'queue-rename.json');
+  const renameQ=new OfflineQueue(renameFile);
+  renameQ.enqueue({text:'cipher-r1'},{id:'r1'});
+  const before=fs.readFileSync(renameFile,'utf8');
+  const realRename=fs.renameSync;
+  fs.renameSync=()=>{throw Object.assign(
+    new Error('simulated rename failure'),{code:'EIO'});};
+  try{ assert.throws(()=>renameQ.enqueue({text:'cipher-r2'},{id:'r2'}),
+    /simulated rename failure/); }
+  finally{ fs.renameSync=realRename; }
+  assert.strictEqual(fs.readFileSync(renameFile,'utf8'),before);
+  assert.deepStrictEqual(fs.readdirSync(dir)
+    .filter(f=>f.startsWith('queue-rename.json.tmp-')),[]);
+  ok('rename failure removes tmp, old queue untouched');
+
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
