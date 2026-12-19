@@ -35,7 +35,7 @@ const CHECK_RESULTS = ['unchecked', 'match', 'mismatch'];
 function warnLockUnlink(lock, err) {
   if (err && err.code !== 'ENOENT')
     console.error('警告：join 锁文件 unlink 失败 (' + lock + ')：' +
-      (err.code || err.message));
+      require('./broker').brokerErrLabel(err));
 }
 
 const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
@@ -215,7 +215,7 @@ function createJoinStore(opts) {
         catch (err) { // ENOENT = lock just released, retry open;
           // anything else warn once and carry the cause to timeout.
           if (err && err.code !== 'ENOENT') {
-            statCause = err.code || err.message;
+            statCause = require('./broker').brokerErrLabel(err);
             if (!statWarned) { statWarned = true;
               console.error('警告：join 锁 stat 失败 (' + lock + ')：' +
                 statCause); }

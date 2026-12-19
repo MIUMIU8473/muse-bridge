@@ -15,7 +15,7 @@ const crypto = require('crypto'), fs = require('fs');
 function warnUnlink(file, err, label = '文件', log = console.error) {
   if (err && err.code !== 'ENOENT')
     log('警告：' + label + ' unlink 失败 (' + file + ')：' +
-      (err.code || err.message));
+      require('./broker').brokerErrLabel(err));
 }
 
 function tmpName(file) {

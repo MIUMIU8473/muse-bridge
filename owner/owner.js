@@ -271,7 +271,7 @@ function keygen(keysDir, ownerName) {
       try { fs.unlinkSync(file); }
       catch (err) { if (err && err.code !== 'ENOENT')
         console.error('警告：owner partial 文件 unlink 失败 (' + file +
-          ')：' + (err.code || err.message)); }
+          ')：' + require('../client/broker').brokerErrLabel(err)); }
     }
     throw e;
   }

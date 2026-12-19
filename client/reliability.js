@@ -81,7 +81,9 @@ class Dedup{
       this._saveErrorLog.reset();
     }catch(e){
       if(tmp){try{fs.unlinkSync(tmp);this._unlinkWarnedCode=null;}
-        catch(err){const code=err&&(err.code||err.message);
+        // Label doubles as the warn-once dedup key: codeless errors
+        // collapse to 'unknown' and warn once, by design.
+        catch(err){const code=require('./broker').brokerErrLabel(err);
           if(err&&err.code!=='ENOENT'&&code!==this._unlinkWarnedCode){
             this._unlinkWarnedCode=code;
             this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}
