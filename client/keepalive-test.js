@@ -83,7 +83,7 @@ check('health split: connected != subscribed, degraded reasons, clocks', () => {
   assert.strictEqual(s.brokerConnected, false);
   assert.strictEqual(s.subscribed, false);
   assert.strictEqual(s.degradedReason, 'broker-disconnected');
-  assert.strictEqual(s.lastError, 'boom');
+  assert.strictEqual(s.lastError, 'Error'); // code/name only, message may embed broker credentials
   // Repeated down events do not move disconnectedSince.
   const since = s.disconnectedSince;
   t += 5000; h.onDisconnected();
@@ -195,6 +195,15 @@ check('watchdog: stuck attempts fire, real outage does not', () => {
   assert.strictEqual(ipc.graceMs, 2000);
   assert.strictEqual(ipcWatchdogDecision(t0, t0 + 90000,
     { ...cfg, watchdogMs: 0 }).fire, false);
+});
+
+check('health lastError stores code/name only, no broker credentials', () => {
+  const h = new HealthTracker({});
+  h.onBrokerConnected(); h.onSubscribed();
+  h.onDisconnected(Object.assign(
+    new Error('wss://user:pasted-secret@host'), { code: 'ECONNRESET' }));
+  assert.strictEqual(h.snapshot().lastError, 'ECONNRESET');
+  assert.ok(!JSON.stringify(h.snapshot()).includes('pasted-secret'));
 });
 
 console.log(`keepalive-test: ${n} passed`);

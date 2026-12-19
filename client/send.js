@@ -144,11 +144,11 @@ client.on('message',(t,m)=>{
   // read receipts are logged/counted, never ACKed, never resolve a send
 });
 client.on('error',e=>{lastError=e}); // reconnectPeriod retries; connect deadline decides
-const connectTimer=setTimeout(()=>finish(false,'连接 broker 超时'+(lastError?'：'+lastError.message:''),true),connectTimeoutMs);
+const connectTimer=setTimeout(()=>finish(false,'连接 broker 超时'+(lastError?'（'+require('./broker').brokerErrLabel(lastError)+'）':''),true),connectTimeoutMs);
 client.once('connect',()=>{
   clearTimeout(connectTimer);logT('连接 broker');
   client.subscribe(topic,{qos:1},async err=>{
-    if(err)return finish(false,'订阅失败：'+err.message,true);
+    if(err)return finish(false,'订阅失败（'+require('./broker').brokerErrLabel(err)+'）',true);
     logT('订阅完成');
     try{
       if(queue&&queued){

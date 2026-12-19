@@ -808,9 +808,9 @@ function serve() {
         health.onSubscribeRetry();
         const delayMs = keepalive.brokerReconnectDelayMs(
           subscribeAttempts, brokerCfg);
-        console.error('错误：订阅失败：' + err.message + '；' + delayMs +
+        console.error('错误：订阅失败（' + require('./broker').brokerErrLabel(err) + '）；' + delayMs +
           'ms 后重试订阅（health=not-subscribed）');
-        health.lastError = err.message;
+        health.lastError = require('./broker').brokerErrLabel(err);
         const t = setTimeout(() => {
           if (!shuttingDown && health.brokerConnected) subscribeMain();
         }, delayMs);
@@ -846,8 +846,8 @@ function serve() {
   client.on('close', () => onBrokerDown());
   client.on('offline', () => onBrokerDown());
   client.on('error', (e) => {
-    console.error('警告：broker 连接错误：' + e.message);
-    health.lastError = e.message;
+    console.error('警告：broker 连接错误（' + require('./broker').brokerErrLabel(e) + '）');
+    health.lastError = require('./broker').brokerErrLabel(e);
     if (!health.brokerConnected) scheduleBrokerReconnect();
   });
 

@@ -137,7 +137,7 @@ if(pollTimer)pollTimer.unref&&pollTimer.unref();
 client.on('connect',()=>{
   connected=true;
   client.subscribe(topic,{qos:1},err=>{
-    if(err){console.error('错误：订阅失败：'+err.message);return}
+    if(err){console.error('错误：订阅失败（'+require('./broker').brokerErrLabel(err)+'）');return}
     runFlush(); // initial connect and every reconnect: recovery point
   });
 });
@@ -240,6 +240,6 @@ function handleGroup(d){
     readEnabled?()=>groupReadPayload(d):null);
 }
 client.on('error',e=>{
-  if(!connected){console.error('错误：连接 broker 失败：'+e.message+'（检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
-  console.error('警告：broker 连接错误，等待重连后继续重发队列：'+e.message);
+  if(!connected){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
+  console.error('警告：broker 连接错误，等待重连后继续重发队列（'+require('./broker').brokerErrLabel(e)+'）');
 });

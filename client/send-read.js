@@ -64,13 +64,13 @@ client.once('connect', () => {
   client.publish(topic, JSON.stringify(envelope), { qos: 1 }, (e) => {
     clearTimeout(timer);
     try { client.end(true); } catch (err) {}
-    if (e) { console.error('错误：发布已读回执失败：' + e.message); process.exit(1); }
+    if (e) { console.error('错误：发布已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); process.exit(1); }
     console.log('read-sent');
     process.exit(0);
   });
 });
 client.on('error', (e) => {
   clearTimeout(timer);
-  console.error('错误：连接 broker 失败：' + e.message + '（检查 MB_BROKER/代理）');
+  console.error('错误：连接 broker 失败（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）');
   process.exit(1);
 });
