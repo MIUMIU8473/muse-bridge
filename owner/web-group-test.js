@@ -152,6 +152,17 @@ const mk = () => {
   assert.ok(/超过上限/.test(c.feedError), c.feedError);
   assert.ok(html.includes('if (this.feedError)'),
     'onclose preserves feedError');
+  // Reconnecting clears the stale reason: a later normal close must
+  // report 'closed', not the previous oversize error.
+  sb.WebSocket = class { constructor() { this.readyState = 1; } send() {} close() {} };
+  const before = states.length;
+  c.connect();
+  assert.strictEqual(c.feedError, null);
+  c.ws.onclose();
+  assert.ok(states.slice(before).some(([st]) => st === 'closed'),
+    JSON.stringify(states.slice(before)));
+  assert.ok(!states.slice(before).some(([, m]) => /超过上限/.test(m || '')),
+    JSON.stringify(states.slice(before)));
 }
 // Varint longer than 4 bytes closes.
 {

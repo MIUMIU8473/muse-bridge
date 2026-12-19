@@ -1121,9 +1121,13 @@ class MqttWsClient {
     this.onMessage = onMessage; this.onState = onState;
     this.ws = null; this.buf = new Uint8Array(0);
     this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
+    this.feedError = null;
   }
   connect() {
     this.closedByUser = false;
+    // A fresh connection must not inherit a previous feed-bound
+    // failure reason, or a later normal close would re-report it.
+    this.feedError = null;
     this.ws = new WebSocket(this.url, 'mqtt');
     this.ws.binaryType = 'arraybuffer';
     this.ws.onopen = () => {
