@@ -149,7 +149,8 @@ function validateSubmit(input, nowIso) {
     if (ms - (Number.isFinite(nowMs) ? nowMs : Date.now()) >
         MAX_EXPIRES_WINDOW_MS) {
       const e = new Error('expiresAt must be within 7 days');
-      e.reasonCode = 'expiry_window_too_long'; e.detail = e.message;
+      e.reasonCode = 'expiry_window_too_long';
+      e.detail = 'expiresAt must be within 7 days';
       throw e;
     }
     expiresAt = new Date(ms).toISOString();

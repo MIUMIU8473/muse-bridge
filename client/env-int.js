@@ -37,10 +37,12 @@ function envInt(env, name, fallback, opts = {}) {
   // per variable+raw, naming the variable and clamped value only.
   if (n === 0) {
     if (opts.allowZero) return 0;
-    if (min > 0) { warn(); return fallback; }
+    // Zero is never clamped up: a positive clampMin without
+    // allowZero makes 0 a fallback case, like min > 0.
+    if (min > 0 || (opts.clampMin ?? 0) > 0) { warn(); return fallback; }
   }
   const warnClamp = (clamped) => {
-    const key = 'clamp:' + name + '=' + String(raw) + '->' + clamped;
+    const key = 'clamp:' + name; // once per variable per process
     if (warned.has(key)) return;
     warned.add(key);
     console.error(`[env] ${name} 超出允许范围，已钳制为 ${clamped}`);

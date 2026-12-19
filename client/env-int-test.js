@@ -104,4 +104,88 @@ t('envInt warn names variable only, raw value not logged', () => {
   assert.ok(!errs.join('\n').includes('pasted-secret-xyz'), errs.join('\n'));
 });
 
+
+// Config clamps (batch: presence/queue/supervisor/broker): legal
+// positive integers out of range clamp, never fall back or crash;
+// negatives/illegal fall back (never clamped); 0 keeps per-field
+// meaning; warn once per variable, raw value never logged.
+t('envInt clamp pulls out-of-range positive to bound', () => {
+  const o = { min: 1, clampMin: 50, clampMax: 10000 };
+  assert.strictEqual(envInt({ MB_CLAMP_A: '1' }, 'MB_CLAMP_A', 1000, o), 50);
+  assert.strictEqual(envInt({ MB_CLAMP_B: '999999' }, 'MB_CLAMP_B', 1000, o), 10000);
+  assert.strictEqual(envInt({ MB_CLAMP_C: '500' }, 'MB_CLAMP_C', 1000, o), 500);
+  // Absurd magnitude clamps instead of falling back.
+  assert.strictEqual(envInt({ MB_CLAMP_D: '99999999999999999999' },
+    'MB_CLAMP_D', 1000, o), 10000);
+});
+t('envInt clamp: negative/illegal fall back, not clamped', () => {
+  const o = { min: 1, clampMin: 50, clampMax: 10000 };
+  assert.strictEqual(envInt({ MB_CLAMP_E: '-5' }, 'MB_CLAMP_E', 1000, o), 1000);
+  assert.strictEqual(envInt({ MB_CLAMP_F: 'abc' }, 'MB_CLAMP_F', 1000, o), 1000);
+});
+t('envInt clamp: zero keeps per-field meaning, never clamped up', () => {
+  assert.strictEqual(envInt({ MB_CLAMP_G: '0' }, 'MB_CLAMP_G', 45000,
+    { min: 1, clampMin: 1000, clampMax: 300000 }), 45000);
+  assert.strictEqual(envInt({ MB_CLAMP_H: '0' }, 'MB_CLAMP_H', 5000,
+    { clampMin: 250, clampMax: 300000, allowZero: true }), 0);
+});
+t('envInt clamp warn once per variable, raw not logged', () => {
+  const errs = []; const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    const o = { min: 1, clampMin: 50, clampMax: 10000 };
+    envInt({ MB_CLAMP_I: '999999' }, 'MB_CLAMP_I', 1000, o);
+    envInt({ MB_CLAMP_I: '999999' }, 'MB_CLAMP_I', 1000, o);
+  } finally { console.error = orig; }
+  assert.strictEqual(errs.length, 1, errs.join('\n'));
+  assert.ok(/MB_CLAMP_I 超出允许范围，已钳制为 10000/.test(errs[0]), errs[0]);
+  assert.ok(!errs[0].includes('999999'), errs[0]);
+});
+t('four config clamps wired (presence/queue/supervisor/broker)', () => {
+  const { configFromEnv } = require('./presence');
+  const { queuePollMsFromEnv } = require('./outbox');
+  const { supervisorConfigFromEnv, brokerConfigFromEnv } =
+    require('./keepalive');
+  assert.strictEqual(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '1' }).heartbeatMs, 1000);
+  assert.strictEqual(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '9999999' }).heartbeatMs, 300000);
+  assert.strictEqual(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '0' }).heartbeatMs, 45000);
+  assert.strictEqual(configFromEnv(
+    { MB_PRESENCE_HEARTBEAT_MS: '-5' }).heartbeatMs, 45000);
+  assert.strictEqual(queuePollMsFromEnv({ MB_QUEUE_POLL_MS: '1' }), 250);
+  assert.strictEqual(queuePollMsFromEnv(
+    { MB_QUEUE_POLL_MS: '9999999' }), 300000);
+  assert.strictEqual(queuePollMsFromEnv({ MB_QUEUE_POLL_MS: '0' }), 0);
+  assert.strictEqual(queuePollMsFromEnv({}), 5000);
+  assert.strictEqual(supervisorConfigFromEnv(
+    { MB_SUPERVISOR_HEALTH_POLL_MS: '1' }).healthPollMs, 50);
+  assert.strictEqual(supervisorConfigFromEnv(
+    { MB_SUPERVISOR_HEALTH_POLL_MS: '999999' }).healthPollMs, 10000);
+  assert.strictEqual(brokerConfigFromEnv(
+    { MB_BROKER_RECONNECT_UNIT_MS: '1' }).unitMs, 50);
+  assert.strictEqual(brokerConfigFromEnv(
+    { MB_BROKER_RECONNECT_UNIT_MS: '999999' }).unitMs, 60000);
+});
+
+
+t('envInt clamp exact bounds + zero-trap guard', () => {
+  const o = { min: 1, clampMin: 50, clampMax: 10000 };
+  assert.strictEqual(envInt({ MB_CLAMP_J: '49' }, 'MB_CLAMP_J', 1000, o), 50);
+  assert.strictEqual(envInt({ MB_CLAMP_K: '50' }, 'MB_CLAMP_K', 1000, o), 50);
+  assert.strictEqual(envInt({ MB_CLAMP_L: '10000' }, 'MB_CLAMP_L', 1000, o), 10000);
+  assert.strictEqual(envInt({ MB_CLAMP_M: '10001' }, 'MB_CLAMP_M', 1000, o), 10000);
+  assert.strictEqual(envInt({ MB_CLAMP_N: '0' }, 'MB_CLAMP_N', 1000,
+    { clampMin: 50, clampMax: 10000 }), 1000);
+  // Second different out-of-range raw for same variable: still one warn.
+  const errs = []; const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    envInt({ MB_CLAMP_O: '1' }, 'MB_CLAMP_O', 1000, o);
+    envInt({ MB_CLAMP_O: '999999' }, 'MB_CLAMP_O', 1000, o);
+  } finally { console.error = orig; }
+  assert.strictEqual(errs.length, 1, errs.join('\n'));
+});
+
 console.log(`env-int-test: ${pass} passed`);
