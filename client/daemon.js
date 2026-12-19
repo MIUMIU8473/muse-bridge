@@ -104,9 +104,11 @@ const IPC_MAX_BYTES = 4 * 1024 * 1024;
 // unsubscribe failure from an older generation is dropped instead
 // of restoring a phantom subscribed entry over a fresh
 // re-subscription.
-function createPresenceLedger() {
+const SUBACK_TIMEOUT_MS = 15000;
+function createPresenceLedger(opts = {}) {
+  const pendingTimeoutMs = opts.pendingTimeoutMs ?? SUBACK_TIMEOUT_MS;
   const subscribed = new Set();
-  const pending = new Map();
+  const pending = new Map(); // topic -> {token, since}
   let gen = 0, seq = 0;
   return {
     subscribed, pending,
@@ -119,20 +121,43 @@ function createPresenceLedger() {
     // Every beginSubscribe must pair with one wire SUB (or a
     // subscribeDone(false) on throw): superseding a pending entry
     // ignores the old callback, so an unpaired begin would strand
-    // the topic pending with no callback ever settling it. A
-    // future SUBACK-timeout retry is just beginSubscribe again
-    // plus a fresh SUB; the late old callback mismatches.
-    beginSubscribe(t) {
+    // the topic pending with no callback ever settling it. The
+    // SUBACK-timeout retry (batch F1) is expirePending +
+    // beginSubscribe again plus a fresh SUB; the late old
+    // callback mismatches and is ignored whole.
+    beginSubscribe(t, now = Date.now()) {
       if (subscribed.has(t)) return null;
       const token = ++seq;
-      pending.set(t, token);
+      pending.set(t, { token, since: now });
       return token;
     },
     subscribeDone(t, ok, token) {
-      if (pending.get(t) !== token) return false;
+      const entry = pending.get(t);
+      if (!entry || entry.token !== token) return false;
       pending.delete(t);
       if (ok) subscribed.add(t);
       return true;
+    },
+    // F1: a SUBACK that never arrives must not strand the topic
+    // pending forever (toSubscribe would skip it on every sync).
+    // Expire pending entries at/after the timeout: only the
+    // pending token is invalidated — the subscribed ledger is
+    // untouched — and the topic becomes subscribable again on
+    // the same sync. Returns the expired topics.
+    expirePending(now = Date.now(), desired = null) {
+      const expired = [];
+      for (const [t, entry] of pending)
+        // Undesired pending is left for removals(): expiring it
+        // here would erase the ledger entry removals needs to
+        // unsubscribe at the broker, and the late SUBACK is
+        // token-ignored — a ledger-less broker subscription
+        // would leak until disconnect.
+        if (desired && !desired.has(t)) continue;
+        else if (now - entry.since >= pendingTimeoutMs) {
+          pending.delete(t);
+          expired.push(t);
+        }
+      return expired;
     },
     removals(desired) {
       const out = [];
@@ -877,12 +902,25 @@ function serve() {
     // only the wire subscribe/unsubscribe ops are gated.
     const desired = new Set(refreshPresenceTopics());
     if (!presenceCfg.enabled || !health.brokerConnected) return;
+    // F1 SUBACK timeout: expire stale pending first so this same
+    // sync retries them; log throttled, count only (no topics).
+    const expired = presenceLedger.expirePending(Date.now(), desired);
+    if (expired.length)
+      failLog.report('presence|suback-timeout',
+        '警告：presence SUBACK 超时 ' + expired.length +
+        ' 个 topic（pending 已失效，本轮重试订阅）');
     const syncGen = presenceLedger.gen;
     for (const t of presenceLedger.toSubscribe(desired)) {
       // A synchronous close mid-loop bumps the generation; stop
       // issuing wire ops against the dead connection.
       if (presenceLedger.gen !== syncGen) return;
       const token = presenceLedger.beginSubscribe(t);
+      // Wake a sync at the SUBACK deadline so expiry+retry does
+      // not wait for the (up to 45s) roster sync timer. If the
+      // SUBACK landed meanwhile, expirePending is a no-op.
+      const wake = setTimeout(syncPresenceSubscriptions,
+        SUBACK_TIMEOUT_MS);
+      wake.unref && wake.unref();
       try {
         client.subscribe(t, { qos: 1 }, (err, granted) => {
           // granted qos 128 is a broker refusal with err null;
@@ -1779,7 +1817,7 @@ if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
-  IPC_MAX_BYTES, createSendGate, createPresenceLedger,
+  IPC_MAX_BYTES, createSendGate, createPresenceLedger, SUBACK_TIMEOUT_MS,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,

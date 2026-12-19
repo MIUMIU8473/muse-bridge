@@ -1258,5 +1258,47 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(l.unsubscribeFailed(r2, false), true);
     assert.ok(l.subscribed.has('t-gen'));
   });
+  check('presence ledger: SUBACK timeout expires pending, late cb ignored', () => {
+    const l = createPresenceLedger();
+    const t0 = 1000000;
+    const oldToken = l.beginSubscribe('t-slow', t0);
+    l.subscribeDone('t-ok', true, l.beginSubscribe('t-ok', t0));
+    // Before the deadline nothing expires; at 15s the pending
+    // token is invalidated and the topic is subscribable again,
+    // subscribed ledger untouched.
+    assert.deepStrictEqual(l.expirePending(t0 + 14999), []);
+    assert.ok(l.pending.has('t-slow'));
+    assert.deepStrictEqual(l.expirePending(t0 + 15000), ['t-slow']);
+    assert.ok(!l.pending.has('t-slow'));
+    assert.ok(l.subscribed.has('t-ok'));
+    assert.deepStrictEqual(l.toSubscribe(new Set(['t-slow', 't-ok'])),
+      ['t-slow']);
+    // Retry begins; the late old SUBACK (either ok value) is
+    // ignored whole and must not settle or kill the new attempt.
+    const newToken = l.beginSubscribe('t-slow', t0 + 15000);
+    assert.strictEqual(l.subscribeDone('t-slow', true, oldToken), false);
+    assert.ok(l.pending.has('t-slow'));
+    assert.ok(!l.subscribed.has('t-slow'));
+    assert.strictEqual(l.subscribeDone('t-slow', true, newToken), true);
+    assert.ok(l.subscribed.has('t-slow'));
+    // Expiry is per-entry age: a fresh pending beside an old one
+    // survives; custom timeout honored.
+    const l2 = createPresenceLedger({ pendingTimeoutMs: 1000 });
+    l2.beginSubscribe('t-old', 0);
+    l2.beginSubscribe('t-fresh', 900);
+    assert.deepStrictEqual(l2.expirePending(1000), ['t-old']);
+    assert.ok(l2.pending.has('t-fresh'));
+    // Undesired pending is not expired: removals must still see
+    // it and unsubscribe at the broker (no ledger-less leak).
+    const l3 = createPresenceLedger();
+    l3.beginSubscribe('t-gone', 0);
+    l3.beginSubscribe('t-want', 0);
+    assert.deepStrictEqual(
+      l3.expirePending(15000, new Set(['t-want'])), ['t-want']);
+    assert.ok(l3.pending.has('t-gone'));
+    const [r3] = l3.removals(new Set(['t-want']));
+    assert.strictEqual(r3.topic, 't-gone');
+    assert.strictEqual(r3.wasPending, true);
+  });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
