@@ -315,6 +315,97 @@ test('peer room/epoch strings are never echoed in errors', () => {
   noEcho(() => new GroupKeyRing(evil), /invalid room name/);
 });
 
+
+test('epoch/members/from bounds (batch 3b)', () => {
+  const { MAX_EPOCH, MAX_MEMBERS } = require('./group');
+  const signPayload = (obj) => {
+    obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)),
+      members.a.edPriv).toString('base64');
+    return 'payload=' + JSON.stringify(obj);
+  };
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' }), 'b');
+  const keyPayload = (over) => signPayload({ v: 1, kind: 'group-key',
+    room: 'room1', epoch: 2, from: 'a', members: ['a', 'b'],
+    reason: 'periodic', wraps: { a: 'x', b: 'y' }, ...over });
+  // Epoch: above bound / non-safe-integer refused, ring untouched.
+  for (const epoch of [MAX_EPOCH + 1, 1e20, 2.5, '2'])
+    assert.throws(() => apply(rb, keyPayload({ epoch }), 'b'),
+      /invalid epoch/, String(epoch));
+  assert.equal(rb.currentEpoch, 1);
+  assert.throws(() => rb.install(MAX_EPOCH + 1, Buffer.alloc(32), ['a', 'b']),
+    /invalid epoch/);
+  // Members: over cap / duplicates refused before wrap matching.
+  const many = Array.from({ length: MAX_MEMBERS + 1 },
+    (_, i) => 'm' + i);
+  assert.throws(() => apply(rb, keyPayload({ members: many }), 'b'),
+    /invalid member list/);
+  assert.throws(() => apply(rb, keyPayload({ members: ['a', 'a', 'b'] }), 'b'),
+    /invalid member list/);
+  assert.throws(() => rb.install(2, Buffer.alloc(32), 'ab'),
+    /invalid member list/);
+  // Rotator excluded from the new member set is refused.
+  assert.throws(() => apply(rb, keyPayload({ members: ['b', 'd'],
+    wraps: { b: 'x', d: 'y' } }), 'b'),
+    /group-key sender not in member list/);
+  // Current-epoch group-msg from a non-member is refused even with
+  // a valid signature from that sender's key.
+  const wire = JSON.parse(send(ra, 'hello').slice('payload='.length));
+  const { sig_b64, ...unsigned } = wire;
+  const forged = signPayload({ ...unsigned, from: 'd' });
+  assert.throws(() => decryptGroupMessage(rb, forged,
+    { senderEd: members.a.edPub }), /sender not in member list/);
+  // Over-long member names refused (checkName cap).
+  assert.throws(() => apply(rb, keyPayload(
+    { members: ['a', 'x'.repeat(65)] }), 'b'), /invalid member name/);
+});
+
+test('ciphertext strictB64: non-canonical encodings refused, no echo', () => {
+  const { strictB64, parsePayload } = require('./crypto');
+  assert.equal(strictB64('', 'ciphertext_b64'), '');
+  assert.equal(strictB64('aGVsbG8=', 'ciphertext_b64'), 'aGVsbG8=');
+  for (const bad of ['aGVsbG8', 'aGVs bG8=', 'aGVsbG8=\n', 'aGVs!bG8=',
+                     'aGVsbG8===', 'aGVsbG9=', '-_8=', 'A', 42, null])
+    assert.throws(() => strictB64(bad, 'ciphertext_b64'),
+      (e) => e.message === 'invalid ciphertext_b64', String(bad));
+  // Group: mutate ciphertext of a real message and RE-SIGN, so the
+  // refusal is the strict check, not the signature.
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' }), 'b');
+  const wire = JSON.parse(send(ra, 'hell').slice('payload='.length));
+  const resign = (obj) => {
+    const { sig_b64, ...unsigned } = obj;
+    unsigned.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(unsigned)),
+      members.a.edPriv).toString('base64');
+    return 'payload=' + JSON.stringify(unsigned);
+  };
+  assert.equal(recv(rb, resign(wire)), 'hell');
+  for (const mutate of [
+    (o) => { o.ciphertext_b64 = o.ciphertext_b64.replace(/=+$/, ''); },
+    (o) => { o.ciphertext_b64 = ' ' + o.ciphertext_b64; },
+    (o) => { o.nonce_b64 = o.nonce_b64.slice(0, 4) + ' ' + o.nonce_b64.slice(4); },
+    (o) => { o.tag_b64 = o.tag_b64 + '='; },
+    (o) => { delete o.ciphertext_b64; },
+  ]) {
+    const o = { ...wire }; mutate(o);
+    assert.throws(() => recv(rb, resign(o)), /invalid (ciphertext|nonce|tag)_b64/);
+  }
+  // Non-canonical sig_b64 refused before verify.
+  const badSig = { ...wire, sig_b64: wire.sig_b64.replace(/=+$/, '') };
+  assert.throws(() => recv(rb, 'payload=' + JSON.stringify(badSig)),
+    /invalid sig_b64/);
+  // Pairwise parsePayload applies the same rule to every _b64 field.
+  const payload = { v: 1, from: 'a', nonce_b64: Buffer.alloc(12).toString('base64'),
+    ciphertext_b64: 'aGVsbG8', tag_b64: Buffer.alloc(16).toString('base64'),
+    sig_b64: Buffer.alloc(64).toString('base64') };
+  assert.throws(() => parsePayload('payload=' + JSON.stringify(payload)),
+    /invalid ciphertext_b64/);
+  payload.ciphertext_b64 = 'aGVsbG8=';
+  assert.equal(parsePayload('payload=' + JSON.stringify(payload)).from, 'a');
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

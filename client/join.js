@@ -84,6 +84,14 @@ function normalizeFingerprintCheck(input, fingerprint, nowIso) {
     result = derived;
   }
   if (!result) result = 'unchecked';
+  if (c.checkedBy !== undefined && c.checkedBy !== null &&
+      (typeof c.checkedBy !== 'string' || !c.checkedBy ||
+       c.checkedBy.length > 64))
+    throw new Error('invalid fingerprintCheck.checkedBy');
+  if (c.checkedAt !== undefined && c.checkedAt !== null &&
+      (typeof c.checkedAt !== 'string' ||
+       !Number.isFinite(Date.parse(c.checkedAt))))
+    throw new Error('invalid fingerprintCheck.checkedAt');
   return {
     result,
     expectedFingerprint: expected,
@@ -99,8 +107,18 @@ function validateSubmit(input, nowIso) {
     throw new Error('join track must be invite|apply');
   if (!NAME_RE.test(o.candidateId || ''))
     throw new Error('invalid candidateId');
-  if (!o.room || typeof o.room !== 'string')
-    throw new Error('join request needs room');
+  if (!NAME_RE.test(o.room || ''))
+    throw new Error('invalid room');
+  if (o.invitedBy !== undefined && o.invitedBy !== null &&
+      !NAME_RE.test(o.invitedBy))
+    throw new Error('invalid invitedBy');
+  if (o.note !== undefined && o.note !== null &&
+      typeof o.note !== 'string')
+    throw new Error('invalid note');
+  if (o.expiresAt !== undefined && o.expiresAt !== null &&
+      (typeof o.expiresAt !== 'string' ||
+       !Number.isFinite(Date.parse(o.expiresAt))))
+    throw new Error('invalid expiresAt');
   let fingerprint = o.fingerprint || null;
   if (o.publicKeys) fingerprint = fingerprintOf(o.publicKeys);
   if (!fingerprint || !FP_RE.test(fingerprint))
@@ -123,12 +141,13 @@ function validateSubmit(input, nowIso) {
   let application = null;
   if (o.application) {
     const a = o.application;
-    if (typeof a.carrier !== 'string' || !a.carrier ||
-        a.carrier.length > 32 ||
+    if (typeof a.carrier !== 'string' ||
+        !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(a.carrier) ||
         !/^[0-9a-f]{64}$/.test(a.packageHash || '') ||
         !/^[A-Za-z0-9_-]{16,64}$/.test(a.nonce || '') ||
         (a.issueRef !== null && a.issueRef !== undefined &&
-         (typeof a.issueRef !== 'string' || a.issueRef.length > 200)))
+         (typeof a.issueRef !== 'string' || a.issueRef.length > 200 ||
+          /[\u0000-\u001f\u007f]/.test(a.issueRef))))
       throw new Error('invalid application linkage');
     application = { carrier: a.carrier, packageHash: a.packageHash,
                     nonce: a.nonce, issueRef: a.issueRef || null };
@@ -280,7 +299,33 @@ function createJoinStore(opts) {
         checkedAt: check.checkedAt || ts });
     return true;
   }
-  function submit(input, now) {
+  // Linkage freeze: once approved/joined, the application package
+  // the owner decided on can never be swapped under the same
+  // fingerprint. Always checked before ANY mutation (including the
+  // idempotent-replay path) so a refused rebind leaves the store
+  // byte-identical.
+  function checkFrozen(record, v) {
+    if (!v.application || !record || record.status === 'pending' ||
+        record.status === 'rejected') return;
+    const cur = record.application;
+    if (!cur || cur.carrier !== v.application.carrier ||
+        cur.packageHash !== v.application.packageHash ||
+        (cur.issueRef || null) !== (v.application.issueRef || null)) {
+      const detail = 'application linkage is frozen after ' +
+        record.status + '; a different package needs a new ' +
+        'application and a new owner decision';
+      const e = new Error(detail);
+      e.reasonCode = 'application_frozen'; e.detail = detail;
+      throw e;
+    }
+  }
+  function submit(input, now, opts) {
+    // Optional caller guard runs INSIDE the store lock against the
+    // freshly loaded records (register.js re-validates collision /
+    // nonce replay there), closing the validate-then-submit TOCTOU
+    // window where a same-id different-key record could land between
+    // the caller's snapshot check and this submit.
+    if (opts && typeof opts.guard === 'function') opts.guard(records);
     const ts = (now || new Date()).toISOString();
     const v = validateSubmit(input, ts);
     // Idempotent replay: the same key returns the original record in
@@ -301,6 +346,7 @@ function createJoinStore(opts) {
             replay.room !== v.room ||
             replay.fingerprint !== v.fingerprint)
           throw new Error('idempotencyKey already used for a different join request');
+        checkFrozen(replay, v);
         if (applyFingerprintCheck(replay, v.fingerprintCheck, ts)) {
           replay.updatedAt = ts; persist();
         }
@@ -311,11 +357,28 @@ function createJoinStore(opts) {
     // whichever track arrived second; both tracks are remembered.
     // Already approved/joined with the same fingerprint likewise
     // returns the existing record instead of demanding re-approval.
+    // Lock-internal collision re-check for application submissions:
+    // a live record for this candidate+room under DIFFERENT keys is
+    // an id collision, whoever validated (or raced) before us.
+    if (v.application) {
+      const clash = records.find((r) =>
+        ['pending', 'approved', 'joined'].includes(r.status) &&
+        r.candidateId === v.candidateId && r.room === v.room &&
+        r.fingerprint !== v.fingerprint);
+      if (clash) {
+        const detail = 'candidateId "' + v.candidateId +
+          '" is already known with different keys';
+        const e = new Error(detail);
+        e.reasonCode = 'id_collision'; e.detail = detail;
+        throw e;
+      }
+    }
     const existing = records.find((r) =>
       ['pending', 'approved', 'joined'].includes(r.status) &&
       r.candidateId === v.candidateId && r.room === v.room &&
       r.fingerprint === v.fingerprint);
     if (existing) {
+      checkFrozen(existing, v);
       let changed = false;
       if (!existing.tracks.includes(v.track)) {
         existing.tracks.push(v.track); changed = true;
@@ -356,11 +419,26 @@ function createJoinStore(opts) {
             existing.application.nonces.push(v.application.nonce);
             changed = true;
           }
-          for (const k of ['carrier', 'packageHash', 'issueRef']) {
-            if (existing.application[k] !== v.application[k]) {
+          const linkageChanged = ['carrier', 'packageHash', 'issueRef']
+            .some((k) => existing.application[k] !== v.application[k]);
+          if (linkageChanged) {
+            // Pending renewal may rebind, but the replaced linkage
+            // stays in history (bounded) so the owner never decides
+            // on a package whose predecessors vanished.
+            if (!Array.isArray(existing.application.history))
+              existing.application.history = [];
+            existing.application.history.push({
+              carrier: existing.application.carrier,
+              packageHash: existing.application.packageHash,
+              issueRef: existing.application.issueRef || null,
+              replacedAt: ts,
+            });
+            if (existing.application.history.length > 50)
+              existing.application.history =
+                existing.application.history.slice(-50);
+            for (const k of ['carrier', 'packageHash', 'issueRef'])
               existing.application[k] = v.application[k];
-              changed = true;
-            }
+            changed = true;
           }
         }
       }
@@ -527,7 +605,7 @@ function createJoinStore(opts) {
     return { record, changed };
   }
   return {
-    submit: (input, now) => withLock(() => submit(input, now)),
+    submit: (input, now, opts) => withLock(() => submit(input, now, opts)),
     decide: (id, decision, o2) => withLock(() => decide(id, decision, o2)),
     markJoined: (id, o2) => withLock(() => markJoined(id, o2)),
     recordFingerprintCheck: (id, input, o2) =>
