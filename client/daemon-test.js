@@ -1085,15 +1085,16 @@ const run = (args, env, input) => new Promise((resolve) => {
     // then clears it for good.
     l.beginSubscribe('t-pending');
     let [r] = l.removals(new Set());
-    assert.deepStrictEqual(r,
-      { topic: 't-pending', wasSubscribed: false, wasPending: true });
+    assert.strictEqual(r.topic, 't-pending');
+    assert.strictEqual(r.wasSubscribed, false);
+    assert.strictEqual(r.wasPending, true);
     l.unsubscribeFailed(r, false);
     assert.ok(l.subscribed.has('t-pending'));
     [r] = l.removals(new Set());
     assert.strictEqual(r.wasSubscribed, true);
     assert.strictEqual(l.subscribed.size + l.pending.size, 0);
     // Subscribed topic, unsubscribe fails: restored too.
-    l.beginSubscribe('t-sub'); l.subscribeDone('t-sub', true);
+    l.subscribeDone('t-sub', true, l.beginSubscribe('t-sub'));
     [r] = l.removals(new Set());
     l.unsubscribeFailed(r, false);
     assert.ok(l.subscribed.has('t-sub'));
@@ -1107,6 +1108,74 @@ const run = (args, env, input) => new Promise((resolve) => {
     l.beginSubscribe('t-keep');
     assert.deepStrictEqual(l.removals(new Set(['t-keep'])), []);
     assert.deepStrictEqual(l.toSubscribe(new Set(['t-keep'])), []);
+  });
+  check('presence ledger: stale subscribe token ignored whole', () => {
+    const l = createPresenceLedger();
+    // Same generation, topic removed while pending then re-added:
+    // the old attempt's callback arrives first and must neither
+    // delete the new pending entry nor mark subscribed — else a
+    // refused new SUB would never be retried.
+    const oldToken = l.beginSubscribe('t-race');
+    l.removals(new Set());
+    const newToken = l.beginSubscribe('t-race');
+    assert.notStrictEqual(oldToken, newToken);
+    assert.strictEqual(l.subscribeDone('t-race', true, oldToken), false);
+    assert.ok(l.pending.has('t-race'));
+    assert.ok(!l.subscribed.has('t-race'));
+    // New attempt refused: pending clears, topic is subscribable
+    // again on the next sync (the retry the stale callback used
+    // to swallow).
+    assert.strictEqual(l.subscribeDone('t-race', false, newToken), true);
+    assert.deepStrictEqual(l.toSubscribe(new Set(['t-race'])), ['t-race']);
+    // Disconnect clear invalidates the in-flight token too.
+    const deadToken = l.beginSubscribe('t-race');
+    l.clear();
+    assert.strictEqual(l.subscribeDone('t-race', true, deadToken), false);
+    assert.strictEqual(l.subscribed.size + l.pending.size, 0);
+    // A callback for a topic with no pending entry is ignored.
+    assert.strictEqual(l.subscribeDone('t-none', true, 999), false);
+    assert.ok(!l.subscribed.has('t-none'));
+    // New attempt settles first; late old callbacks (either ok
+    // value) must not disturb the settled state. Supersede
+    // without removals (future SUBACK-timeout retry shape) and
+    // double-settle are likewise inert.
+    const s1 = l.beginSubscribe('t-super');
+    const s2 = l.beginSubscribe('t-super');
+    assert.strictEqual(l.subscribeDone('t-super', true, s2), true);
+    assert.strictEqual(l.subscribeDone('t-super', false, s1), false);
+    assert.strictEqual(l.subscribeDone('t-super', false, s2), false);
+    assert.ok(l.subscribed.has('t-super'));
+    // Already-subscribed topic: begin is refused, no overlap,
+    // removals emit exactly one entry.
+    assert.strictEqual(l.beginSubscribe('t-super'), null);
+    assert.strictEqual(l.removals(new Set()).length, 1);
+    // Multi-topic isolation: one topic's token/removal does not
+    // settle or invalidate another's pending entry.
+    const a = l.beginSubscribe('t-a');
+    const b = l.beginSubscribe('t-b');
+    assert.strictEqual(l.subscribeDone('t-b', true, a), false);
+    l.removals(new Set(['t-b']));
+    assert.strictEqual(l.subscribeDone('t-b', true, b), true);
+  });
+  check('presence ledger: stale unsubscribe failure dropped by gen', () => {
+    const l = createPresenceLedger();
+    l.subscribeDone('t-gen', true, l.beginSubscribe('t-gen'));
+    const [r] = l.removals(new Set());
+    // Disconnect before the unsubscribe error lands; reconnect
+    // re-subscribes the (again desired) topic. The old error must
+    // not restore a phantom subscribed entry or disturb pending,
+    // and must not block the legitimate re-subscription.
+    l.clear();
+    const token = l.beginSubscribe('t-gen');
+    assert.strictEqual(l.unsubscribeFailed(r, false), false);
+    assert.ok(!l.subscribed.has('t-gen'));
+    assert.ok(l.pending.has('t-gen'));
+    assert.strictEqual(l.subscribeDone('t-gen', true, token), true);
+    assert.ok(l.subscribed.has('t-gen'));
+    // Same-generation failure still restores for retry.
+    const [r2] = l.removals(new Set());
+    assert.strictEqual(l.unsubscribeFailed(r2, false), true);
+    assert.ok(l.subscribed.has('t-gen'));
   });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
