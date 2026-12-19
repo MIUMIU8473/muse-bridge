@@ -74,7 +74,7 @@ function loadPublicKeys(ctx, name) {
   const file = path.join(ctx.keysDir, name + '-public-keys.json');
   let pub = null;
   try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-    if (name !== ctx.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '：' + e.message);
+    if (name !== ctx.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + (e.code || e.name) + '）');
   }
   if (name === ctx.self) {
     const derived = {

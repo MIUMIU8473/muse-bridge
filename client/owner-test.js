@@ -187,6 +187,22 @@ try {
     assert.match(r.stderr, /--name needs a value/);
     console.log('ok - owner CLI unknown flag fails by name');
   }
+  { // corrupt owner pub / payload JSON: fixed wording, no excerpt
+    const d3 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-excerpt-'));
+    joinOwner({ keysDir: d3 });
+    const pub = path.join(d3, 'owner-public-keys.json');
+    const orig = fs.readFileSync(pub, 'utf8');
+    fs.writeFileSync(pub, '{pasted-secret');
+    assert.throws(() => loadOwner({ keysDir: d3 }),
+      (e) => /invalid JSON/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
+    fs.writeFileSync(pub, orig);
+    assert.throws(
+      () => viewMessage('payload={pasted-secret', { keysDir: d3 }),
+      (e) => /invalid JSON/.test(e.message) &&
+        !e.message.includes('pasted-secret'));
+    console.log('ok - owner corrupt JSON errors carry no excerpt');
+  }
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});

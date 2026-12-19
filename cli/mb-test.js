@@ -90,6 +90,28 @@ try {
       '--force', '--id=--odd']),
       { purpose: '--hello', note: '--x', force: true, id: '--odd' });
   });
+  check('invalid JSON inputs fail fixed wording, no excerpt', () => {
+    const run = (args, input) => spawnSync(process.execPath,
+      [path.join(__dirname, 'mb.js'), ...args],
+      { encoding: 'utf8', input });
+    for (const args of [['approve', '--request', '-'],
+      ['verify-status', '--store', path.join(dir, 's.json'),
+        '--proof', '-']]) {
+      const r = run(args, '{pasted-secret');
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.match(r.stderr, /is not valid JSON/);
+      assert.ok(!r.stderr.includes('pasted-secret'), r.stderr);
+    }
+    // readJsonFile path: corrupt existing member pub on approve.
+    const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-cli-excerpt-'));
+    fs.writeFileSync(path.join(d2, 'mua-public-keys.json'),
+      '{pasted-secret');
+    const r = spawnSync(process.execPath,
+      [path.join(__dirname, 'mb.js'), 'list', '--dir', d2],
+      { encoding: 'utf8' });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.ok(!r.stderr.includes('pasted-secret'), r.stderr);
+  });
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

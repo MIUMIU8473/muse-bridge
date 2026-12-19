@@ -111,6 +111,10 @@ const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, other);
 assert.strictEqual(r.status, 'error');
 assert.match(r.error, /room mismatch/);
 });
+await check('web addMember invalid JSON fixed wording, no excerpt', async () => {
+assert.match(html, /label \+ ' 不是合法 JSON'/);
+assert.ok(!/const d = JSON\.parse\(jsonText\);/.test(html));
+});
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
 })().catch((e) => { console.error(e); process.exit(1);});

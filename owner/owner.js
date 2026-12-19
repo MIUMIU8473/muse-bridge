@@ -47,7 +47,7 @@ function readConfigFile(env, cwd) {
   try {
     parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (e) {
-    throw new Error(`cannot parse config file ${file}: ${e.message}`);
+    throw new Error(`cannot parse config file ${file} (invalid JSON)`);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`config file ${file} must contain a JSON object`);
@@ -183,7 +183,7 @@ function loadMembers(keysDir) {
     try {
       parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (e) {
-      throw new Error(`cannot parse ${file}: ${e.message}`);
+      throw new Error(`cannot parse ${file} (invalid JSON)`);
     }
     if (!parsed || typeof parsed.x25519 !== 'string' || typeof parsed.ed25519 !== 'string') {
       throw new Error(`${file} must contain "x25519" and "ed25519" PEM strings`);

@@ -326,6 +326,15 @@ check('corrupt join records file rejected clearly, left untouched', () => {
   }
 });
 
+check('corrupt join records error carries no JSON excerpt', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-excerpt-'));
+  const file = path.join(dir, 'join-records.json');
+  fs.writeFileSync(file, '{pasted-secret');
+  assert.throws(() => createJoinStore({ file }),
+    (e) => /invalid JSON/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+});
+
 check('chmod failure logs with context, record still persists', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-chmod-'));
   const file = path.join(dir, 'join-records.json');
