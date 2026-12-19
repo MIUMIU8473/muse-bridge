@@ -15,6 +15,7 @@
 // mere process uptime (e.g. alive but broker-down) does not reset.
 
 const { envInt } = require('./env-int');
+const { brokerErrLabel } = require('./broker');
 const BROKER_RECONNECT_STEPS_MS = [1000, 2000, 5000, 10000, 20000, 30000];
 const DEGRADED_STEPS = [1, 2, 5]; // × degradedBackoffMs → 60/120/300 s
 
@@ -153,7 +154,7 @@ class HealthTracker {
   onDisconnected(err) {
     if (!this.brokerConnected && !this.subscribed &&
         this.disconnectedSince !== null) {
-      if (err) this.lastError = String((err && (err.code || err.name)) || 'Error');
+      if (err) this.lastError = brokerErrLabel(err);
       return;
     }
     this.brokerConnected = false;
@@ -163,7 +164,7 @@ class HealthTracker {
     this.disconnectedSince = this.now();
     this.disconnectCount++;
     this._outagePending = true;
-    if (err) this.lastError = String((err && (err.code || err.name)) || 'Error');
+    if (err) this.lastError = brokerErrLabel(err);
   }
   onReconnectAttempt() {
     this.reconnectAttempts++;

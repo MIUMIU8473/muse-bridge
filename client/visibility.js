@@ -71,7 +71,7 @@ function loadVisibilityState(file, opts = {}) {
       if (_visCorruptLogged.get(file) !== sig) {
         _visCorruptLogged.set(file, sig);
         log('警告：visibility 状态文件损坏/不可读（' +
-          (e.code || e.name) + '），ownerVisible 开关按默认关处理 (' +
+          require('./broker').brokerErrLabel(e) + '），ownerVisible 开关按默认关处理 (' +
           file + ')，请人工检查后修复或删除');
       }
     }

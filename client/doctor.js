@@ -270,7 +270,7 @@ try{
       const d=JSON.parse(fs.readFileSync(vfile,'utf8'));
       ok('visibility 状态文件可解析',!!(d&&typeof d==='object'&&d.peers&&typeof d.peers==='object'),
         '结构不识别，ownerVisible 开关按默认关处理，人工检查 '+vfile);
-    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+(e.code||e.name)+'），开关按默认关处理，人工检查 '+vfile)}
+    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./broker').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+vfile)}
   }
 }catch(e){ok('visibility 状态文件可解析',false,e.message)}
 try{
