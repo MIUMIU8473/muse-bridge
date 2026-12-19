@@ -958,6 +958,87 @@ const run = (args, env, input) => new Promise((resolve) => {
       try { daemonA.kill('SIGKILL'); } catch (e) {}
     }
 
+    // (c) Batch E2 group duplicate behavior: digest-hit duplicate
+    // re-ACKs+re-reads once, in-window repeat is suppressed, and a
+    // forged envelope reusing the delivered id publishes nothing.
+    {
+      const cKeys = {};
+      const cPubs = {};
+      for (const name of ['a', 'b', 'owner']) {
+        cKeys[name] = path.join(root3, 'c-' + name + '-keys');
+        fs.mkdirSync(cKeys[name], { recursive: true });
+        cPubs[name] = genKeys(cKeys[name], name);
+      }
+      for (const name of ['a', 'b', 'owner'])
+        for (const other of ['a', 'b', 'owner'])
+          fs.writeFileSync(path.join(cKeys[name],
+            other + '-public-keys.json'),
+            JSON.stringify({ from: other, ...cPubs[other] }));
+      const { openGroup, prepareGroupSend } = require('./groupwire');
+      const aCtx = openGroup({ MB_ROOM: 'dup-room' },
+        { keysDir: cKeys.a, self: 'a' });
+      const prepared = prepareGroupSend(aCtx, 'dup behavior',
+        { rotate: 'init', members: 'a,b,owner' });
+      const envOf = (text) => {
+        let id = crypto.randomUUID();
+        try { id = JSON.parse(
+          text.slice(text.indexOf('payload=') + 8)).mid || id; }
+        catch (e) {}
+        return JSON.stringify({ from: 'a', id,
+          ts: new Date().toISOString(), text });
+      };
+      const logC = path.join(root3, 'mqtt-c.log');
+      const envC = { ...envA, MB_TEST_MQTT_LOG: logC,
+        MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+        MB_SELF: 'b', MB_PEER: 'a', MB_PEERS: 'a',
+        MB_KEYS_DIR: cKeys.b, MB_ROOM: 'dup-room',
+        MB_MEMBERS: 'a,b,owner',
+        MB_INBOX: path.join(root3, 'inbox-c'),
+        MB_DAEMON_SOCKET: path.join(root3, 'c.sock'),
+        MB_QUEUE_FILE: path.join(root3, 'c-queue.json'),
+        MB_DEDUP_FILE: path.join(root3, 'c-dedup.json'),
+        MB_PRESENCE: '0', MB_READ_RECEIPTS: '1' };
+      const daemonC = spawn(process.execPath,
+        [path.join(__dirname, 'daemon.js')], { env: envC });
+      let errC = '';
+      daemonC.stderr.on('data', d => { errC += d; });
+      const pubC = () => mqttLog(logC)
+        .filter(e => e.op === 'publish').length;
+      try {
+        assert.ok(await wait3(() => daemonRunning(envC.MB_DAEMON_SOCKET)),
+          'fake-mqtt daemon C up: ' + errC);
+        daemonC.stdin.write(envOf(prepared.distributions[0]) + '\n');
+        assert.ok(await wait3(() => pubC() === 1),
+          'distribution ACK: ' + errC);
+        const msgEnv = envOf(prepared.text);
+        daemonC.stdin.write(msgEnv + '\n');
+        assert.ok(await wait3(() => pubC() === 3),
+          'message ACK+read: ' + errC);
+        daemonC.stdin.write(msgEnv + '\n');
+        assert.ok(await wait3(() => pubC() === 5),
+          'duplicate re-ACK+re-read: ' + errC);
+        daemonC.stdin.write(msgEnv + '\n');
+        const forged = JSON.parse(msgEnv);
+        forged.text = forged.text.replace(
+          /"ciphertext_b64":"(.)/,
+          (m, ch) => '"ciphertext_b64":"' + (ch === 'A' ? 'B' : 'A'));
+        assert.notStrictEqual(forged.text, JSON.parse(msgEnv).text);
+        daemonC.stdin.write(JSON.stringify(forged) + '\n');
+        await new Promise(r => setTimeout(r, 600));
+        check('E2 duplicate: in-window suppressed, forged zero publish',
+          () => {
+            assert.strictEqual(pubC(), 5, errC);
+            assert.strictEqual(
+              fs.readdirSync(envC.MB_INBOX)
+                .filter(f => f.includes('dup-room')).length, 2);
+          });
+        await request(envC.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+        await new Promise(r => daemonC.on('exit', r));
+      } finally {
+        try { daemonC.kill('SIGKILL'); } catch (e) {}
+      }
+    }
+
     // (b) Presence roster diff via true rotation join/leave.
     const logB = path.join(root3, 'mqtt-b.log');
     const envB = { ...envA, MB_TEST_MQTT_LOG: logB,
