@@ -177,7 +177,7 @@ client.on('message',(t,m)=>{
   }catch(e){if(e&&/visibility-change/.test(e.message)){console.error('visibility-change 不合法，不回 ACK：'+e.message);return}}
   if(!dedup.check(d.id)){
     client.publish(topic,ackPayload(d),{qos:1});
-    if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
+    if(readEnabled)try{client.publish(topic,readPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
     return;
   }
   deliver(d.from,plain,()=>ackPayload(d),readEnabled?()=>readPayload(d):null);
@@ -201,7 +201,7 @@ function deliver(from,plain,makeAck,makeRead){
   if(makeRead){
     // A receipt failure must not fail an already-delivered message.
     try{client.publish(topic,makeRead(),{qos:1},proceed)}
-    catch(e){console.error('警告：发送已读回执失败：'+e.message);proceed()}
+    catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）');proceed()}
   }
 }
 function handleGroup(d){
@@ -215,7 +215,7 @@ function handleGroup(d){
     // receipt: peek the kind first.
     const peek=groupwire.peekGroupPayload(d.text);
     if(readEnabled&&peek&&peek.kind==='group-msg')
-      try{client.publish(topic,groupReadPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败：'+e.message)}
+      try{client.publish(topic,groupReadPayload(d),{qos:1})}catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）')}
     return;
   }
   let r;

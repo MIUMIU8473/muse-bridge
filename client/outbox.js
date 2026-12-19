@@ -220,7 +220,8 @@ function makePublish(client, topic, timeoutMs = 6000) {
     const t = setTimeout(() => rej(new Error('publish timeout')), timeoutMs);
     client.publish(topic, JSON.stringify(obj), { qos: 1 }, (e) => {
       clearTimeout(t);
-      if (e) rej(e); else res();
+      if (e) rej(new Error('publish failed (' +
+        require('./broker').brokerErrLabel(e) + ')')); else res();
     });
   });
 }

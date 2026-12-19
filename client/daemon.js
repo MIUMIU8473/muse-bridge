@@ -737,8 +737,8 @@ function serve() {
     try { client.publish(presenceTopicFor(self, presencePub.epoch),
       presencePub.payload(), { qos: 1, retain: true },
       (e) => { if (!e) health.onPresencePublished(); }); }
-    catch (e) { console.error(' [daemon] presence publish failed: ' +
-      (e && e.message)); }
+    catch (e) { console.error(' [daemon] presence publish failed (' +
+      require('./broker').brokerErrLabel(e) + ')'); }
   }
   if (presenceCfg.enabled) {
     const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
@@ -894,10 +894,10 @@ function serve() {
     const peek = groupwire.peekGroupPayload(d.text);
     if (dedup.has(d.id)) {
       try { client.publish(topic, groupAckPayload(d), { qos: 1 }); }
-      catch (e) { console.error('警告：发送群 ACK 失败 (group ack, duplicate)：' + e.message); }
+      catch (e) { console.error('警告：发送群 ACK 失败 (group ack, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
       if (readEnabled && peek && peek.kind === 'group-msg')
         try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
-        catch (e) { console.error('警告：发送群已读回执失败 (group read, duplicate)：' + e.message); }
+        catch (e) { console.error('警告：发送群已读回执失败 (group read, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
       return;
     }
     let r;
@@ -929,7 +929,7 @@ function serve() {
     client.publish(topic, groupAckPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
-      catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
+      catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
   }
 
   // lastPeerBinding tri-state (crypto.js peerBindingUpdate): only a
@@ -1031,14 +1031,14 @@ function serve() {
       client.publish(topic, ackPayload(d), { qos: 1 });
       if (readEnabled)
         try { client.publish(topic, readPayload(d), { qos: 1 }); }
-        catch (e) { console.error('警告：发送已读回执失败 (pairwise read, duplicate)：' + e.message); }
+        catch (e) { console.error('警告：发送已读回执失败 (pairwise read, duplicate)（' + require('./broker').brokerErrLabel(e) + '）'); }
       return;
     }
     writeInbox(d.from, plain, null);
     client.publish(topic, ackPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d), { qos: 1 }); }
-      catch (e) { console.error('警告：发送已读回执失败：' + e.message); }
+      catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
   });
 
   // Publish write-ahead-queued items FIFO (pairwise: one item; group:
@@ -1248,7 +1248,7 @@ function serve() {
       try { client.publish(presenceTopicFor(self, presencePub.epoch),
         presencePub.offlinePayload(Date.now(), supOverride),
         { qos: 1, retain: true }); }
-      catch (e) { console.error('警告：发送离线 presence 失败 (offline presence)：' + e.message); }
+      catch (e) { console.error('警告：发送离线 presence 失败 (offline presence)（' + require('./broker').brokerErrLabel(e) + '）'); }
     }
     try { server.close(); } catch (e) {}
     try { fs.unlinkSync(socketPath); }
