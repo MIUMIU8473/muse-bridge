@@ -371,8 +371,14 @@ function handleGroupEnvelope(ctx, d) {
           maxAgeMs: innerMaxAgeFromEnv(),
         });
       } catch (e) {
-        if (/stale group-key epoch/.test(e.message))
+        if (/stale group-key epoch/.test(e.message)) {
+          // Persist before the caller ACKs: if the first apply's save
+          // failed, the key may exist only in memory; a stale retry
+          // must land it on disk or throw (no ACK) instead of
+          // confirming a key a restart would lose.
+          save(ctx);
           return { kind: 'group-key-stale', from: d.from, epoch: peek.epoch };
+        }
         throw e;
       }
       throw new Error('stale group-key epoch ' + peek.epoch); // unreachable
