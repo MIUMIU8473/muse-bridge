@@ -264,10 +264,13 @@ function createJoinStore(opts) {
     finally { try { fs.unlinkSync(lock); }
       catch (err) { warnLockUnlink(lock, err); } }
   }
-  function transition(record, to, at, by, reason, extra) {
+  function checkTransitionBound(record) {
     if (Array.isArray(record.transitions) &&
         record.transitions.length >= MAX_TRANSITIONS)
       throw new Error('join record transition bound reached');
+  }
+  function transition(record, to, at, by, reason, extra) {
+    checkTransitionBound(record);
     const from = record.status;
     record.status = to;
     record.updatedAt = at;
@@ -300,9 +303,7 @@ function createJoinStore(opts) {
     const previous = (record.fingerprintCheck &&
       record.fingerprintCheck.result) || 'unchecked';
     if (previous === check.result) return false;
-    if (Array.isArray(record.transitions) &&
-        record.transitions.length >= MAX_TRANSITIONS)
-      throw new Error('join record transition bound reached');
+    checkTransitionBound(record);
     record.fingerprintCheck = check;
     transition(record, record.status, check.checkedAt || ts,
       check.checkedBy || null, 'fingerprint-check',
@@ -404,6 +405,11 @@ function createJoinStore(opts) {
             .includes(v.application.nonce) &&
           (existing.application.nonces || []).length >= MAX_NONCES)
         throw new Error('join application nonce bound reached');
+      if (v.fingerprintCheck.result !== 'unchecked' &&
+          v.fingerprintCheck.result !==
+            ((existing.fingerprintCheck &&
+              existing.fingerprintCheck.result) || 'unchecked'))
+        checkTransitionBound(existing);
       let changed = false;
       if (!existing.tracks.includes(v.track)) {
         existing.tracks.push(v.track); changed = true;
@@ -591,6 +597,7 @@ function createJoinStore(opts) {
         throw new Error('reasonCode only applies to a rejection');
       reasonCode = d.reasonCode;
     }
+    checkTransitionBound(record);
     record.decidedBy = 'owner';
     record.decidedAt = ts;
     record.decisionContext = d.context || 'production';
