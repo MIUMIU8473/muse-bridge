@@ -663,7 +663,8 @@ function serve() {
   const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, makeInboxUsageCache } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
-    makePublish, nextFlushDelayMs, makeSameErrorLogger } = require('./outbox');
+    makePublish, nextFlushDelayMs, makeSameErrorLogger,
+    queuePollMsFromEnv } = require('./outbox');
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker, readLogLine } = require('./read');
   const groupwire = require('./groupwire');
   const presenceLib = require('./presence');
@@ -686,7 +687,7 @@ function serve() {
   const inbox = inboxFromEnv();
   const ackTimeoutMs = envInt('MB_ACK_TIMEOUT_MS', 6000, 1);
   const flushBudgetMs = envInt('MB_QUEUE_FLUSH_MS', 30000);
-  const pollMs = envInt('MB_QUEUE_POLL_MS', 5000);
+  const pollMs = queuePollMsFromEnv(process.env);
   let keys;
   try { keys = loadKeysMulti(keysDir, self, peers); }
   catch (e) { console.error('错误：无法加载密钥：' + e.message); process.exit(1); }

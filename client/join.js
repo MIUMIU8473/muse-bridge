@@ -36,6 +36,9 @@ const MAX_RECORDS = 1000;
 const MAX_IDEMPOTENCY_KEYS = 50;
 const MAX_NONCES = 50;
 const MAX_TRANSITIONS = 100;
+// Invite/apply deadline window cap, aligned with register's
+// application window (single source; register imports this).
+const MAX_EXPIRES_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 // A lock that cannot be unlinked wedges the store; ENOENT means it is
 // already gone, anything else warns with path + error code only.
@@ -122,10 +125,36 @@ function validateSubmit(input, nowIso) {
   if (o.note !== undefined && o.note !== null &&
       typeof o.note !== 'string')
     throw new Error('invalid note');
-  if (o.expiresAt !== undefined && o.expiresAt !== null &&
-      (typeof o.expiresAt !== 'string' ||
-       !Number.isFinite(Date.parse(o.expiresAt))))
-    throw new Error('invalid expiresAt');
+  // Deadline policy: apply must carry a deadline (null/omitted
+  // refused); invite null = never expires but must be explicit.
+  // String deadlines normalize to ISO and may not exceed
+  // now + 7 days (exactly +7d allowed, aligned with register);
+  // past deadlines still submit — decide() refuses approval.
+  // Validation runs before any store mutation, so a failed
+  // renewal never changes the old deadline.
+  let expiresAt;
+  if (o.expiresAt === undefined)
+    throw new Error(track === 'apply'
+      ? 'apply expiresAt is required (null not allowed)'
+      : 'invite expiresAt must be explicit (null = never expires)');
+  else if (o.expiresAt === null) {
+    if (track === 'apply')
+      throw new Error('apply expiresAt is required (null not allowed)');
+    expiresAt = null;
+  } else {
+    const ms = typeof o.expiresAt === 'string'
+      ? Date.parse(o.expiresAt) : NaN;
+    if (!Number.isFinite(ms)) throw new Error('invalid expiresAt');
+    const nowMs = Date.parse(nowIso);
+    if (ms - (Number.isFinite(nowMs) ? nowMs : Date.now()) >
+        MAX_EXPIRES_WINDOW_MS) {
+      const e = new Error('expiresAt must be within 7 days');
+      e.reasonCode = 'expiry_window_too_long';
+      e.detail = 'expiresAt must be within 7 days';
+      throw e;
+    }
+    expiresAt = new Date(ms).toISOString();
+  }
   let fingerprint = o.fingerprint || null;
   if (o.publicKeys) fingerprint = fingerprintOf(o.publicKeys);
   if (!fingerprint || !FP_RE.test(fingerprint))
@@ -166,7 +195,7 @@ function validateSubmit(input, nowIso) {
            idempotencyKey,
            invitedBy: track === 'invite' ? (o.invitedBy || null) : null,
            note: o.note ? String(o.note).slice(0, 200) : null,
-           expiresAt: o.expiresAt || null };
+           expiresAt };
 }
 
 // In-memory core; pass {file} to persist (0600, atomic rename) so the
@@ -296,7 +325,7 @@ function createJoinStore(opts) {
   function syncExpiry(record) {
     const vals = Object.values(trackExpiresAt(record));
     record.expiresAt = vals.some((v) => !v) ? null
-      : vals.sort().slice(-1)[0] || null;
+      : vals.sort((a, b) => Date.parse(a) - Date.parse(b)).slice(-1)[0] || null;
   }
   // A later fingerprint check never rewrites history: the current
   // result updates, but the change is appended to transitions with
@@ -569,7 +598,7 @@ function createJoinStore(opts) {
     const ts = (d.now || new Date()).toISOString();
     if (decision === 'approved') {
       const deadlines = Object.values(trackExpiresAt(record));
-      const live = deadlines.some((v) => !v || Date.parse(v) >= Date.parse(ts));
+      const live = deadlines.some((v) => !v || Date.parse(v) > Date.parse(ts));
       if (!live)
         throw new Error('join request expired on every track; ' +
           'candidate must re-apply');
@@ -664,4 +693,4 @@ function createJoinStore(opts) {
 
 module.exports = { TRACKS, FINGERPRINT_DOMAIN, fingerprintOf,
   createJoinStore, MAX_RECORDS, MAX_IDEMPOTENCY_KEYS, MAX_NONCES,
-  MAX_TRANSITIONS };
+  MAX_TRANSITIONS, MAX_EXPIRES_WINDOW_MS };

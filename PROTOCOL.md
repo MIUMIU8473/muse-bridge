@@ -58,7 +58,7 @@ Environment variables used by the reference client:
 | `MB_QUEUE_MAX` | Max queued items (and dead letters)                | `1000`  |
 | `MB_QUEUE_MAX_RETRIES` | Failed flush rounds before dead-lettering | `100`   |
 | `MB_QUEUE_FLUSH_MS` | Time budget per queue flush                    | `30000` |
-| `MB_QUEUE_POLL_MS` | Listener queue poll interval; `0` disables     | `5000`  |
+| `MB_QUEUE_POLL_MS` | Queue poll interval, clamped to 250..300000 (legal out-of-range values pull to the bound with a once-per-variable warning, raw value never logged; negatives/illegal literals fall back to default, never clamped); `0` disables | `5000`  |
 | `MB_ROOM`     | Room name; setting it enables group mode (§8)       | — (pairwise) |
 | `MB_MEMBERS`  | Approved member IDs incl. self, comma-separated (§8) | —       |
 | `MB_GROUP_FILE` | Group ring state file (epoch keys, mode `0600`)   | `<room>-group.json` in `MB_KEYS_DIR` |
@@ -78,7 +78,7 @@ Environment variables used by the reference client:
 | `MB_SUPERVISOR_BACKOFF_MS` / `MB_SUPERVISOR_MAX_BACKOFF_MS` | First restart delay / backoff cap (§6.5) | `1000` / `60000` |
 | `MB_SUPERVISOR_DEGRADED_BACKOFF_MS` / `MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS` | Degraded slow-retry base (×1/×2/×5) / cap (§6.5) | `60000` / `300000` |
 | `MB_SUPERVISOR_STABLE_MS` | Sustained brokerConnected+subscribed that resets the consecutive count (§6.5) | `120000` |
-| `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5) | `1000` |
+| `MB_BROKER_RECONNECT_UNIT_MS` | Broker reconnect ladder unit: 1/2/5/10/20/30 units ±20% jitter (§6.5), clamped to 50..60000 (same clamp/fallback rules as `MB_QUEUE_POLL_MS`; `0`/negative/illegal fall back) | `1000` |
 | `MB_ENDPOINT` | `resident` or `mobile`; mobile timeout = degraded/unknown, never offline (§6.6) | `resident` |
 | `MB_GUARDIAN_SOURCE` | Explicit guardian source reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`; unset = null (shown unknown), illegal env degrades to unknown with a warning, illegal wire values rejected, never inferred (§6.6) | — |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | Supervisor state-file rewrite period, clamped to 1000..60000 (legal out-of-range values pull to the bound, illegal literals fall back to default); stale past 3 cycles (§6.5) | `15000` |
@@ -608,7 +608,9 @@ field order `{v:1,kind:'presence',room,epoch,from,bootId,connId,seq,state,
 ts,ttlMs,blockedReason,queuePending,supervisor,peerBinding,endpoint,guardianSource,health,lwt,sig_b64}`; `seq` is monotonic
 within `bootId`, so retained replays and old boots cannot impersonate
 a fresher state. Heartbeat default 45 s (`MB_PRESENCE_HEARTBEAT_MS`,
-configurable — phone battery/traffic tuning is a deployment choice,
+configurable, clamped to 1000..300000 ms — legal out-of-range values
+pull to the bound, `0`/negative/illegal literals fall back to 45000;
+phone battery/traffic tuning is a deployment choice,
 not a wire change; `MB_PRESENCE=0` disables). Evaluation: explicit
 signed offline (IPC stop) is offline immediately; a Last Will
 (`lwt:true`, signed bootId+connId+seq+ts) marks **suspect/degraded
@@ -830,6 +832,21 @@ needs one encryption instead of one wrap per recipient.
 join requests, records approved public keys and lists the local roster.
 The [join-store library](client/join.js) records request and decision
 states. Key distribution and revocation still require operator action.
+Join deadlines are explicit per track: an **apply** submission must
+carry an `expiresAt` deadline (`null`/omitted refused); an **invite**
+must state it explicitly too, where `null` means never expires. A
+string deadline is normalized to ISO and may not exceed submit-time
+`now + 7 days` (exactly +7d allowed, aligned with the self-service
+application window; longer is refused with reasonCode
+`expiry_window_too_long` before any store mutation, so a failed
+renewal never changes the old deadline). Past deadlines still submit;
+approval requires a track deadline strictly after the decision time.
+Idempotent replay passes the same deadline validation: a legacy
+client replaying without `expiresAt` is refused until it adds one,
+after which the same candidate/room/fingerprint returns the original
+record. Records stored before this policy with `expiresAt: null`
+keep never-expiring semantics (grandfathered); the policy binds new
+submissions only.
 
 1. **Generate locally.** A prospective member generates its X25519 and
    Ed25519 keypairs on its own computer. Private keys are stored as

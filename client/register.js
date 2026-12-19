@@ -16,7 +16,7 @@
 // applicant can be shown (Issue comment / label), including ID
 // collisions detected at application time, not approval time.
 const crypto = require('crypto');
-const { fingerprintOf } = require('./join');
+const { fingerprintOf, MAX_EXPIRES_WINDOW_MS } = require('./join');
 
 const APPLICATION_TYPE = 'muse-bridge-join-application';
 const DECISION_TYPE = 'muse-bridge-join-decision';
@@ -28,7 +28,7 @@ const STATUS_DOMAIN = 'muse-bridge-join-status-v1';
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const FP_RE = /^[0-9a-f]{64}$/i;
-const MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_WINDOW_MS = MAX_EXPIRES_WINDOW_MS; // single source: join.js
 const DEFAULT_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 

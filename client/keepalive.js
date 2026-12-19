@@ -34,7 +34,8 @@ function supervisorConfigFromEnv(env = process.env) {
     // Sustained brokerConnected+subscribed required to clear the
     // consecutive counter (定版 120 s).
     stableMs: int('MB_SUPERVISOR_STABLE_MS', 120000),
-    healthPollMs: int('MB_SUPERVISOR_HEALTH_POLL_MS', 1000, 1),
+    healthPollMs: envInt(env, 'MB_SUPERVISOR_HEALTH_POLL_MS', 1000,
+      { min: 1, clampMin: 50, clampMax: 10000 }),
     // Periodic state-file heartbeat: updatedAt must keep moving while
     // the supervisor lives (stable run AND backoff wait), so staleness
     // can be judged from updatedAt alone. 15s write, 45s stale = 3
@@ -97,7 +98,8 @@ function brokerReconnectDelayMs(n, opts = {}) {
 }
 
 function brokerConfigFromEnv(env = process.env) {
-  return { unitMs: envInt(env, 'MB_BROKER_RECONNECT_UNIT_MS', 1000, { min: 1 }) };
+  return { unitMs: envInt(env, 'MB_BROKER_RECONNECT_UNIT_MS', 1000,
+    { min: 1, clampMin: 50, clampMax: 60000 }) };
 }
 
 // Split health, wall + monotonic clocks. brokerConnected and

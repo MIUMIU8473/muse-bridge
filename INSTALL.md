@@ -106,7 +106,7 @@ actually reads (`client/send.js`, `client/listen.js`):
 | `MB_GUARDIAN_SOURCE` | no | — (shown unknown) | What actually guards your daemon, reported in presence: `systemd-system`/`systemd-user`/`launchd`/`windows-service`/`manual`/`unknown`. Set it in the unit environment to the measured truth; never inferred, illegal values degrade to `unknown` with a warning. |
 | `MB_OWNER_KEYS_DIR` | no (owner client) | `MB_KEYS_DIR`, then `~/.muse-bridge/keys` | Owner keys directory for `client/owner.js` / owner-room; `--keys-dir` wins over it. Keep it local and private like `MB_KEYS_DIR`; share only the owner `*-public-keys.json` out of it. |
 | `MB_SUPERVISOR_HEARTBEAT_MS` | no (daemon supervisor) | `15000` | Supervisor state-file rewrite period in milliseconds; legal values are clamped to 1000..60000 (not rejected), illegal literals fall back to the default. Stale is judged past 3 cycles. |
-| `MB_SUPERVISOR_HEALTH_POLL_MS` | no (daemon supervisor) | `1000` | How often the daemon supervisor polls child health (broker connected + subscribed), in milliseconds (minimum 1). |
+| `MB_SUPERVISOR_HEALTH_POLL_MS` | no (daemon supervisor) | `1000` | How often the daemon supervisor polls child health (broker connected + subscribed), in milliseconds; legal values are clamped to 50..10000 (not rejected), `0`/negative/illegal literals fall back to the default. |
 | `MB_UNIT_FILE` | no (doctor check) | — | Path to your guardian's actual unit file (unit names differ per machine, so doctor never guesses one). When `MB_GUARDIAN_SOURCE` claims a systemd guardian, doctor warns if this is unset or the file is missing — set it to your unit's real path so a unit lost to a host replacement is caught. |
 
 ```bash
