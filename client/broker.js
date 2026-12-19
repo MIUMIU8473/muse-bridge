@@ -40,14 +40,30 @@ function brokerErrLabel(e) {
   if (typeof name === 'string' && /^[A-Za-z]*Error$/.test(name)) return name;
   return 'unknown';
 }
-// Crash-log stack: frame lines are local paths/line numbers (keep
-// for diagnosis); every other line can embed the error message,
-// which a peer-triggered crash could fill with peer strings, so the
-// head is the whitelist label and only frame lines survive. A
-// non-Error throw has no frames and reports 'unknown'.
+// Crash-log stack: the head is the whitelist label and only a
+// strictly validated frame position survives. Function names are
+// dropped; node: frames are dropped too (free-form segment, low
+// diagnosis value); a position must be an absolute /
+// drive-letter path to a file that exists on this machine, ending
+// :line:column. Any other line -- including a forged
+// '    at <peer string>' continuation of a multi-line error
+// message, or a forged path naming a nonexistent file -- never
+// echoes. A non-Error throw reports 'unknown'.
+const FRAME_POS =
+  /(?:\((.+:\d+:\d+)\)|^\s+at\s+(?:async\s+)?(\S+:\d+:\d+))\s*$/;
 function stackLabel(e) {
   const frames = e && typeof e.stack === 'string'
-    ? e.stack.split('\n').filter((l) => /^\s+at\s/.test(l)).join('\n')
+    ? e.stack.split('\n').map((l) => {
+        const m = FRAME_POS.exec(l);
+        const pos = m && (m[1] || m[2]);
+        if (!pos) return null;
+        if (!/^(?:\/|node:|[A-Za-z]:[\\/])/.test(pos) ||
+            !/\.(?:js|cjs|mjs|json):\d+:\d+$/.test(pos)) return null;
+        try {
+          return require('fs').existsSync(pos.replace(/:\d+:\d+$/, ''))
+            ? '    at ' + pos : null;
+        } catch { return null; }
+      }).filter(Boolean).join('\n')
     : '';
   return brokerErrLabel(e) + (frames ? '\n' + frames : '');
 }
