@@ -122,6 +122,16 @@ if(peer===self)
     try{fs.accessSync(inbox,fs.constants.W_OK);
       notDir=!fs.statSync(inbox).isDirectory();writable=!notDir}
     catch(e){inboxErr=e}
+    if(writable){
+      try{
+        const {inboxUsage,inboxLimits}=require('./paths');
+        const u=inboxUsage(inbox),lim=inboxLimits();
+        if(u.files>lim.maxFiles*0.8||u.bytes>lim.maxBytes*0.8)
+          warn('inbox 配额水位高 ('+u.files+'/'+lim.maxFiles+' 文件, '+
+            u.bytes+'/'+lim.maxBytes+' 字节)','超限将拒收新消息（不删旧、不回 ACK）；请归档/清理已读 inbox 或调 MB_INBOX_MAX_FILES/MB_INBOX_MAX_BYTES');
+        else ok('inbox 配额水位 ('+u.files+'/'+lim.maxFiles+' 文件)',true);
+      }catch(e){warn('inbox 配额检查失败','错误码 '+require('./broker').brokerErrLabel(e))}
+    }
     ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
       (inboxErr?'（错误码 '+require('./broker').brokerErrLabel(inboxErr)+'）':
         notDir?'（该路径不是目录）':''));

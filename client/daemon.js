@@ -572,10 +572,41 @@ function readSupervisorStatus(socketPath, env = process.env) {
     updatedAt: st.updatedAt || null };
 }
 
+// daemon.log rotation (batch 4a): size-capped with bounded
+// retention, rotated before the append fd opens (autostart path).
+// systemd units append via StandardOutput= and cannot be rotated
+// by rename under the open fd; deploy/muse-bridge.logrotate
+// (copytruncate) covers that path.
+const DAEMON_LOG_MAX_BYTES_DEFAULT = 10 * 1024 * 1024;
+const DAEMON_LOG_KEEP_DEFAULT = 3;
+function rotateLogFile(logPath, env = process.env) {
+  const { envInt } = require('./env-int');
+  const maxBytes = envInt(env, 'MB_DAEMON_LOG_MAX_BYTES',
+    DAEMON_LOG_MAX_BYTES_DEFAULT, { min: 1024, max: 1024 * 1024 * 1024 });
+  const keep = envInt(env, 'MB_DAEMON_LOG_KEEP',
+    DAEMON_LOG_KEEP_DEFAULT, { min: 0, max: 10 });
+  let size;
+  try { size = fs.statSync(logPath).size; }
+  catch (e) { if (e && e.code === 'ENOENT') return false; throw e; }
+  if (size <= maxBytes) return false;
+  if (keep === 0) { fs.truncateSync(logPath, 0); return true; }
+  for (let i = keep - 1; i >= 1; i--) {
+    try { fs.renameSync(logPath + '.' + i, logPath + '.' + (i + 1)); }
+    catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  }
+  fs.renameSync(logPath, logPath + '.1');
+  return true;
+}
+
 async function autostart(socketPath, env = process.env) {
   if (await daemonRunning(socketPath)) return true;
   const logPath = path.join(path.dirname(socketPath), 'daemon.log');
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  try { rotateLogFile(logPath, env); }
+  catch (e) {
+    console.error('警告：daemon.log 轮转失败 (' + logPath + ')：' +
+      require('./broker').brokerErrLabel(e));
+  }
   const log = fs.openSync(logPath, 'a', 0o600);
   const args = envBool(env, 'MB_SUPERVISOR', true)
     ? [__filename, 'supervise'] : [__filename];
@@ -599,7 +630,7 @@ function serve() {
   const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload, peerBindingUpdate } = require('./crypto');
   const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
     requireBindingFromEnv } = require('./envelope');
-  const { keysDirFromEnv, inboxFromEnv } = require('./paths');
+  const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, inboxUsage } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
     makePublish, nextFlushDelayMs, makeSameErrorLogger } = require('./outbox');
@@ -884,7 +915,17 @@ function serve() {
     return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
       text: groupwire.groupReadText(group, d, id) });
   }
+  // Cached inbox usage for the quota check: rescanning up to 10k
+  // files per message is wasteful; refresh at most every 60s and
+  // count our own writes in between. External deletions only make
+  // the cache conservative until the next refresh.
+  let inboxCache = null, inboxCacheAt = 0;
   function writeInbox(from, plain, groupRoom) {
+    const incoming = Buffer.byteLength(plain) + 1;
+    if (!inboxCache || Date.now() - inboxCacheAt > 60000) {
+      inboxCache = inboxUsage(inbox); inboxCacheAt = Date.now();
+    }
+    assertInboxQuota(inbox, incoming, process.env, inboxCache);
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const name = groupRoom
       ? `${from}-group-${groupRoom}-${ts}-${crypto.randomBytes(3).toString('hex')}.txt`
@@ -893,6 +934,7 @@ function serve() {
     // fsync before the ACK that follows: an ACKed message must
     // survive a crash, or the sender drops it from its queue.
     writeExclusiveDurable(path.join(inbox, name), plain + '\n', 0o600);
+    inboxCache.files++; inboxCache.bytes += incoming;
     received++;
     console.error('[daemon] 收到消息 ' + name);
     return name;
@@ -1456,7 +1498,7 @@ async function cli() {
 if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
-module.exports = { socketPathFromEnv, request, daemonRunning, autostart,
+module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,

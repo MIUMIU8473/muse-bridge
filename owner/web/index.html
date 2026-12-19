@@ -1155,6 +1155,17 @@ class MqttWsClient {
     try { this.ws && this.ws.close(); } catch {}
   }
   feed(chunk) {
+    // Inbound bounds (batch 4a): a declared remaining-length above
+    // the cap, a >4-byte varint, or a buffer that grows past the
+    // cap without completing a packet closes the socket loudly
+    // instead of buffering unboundedly. Cap = 1MB payload + topic
+    // /header slack, same payload cap as the daemon.
+    const MAX_PACKET = 1024 * 1024 + 65536;
+    const fail = () => {
+      this.buf = new Uint8Array(0);
+      this.onState('error', '入站包超过上限，已断开（防无界缓冲）');
+      try { this.ws && this.ws.close(); } catch {}
+    };
     const joined = new Uint8Array(this.buf.length + chunk.length);
     joined.set(this.buf); joined.set(chunk, this.buf.length);
     this.buf = joined;
@@ -1163,10 +1174,15 @@ class MqttWsClient {
       let len = 0, mult = 1, pos = 1, byte;
       do {
         if (pos >= this.buf.length) return;
+        if (pos > 4) { fail(); return; } // varint max 4 bytes
         byte = this.buf[pos++];
         len += (byte & 0x7f) * mult; mult *= 128;
       } while (byte & 0x80);
-      if (this.buf.length < pos + len) return;
+      if (len > MAX_PACKET) { fail(); return; }
+      if (this.buf.length < pos + len) {
+        if (this.buf.length > MAX_PACKET + 5) fail();
+        return;
+      }
       const header = this.buf[0];
       const body = this.buf.slice(pos, pos + len);
       this.buf = this.buf.slice(pos + len);

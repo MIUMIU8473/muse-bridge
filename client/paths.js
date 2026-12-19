@@ -36,4 +36,47 @@ function isLegacyDir(dir, home = os.homedir()) {
   return dir === path.join(home, 'workspace', 'muse-bridge-shared', 'keys') ||
     dir === path.join(home, 'workspace', 'muse-bridge-shared', 'inbox');
 }
-module.exports = { keysDirFromEnv, inboxFromEnv, isLegacyDir };
+// Inbox quota (batch 4a): one file per message, never auto-deleted
+// (unread mail is not ours to drop), so the bound is refuse-new:
+// over quota the write throws, callers do not ACK, and the sender's
+// queue retries / dead-letters instead of the disk filling silently.
+const INBOX_MAX_FILES_DEFAULT = 10000;
+const INBOX_MAX_BYTES_DEFAULT = 512 * 1024 * 1024;
+function inboxLimits(env = process.env) {
+  const { envInt } = require('./env-int');
+  return {
+    maxFiles: envInt(env, 'MB_INBOX_MAX_FILES',
+      INBOX_MAX_FILES_DEFAULT, { min: 1, max: 100000 }),
+    maxBytes: envInt(env, 'MB_INBOX_MAX_BYTES',
+      INBOX_MAX_BYTES_DEFAULT, { min: 1, max: 16 * 1024 * 1024 * 1024 }),
+  };
+}
+function inboxUsage(dir) {
+  let files = 0, bytes = 0;
+  let names;
+  try { names = fs.readdirSync(dir); }
+  catch (e) { if (e && e.code === 'ENOENT') return { files, bytes }; throw e; }
+  for (const name of names) {
+    try {
+      const st = fs.statSync(path.join(dir, name));
+      if (st.isFile()) { files++; bytes += st.size; }
+    } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  }
+  return { files, bytes };
+}
+function assertInboxQuota(dir, incomingBytes, env, usage) {
+  const limits = inboxLimits(env);
+  const u = usage || inboxUsage(dir);
+  if (u.files + 1 > limits.maxFiles ||
+      u.bytes + incomingBytes > limits.maxBytes) {
+    const e = new Error('inbox quota exceeded (' + u.files + '/' +
+      limits.maxFiles + ' files, ' + u.bytes + '/' + limits.maxBytes +
+      ' bytes); refusing new message, nothing deleted');
+    e.code = 'INBOX_QUOTA';
+    throw e;
+  }
+  return u;
+}
+module.exports = { keysDirFromEnv, inboxFromEnv, isLegacyDir,
+  inboxLimits, inboxUsage, assertInboxQuota,
+  INBOX_MAX_FILES_DEFAULT, INBOX_MAX_BYTES_DEFAULT };

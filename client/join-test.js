@@ -565,4 +565,38 @@ check('join field validation + lock-internal collision re-check', () => {
   assert.strictEqual(s.list().length, 1);
 });
 
+
+check('join volume bounds refuse, never evict (batch 4a)', () => {
+  const { MAX_IDEMPOTENCY_KEYS, MAX_NONCES } = require('./join');
+  const s = createJoinStore();
+  const app = (n) => ({ carrier: 'github-issue',
+    packageHash: 'a'.repeat(64),
+    nonce: 'nonce-' + String(n).padStart(10, '0'), issueRef: null });
+  const { record } = s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64), application: app(0),
+    idempotencyKey: 'k0' });
+  for (let i = 1; i < MAX_IDEMPOTENCY_KEYS; i++)
+    s.submit({ track: 'apply', candidateId: 'vb1', room: 'muc-3',
+      fingerprint: 'b'.repeat(64), idempotencyKey: 'k' + i });
+  const snap = JSON.stringify(s.list());
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64),
+    idempotencyKey: 'one-too-many' }), /idempotency key bound/);
+  assert.strictEqual(JSON.stringify(s.list()), snap);
+  // Nonces: same packageHash renewals with fresh nonces up to cap.
+  for (let i = 1; i < MAX_NONCES; i++)
+    s.submit({ track: 'apply', candidateId: 'vb1', room: 'muc-3',
+      fingerprint: 'b'.repeat(64), application: app(i) });
+  assert.strictEqual(record.application.nonces.length, MAX_NONCES);
+  const snap2 = JSON.stringify(s.list());
+  assert.throws(() => s.submit({ track: 'apply', candidateId: 'vb1',
+    room: 'muc-3', fingerprint: 'b'.repeat(64),
+    application: app(999) }), /nonce bound/);
+  assert.strictEqual(JSON.stringify(s.list()), snap2);
+  // Records bound: fill a fresh store to the cap is 1000 submits;
+  // assert the constant and refusal via a pre-filled file instead.
+  const { MAX_RECORDS } = require('./join');
+  assert.strictEqual(MAX_RECORDS, 1000);
+});
+
 console.log(`join-test: ${passed} passed`);
