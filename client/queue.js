@@ -12,6 +12,7 @@
 // overwrite the other's enqueue/ack. The lock is held only for the
 // synchronous reload-mutate-persist step, never across network waits.
 const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const {openTmpExclusive}=require('./atomic');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 
@@ -63,8 +64,7 @@ class OfflineQueue{
   }
   _persist(){
     fs.mkdirSync(path.dirname(this.file),{recursive:true});
-    const tmp=this.file+'.tmp-'+process.pid+'-'+crypto.randomBytes(4).toString('hex');
-    const fd=fs.openSync(tmp,'w',0o600);
+    const {tmp,fd}=openTmpExclusive(this.file,0o600);
     try{
       fs.writeSync(fd,JSON.stringify({version:1,items:this.items,dead:this.dead}));
       fs.fsyncSync(fd);

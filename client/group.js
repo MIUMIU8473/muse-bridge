@@ -23,6 +23,7 @@
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { wrapKey, unwrapKey, checkName, checkBinding } = require('./crypto');
+const { writeTmpExclusive } = require('./atomic');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
@@ -154,9 +155,8 @@ class GroupKeyRing {
   save(file) {
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = file + '.tmp-' + process.pid + '-' +
-      c.randomBytes(6).toString('hex');
-    fs.writeFileSync(tmp, JSON.stringify(this.toJSON()), { mode: 0o600 });
+    const tmp = writeTmpExclusive(file, JSON.stringify(this.toJSON()),
+      0o600);
     // chmod BEFORE rename and keep throwing: the ring holds group
     // keys, so a wide landing is worse than a failed save. On failure
     // the old ring file is untouched and the tmp (key material) is
