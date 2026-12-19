@@ -214,7 +214,7 @@ function keygen(keysDir, ownerName) {
       throw new Error(`refusing to overwrite existing key file: ${file}`);
     }
   }
-  fs.mkdirSync(keysDir, { recursive: true });
+  fs.mkdirSync(keysDir, { recursive: true, mode: 0o700 });
   const x = nodeCrypto.generateKeyPairSync('x25519');
   const ed = nodeCrypto.generateKeyPairSync('ed25519');
   // 'wx' exclusive create for all three: the pre-check above is only a
@@ -225,20 +225,30 @@ function keygen(keysDir, ownerName) {
   // a half-written key set must not linger, and pre-existing files are
   // never touched.
   const created = [];
+  // Open 'wx' first and register the file as created before writing:
+  // a mid-write failure then still cleans up the partial file, while
+  // an EEXIST refusal (pre-existing file/symlink) registers nothing
+  // and never unlinks someone else's file.
+  const writeExclusive = (file, data, mode) => {
+    const fd = fs.openSync(file, 'wx', mode);
+    created.push(file);
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  };
   try {
-    fs.writeFileSync(
+    writeExclusive(
       files.xPriv,
       x.privateKey.export({ type: 'pkcs8', format: 'pem' }),
-      { mode: 0o600, flag: 'wx' }
+      0o600
     );
-    created.push(files.xPriv);
-    fs.writeFileSync(
+    writeExclusive(
       files.edPriv,
       ed.privateKey.export({ type: 'pkcs8', format: 'pem' }),
-      { mode: 0o600, flag: 'wx' }
+      0o600
     );
-    created.push(files.edPriv);
-    fs.writeFileSync(
+    writeExclusive(
       files.pub,
       JSON.stringify(
         {
@@ -249,9 +259,8 @@ function keygen(keysDir, ownerName) {
         null,
         2
       ) + '\n',
-      { mode: 0o644, flag: 'wx' }
+      0o644
     );
-    created.push(files.pub);
   } catch (e) {
     for (const file of created) {
       try { fs.unlinkSync(file); } catch {}

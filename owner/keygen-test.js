@@ -61,4 +61,37 @@ check('second-file failure removes first file, existing files untouched', () => 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+
+check('mid-write failure removes partial file too', () => {
+  const dir = tmpDir();
+  try {
+    const realWrite = fs.writeFileSync;
+    let calls = 0;
+    fs.writeFileSync = function (fd, data) {
+      calls++;
+      if (calls === 2) {
+        realWrite(fd, 'PARTIAL');
+        throw Object.assign(new Error('simulated mid-write failure'),
+          { code: 'EIO' });
+      }
+      return realWrite(fd, data);
+    };
+    try {
+      assert.throws(() => keygen(dir, 'owner'),
+        /simulated mid-write failure/);
+    } finally { fs.writeFileSync = realWrite; }
+    assert.deepEqual(fs.readdirSync(dir), [],
+      'partial second file and first file both removed');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+check('new keys dir is created 0700', () => {
+  const base = tmpDir();
+  const dir = path.join(base, 'nested', 'keys');
+  try {
+    keygen(dir, 'owner');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
 console.log(`keygen-test: ${passed} passed`);
