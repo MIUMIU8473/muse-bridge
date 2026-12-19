@@ -8,7 +8,7 @@ const c = require('crypto'), fs = require('fs'), os = require('os'), path = requ
 const { spawnSync } = require('child_process');
 const {
   openGroup, prepareGroupSend, handleGroupEnvelope, refresh, save,
-  groupAckText, groupAckId, peekGroupPayload,
+  groupAckText, groupAckId, peekGroupPayload, groupControl,
 } = require('./groupwire');
 const { AckTracker } = require('./outbox');
 const { OfflineQueue } = require('./queue');
@@ -372,6 +372,66 @@ test('peer room/from strings are never echoed in envelope errors', () => {
     text: 'payload=' + JSON.stringify(
       { v: 1, kind: 'group-msg', room: 'room1', from: evil, epoch: 1 }) }),
     /不在批准成员名单/);
+});
+
+test('refresh stamp cache + approval before load (batch 4d)', () => {
+  const { GroupKeyRing } = require('./group');
+  const room = { MB_ROOM: 'room4d' };
+  const a = openGroup(room, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ ...room, MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  let p = prepareGroupSend(a, 'epoch one', { rotate: 'init', members: 'a,b' });
+  handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  assert.equal(b.ring.currentEpoch, 1);
+
+  let loads = 0; const orig = GroupKeyRing.load;
+  GroupKeyRing.load = (...args) => { loads++; return orig(...args); };
+  try {
+    // Unapproved sender: zero ring loads on both inbound paths.
+    const d = openGroup({ ...room, MB_MEMBERS: 'a,b,d' },
+      { keysDir: keysDirs.d, self: 'd' });
+    const fromD = prepareGroupSend(d, 'intruder',
+      { rotate: 'init', members: 'a,b,d' });
+    loads = 0;
+    assert.throws(() => handleGroupEnvelope(b,
+      envelope('d', fromD.distributions[0])), /不在批准成员名单/);
+    assert.equal(groupControl(b, envelope('d', fromD.text)), null);
+    assert.equal(loads, 0, 'unapproved envelope must not load ring');
+    // Approved sender, unchanged ring file: stamp hit, still no load.
+    assert.equal(handleGroupEnvelope(b, envelope('a', p.text)).plain,
+      'epoch one');
+    assert.equal(loads, 0, 'unchanged ring stamp skips load');
+    // External process writes a newer epoch ring to b's file (join d);
+    // the next approved envelope reloads and adopts it.
+    const a2 = openGroup(room, { keysDir: keysDirs.a, self: 'a' });
+    p = prepareGroupSend(a2, 'epoch two', { rotate: 'join', members: 'a,b,d' });
+    const b2 = openGroup({ ...room, MB_MEMBERS: 'a,b' },
+      { keysDir: keysDirs.b, self: 'b' });
+    handleGroupEnvelope(b2, envelope('a', p.distributions[0]));
+    assert.equal(b2.ring.currentEpoch, 2);
+    const later = new Date(Date.now() + 2000);
+    fs.utimesSync(b.file, later, later);
+    loads = 0;
+    assert.equal(handleGroupEnvelope(b, envelope('a', p.text)).plain,
+      'epoch two');
+    assert.ok(loads >= 1, 'changed stamp reloads');
+    assert.equal(b.ring.currentEpoch, 2);
+    // Leaver recheck: external leave epoch written, d's message is
+    // refused by the post-refresh check even though the in-memory
+    // list still had d when it arrived.
+    // Rotate from a2 (epoch2 in memory).
+    p = prepareGroupSend(a2, 'epoch three', { rotate: 'leave', members: 'a,b' });
+    const b3 = openGroup({ ...room, MB_MEMBERS: 'a,b' },
+      { keysDir: keysDirs.b, self: 'b' });
+    handleGroupEnvelope(b3, envelope('a', p.distributions[0]));
+    const later2 = new Date(Date.now() + 4000);
+    fs.utimesSync(b.file, later2, later2);
+    // Approval recheck fires before decrypt, so d's stale text is
+    // refused on membership alone.
+    assert.throws(() => handleGroupEnvelope(b,
+      envelope('d', fromD.text)), /不在批准成员名单/);
+    assert.equal(b.ring.currentEpoch, 3);
+  } finally { GroupKeyRing.load = orig; }
 });
 
 (async () => {

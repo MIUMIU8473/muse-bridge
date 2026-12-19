@@ -136,6 +136,7 @@ function openGroup(env, { keysDir, self }) {
     room, self, keysDir, file, ring, selfX, selfEd,
     configuredMembers, rotate,
     autoRotate: envBool(env, 'MB_GROUP_AUTO_ROTATE', true),
+    _ringStamp: ringStamp(file),
   };
 }
 
@@ -169,17 +170,33 @@ function logRingCorrupt(ctx, where, e) {
     ')，请人工检查；日志不含密钥材料');
 }
 
+// Ring file stamp for the refresh cache (batch 4d): refresh runs on
+// inbound hot paths, so an unchanged file (same mtimeMs+size) skips
+// the full read+parse+validate. Null = no file; undefined = stat
+// failed otherwise (caller treats as changed and lets load report).
+function ringStamp(file) {
+  try { const s = fs.statSync(file); return s.mtimeMs + ':' + s.size; }
+  catch (e) { return e && e.code === 'ENOENT' ? null : undefined; }
+}
+
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
 function refresh(ctx) {
+  const stamp = ringStamp(ctx.file);
+  if (stamp === null) return false;
+  if (stamp !== undefined && stamp === ctx._ringStamp) return false;
   try {
-    if (!fs.existsSync(ctx.file)) return false;
     const disk = GroupKeyRing.load(ctx.file);
+    // Cache only a successfully loaded stamp (taken before the load,
+    // so a write during it differs next time and reloads). A corrupt
+    // ring must not cache its stamp: the throttled log and the retry
+    // on the next envelope are the operator's signal.
+    ctx._ringStamp = stamp;
+    _ringCorruptLogged.delete(ctx.file);
     if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
       ctx.ring = disk;
       return true;
     }
-    _ringCorruptLogged.delete(ctx.file);
   } catch (e) {
     // Keep in-memory state, but never silently: a corrupt ring on
     // disk means rotations/distributions may not persist.
@@ -193,9 +210,11 @@ function refresh(ctx) {
 function save(ctx) {
   try {
     if (fs.existsSync(ctx.file)) {
+      const stamp = ringStamp(ctx.file);
       const disk = GroupKeyRing.load(ctx.file);
       if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
         ctx.ring = disk;
+        ctx._ringStamp = stamp;
         return false;
       }
     }
@@ -205,6 +224,7 @@ function save(ctx) {
     logRingCorrupt(ctx, 'save 覆盖损坏文件前', e);
   }
   ctx.ring.save(ctx.file);
+  ctx._ringStamp = ringStamp(ctx.file);
   return true;
 }
 
@@ -305,8 +325,13 @@ function groupReadText(ctx, d, readEnvId) {
 // offline-queue AckTracker (outbox.js extraControl).
 function groupControl(ctx, d) {
   try {
-    refresh(ctx);
+    // Approved check before refresh (batch 4d): peek fields are
+    // unauthenticated, so unapproved traffic must not amplify into
+    // ring disk IO. Recheck after refresh so a leaver adopted from
+    // disk drops out immediately.
     if (!d || d.from === ctx.self || !isApproved(ctx, d.from)) return null;
+    refresh(ctx);
+    if (!isApproved(ctx, d.from)) return null;
     const peek = peekGroupPayload(d.text);
     if (!peek || peek.kind !== 'group-msg' || peek.room !== ctx.room || peek.from !== d.from)
       return null;
@@ -358,6 +383,15 @@ function handleGroupEnvelope(ctx, d) {
   if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key）');
   if (peek.room !== ctx.room) throw new Error('房间不匹配');
   if (peek.from !== d.from) throw new Error('信封 from 与签名内层 from 不一致');
+  // Two-stage approval (batch 4d): in-memory list first so
+  // unapproved envelopes trigger zero ring loads, refresh, then
+  // recheck so a leaver in the adopted ring is refused at once.
+  // Tradeoff: a brand-new member's first message to a process whose
+  // in-memory list predates the join is refused (no ACK); the
+  // sender queue retries and any approved traffic/send/status
+  // refresh in between lets the retry through.
+  if (!isApproved(ctx, d.from))
+    throw new Error('发送者不在批准成员名单内');
   refresh(ctx);
   if (!isApproved(ctx, d.from))
     throw new Error('发送者不在批准成员名单内');
