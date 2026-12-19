@@ -1,6 +1,6 @@
 // muse-bridge v1 reliability: message ids, ACK, retry with backoff, dedup.
 const crypto=require('crypto'),fs=require('fs'),path=require('path');
-const {writeTmpExclusive}=require('./atomic');
+const {writeTmpExclusiveDurable}=require('./atomic');
 // Dedup window: most recent `max` ids (FIFO), optionally persisted to
 // `file` (JSON [[id,seenAtMs],...], mode 0600, atomic rename) so a
 // restarted listener still suppresses replays; entries older than
@@ -61,9 +61,10 @@ class Dedup{
   }
   _save(){
     if(!this.file)return;
+    let tmp=null;
     try{
       fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
-      const tmp=writeTmpExclusive(this.file,
+      tmp=writeTmpExclusiveDurable(this.file,
         JSON.stringify([...this.seen]),0o600);
       // chmod before rename: a pre-planted wide tmp/symlink target must
       // not land wide. Failure logs with context, never throws and
@@ -72,7 +73,9 @@ class Dedup{
       catch(e){this._chmodErrorLog(e);}
       fs.renameSync(tmp,this.file);
       this._saveErrorLog.reset();
-    }catch(e){this._saveErrorLog(e);/* best-effort; delivery must not block */}
+    }catch(e){
+      if(tmp){try{fs.unlinkSync(tmp);}catch{}}
+      this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
   has(id){ this._load(); return this.seen.has(id); }
   check(id){ this._load(); if(this.seen.has(id)) return false;

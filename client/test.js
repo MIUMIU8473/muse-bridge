@@ -382,14 +382,15 @@ test('Dedup persistence: restart still suppresses, perms, prune, corrupt', () =>
 
 test('Dedup save failure: logs once per same error, reset on success', () => {
   const file = path.join(dir, 'dedup-save-fail.json');
-  // tmp names carry a random suffix now; simulate the save failure by
-  // failing writes to any dedup tmp path instead of pre-planting one.
-  const realWrite = fs.writeFileSync;
+  // Durable tmp writes go through an fd; simulate the save failure
+  // at fsync instead of pre-planting a tmp path.
+  const realFsync = fs.fsyncSync;
   let failTmp = true;
-  fs.writeFileSync = (p, ...a) => {
-    if (failTmp && String(p).includes('.tmp-'))
-      throw Object.assign(new Error('is a directory'), { code: 'EISDIR' });
-    return realWrite(p, ...a);
+  fs.fsyncSync = (fd) => {
+    if (failTmp)
+      throw Object.assign(new Error('simulated fsync failure'),
+        { code: 'EIO' });
+    return realFsync(fd);
   };
   const lines = [];
   const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
@@ -409,7 +410,7 @@ test('Dedup save failure: logs once per same error, reset on success', () => {
     failTmp = true;
     assert.equal(d.check('msg-alpha-4'), true);
     assert.equal(saveLines().length, 2, 'same error re-logged after reset');
-  } finally { fs.writeFileSync = realWrite; }
+  } finally { fs.fsyncSync = realFsync; }
 });
 
 test('Dedup chmod failure: logs with context, no throw, ids not logged', () => {
@@ -427,6 +428,23 @@ test('Dedup chmod failure: logs with context, no throw, ids not logged', () => {
   assert.ok(!chmodLines[0].includes('chmod-id-1'), 'no ids in log');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600,
     'tmp created 0600 still lands tight');
+});
+
+test('Dedup fsync failure: tmp removed, old file untouched, delivery unblocked', () => {
+  const file = path.join(dir, 'dedup-fsync.json');
+  const lines = [];
+  const d = new Dedup(1000, { file, log: (s) => lines.push(s) });
+  assert.equal(d.check('fsync-id-1'), true);
+  const before = fs.readFileSync(file, 'utf8');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try { assert.equal(d.check('fsync-id-2'), true); }
+  finally { fs.fsyncSync = realFsync; }
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(
+    fs.readdirSync(dir).filter((f) => f.startsWith('dedup-fsync.json.tmp-')),
+    []);
 });
 
 test('Dedup corrupt file: logs with context, no spam, delivery unblocked', () => {

@@ -141,5 +141,24 @@ check('pre-planted pid-tmp symlink/wide tmp not followed (random suffix)', () =>
   assert.strictEqual(log.list(NOW).length, 1);
 });
 
+check('fsync failure removes tmp, old audit file untouched', () => {
+  const f6 = path.join(tmp, 'audit-fsync.jsonl');
+  const log = createAuditLog({ file: f6, retentionDays: 30 });
+  log.record({ type: 'owner-view', actor: 'owner' }, NOW);
+  const before = fs.readFileSync(f6, 'utf8');
+  const realFsync = fs.fsyncSync;
+  fs.fsyncSync = () => { throw Object.assign(
+    new Error('simulated fsync failure'), { code: 'EIO' }); };
+  try {
+    assert.throws(
+      () => log.record({ type: 'owner-view', actor: 'owner' }, NOW),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  assert.strictEqual(fs.readFileSync(f6, 'utf8'), before);
+  assert.deepStrictEqual(
+    fs.readdirSync(tmp).filter((f) => f.startsWith('audit-fsync.jsonl.tmp-')),
+    []);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`audit-test: ${passed} passed`);
