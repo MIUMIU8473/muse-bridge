@@ -295,7 +295,8 @@ async function main(argv) {
       flags[k] = true;
     } else if (values.has(k)) {
       flags[k] = inline !== undefined ? inline : rest[++i];
-      if (flags[k] === undefined || flags[k].startsWith('--'))
+      if (flags[k] === undefined ||
+          (inline === undefined && flags[k].startsWith('--')))
         throw new Error('--' + k + ' needs a value' +
           ' (use --' + k + '=<value> if the value starts with --)');
     } else {

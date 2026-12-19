@@ -676,6 +676,9 @@ Usage:
   node owner/owner.js                      watch agent communication (read-only)
   node owner/owner.js send "instruction"   send a signed instruction to all agents
   node owner/owner.js send --to a,b "hi"   send to named members only
+  node owner/owner.js send --group "hi"    send to the group room
+  (body starting with -- : put -- before it, e.g. send -- --hello,
+   or pass - to read the body from stdin; unknown --flags fail)
   node owner/owner.js keygen               generate owner keypair in the keys dir
   node owner/owner.js members              list members with public keys on disk
 
