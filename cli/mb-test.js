@@ -2,7 +2,8 @@
 // Run: node cli/mb-test.js
 const assert = require('assert/strict');
 const fs = require('fs'), os = require('os'), path = require('path');
-const { writeFileAtomic } = require('./mb');
+const { writeFileAtomic, parseArgs } = require('./mb');
+const { spawnSync } = require('child_process');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-cli-'));
 let passed = 0;
@@ -68,6 +69,26 @@ try {
     writeFileAtomic(file, '{}\n', 0o644);
     assert.equal(fs.readFileSync(file, 'utf8'), '{}\n');
     assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+  });
+  check('unknown flag fails by name with suggestion, bool/value rules', () => {
+    const run = (args) => spawnSync(process.execPath,
+      [path.join(__dirname, 'mb.js'), ...args], { encoding: 'utf8' });
+    let r = run(['join', '--idd', 'x']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /unknown flag --idd \(did you mean --id\?\)/);
+    r = run(['join', '--id', 'x', '--outt', '/tmp/y']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /unknown flag --outt \(did you mean --out\?\)/);
+    r = run(['list', '--json=true']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--json is a boolean flag/);
+    r = run(['init', '--id', '--force']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /missing value for --id/);
+    // Free-text values may start with --; = form is the escape hatch.
+    assert.deepEqual(parseArgs(['--purpose', '--hello', '--note=--x',
+      '--force', '--id=--odd']),
+      { purpose: '--hello', note: '--x', force: true, id: '--odd' });
   });
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
