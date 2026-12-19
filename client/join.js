@@ -160,8 +160,15 @@ function createJoinStore(opts) {
       crypto.randomBytes(6).toString('hex');
     fs.writeFileSync(tmp, JSON.stringify({ records }, null, 2),
       { mode: 0o600 });
+    // chmod before rename (see audit.js): a pre-existing wide tmp must
+    // not land at the final path wide; failure logs with context
+    // instead of throwing, never record contents.
+    try { fs.chmodSync(tmp, 0o600); }
+    catch (e) {
+      console.error('警告：join 记录文件 chmod 0600 失败 (' + file +
+        ')：' + e.message);
+    }
     fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch {}
   }
   // Cross-process lock: several surfaces (desktop / phone export /
   // chat tooling) share one record file, so every mutation re-reads

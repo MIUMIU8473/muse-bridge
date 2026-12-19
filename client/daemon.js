@@ -1158,7 +1158,11 @@ function serve() {
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   try { fs.unlinkSync(socketPath); } catch (e) {} // stale socket
   server.listen(socketPath, () => {
-    try { fs.chmodSync(socketPath, 0o600); } catch (e) {}
+    try { fs.chmodSync(socketPath, 0o600); }
+    catch (e) {
+      console.error('[daemon] 警告：socket chmod 0600 失败 (' +
+        socketPath + ')：' + e.message);
+    }
     console.error('[daemon] 监听 ' + socketPath);
   });
   server.on('error', (e) => {

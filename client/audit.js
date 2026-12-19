@@ -77,8 +77,16 @@ function createAuditLog(opts = {}) {
     fs.writeFileSync(tmp,
       entries.map((e) => JSON.stringify(e)).join('\n') +
         (entries.length ? '\n' : ''), { mode: 0o600 });
+    // chmod before rename: a pre-existing wide tmp (writeFileSync mode
+    // is ignored then) must not land at the final path wide. Failure
+    // logs with context instead of throwing — audit is a record path
+    // and must not break the caller; never log entry bodies.
+    try { fs.chmodSync(tmp, 0o600); }
+    catch (e) {
+      console.error('警告：audit 文件 chmod 0600 失败 (' + file + ')：' +
+        e.message);
+    }
     fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch {}
   }
   // event: {type, actor, scope?, room?, mid?, detail?} — body/keys stripped.
   function record(event, now = Date.now()) {

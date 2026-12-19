@@ -49,8 +49,16 @@ function saveVisibilityState(file, state) {
   const tmp = file + '.tmp-' + process.pid;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n',
     { mode: 0o600 });
+  // chmod before rename (see audit.js): a pre-existing wide tmp must
+  // not land at the final path wide; failure logs with context
+  // instead of throwing — this is the ownerVisible switch path and
+  // must not break the caller.
+  try { fs.chmodSync(tmp, 0o600); }
+  catch (e) {
+    console.error('警告：visibility 文件 chmod 0600 失败 (' + file +
+      ')：' + e.message);
+  }
   fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch {}
 }
 function ownerVisibleFor(state, peer, env = process.env) {
   const raw = env.MB_OWNER_VISIBLE;

@@ -68,5 +68,32 @@ check('retention configurable: 0 days keeps nothing old; MB_AUDIT=0 off', () => 
   assert.deepStrictEqual(off.list(NOW), []);
 });
 
+check('chmod failure logs with context, record still lands; wide tmp fixed', () => {
+  const f3 = path.join(tmp, 'a3.jsonl');
+  const log = createAuditLog({ file: f3, retentionDays: 30 });
+  // Pre-existing wide tmp: writeFileSync mode is ignored, chmod must
+  // tighten it before rename so the final file is 0600.
+  const wideTmp = f3 + '.tmp-' + process.pid;
+  fs.writeFileSync(wideTmp, 'stale', { mode: 0o644 });
+  fs.chmodSync(wideTmp, 0o644);
+  log.record({ type: 'owner-view', actor: 'owner' }, NOW);
+  assert.strictEqual(fs.statSync(f3).mode & 0o777, 0o600);
+  // Simulated chmod failure: visible log with path, no throw, entry
+  // still recorded, no body in the log line.
+  const lines = [], realChmod = fs.chmodSync, realErr = console.error;
+  fs.chmodSync = () => { throw Object.assign(
+    new Error('operation not permitted'), { code: 'EPERM' }); };
+  console.error = (s) => lines.push(String(s));
+  try {
+    log.record({ type: 'owner-view', actor: 'owner', body: 'SECRET' },
+      NOW);
+  } finally { fs.chmodSync = realChmod; console.error = realErr; }
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /audit 文件 chmod 0600 失败/);
+  assert.ok(lines[0].includes(f3), lines[0]);
+  assert.ok(!lines[0].includes('SECRET'), lines[0]);
+  assert.strictEqual(log.list(NOW).length, 2);
+});
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`audit-test: ${passed} passed`);
