@@ -571,6 +571,7 @@ function watch(cfg) {
     });
   });
   client.on('message', (_topic, message) => {
+    if (message.length > 1024 * 1024) return; // inbound cap, same as daemon
     const envelope = parseEnvelope(message.toString());
     if (!envelope) return;
     if (envelope.id && !dedup.check(envelope.id)) return; // retry duplicate

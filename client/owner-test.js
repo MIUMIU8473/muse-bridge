@@ -203,6 +203,13 @@ try {
         !e.message.includes('pasted-secret'));
     console.log('ok - owner corrupt JSON errors carry no excerpt');
   }
+  { // inbound cap guard: watch drops >1MB before JSON.parse, like daemon
+    const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
+    const cap = src.indexOf('if (m.length > 1024 * 1024) return;');
+    const parse = src.indexOf('JSON.parse(m.toString())');
+    assert.ok(cap >= 0 && parse > cap, 'owner watch 1MB cap before parse');
+    console.log('ok - owner watch inbound 1MB cap guard');
+  }
   console.log('owner-test OK');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});

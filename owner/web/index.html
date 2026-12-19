@@ -1192,6 +1192,7 @@ class MqttWsClient {
       if (qos === 1 && packetId !== null) {
         this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
       }
+      if (payload.length > 1024 * 1024) return; // inbound cap, same as daemon
       this.onMessage(new TextDecoder().decode(payload),
         new TextDecoder().decode(body.slice(2, 2 + topicLen)));
     }

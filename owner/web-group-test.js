@@ -115,6 +115,11 @@ await check('web addMember invalid JSON fixed wording, no excerpt', async () => 
 assert.match(html, /label \+ ' 不是合法 JSON'/);
 assert.ok(!/const d = JSON\.parse\(jsonText\);/.test(html));
 });
+await check('web inbound 1MB payload cap before decode', async () => {
+const cap = html.indexOf('if (payload.length > 1024 * 1024) return;');
+const decode = html.indexOf('this.onMessage(new TextDecoder().decode(payload)');
+assert.ok(cap >= 0 && decode > cap, 'web 1MB cap before decode');
+});
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
 })().catch((e) => { console.error(e); process.exit(1);});
