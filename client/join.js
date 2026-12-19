@@ -193,7 +193,7 @@ function createJoinStore(opts) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const lock = file + '.lock';
     const deadline = Date.now() + 10000;
-    let staleWarned = false;
+    let staleWarned = false, statWarned = false, statCause = null;
     for (;;) {
       try {
         const fd = fs.openSync(lock, 'wx', 0o600);
@@ -209,17 +209,28 @@ function createJoinStore(opts) {
         break;
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;
-        try { // break a lock abandoned by a crashed holder
-          if (Date.now() - fs.statSync(lock).mtimeMs > 30000) {
-            try { fs.unlinkSync(lock); }
-            catch (err) { // warn once, keep waiting to the deadline
-              if (!staleWarned) { staleWarned = true;
-                warnLockUnlink(lock, err); }
-            }
+        let stale = false;
+        try { stale = Date.now() - fs.statSync(lock).mtimeMs > 30000;
+          statCause = null; }
+        catch (err) { // ENOENT = lock just released, retry open;
+          // anything else warn once and carry the cause to timeout.
+          if (err && err.code !== 'ENOENT') {
+            statCause = err.code || err.message;
+            if (!statWarned) { statWarned = true;
+              console.error('警告：join 锁 stat 失败 (' + lock + ')：' +
+                statCause); }
           }
-        } catch {}
+        }
+        if (stale) { // break a lock abandoned by a crashed holder
+          try { fs.unlinkSync(lock); }
+          catch (err) { // warn once, keep waiting to the deadline
+            if (!staleWarned) { staleWarned = true;
+              warnLockUnlink(lock, err); }
+          }
+        }
         if (Date.now() > deadline)
-          throw new Error('join store lock timeout: ' + lock);
+          throw new Error('join store lock timeout: ' + lock +
+            (statCause ? ' (stat 失败：' + statCause + ')' : ''));
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
       }
     }
