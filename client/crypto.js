@@ -3,6 +3,10 @@ const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
 const RESERVED_NAMES=new Set(['__proto__','constructor','prototype']);
 const isObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
+// G37: judgment/binding surfaces read each field once via safeRead;
+// throwing getters never echo the original error.
+const safeRead=(o,k)=>{try{return{ok:true,value:o[k]}}catch{return{ok:false,value:undefined}}};
+const safeIsObj=v=>{try{return isObj(v)}catch{return false}}; // revoked proxy
 function checkName(n){
   if(typeof n!=='string'||RESERVED_NAMES.has(n)||!/^[A-Za-z0-9_-]{1,64}$/.test(n))
     throw new Error('invalid member name');
@@ -108,9 +112,26 @@ function loadKeysMulti(dir,self,peers){
 function keysForPeer(keys,peer){
   // Malformed/reserved peer: return keys unchanged, never read the
   // prototype chain (peer='__proto__' must not yield Object.prototype).
+  // G37补正: getter throw is a fixed TypeError (returning keys would
+  // silently route to the default peer); peers/entry snapshot once,
+  // view built from known fields only, never spread all fields.
   if(typeof peer!=='string'||RESERVED_NAMES.has(peer))return keys;
-  if(keys&&isObj(keys.peers)&&Object.prototype.hasOwnProperty.call(keys.peers,peer)&&keys.peers[peer])
-    return {...keys,peer:keys.peers[peer]};
+  const peersR=keys&&typeof keys==='object'?safeRead(keys,'peers'):{ok:true,value:undefined};
+  if(!peersR.ok)throw new TypeError('keys.peers unreadable');
+  if(isObj(peersR.value)&&
+     Object.prototype.hasOwnProperty.call(peersR.value,peer)){
+    const entryR=safeRead(peersR.value,peer);
+    if(!entryR.ok)throw new TypeError('keys.peers entry unreadable');
+    if(entryR.value){
+      const view={peers:peersR.value,peer:entryR.value};
+      for(const f of ['selfX','selfEd']){
+        const r=safeRead(keys,f);
+        if(!r.ok)throw new TypeError('keys.'+f+' unreadable');
+        if(r.value!==undefined)view[f]=r.value;
+      }
+      return view;
+    }
+  }
   return keys;
 }
 // meta {id,ts}: signed inner binding to the outer envelope id and the
@@ -118,27 +139,56 @@ function keysForPeer(keys,peer){
 // receivers check mid===envelope id and mts freshness, not ts equality:
 // a replay under a new envelope id fails, a same-id replay hits dedup.
 function binding(meta){
-  const o={};if(!isObj(meta))return o;
-  for(const f of ['id','ts'])
-    if(meta[f]!==undefined&&typeof meta[f]!=='string')
-      throw new TypeError('meta.'+f+' must be a string');
-  if(meta.id)o.mid=meta.id;if(meta.ts)o.mts=meta.ts;return o}
+  // G37: undefined/null = no binding; other non-object is a caller
+  // bug, never silently downgrade. id/ts snapshot once.
+  if(meta===undefined||meta===null)return {};
+  if(!isObj(meta))throw new TypeError('meta must be an object');
+  const idR=safeRead(meta,'id'),tsR=safeRead(meta,'ts');
+  if(!idR.ok)throw new TypeError('meta.id must be a string');
+  if(!tsR.ok)throw new TypeError('meta.ts must be a string');
+  if(idR.value!==undefined&&typeof idR.value!=='string')
+    throw new TypeError('meta.id must be a string');
+  if(tsR.value!==undefined&&typeof tsR.value!=='string')
+    throw new TypeError('meta.ts must be a string');
+  const o={};if(idR.value)o.mid=idR.value;if(tsR.value)o.mts=tsR.value;return o}
 function checkBinding(payload,opts={}){
   // Throwing contract kept (batch G12): illegal maxAgeMs throws
   // invalid (0 disables, undefined = no age check, finite
   // positive passes); now non-finite falls back to Date.now()
   // so a NaN now cannot wave a stale/future mts through.
+  // G37: each opts/payload field read once; getter throw reads as
+  // missing/invalid and walks the existing fixed errors, original
+  // error never echoed. Unreadable requireBinding/expectId fail
+  // closed (missing/mismatch), unreadable now falls back.
+  if(!isObj(payload))throw new TypeError('payload must be an object');
   if(!isObj(opts))opts={};
-  if(opts.maxAgeMs!==undefined&&opts.maxAgeMs!==0&&
-     !(Number.isFinite(opts.maxAgeMs)&&opts.maxAgeMs>0))
+  const maxR=safeRead(opts,'maxAgeMs'),reqR=safeRead(opts,'requireBinding');
+  const expR=safeRead(opts,'expectId'),nowR=safeRead(opts,'now');
+  if(!maxR.ok||!reqR.ok||!expR.ok||!nowR.ok)
+    throw new TypeError('payload binding opts unreadable');
+  const maxAgeMs=maxR.value;
+  if(maxAgeMs!==undefined&&maxAgeMs!==0&&
+     !(Number.isFinite(maxAgeMs)&&maxAgeMs>0))
     throw new Error('payload inner maxAgeMs invalid');
-  if(opts.requireBinding&&(!payload.mid||!payload.mts))throw new Error('payload missing inner id/ts binding');
-  if(payload.mid!==undefined&&opts.expectId&&payload.mid!==opts.expectId)throw new Error('payload inner id mismatch');
-  if(payload.mts!==undefined){
-    const ts=Date.parse(payload.mts);if(!Number.isFinite(ts))throw new Error('payload inner ts invalid');
-    const now=Number.isFinite(opts.now)?opts.now:Date.now(),maxAge=opts.maxAgeMs;
+  const midR=safeRead(payload,'mid'),mtsR=safeRead(payload,'mts');
+  if(!midR.ok||!mtsR.ok)
+    throw new TypeError('payload binding unreadable');
+  const mid=typeof midR.value==='string'?midR.value:undefined;
+  const mts=mtsR.value;
+  const requireBinding=reqR.value;
+  if(requireBinding&&(!mid||typeof mts!=='string'||!mts))
+    throw new Error('payload missing inner id/ts binding');
+  if(midR.value!==undefined&&typeof midR.value!=='string')
+    throw new Error('payload inner id mismatch');
+  if(midR.value!==undefined&&expR.value&&mid!==expR.value)
+    throw new Error('payload inner id mismatch');
+  if(mts!==undefined){
+    if(typeof mts!=='string')throw new Error('payload inner ts invalid');
+    const ts=Date.parse(mts);if(!Number.isFinite(ts))throw new Error('payload inner ts invalid');
+    const nowV=nowR.value;
+    const now=Number.isFinite(nowV)?nowV:Date.now();
     if(ts-now>2*60*1000)throw new Error('payload inner ts in future');
-    if(maxAge>0&&now-ts>maxAge)throw new Error('payload inner ts outside replay window');
+    if(maxAgeMs>0&&now-ts>maxAgeMs)throw new Error('payload inner ts outside replay window');
   }
 }
 // Peer-binding tri-state (daemon status `lastPeerBinding`, mirrored
@@ -157,27 +207,42 @@ function checkBinding(payload,opts={}){
 // after a successful decrypt; a decrypt failure simply never makes
 // the second call, leaving the state untouched.
 function peerBindingUpdate(current,payload,envelopeId,opts={}){
-  if(!isObj(opts))return current;
+  // G37: snapshot each field once; any read/destructure/serialize
+  // throw returns current unchanged (never paint green/alarm).
+  if(!safeIsObj(opts))return current;
+  const maxR=safeRead(opts,'maxAgeMs'),senderR=safeRead(opts,'senderEd');
+  const nowR=safeRead(opts,'now'),decR=safeRead(opts,'decrypted');
+  if(!maxR.ok||!senderR.ok||!nowR.ok||!decR.ok)return current;
+  const maxAgeMs=maxR.value,senderEd=senderR.value;
   // Illegal maxAgeMs (checkBinding would throw): judgment surface
   // leaves state unchanged rather than painting downgrade/ok.
-  if(opts.maxAgeMs!==undefined&&opts.maxAgeMs!==0&&
-     !(Number.isFinite(opts.maxAgeMs)&&opts.maxAgeMs>0))return current;
-  if(!isObj(payload)||typeof payload.sig_b64!=='string'||!opts.senderEd) return current;
-  try{strictB64(payload.sig_b64,'sig_b64')}catch(e){return current}
-  const {sig_b64,...unsigned}=payload;
+  if(maxAgeMs!==undefined&&maxAgeMs!==0&&
+     !(Number.isFinite(maxAgeMs)&&maxAgeMs>0))return current;
+  if(!safeIsObj(payload))return current;
+  const sigR=safeRead(payload,'sig_b64');
+  if(!sigR.ok||typeof sigR.value!=='string'||!senderEd)return current;
+  const sig_b64=sigR.value;
+  try{strictB64(sig_b64,'sig_b64')}catch(e){return current}
+  let unsigned,_sig;
+  try{({sig_b64:_sig,...unsigned}=payload)}catch{return current}
   let verified=false;
   try{verified=c.verify(null,Buffer.from(JSON.stringify(unsigned)),
-    opts.senderEd,Buffer.from(sig_b64,'base64'))}catch(e){}
-  if(!verified) return current;
-  const hasMid=payload.mid!==undefined,hasMts=payload.mts!==undefined;
-  if(hasMid&&payload.mid!==envelopeId) return false;
+    senderEd,Buffer.from(sig_b64,'base64'))}catch(e){}
+  if(!verified)return current;
+  // Judge only the signed spread snapshot: non-enumerable/proto
+  // mid/mts are not signed content and read as unbound (G37).
+  const midV=unsigned.mid,mtsV=unsigned.mts;
+  const hasMid=midV!==undefined,hasMts=mtsV!==undefined;
+  if(hasMid&&midV!==envelopeId)return false;
   if(hasMts){
-    const ts=Date.parse(payload.mts),now=Number.isFinite(opts.now)?opts.now:Date.now();
-    if(!Number.isFinite(ts)||ts-now>2*60*1000) return false;
-    if(opts.maxAgeMs>0&&now-ts>opts.maxAgeMs) return false;
+    if(typeof mtsV!=='string')return false;
+    const ts=Date.parse(mtsV);
+    const now=Number.isFinite(nowR.value)?nowR.value:Date.now();
+    if(!Number.isFinite(ts)||ts-now>2*60*1000)return false;
+    if(maxAgeMs>0&&now-ts>maxAgeMs)return false;
   }
-  if(!hasMid||!hasMts) return false;
-  return opts.decrypted?true:current;
+  if(!hasMid||!hasMts)return false;
+  return decR.value?true:current;
 }
 function encryptText(text,keys,from,to,meta){
   if(typeof text!=='string')throw new TypeError('text must be a string');
@@ -211,8 +276,19 @@ function parsePayload(text){
   if(Buffer.from(payload.sig_b64,'base64').length!==64) throw new Error('invalid signature length');
   return payload;
 }
+// G37: one opts snapshot shared by expect checks + checkBinding.
+function snapshotDecryptOpts(opts){
+  if(!isObj(opts))return {};
+  const snap={};
+  for(const f of ['expectFrom','expectTo','expectId','requireBinding','maxAgeMs','now']){
+    const r=safeRead(opts,f);
+    if(!r.ok)throw new TypeError('payload binding opts unreadable');
+    snap[f]=r.value;
+  }
+  return snap;
+}
 function decryptText(text,keys,opts={}){
-  if(!isObj(opts))opts={}; // same fallback as checkBinding
+  opts=snapshotDecryptOpts(opts);
   requireKeys(keys,['peer.ed25519','selfX']);
   const payload=parsePayload(text);
   if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
@@ -281,7 +357,7 @@ function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {n
   return 'payload='+JSON.stringify(out);
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
-  if(!isObj(opts))opts={};
+  opts=snapshotDecryptOpts(opts);
   requireKeys(keys,['selfX']);
   if(typeof senderEd25519Pem!=='string'||!senderEd25519Pem)
     throw new TypeError('sender public key must be a non-empty string');
