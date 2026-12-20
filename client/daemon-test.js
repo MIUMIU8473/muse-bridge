@@ -48,6 +48,36 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(g.tryEnter(6));
   });
 
+  check('send gate direct construction guards (G8)', () => {
+    // Illegal bounds fall back to defaults; huge finite bounds clamp.
+    for (const bad of [NaN, Infinity, 0, -1, 1.5, '2', null, undefined]) {
+      const g = createSendGate(bad, bad);
+      assert.strictEqual(g.snapshot().maxPending, 100);
+      assert.strictEqual(g.snapshot().maxBytes, 16 * 1024 * 1024);
+    }
+    const clamped = createSendGate(1e9, 1e12);
+    assert.strictEqual(clamped.snapshot().maxPending, 10000);
+    assert.strictEqual(clamped.snapshot().maxBytes, 256 * 1024 * 1024);
+    // Illegal n: refused, nothing recorded, byte bound still works after.
+    const g = createSendGate(2, 10);
+    for (const bad of [NaN, -1, 1.5, '6', {}, undefined, Infinity]) {
+      assert.strictEqual(g.tryEnter(bad), null);
+      assert.deepStrictEqual(g.snapshot(),
+        { pending: 0, bytes: 0, maxPending: 2, maxBytes: 10 });
+    }
+    const a = g.tryEnter(6);
+    assert.ok(a);
+    assert.strictEqual(g.tryEnter(5), null, 'byte bound intact after bad n');
+    const zero = g.tryEnter(0);
+    assert.ok(zero, 'tryEnter(0) is legal');
+    a(); a(); // double release does not double-credit
+    assert.deepStrictEqual(g.snapshot(),
+      { pending: 1, bytes: 0, maxPending: 2, maxBytes: 10 });
+    zero();
+    assert.deepStrictEqual(g.snapshot(),
+      { pending: 0, bytes: 0, maxPending: 2, maxBytes: 10 });
+  });
+
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
       { autostart: false, group: false, rotate: null });
