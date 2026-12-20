@@ -71,14 +71,24 @@ function defaultAuditFile(env = process.env) {
 }
 
 function createAuditLog(opts = {}) {
-  const env = opts.env || process.env;
+  // Direct-construction guards (batch G13): opts non-object ->
+  // {}; file non-non-empty-string -> default file; log
+  // non-function -> console.error. A throwing log is NOT
+  // isolated: if the corrupt/invalid-ts warning cannot be
+  // emitted, list/record must throw before write-back so
+  // damaged history is never silently dropped (existing
+  // contract, audit-test).
+  if (!opts || typeof opts !== 'object') opts = {};
+  const env = (opts.env && typeof opts.env === 'object')
+    ? opts.env : process.env;
   const enabled = opts.enabled !== undefined ? !!opts.enabled
     : envBool(env, 'MB_AUDIT', true);
   const retentionDays = parseRetentionDays(
     opts.retentionDays !== undefined ? opts.retentionDays
       : env.MB_AUDIT_RETENTION_DAYS);
-  const file = opts.file || defaultAuditFile(env);
-  const log = opts.log || console.error;
+  const file = (typeof opts.file === 'string' && opts.file)
+    ? opts.file : defaultAuditFile(env);
+  const log = typeof opts.log === 'function' ? opts.log : console.error;
   const maxEntries = Number.isSafeInteger(opts.maxEntries) &&
     opts.maxEntries > 0
     ? Math.min(opts.maxEntries, MAX_ENTRIES) : MAX_ENTRIES;
@@ -103,8 +113,18 @@ function createAuditLog(opts = {}) {
         ')，这些行将在下次写入时被丢弃，请人工检查');
     return out;
   }
+  // now guard: non-finite or beyond Date range (|now| > 8.64e15)
+  // falls back to Date.now() — a NaN/huge now would make the
+  // cutoff NaN/huge and prune (delete) all audit history.
+  function normNow(now) {
+    return Number.isFinite(now) && Math.abs(now) <= 8.64e15
+      ? now : Date.now();
+  }
   function prune(entries, now) {
     const cutoff = now - retentionDays * DAY_MS;
+    // Double insurance: a non-finite cutoff never deletes.
+    if (!Number.isFinite(cutoff))
+      return entries.map((e) => sanitizeEntry(e, e && e.ts));
     let invalidTs = 0;
     const kept = entries.filter((e) => {
       const ts = Date.parse(e && e.ts);
@@ -146,6 +166,7 @@ function createAuditLog(opts = {}) {
   // ownerVisible?} — whitelist only; ts is always locally generated
   // (a caller-supplied ts could dodge retention pruning).
   function record(event, now = Date.now()) {
+    now = normNow(now);
     if (!enabled) return null;
     if (!event || typeof event.type !== 'string' || !event.type)
       throw new Error('audit event needs type');
@@ -157,6 +178,7 @@ function createAuditLog(opts = {}) {
     return entry;
   }
   function list(now = Date.now()) {
+    now = normNow(now);
     if (!enabled) return [];
     const entries = prune(readAll(), now);
     writeAll(entries); // expired entries deleted, not just hidden

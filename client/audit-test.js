@@ -217,4 +217,31 @@ check('whitelist: nested body/key/detail/ts never land, caps hold', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+check('G13: audit direct-construction + now guards', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g13-'));
+  const f = path.join(dir, 'audit.jsonl');
+  // opts non-object / file illegal / log non-function: no throw.
+  assert.ok(createAuditLog(null).file);
+  assert.ok(createAuditLog({ file: 42 }).file.endsWith('audit.jsonl'));
+  const log = createAuditLog({ file: f, log: 'x' });
+  log.record({ type: 'owner-view', actor: 'owner' }, NOW);
+  // list with NaN/Infinity/huge now must not delete history.
+  for (const bad of [NaN, Infinity, -Infinity, 1e20, -1e20]) {
+    assert.strictEqual(log.list(bad).length, 1, String(bad));
+    assert.ok(fs.readFileSync(f, 'utf8').includes('owner-view'));
+  }
+  // record with bad now stamps a real ts, entry kept.
+  const e = log.record({ type: 'owner-view', actor: 'owner' }, NaN);
+  assert.ok(Number.isFinite(Date.parse(e.ts)));
+  // Throwing log is NOT isolated (existing contract): warning
+  // failure throws before write-back, damaged file untouched.
+  fs.appendFileSync(f, 'not json\n');
+  const damaged = fs.readFileSync(f, 'utf8');
+  const log2 = createAuditLog({ file: f,
+    log: () => { throw new Error('log boom'); } });
+  assert.throws(() => log2.list(NOW), /log boom/);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), damaged);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`audit-test: ${passed} passed`);
