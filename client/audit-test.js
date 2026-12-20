@@ -1,8 +1,8 @@
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
-const { parseRetentionDays, visibilityLabel, createAuditLog, defaultAuditFile } =
-  require('./audit');
+const { parseRetentionDays, visibilityLabel, createAuditLog, defaultAuditFile,
+  MAX_ENTRIES } = require('./audit');
 
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -259,6 +259,228 @@ check('G31 audit guards: TypeError wording, env/file defaults', () => {
   assert.strictEqual(createAuditLog({ file: 42 }).file, dflt);
   assert.ok(createAuditLog({ file: f, retentionDays: 30 }));
   assert.throws(() => createAuditLog({ file: f, retentionDays: 'x' }), TypeError);
+});
+
+// G39 getter/snapshot guards. counting(): each listed field
+// returns vals[0], vals[1], ... (last repeats) and counts reads;
+// a correct snapshot reads exactly once and judges/stores vals[0].
+function counting(obj, seqs) {
+  const counts = {};
+  const o = { ...obj };
+  for (const [k, vals] of Object.entries(seqs)) {
+    counts[k] = 0;
+    Object.defineProperty(o, k, { enumerable: true,
+      get() { return vals[Math.min(counts[k]++, vals.length - 1)]; } });
+  }
+  return { o, counts };
+}
+function throwing(obj, field) {
+  const o = { ...obj };
+  Object.defineProperty(o, field, { enumerable: true,
+    get() { throw new Error('pasted-secret-getter'); } });
+  return o;
+}
+const noEchoType = (fn, re) => assert.throws(fn,
+  (e) => e instanceof TypeError && re.test(e.message) &&
+    !e.message.includes('pasted-secret') && !/revoked/.test(e.message));
+const revoked = () => {
+  const r = Proxy.revocable({}, {}); r.revoke(); return r.proxy;
+};
+
+check('G39 record snapshots 8 fields once, extra fields zero-read', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g39-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const log = createAuditLog({ file: f, retentionDays: 30 });
+  const mid = '11111111-1111-4111-8111-111111111111';
+  const { o, counts } = counting({}, {
+    type: ['owner-view', 'SECRET-TYPE'], actor: ['owner', 'SECRET'],
+    room: ['muc-3', 'SECRET'], from: ['mua', 'SECRET'],
+    peer: ['taotao', 'SECRET'], scope: ['group', 'SECRET-SCOPE'],
+    mid: [mid, 'SECRET'], ownerVisible: [true, { body: 'SECRET-BODY' }],
+    body: ['SECRET-EXTRA'], ts: ['2999-01-01T00:00:00.000Z'] });
+  const entry = log.record(o, NOW);
+  for (const k of ['type', 'actor', 'room', 'from', 'peer', 'scope',
+      'mid', 'ownerVisible'])
+    assert.strictEqual(counts[k], 1, k + ' read once');
+  assert.strictEqual(counts.body, 0, 'extra body zero-read');
+  assert.strictEqual(counts.ts, 0, 'caller ts zero-read');
+  assert.deepStrictEqual(entry, { ts: new Date(NOW).toISOString(),
+    type: 'owner-view', actor: 'owner', room: 'muc-3', from: 'mua',
+    peer: 'taotao', scope: 'group', mid, ownerVisible: true });
+  assert.ok(!fs.readFileSync(f, 'utf8').includes('SECRET'));
+  // Illegal first value dropped even if a second read would pass.
+  const bad = counting({ type: 'owner-view' }, {
+    actor: ['a b', 'owner'], scope: ['bogus', 'group'],
+    mid: ['not-a-uuid', mid], ownerVisible: ['true', true] });
+  assert.deepStrictEqual(Object.keys(log.record(bad.o, NOW)).sort(),
+    ['ts', 'type']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G39 record type unreadable/illegal: needs type, no write', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g39-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const log = createAuditLog({ file: f, retentionDays: 30 });
+  const needsType = (fn) => assert.throws(fn,
+    (e) => e.message === 'audit event needs type' &&
+      !e.message.includes('pasted-secret'));
+  // Throwing type getter: optional fields not read, no file.
+  const t = counting({}, { actor: ['owner'] });
+  Object.defineProperty(t.o, 'type', { enumerable: true,
+    get() { throw new Error('pasted-secret-getter'); } });
+  needsType(() => log.record(t.o, NOW));
+  assert.strictEqual(t.counts.actor, 0);
+  for (const bad of ['', 'SECRET', 'Owner-View', 'owner_view', 42,
+      null, undefined, true, 'a'.repeat(65)])
+    needsType(() => log.record({ type: bad, actor: 'owner' }, NOW));
+  for (const bad of [null, undefined, 42, 'owner-view', revoked()])
+    needsType(() => log.record(bad, NOW));
+  assert.strictEqual(fs.existsSync(f), false, 'nothing written');
+  // Optional field unreadable: that field dropped, rest land.
+  for (const field of ['actor', 'room', 'from', 'peer', 'scope',
+      'mid', 'ownerVisible']) {
+    const e = log.record(throwing(
+      { type: 'owner-view', actor: 'owner' }, field), NOW);
+    assert.strictEqual(field in e, false, field + ' dropped');
+    if (field !== 'actor') assert.strictEqual(e.actor, 'owner');
+  }
+  assert.ok(!fs.readFileSync(f, 'utf8').includes('pasted-secret'));
+  // Disabled: zero event reads (whitelist and extra alike).
+  const off = createAuditLog({ file: path.join(dir, 'off.jsonl'),
+    enabled: false });
+  const ev = counting({}, { type: ['owner-view'], actor: ['owner'],
+    body: ['SECRET'] });
+  assert.strictEqual(off.record(ev.o, NOW), null);
+  assert.deepStrictEqual(ev.counts, { type: 0, actor: 0, body: 0 });
+  assert.strictEqual(off.record(throwing({}, 'type'), NOW), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G39 createAuditLog snapshots opts six + env three keys once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g39-'));
+  const fA = path.join(dir, 'a.jsonl'), fB = path.join(dir, 'b.jsonl');
+  const logCalls = [];
+  const envInner = counting({}, {
+    MB_AUDIT: ['1', '0'], MB_AUDIT_RETENTION_DAYS: ['7', 'x'],
+    MB_AUDIT_FILE: [fA, fB], MB_SECRET_EXTRA: ['SECRET'] });
+  const { o, counts } = counting({}, {
+    env: [envInner.o, {}], enabled: [undefined, false],
+    retentionDays: [undefined, 'x'], file: [undefined, fB],
+    log: [(s) => logCalls.push(String(s)), () => logCalls.push('second')],
+    maxEntries: [3, NaN], extraOpts: ['SECRET'] });
+  const log = createAuditLog(o);
+  for (const k of ['env', 'enabled', 'retentionDays', 'file', 'log',
+      'maxEntries'])
+    assert.strictEqual(counts[k], 1, 'opts.' + k + ' read once');
+  assert.strictEqual(counts.extraOpts, 0, 'extra opts zero-read');
+  assert.deepStrictEqual(envInner.counts, { MB_AUDIT: 1,
+    MB_AUDIT_RETENTION_DAYS: 1, MB_AUDIT_FILE: 1, MB_SECRET_EXTRA: 0 });
+  assert.strictEqual(log.enabled, true);
+  assert.strictEqual(log.retentionDays, 7);
+  assert.strictEqual(log.file, fA); // first-read path, not fB
+  assert.strictEqual(log.maxEntries, 3); // not NaN past the cap
+  // The first-read log function is the one used.
+  fs.writeFileSync(fA, '{broken\n');
+  log.list(NOW);
+  assert.strictEqual(logCalls.length, 1);
+  assert.match(logCalls[0], /1 行损坏/);
+  // Provided opts counterparts: env keys not read at all.
+  const lazyEnv = counting({}, { MB_AUDIT: ['0'],
+    MB_AUDIT_RETENTION_DAYS: ['x'], MB_AUDIT_FILE: [fB] });
+  const lazy = createAuditLog({ env: lazyEnv.o, enabled: true,
+    retentionDays: 30, file: fA });
+  assert.deepStrictEqual(lazyEnv.counts, { MB_AUDIT: 0,
+    MB_AUDIT_RETENTION_DAYS: 0, MB_AUDIT_FILE: 0 });
+  assert.deepStrictEqual([lazy.enabled, lazy.retentionDays, lazy.file],
+    [true, 30, fA]);
+  // Changing enabled/retention/file judged and stored from read one.
+  const ch = counting({ env: {} }, { enabled: [true, false],
+    retentionDays: [9, 'x'], file: [fA, fB] });
+  const chLog = createAuditLog(ch.o);
+  assert.deepStrictEqual([chLog.enabled, chLog.retentionDays, chLog.file],
+    [true, 9, fA]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G39 getter fallback vs strict TypeError, no original echo', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g39-'));
+  const f = path.join(dir, 'audit.jsonl');
+  // enabled/log/maxEntries unreadable: read as not provided.
+  assert.strictEqual(createAuditLog(throwing(
+    { file: f, env: { MB_AUDIT: '0' } }, 'enabled')).enabled, false);
+  assert.strictEqual(createAuditLog(throwing(
+    { file: f, env: {} }, 'enabled')).enabled, true);
+  assert.strictEqual(createAuditLog(throwing(
+    { file: f }, 'maxEntries')).maxEntries, MAX_ENTRIES);
+  fs.writeFileSync(f, '{broken\n');
+  const lines = [], realErr = console.error;
+  console.error = (s) => lines.push(String(s));
+  try {
+    createAuditLog(throwing({ file: f, retentionDays: 30 }, 'log'))
+      .list(NOW);
+  } finally { console.error = realErr; }
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /1 行损坏/);
+  // env/file/retentionDays unreadable: fixed TypeError, field only.
+  noEchoType(() => createAuditLog(throwing({ file: f }, 'env')),
+    /audit opts\.env unreadable/);
+  noEchoType(() => createAuditLog(throwing({ env: {} }, 'file')),
+    /audit opts\.file unreadable/);
+  noEchoType(() => createAuditLog(throwing({ file: f }, 'retentionDays')),
+    /audit opts\.retentionDays unreadable/);
+  noEchoType(() => createAuditLog(revoked()), /audit opts\.env unreadable/);
+  // MB_AUDIT_FILE / MB_AUDIT_RETENTION_DAYS unreadable: same口径,
+  // in createAuditLog and in defaultAuditFile direct call.
+  noEchoType(() => createAuditLog(
+    { env: throwing({}, 'MB_AUDIT_FILE'), retentionDays: 30 }),
+    /audit env\.MB_AUDIT_FILE unreadable/);
+  noEchoType(() => createAuditLog(
+    { env: throwing({}, 'MB_AUDIT_RETENTION_DAYS'), file: f }),
+    /audit env\.MB_AUDIT_RETENTION_DAYS unreadable/);
+  noEchoType(() => defaultAuditFile(throwing({}, 'MB_AUDIT_FILE')),
+    /audit env\.MB_AUDIT_FILE unreadable/);
+  noEchoType(() => defaultAuditFile(revoked()),
+    /audit env\.MB_AUDIT_FILE unreadable/);
+  const daf = counting({}, { MB_AUDIT_FILE: ['/x/a.jsonl', '/y/b.jsonl'] });
+  assert.strictEqual(defaultAuditFile(daf.o), '/x/a.jsonl');
+  assert.strictEqual(daf.counts.MB_AUDIT_FILE, 1);
+  // Unneeded env keys unreadable: not read, no throw.
+  const unneeded = {};
+  for (const k of ['MB_AUDIT_FILE', 'MB_AUDIT_RETENTION_DAYS'])
+    Object.defineProperty(unneeded, k, { enumerable: true,
+      get() { throw new Error('pasted-secret-getter'); } });
+  assert.ok(createAuditLog({ file: f, retentionDays: 30,
+    env: unneeded }));
+  // MB_AUDIT keeps envBool口径: unreadable warns + default on,
+  // original error never echoed.
+  const errs = [];
+  console.error = (s) => errs.push(String(s));
+  let mbAuditLog;
+  try {
+    mbAuditLog = createAuditLog({ file: f, retentionDays: 30,
+      env: throwing({}, 'MB_AUDIT') });
+  } finally { console.error = realErr; }
+  assert.strictEqual(mbAuditLog.enabled, true);
+  assert.ok(!errs.join('\n').includes('pasted-secret'), errs.join('\n'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G39 log call throws: never swallowed, damaged file untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g39-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const damaged = JSON.stringify(
+    { ts: new Date(NOW).toISOString(), type: 'owner-view' }) +
+    '\n{broken\n';
+  fs.writeFileSync(f, damaged);
+  const log = createAuditLog({ file: f, retentionDays: 30,
+    log: () => { throw new Error('log sink down'); } });
+  assert.throws(() => log.list(NOW), /log sink down/);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), damaged);
+  assert.throws(
+    () => log.record({ type: 'owner-view', actor: 'owner' }, NOW),
+    /log sink down/);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), damaged);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 console.log(`audit-test: ${passed} passed`);
