@@ -2,6 +2,16 @@
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
 const RESERVED_NAMES=new Set(['__proto__','constructor','prototype']);
+// G52: one wire-size bound for producers and receivers alike
+// (parsePayload below, group.js parseSigned): a wire the receiver
+// would reject as too large must never be produced.
+const MAX_WIRE=1024*1024;
+const MAX_MEMBERS=256; // same bound as group.js member lists
+const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function checkWireSize(wire){
+  if(wire.length>MAX_WIRE)throw new Error('message too large');
+  return wire;
+}
 const isObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
 // G37: judgment/binding surfaces read each field once via safeRead;
 // throwing getters never echo the original error.
@@ -139,7 +149,8 @@ function keysForPeer(keys,peer){
   // G37补正: getter throw is a fixed TypeError (returning keys would
   // silently route to the default peer); peers/entry snapshot once,
   // view built from known fields only, never spread all fields.
-  if(typeof peer!=='string'||RESERVED_NAMES.has(peer))return keys;
+  if(typeof peer!=='string'||RESERVED_NAMES.has(peer)||
+     !/^[A-Za-z0-9_-]{1,64}$/.test(peer))return keys;
   const peersR=keys&&typeof keys==='object'?safeRead(keys,'peers'):{ok:true,value:undefined};
   if(!peersR.ok)throw new TypeError('keys.peers unreadable');
   // G40: peers absent (undefined, single-peer mode) returns keys;
@@ -174,7 +185,11 @@ function keysForPeer(keys,peer){
     }
     return view;
   }
-  return keys;
+  // G52: peers present + legal peer name + no own entry is a broken
+  // multi-peer config: fail closed with fixed wording (name never
+  // echoed), never silently route to the default peer. Absent
+  // peers (single-peer mode, above) keeps the fallback.
+  throw new Error('unknown peer');
 }
 // meta {id,ts}: signed inner binding to the outer envelope id and the
 // message creation time. Retries keep id+text (fresh envelope ts), so
@@ -188,10 +203,15 @@ function binding(meta){
   const idR=safeRead(meta,'id'),tsR=safeRead(meta,'ts');
   if(!idR.ok)throw new TypeError('meta.id must be a string');
   if(!tsR.ok)throw new TypeError('meta.ts must be a string');
-  if(idR.value!==undefined&&typeof idR.value!=='string')
-    throw new TypeError('meta.id must be a string');
-  if(tsR.value!==undefined&&typeof tsR.value!=='string')
-    throw new TypeError('meta.ts must be a string');
+  // G52: a present id/ts must be valid (non-empty string /
+  // parseable date string); ''/junk never silently drops the
+  // binding. Only an absent field omits it.
+  if(idR.value!==undefined&&
+     (typeof idR.value!=='string'||!idR.value))
+    throw new TypeError('meta.id must be a non-empty string');
+  if(tsR.value!==undefined&&
+     (typeof tsR.value!=='string'||!Number.isFinite(Date.parse(tsR.value))))
+    throw new TypeError('meta.ts must be a parseable date string');
   const o={};if(idR.value)o.mid=idR.value;if(tsR.value)o.mts=tsR.value;return o}
 function checkBinding(payload,opts={}){
   // Throwing contract kept (batch G12): illegal maxAgeMs throws
@@ -294,6 +314,9 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
 }
 function encryptText(text,keys,from,to,meta){
   if(typeof text!=='string')throw new TypeError('text must be a string');
+  // G52: plaintext alone past the wire bound can never fit
+  // (base64 only grows it); reject before encrypting.
+  if(text.length>MAX_WIRE)throw new Error('message too large');
   const k=requireKeys(keys,['peer.x25519','selfEd']);checkName(from);checkName(to);
   const bind=binding(meta);
   const eph=c.generateKeyPairSync('x25519');
@@ -304,9 +327,8 @@ function encryptText(text,keys,from,to,meta){
   const ct=Buffer.concat([enc.update(text),enc.final()]);
   const out={v:1,alg:ALG,from,to,...bind,ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),k.selfEd).toString('base64');
-  return 'payload='+JSON.stringify(out);
+  return checkWireSize('payload='+JSON.stringify(out));
 }
-const MAX_WIRE=1024*1024;
 function parsePayload(text){
   if(typeof text!=='string') throw new Error('payload must be a string');
   if(text.length>MAX_WIRE) throw new Error('payload too large');
@@ -364,7 +386,7 @@ function decryptText(text,keys,opts={}){
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();
 }
-module.exports={ALG,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,loadPrivate,peersFromEnv,keysForPeer,encryptText,decryptText};
+module.exports={ALG,MAX_WIRE,MAX_MEMBERS,UUID_RE,checkWireSize,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,loadPrivate,peersFromEnv,keysForPeer,encryptText,decryptText};
 // --- owner observer / multi-recipient (v1) ---
 // Random message key encrypts plaintext once; key is wrapped per recipient
 // (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own
@@ -408,6 +430,7 @@ function unwrapKey(w,selfX25519Pem){
 }
 function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {name:x25519Pem}
   if(typeof text!=='string')throw new TypeError('text must be a string');
+  if(text.length>MAX_WIRE)throw new Error('message too large');
   const k=requireKeys(keys,['selfEd']);checkName(from);
   // G40: one entries snapshot for validation and wraps. A second
   // enumeration could add an unvalidated recipient or redirect a
@@ -420,6 +443,10 @@ function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {n
   catch{throw new TypeError('recipients unreadable')}
   if(!entries.length)
     throw new TypeError('recipients must be a non-empty object');
+  // G52: recipient count capped like group member lists, checked
+  // on the snapshot before any wrap work.
+  if(entries.length>MAX_MEMBERS)
+    throw new Error('recipient list exceeds '+MAX_MEMBERS);
   for(const [name,pem] of entries){
     checkName(name);
     if(typeof pem!=='string'||!pem)
@@ -432,7 +459,7 @@ function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {n
   const wraps={}; for(const [name,pem] of entries) wraps[name]=wrapKey(msgKey,pem);
   const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,...bind,nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),k.selfEd).toString('base64');
-  return 'payload='+JSON.stringify(out);
+  return checkWireSize('payload='+JSON.stringify(out));
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
   opts=snapshotDecryptOpts(opts);

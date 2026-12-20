@@ -639,6 +639,42 @@ test('G42 install zero mutation on throw; rotate members snapshot', () => {
   assert.equal(ra.currentEpoch, epochBefore);
 });
 
+
+test('G52 group guards: id/ts/from strict, wire cap before counter', () => {
+  const ra = new GroupKeyRing('room1');
+  // rotate: present non-UUID id throws before install.
+  for (const bad of ['', 'not-uuid', 42, null])
+    assert.throws(() => rotateGroupKey(ra, { from: 'a',
+      selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+      reason: 'init', id: bad }), TypeError);
+  assert.equal(ra.currentEpoch, 0);
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init', id: c.randomUUID() });
+  const counter = ra.messagesSinceRotation;
+  // encrypt: present id must be UUID, present ts parseable,
+  // from must be a ring member; counter untouched on every throw.
+  for (const params of [
+      { from: 'a', selfEd: members.a.edPriv, id: 'x' },
+      { from: 'a', selfEd: members.a.edPriv, id: '' },
+      { from: 'a', selfEd: members.a.edPriv,
+        id: c.randomUUID(), ts: 'junk-secret' },
+      { from: 'a', selfEd: members.a.edPriv, ts: 42 },
+      { from: 'd', selfEd: members.d.edPriv }])
+    assert.throws(() => encryptGroupMessage(ra, 'hi', params),
+      (e) => e instanceof TypeError &&
+        !e.message.includes('junk-secret'));
+  assert.throws(() => encryptGroupMessage(ra,
+    'x'.repeat(1024 * 1024),
+    { from: 'a', selfEd: members.a.edPriv }),
+    (e) => e.message === 'message too large');
+  assert.throws(() => encryptGroupMessage(ra,
+    'x'.repeat(800 * 1024),
+    { from: 'a', selfEd: members.a.edPriv }),
+    (e) => e.message === 'message too large');
+  assert.equal(ra.messagesSinceRotation, counter);
+  assert.equal(recv(ra, send(ra, 'still works')), 'still works');
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

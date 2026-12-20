@@ -829,6 +829,45 @@ test('G41 refresh/save snapshot before IO, file/ring snapshot values only', () =
   assert.equal(fs.readFileSync(b.file, 'utf8'), fileBefore2);
 });
 
+
+test('G52 same-epoch fork: save refuses overwrite, refresh adopts disk; peek cap', () => {
+  const room = 'room-g52-fork';
+  const a = openGroup({ MB_ROOM: room },
+    { keysDir: keysDirs.a, self: 'a' });
+  prepareGroupSend(a, 'hi', { rotate: 'init', members: 'a,b' });
+  const diskBefore = fs.readFileSync(a.file, 'utf8');
+  // Fork the in-memory ring at the same epoch (different key).
+  const { GroupKeyRing } = require('./group');
+  const fork = GroupKeyRing.load(a.file);
+  fork.keys.set(fork.currentEpoch, c.randomBytes(32));
+  const origRing = a.ring;
+  a.ring = fork;
+  assert.throws(() => save(a),
+    (e) => /fork at same epoch/.test(e.message));
+  assert.equal(fs.readFileSync(a.file, 'utf8'), diskBefore,
+    'disk ring untouched on fork save');
+  // Members-only fork also refuses.
+  const fork2 = GroupKeyRing.load(a.file);
+  fork2.members = ['a', 'b', 'owner'];
+  a.ring = fork2;
+  assert.throws(() => save(a), /fork at same epoch/);
+  assert.equal(fs.readFileSync(a.file, 'utf8'), diskBefore);
+  // Refresh converges to the disk ring (key + members restored).
+  a.ring = fork;
+  a._ringStamp = 'stale-stamp'; // disk changed since our snapshot
+  assert.equal(refresh(a), true);
+  assert.deepEqual(a.ring.members, ['a', 'b']);
+  assert.ok(a.ring.keys.get(a.ring.currentEpoch)
+    .equals(origRing.keys.get(origRing.currentEpoch)));
+  // Identical same-epoch save still lands.
+  assert.equal(save(a), true);
+  // peek: oversize returns null before parsing, no throw.
+  assert.equal(peekGroupPayload(
+    'payload=' + 'x'.repeat(1024 * 1024)), null);
+  assert.equal(peekGroupPayload('payload={"kind":"group-msg"}').kind,
+    'group-msg');
+});
+
 (async () => {
   let failed = 0;
   try {

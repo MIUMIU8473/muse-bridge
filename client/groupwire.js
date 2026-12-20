@@ -345,6 +345,34 @@ function ringStamp(file) {
   }
 }
 
+// G52: same room + same epoch but a different current key or
+// member set is a fork (two writers rotated/applied divergently).
+// Compare key bytes and member sets only; nothing is echoed.
+function sameEpochFork(snap, disk, epoch, fn) {
+  if (!epoch || disk.room !== snap.room ||
+      disk.currentEpoch !== epoch) return false;
+  // Unreadable members/keys count as a fork: refresh converges
+  // to disk, save refuses to overwrite. Original error not echoed.
+  const memR = safeRead(snap.ring, 'members');
+  const keysR = safeRead(snap.ring, 'keys');
+  if (!memR.ok || !keysR.ok) return true;
+  const mem = memR.value, keys = keysR.value;
+  const setOf = (v) => {
+    try { return Array.isArray(v) ? [...v].sort().join('\n') : null; }
+    catch { return null; }
+  };
+  if (setOf(mem) === null || setOf(disk.members) === null ||
+      setOf(mem) !== setOf(disk.members)) return true;
+  let mine = null, theirs = null;
+  try { mine = keys instanceof Map ? keys.get(epoch) : null; }
+  catch { mine = null; }
+  try { theirs = disk.keys instanceof Map ? disk.keys.get(epoch) : null; }
+  catch { theirs = null; }
+  if (!Buffer.isBuffer(mine) || !Buffer.isBuffer(theirs) ||
+      mine.length !== theirs.length) return true;
+  return !c.timingSafeEqual(mine, theirs);
+}
+
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
 // G41: snap carries the entry snapshot; file/room/_ringStamp are
@@ -365,6 +393,12 @@ function refreshSnap(ctx, snap) {
     setSnap(ctx, snap, '_ringStamp', stamp);
     _ringCorruptLogged.delete(snap.file);
     if (disk.room === snap.room && disk.currentEpoch > epoch) {
+      setSnap(ctx, snap, 'ring', disk);
+      return true;
+    }
+    // G52: same-epoch fork on disk: adopt the disk ring so this
+    // process converges instead of silently keeping a forked key.
+    if (sameEpochFork(snap, disk, epoch, 'refresh')) {
       setSnap(ctx, snap, 'ring', disk);
       return true;
     }
@@ -392,10 +426,11 @@ function saveSnap(ctx, snap, saveFn) {
     throw new TypeError('save ctx.file 必须是非空字符串');
   const fn = saveFn || ringSaveFn(snap, 'save');
   const epoch = ringEpoch(snap, 'save');
+  let disk = null;
   try {
     if (fs.existsSync(snap.file)) {
       const stamp = ringStamp(snap.file);
-      const disk = GroupKeyRing.load(snap.file);
+      disk = GroupKeyRing.load(snap.file);
       if (disk.room === snap.room && disk.currentEpoch > epoch) {
         setSnap(ctx, snap, 'ring', disk);
         setSnap(ctx, snap, '_ringStamp', stamp);
@@ -407,7 +442,14 @@ function saveSnap(ctx, snap, saveFn) {
     // Rewriting over a corrupt ring destroys the evidence (and any
     // recoverable keys) — log first, throttled, then rewrite.
     logRingCorrupt(snap.file, 'save 覆盖损坏文件前', e);
+    disk = null; // corrupt disk keeps the log-then-rewrite path
   }
+  // G52: same epoch, different key/members: refuse to overwrite
+  // the disk ring with a fork. Fixed wording, no key/member echo;
+  // refresh() is the convergence path (adopts disk).
+  if (disk && sameEpochFork(snap, disk, epoch, 'save'))
+    throw new Error('group ring fork at same epoch: refusing to ' +
+      'overwrite disk ring (refresh to converge)');
   fn.call(snap.ring, snap.file);
   setSnap(ctx, snap, '_ringStamp', ringStamp(snap.file));
   return true;
@@ -526,6 +568,8 @@ function prepareGroupSend(ctx, input, opts = {}) {
 // only routing. Returns null for non-group payloads.
 function peekGroupPayload(text) {
   if (typeof text !== 'string') return null;
+  // G52: oversize input returns null before any parsing.
+  if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) return null;
   const i = text.indexOf('payload=');
   if (i < 0) return null;
   let p;
