@@ -46,7 +46,12 @@ function queuePollMsFromEnv(env = process.env) {
 function queueEnabled(env = process.env) { return envBool(env, 'MB_QUEUE', true); }
 
 function queueFileFromEnv(env = process.env, keysDir) {
-  if (env.MB_QUEUE_FILE) return env.MB_QUEUE_FILE;
+  if (env && env.MB_QUEUE_FILE) return env.MB_QUEUE_FILE;
+  // Fail loud (批G14): without MB_QUEUE_FILE or a keysDir there is no
+  // safe default — guessing a path would write the queue somewhere
+  // the reader never looks.
+  if (typeof keysDir !== 'string' || !keysDir)
+    throw new TypeError('queueFileFromEnv: keysDir required when MB_QUEUE_FILE is unset');
   // Default next to the keys dir: ~/workspace/muse-bridge-shared/
   // outbox-queue.json for the default keys dir. The queue holds
   // ciphertext only, but keep it with the other private bridge state.
@@ -73,7 +78,12 @@ function isQueuedMessage(p) {
     typeof p.text === 'string' && p.text.startsWith('payload=');
 }
 
-function enqueueMessage(queue, { id, from, to, text }) {
+function enqueueMessage(queue, msg) {
+  // Explicit TypeError (批G14), before touching the queue: a null /
+  // non-object message must never reach disk.
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg))
+    throw new TypeError('enqueueMessage: message object required');
+  const { id, from, to, text } = msg;
   return queue.enqueue({ from, to, text }, { id });
 }
 
@@ -217,10 +227,17 @@ class AckTracker {
 // Milliseconds until the head item is due for another flush round:
 // 0 when due now, null when the queue is empty.
 function nextFlushDelayMs(queue, now = Date.now()) {
+  // Direct-call guards (批G14): a malformed queue reads as empty, a
+  // non-finite clock falls back to the real one, and an unparseable
+  // nextRetryAt means due now — never NaN into a poll timer.
+  if (!queue || typeof queue.peek !== 'function') return null;
   const head = queue.peek();
   if (!head) return null;
   if (!head.nextRetryAt) return 0;
-  return Math.max(0, Date.parse(head.nextRetryAt) - now);
+  const due = Date.parse(head.nextRetryAt);
+  if (!Number.isFinite(due)) return 0;
+  const at = Number.isFinite(now) ? now : Date.now();
+  return Math.max(0, due - at);
 }
 
 // Flush due items FIFO, one sendWithRetry round each. Stops at the
@@ -232,17 +249,36 @@ function nextFlushDelayMs(queue, now = Date.now()) {
 // a broker. retriesForItem(item) picks the wire retries for a round
 // (send.js gives a brand-new message the full retry count; queued
 // items get one attempt per round and rely on scheduled re-flush).
-async function flushQueue(queue, {
-  publish, waitAck, timeoutMs = 6000, retriesForItem = () => 0,
-  backoffMs, budgetMs = 30000, force = false, shouldStop = () => false,
-  now = () => Date.now(),
-} = {}) {
+async function flushQueue(queue, opts) {
+  // Direct-call guards (批G14): malformed queue/opts/callbacks fail
+  // closed — nothing is published, dropped, or failure-counted for a
+  // caller bug; the queue is returned untouched.
+  const empty = { sent: [], dropped: [], failed: null, deferred: null, remaining: 0 };
+  if (!queue || typeof queue.peek !== 'function' ||
+      !Number.isFinite(queue.size)) return empty;
+  const o = (opts && typeof opts === 'object' && !Array.isArray(opts)) ? opts : {};
+  const { publish, waitAck, backoffMs, force = false } = o;
+  const retriesForItem = o.retriesForItem === undefined ? () => 0 : o.retriesForItem;
+  if (typeof publish !== 'function' || typeof waitAck !== 'function' ||
+      typeof retriesForItem !== 'function')
+    return { ...empty, remaining: queue.size };
+  const shouldStop = typeof o.shouldStop === 'function' ? o.shouldStop : () => false;
+  const nowFn = typeof o.now === 'function' ? o.now : null;
+  const now = () => {
+    const v = nowFn ? nowFn() : Date.now();
+    return Number.isFinite(v) ? v : Date.now();
+  };
+  const ms = (v, dflt) => (Number.isFinite(v) && v > 0)
+    ? Math.min(v, 2147483647) : dflt;
+  const timeoutMs = ms(o.timeoutMs, 6000);
+  const budgetMs = ms(o.budgetMs, 30000);
   const result = { sent: [], dropped: [], failed: null, deferred: null, remaining: queue.size };
   const deadline = now() + budgetMs;
   while (queue.size > 0) {
     if (shouldStop()) break;
     if (result.sent.length + result.dropped.length > 0 && now() >= deadline) break;
     const head = queue.peek();
+    if (!head) break;
     if (!isQueuedMessage(head.payload)) {
       // Poison item (corrupt/foreign queue content): dead-letter it so
       // it cannot block the FIFO forever, then keep flushing.
@@ -280,8 +316,13 @@ async function flushQueue(queue, {
 // a publish failure; the message may still land later, which peer
 // dedup + same-id resend already handle.
 function makePublish(client, topic, timeoutMs = 6000) {
+  // Non-finite / non-positive timeout falls back to the 6s default,
+  // huge values clamp to the timer ceiling (批G14) — never a 1ms
+  // false timeout or an overflowing timer.
+  const waitMs = (Number.isFinite(timeoutMs) && timeoutMs > 0)
+    ? Math.min(timeoutMs, 2147483647) : 6000;
   return (obj) => new Promise((res, rej) => {
-    const t = setTimeout(() => rej(new Error('publish timeout')), timeoutMs);
+    const t = setTimeout(() => rej(new Error('publish timeout')), waitMs);
     client.publish(topic, JSON.stringify(obj), { qos: 1 }, (e) => {
       clearTimeout(t);
       if (e) rej(new Error('publish failed (' +
@@ -296,6 +337,7 @@ function makePublish(client, topic, timeoutMs = 6000) {
 // message is logged again, and reset() (call after a successful poll)
 // re-arms it so a later recurrence of the same error is logged anew.
 function makeSameErrorLogger(prefix, log = console.error) {
+  if (typeof log !== 'function') log = (s) => console.error(s); // 批G14
   let last = null;
   const report = (e) => {
     // Label only: caller errors can embed paths/payload fragments;
