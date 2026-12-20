@@ -37,6 +37,23 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // stays legal (no +1 requirement).
 const MAX_EPOCH = 1000000;
 const MAX_MEMBERS = 256;
+// Direct-call guards (batch G17): malformed opts/ring/params are a
+// caller bug (explicit TypeError, never a deep destructure/crypto
+// throw); a non-finite clock reads as now, and a non-finite policy
+// bound falls back to its default instead of comparing NaN and
+// silently disabling rotation. Epoch/key semantics unchanged.
+const isOpts = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const nowOr = (v) => (Number.isFinite(v) ? v : Date.now());
+function requireRing(ring, fn) {
+  if (!ring || typeof ring !== 'object' ||
+      !(ring.keys instanceof Map) ||
+      !Number.isSafeInteger(ring.currentEpoch) || ring.currentEpoch < 0)
+    throw new TypeError(fn + ': GroupKeyRing required');
+}
+function requireParams(params, fn) {
+  if (!isOpts(params)) throw new TypeError(fn + ': params object required');
+  return params;
+}
 function checkEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch > MAX_EPOCH)
     throw new Error('invalid epoch');
@@ -82,10 +99,15 @@ function parseSigned(text, senderEd25519Pem, kind) {
 // A member's local view of one room: keys by epoch + membership + policy state.
 class GroupKeyRing {
   constructor(room, opts = {}) {
+    if (!isOpts(opts))
+      throw new TypeError('GroupKeyRing: opts object required');
     this.room = checkRoom(room);
-    this.keepEpochs = opts.keepEpochs ?? DEFAULT_KEEP_EPOCHS;
-    if (!Number.isInteger(this.keepEpochs) || this.keepEpochs < 1)
+    const keep = opts.keepEpochs ?? DEFAULT_KEEP_EPOCHS;
+    if (!Number.isInteger(keep) || keep < 1)
       throw new Error('keepEpochs must be a positive integer');
+    // Clamp retention (batch G17): an unbounded keepEpochs would
+    // retain every old epoch key forever, defeating pruning.
+    this.keepEpochs = Math.min(keep, 16);
     this.keys = new Map();       // epoch (int) -> Buffer(32)
     this.currentEpoch = 0;       // 0 = no key yet
     this.members = [];           // member names of the current epoch
@@ -100,6 +122,7 @@ class GroupKeyRing {
   }
   // Install a key for `epoch`, make it current, prune beyond the transition window.
   install(epoch, key, members, now = Date.now()) {
+    now = nowOr(now);
     checkEpoch(epoch);
     checkMembers(members);
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('group key must be 32 bytes');
@@ -116,10 +139,18 @@ class GroupKeyRing {
   // Periodic-rotation policy check (membership changes rotate immediately,
   // see rotateGroupKey; this covers age / volume only).
   needsRotation(opts = {}) {
+    if (!isOpts(opts))
+      throw new TypeError('needsRotation: opts object required');
     if (!this.currentEpoch) return true;
-    const now = opts.now ?? Date.now();
-    const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
-    const maxMessages = opts.maxMessages ?? DEFAULT_MAX_MESSAGES;
+    const now = nowOr(opts.now);
+    // 0 keeps its disable-this-trigger meaning; non-finite/negative
+    // falls back to the default (NaN would never rotate).
+    const bound = (v, dflt) =>
+      (Number.isFinite(v) && v >= 0 ? v : dflt);
+    const maxAgeMs = bound(opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
+      DEFAULT_MAX_AGE_MS);
+    const maxMessages = bound(opts.maxMessages ?? DEFAULT_MAX_MESSAGES,
+      DEFAULT_MAX_MESSAGES);
     if (maxAgeMs > 0 && now - this.lastRotatedAt >= maxAgeMs) return true;
     if (maxMessages > 0 && this.messagesSinceRotation >= maxMessages) return true;
     return false;
@@ -227,7 +258,11 @@ class GroupKeyRing {
 // leaver). The rotator must itself be in the set. Any current member may
 // rotate; receivers accept a distribution only from an approved member's
 // signing key (the caller supplies that key, as elsewhere in §4).
-function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now = Date.now(), id }) {
+function rotateGroupKey(ring, params) {
+  requireRing(ring, 'rotateGroupKey');
+  const { from, selfEd, members, reason = 'periodic', id } =
+    requireParams(params, 'rotateGroupKey');
+  const now = nowOr(params.now);
   checkName(from);
   if (!REASONS.includes(reason)) throw new Error('invalid rotation reason');
   const names = Object.keys(members || {});
@@ -253,7 +288,11 @@ function rotateGroupKey(ring, { from, selfEd, members, reason = 'periodic', now 
 // Apply a distribution payload received from an approved member. Returns
 // {epoch, reason, members}. Stale/duplicate epochs are rejected so a
 // replayed old distribution cannot roll the ring back.
-function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now = Date.now(), expectId, requireBinding, maxAgeMs }) {
+function applyGroupKey(ring, text, params) {
+  requireRing(ring, 'applyGroupKey');
+  const { selfName, selfX, senderEd, expectFrom, expectId,
+    requireBinding, maxAgeMs } = requireParams(params, 'applyGroupKey');
+  const now = nowOr(params.now);
   checkName(selfName);
   const p = parseSigned(text, senderEd, 'group-key');
   if (p.room !== ring.room) throw new Error('group-key room mismatch');
@@ -284,7 +323,12 @@ function applyGroupKey(ring, text, { selfName, selfX, senderEd, expectFrom, now 
   return { epoch: p.epoch, reason: p.reason, members: ring.members };
 }
 
-function encryptGroupMessage(ring, text, { from, selfEd, id, ts }) {
+function encryptGroupMessage(ring, text, params) {
+  requireRing(ring, 'encryptGroupMessage');
+  const { from, selfEd, id, ts } =
+    requireParams(params, 'encryptGroupMessage');
+  if (typeof text !== 'string')
+    throw new TypeError('encryptGroupMessage: text string required');
   checkName(from);
   const epoch = ring.currentEpoch;
   const key = ring.currentKey();
@@ -305,7 +349,10 @@ function encryptGroupMessage(ring, text, { from, selfEd, id, ts }) {
 // Decrypts current-epoch and retained old-epoch (transition) messages.
 // Throws a distinct error for an epoch we do not hold so the caller can
 // resynchronise (apply the latest distribution / ask for a resend).
-function decryptGroupMessage(ring, text, { senderEd, expectFrom, expectId, requireBinding, maxAgeMs, now } = {}) {
+function decryptGroupMessage(ring, text, params = {}) {
+  requireRing(ring, 'decryptGroupMessage');
+  const { senderEd, expectFrom, expectId, requireBinding,
+    maxAgeMs, now } = requireParams(params, 'decryptGroupMessage');
   const p = parseSigned(text, senderEd, 'group-msg');
   if (p.room !== ring.room) throw new Error('group-msg room mismatch');
   checkName(p.from);
