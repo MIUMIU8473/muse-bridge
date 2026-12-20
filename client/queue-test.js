@@ -330,6 +330,31 @@ try{
     fs.unlinkSync(gf+'.lock');
     ok('queue lock field direct construction guards (G5)');
   }
+
+  // G11: enqueue id contract + _load attempts>=0 quarantine.
+  {
+    const f2=path.join(dir,'g11.json');
+    const q2=new OfflineQueue(f2);
+    const gen=q2.enqueue({text:'x'});
+    assert.ok(typeof gen.id==='string'&&gen.id.length>0);
+    q2.enqueue({text:'y'},{id:'custom-1'});
+    const before=fs.readFileSync(f2);
+    for(const bad of [123,{},null,'',0,true,[]])
+      assert.throws(()=>q2.enqueue({text:'z'},{id:bad}),TypeError,String(bad));
+    // Poison id throws before _mutate: file bytes unchanged.
+    assert.ok(fs.readFileSync(f2).equals(before));
+    // Custom id survives restart.
+    const q3=new OfflineQueue(f2);
+    assert.ok(q3.list().some(i=>i.id==='custom-1'));
+    // attempts=-100 in file: whole file quarantined, start empty.
+    const f3=path.join(dir,'g11-neg.json');
+    fs.writeFileSync(f3,JSON.stringify({version:1,dead:[],items:[
+      {id:'a',payload:{},attempts:-100}]}));
+    const q4=new OfflineQueue(f3,{log:()=>{}});
+    assert.strictEqual(q4.size,0);
+    assert.ok(q4.corruptBackup&&fs.existsSync(q4.corruptBackup));
+    ok('queue enqueue id contract + attempts quarantine (G11)');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
