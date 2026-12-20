@@ -9,7 +9,8 @@ const { spawnSync } = require('child_process');
 const { OfflineQueue } = require('./queue');
 const { loadKeys, encryptText } = require('./crypto');
 const {
-  AckTracker, flushQueue, enqueueMessage, openQueue, queueEnabled,
+  AckTracker, flushQueue, enqueueMessage, enqueueMessages,
+  openQueue, queueEnabled,
   queueFileFromEnv, nextFlushDelayMs, makePublish, makeSameErrorLogger,
 } = require('./outbox');
 
@@ -120,12 +121,13 @@ test('flush: dead-lettered head does not block the next item', async () => {
 
 test('flush: poison payload is dead-lettered without publishing', async () => {
   const q = makeQueue();
-  q.enqueue({ plaintext: 'not ciphertext' }, { id: 'poison' });
+  const poisonId = c.randomUUID();
+  q.enqueue({ plaintext: 'not ciphertext' }, { id: poisonId });
   const good = c.randomUUID();
   enqueueMessage(q, { id: good, ...msg(2) });
   const r = recorder('all');
   const res = await flushQueue(q, r);
-  assert.deepEqual(res.dropped, ['poison']);
+  assert.deepEqual(res.dropped, [poisonId]);
   assert.deepEqual(res.sent, [good]);
   assert.equal(r.published.length, 1);
 });
@@ -671,6 +673,65 @@ test('G42 env/enqueue snapshot: present-but-invalid never downgrades, zero disk 
     (e) => e instanceof TypeError && !e.message.includes('pasted-secret'));
   assert.equal(q2.size, 0);
   assert.ok(!fs.existsSync(q2.file), 'rejected enqueue writes nothing');
+});
+
+
+test('G51 UUID entry + conflict + nextRetryAt bound (outbox)', async () => {
+  // ④ enqueueMessage/enqueueMessages share the UUID contract.
+  const q = makeQueue();
+  for (const bad of ['m1', 'not-a-uuid', '', 42, null])
+    assert.throws(() => enqueueMessage(q, { id: bad, ...msg(1) }),
+      TypeError, String(bad));
+  assert.equal(q.size, 0);
+  assert.ok(!fs.existsSync(q.file), 'rejected enqueue writes nothing');
+  const id = c.randomUUID();
+  enqueueMessage(q, { id, ...msg(1) });
+  // ③ same id + same payload idempotent, different payload
+  // QUEUE_ID_CONFLICT with zero change and no payload echo.
+  enqueueMessage(q, { id, ...msg(1) });
+  assert.equal(q.size, 1);
+  const before = fs.readFileSync(q.file, 'utf8');
+  assert.throws(() => enqueueMessage(q,
+      { id, from: 'a', to: 'b', text: 'payload=SECRET' }),
+    (e) => e.code === 'QUEUE_ID_CONFLICT' &&
+      !e.message.includes('SECRET') && !e.message.includes(id));
+  assert.equal(fs.readFileSync(q.file, 'utf8'), before);
+  // enqueueMessages: one bad/conflicting entry lands zero.
+  const fresh = c.randomUUID();
+  assert.throws(() => enqueueMessages(q, [
+      { id: fresh, ...msg(2) }, { id: 'not-a-uuid', ...msg(3) }]),
+    TypeError);
+  assert.throws(() => enqueueMessages(q, [
+      { id: fresh, ...msg(2) },
+      { id, from: 'a', to: 'b', text: 'payload=SECRET' }]),
+    (e) => e.code === 'QUEUE_ID_CONFLICT');
+  assert.equal(fs.readFileSync(q.file, 'utf8'), before);
+  assert.equal(q.size, 1, 'fresh batch entry did not land');
+  // Undefined id still generates a UUID at both entries.
+  const gen = enqueueMessage(q, { ...msg(4) });
+  assert.match(gen.id, /^[0-9a-f-]{36}$/i);
+  // ② far-future nextRetryAt: delay reads due, flush sends;
+  // legitimate within-60s backoff still defers.
+  const far = { peek: () => ({
+    nextRetryAt: new Date(Date.now() + 365 * 24 * 3600000).toISOString() }) };
+  assert.equal(nextFlushDelayMs(far), 0);
+  const soon = { peek: () => ({
+    nextRetryAt: new Date(Date.now() + 30000).toISOString() }) };
+  const d = nextFlushDelayMs(soon);
+  assert.ok(d > 25000 && d <= 30000, 'legit backoff delay kept: ' + d);
+  const q2 = makeQueue();
+  const id2 = c.randomUUID();
+  enqueueMessage(q2, { id: id2, ...msg(1) });
+  const data = JSON.parse(fs.readFileSync(q2.file, 'utf8'));
+  data.items[0].attempts = 1;
+  data.items[0].lastAttemptAt = new Date().toISOString();
+  data.items[0].nextRetryAt =
+    new Date(Date.now() + 365 * 24 * 3600000).toISOString();
+  fs.writeFileSync(q2.file, JSON.stringify(data));
+  const r = recorder('all');
+  const res = await flushQueue(new OfflineQueue(q2.file), r);
+  assert.deepEqual(res.sent, [id2], 'far-future retry does not defer');
+  assert.equal(res.deferred, null);
 });
 
 (async () => {
