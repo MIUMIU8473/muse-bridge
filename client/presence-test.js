@@ -4,7 +4,8 @@ const assert = require('assert');
 const c = require('crypto');
 const { presenceTopic, signPresence, parsePresence, PresenceTracker,
   PresencePublisher, configFromEnv, normalizeHealth, normalizeSupervisor,
-  normalizePeerBinding, normalizeConnId } = require('./presence');
+  normalizePeerBinding, normalizeConnId, PRESENCE_STATES, AGENT_STATES,
+  ENDPOINTS, GUARDIAN_SOURCES, DEFAULTS } = require('./presence');
 
 let n = 0;
 function check(name, fn) { fn(); n++; console.log('ok -', name); }
@@ -770,6 +771,234 @@ check('presence direct-call guards (G29)', () => {
   assert.strictEqual(pubr.epoch, 0);
   assert.strictEqual(JSON.parse(pubr.payload(T0)).state,
     'transport-only');
+});
+
+// G38 getter/snapshot guards. counting(): each listed field
+// returns vals[0], vals[1], ... (last repeats) and counts reads;
+// a correct snapshot reads exactly once and judges/stores vals[0].
+function counting(obj, seqs) {
+  const counts = {};
+  const o = { ...obj };
+  for (const [k, vals] of Object.entries(seqs)) {
+    counts[k] = 0;
+    Object.defineProperty(o, k, { enumerable: true,
+      get() { return vals[Math.min(counts[k]++, vals.length - 1)]; } });
+  }
+  return { o, counts };
+}
+function throwing(obj, field) {
+  const o = { ...obj };
+  Object.defineProperty(o, field, { enumerable: true,
+    get() { throw new Error('pasted-secret-getter'); } });
+  return o;
+}
+const noEchoType = (fn, re) => assert.throws(fn,
+  (e) => e instanceof TypeError && re.test(e.message) &&
+    !e.message.includes('pasted-secret') && !/revoked/.test(e.message));
+
+check('G38 apply snapshots once: epoch/seq/from/state/ts not poisoned', () => {
+  const tr = new PresenceTracker({});
+  const { o, counts } = counting(
+    { ttlMs: 3600000, blockedReason: null },
+    { from: ['mua', 'taotao'], bootId: ['b1', 'b2'],
+      seq: [1, Number.MAX_SAFE_INTEGER], state: ['ready', 'blocked'],
+      ts: [iso(T0), iso(T0 + 365 * 86400000)], epoch: [5, 999999] });
+  assert.ok(tr.apply(o, T0));
+  for (const k of Object.keys(counts))
+    assert.strictEqual(counts[k], 1, k + ' read once');
+  const rec = tr.records.get('mua');
+  assert.strictEqual(rec.from, 'mua'); // key and record agree
+  assert.strictEqual(tr.evaluate('taotao', T0).presence, 'unknown');
+  assert.strictEqual(rec.bootId, 'b1');
+  assert.strictEqual(rec.seq, 1);
+  assert.strictEqual(rec.state, 'ready'); // not blocked-without-reason
+  assert.strictEqual(rec.epoch, 5); // not 999999
+  assert.strictEqual(tr.evaluate('mua', T0).lastSeen, iso(T0));
+  // Legit next heartbeat (epoch 5, seq 2) still accepted.
+  assert.ok(tr.apply({ from: 'mua', bootId: 'b1', seq: 2,
+    state: 'ready', ts: iso(T0 + 1000), epoch: 5 }, T0 + 1000));
+  // Seq judged vs stored: check-read 3, store-read MAX must not pin.
+  const pin = counting({ from: 'mua', bootId: 'b1', state: 'ready',
+    ts: iso(T0 + 2000), epoch: 5 },
+    { seq: [3, Number.MAX_SAFE_INTEGER] });
+  assert.ok(tr.apply(pin.o, T0 + 2000));
+  assert.strictEqual(tr.records.get('mua').seq, 3);
+  assert.ok(tr.apply({ from: 'mua', bootId: 'b1', seq: 4,
+    state: 'ready', ts: iso(T0 + 3000), epoch: 5 }, T0 + 3000));
+});
+
+check('G38 apply validates all fields first, failure is false, evaluate safe', () => {
+  const base = { from: 'mua', bootId: 'b1', seq: 1, state: 'ready',
+    ts: iso(T0), epoch: 5 };
+  for (const patch of [{ state: 'bogus' }, { state: 'unknown' },
+      { state: 'blocked' }, { presenceHeartbeatMs: 999 },
+      { presenceHeartbeatMs: 300001 }, { presenceHeartbeatMs: 'x' },
+      { queuePending: -1 }, { supervisor: { consecutiveRestarts: -1 } },
+      { health: { reconnectAttempts: -1 } }, { endpoint: 'bogus' },
+      { guardianSource: 'bogus' }, { peerBinding: 'yes' },
+      { connId: 42 }, { from: '__proto__' }, { from: 42 },
+      { bootId: '' }, { seq: -1 }, { seq: 1.5 }, { seq: '1' },
+      { lwt: 'yes' }]) {
+    const tr = new PresenceTracker({});
+    assert.strictEqual(tr.apply({ ...base, ...patch }, T0), false,
+      JSON.stringify(patch));
+    assert.strictEqual(tr.evaluate('mua', T0).presence, 'unknown');
+  }
+  // Throwing getter / revoked proxy: false, never a throw or echo.
+  const tr = new PresenceTracker({});
+  assert.strictEqual(tr.apply(throwing(base, 'ts'), T0), false);
+  assert.strictEqual(tr.apply(throwing(base, 'supervisor'), T0), false);
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  assert.strictEqual(tr.apply(proxy, T0), false);
+  // A rejected record leaves the previous one untouched and does
+  // not consume its seq.
+  assert.ok(tr.apply(base, T0));
+  assert.strictEqual(tr.apply({ ...base, seq: 2, state: 'bogus',
+    ts: iso(T0 + 1000) }, T0 + 1000), false);
+  assert.strictEqual(tr.evaluate('mua', T0 + 1000).presence, 'ready');
+  assert.ok(tr.apply({ ...base, seq: 2, ts: iso(T0 + 1000) }, T0 + 1000));
+  // presenceHeartbeatMs stored normalized: omitted -> default,
+  // explicit kept, LWT-first too; invalid LWT rejected whole.
+  assert.strictEqual(tr.records.get('mua').presenceHeartbeatMs, 45000);
+  const trL = new PresenceTracker({});
+  assert.ok(trL.apply({ ...base, state: 'offline', lwt: true,
+    seq: Number.MAX_SAFE_INTEGER, presenceHeartbeatMs: 10000 }, T0));
+  assert.strictEqual(trL.records.get('mua').presenceHeartbeatMs, 10000);
+  assert.strictEqual(trL.evaluate('mua', T0).presence, 'unknown');
+  assert.strictEqual(trL.apply({ ...base, seq: 2, state: 'bogus',
+    lwt: true, ts: iso(T0 + 1000) }, T0 + 1000), false);
+  // evaluate never throws on a stored record, even a tampered one.
+  tr.records.get('mua').presenceHeartbeatMs = 99999999;
+  assert.doesNotThrow(() => tr.evaluate('mua', T0));
+  tr.records.get('mua').lastSeen = NaN;
+  assert.strictEqual(tr.evaluate('mua', T0).lastSeen, null);
+});
+
+check('G38 sign/parse-opts/normalize snapshot once, getter fixed TypeError', () => {
+  const base = { room: 'muc-3', epoch: 5, from: 'mua', bootId: 'b1',
+    seq: 1, state: 'ready', ts: iso(T0) };
+  // Changing getters: the validated first value is what is signed,
+  // and our own parse accepts it (no self-rejecting heartbeat).
+  for (const [field, vals] of [['bootId', ['b1', '']],
+      ['seq', [1, -5]], ['ts', [iso(T0), 'not-a-date']],
+      ['state', ['ready', 'blocked']]]) {
+    const { o, counts } = counting(base, { [field]: vals });
+    const text = signPresence(o, priv);
+    assert.strictEqual(counts[field], 1, field + ' read once');
+    assert.doesNotThrow(() => parsePresence(text, pub,
+      { room: 'muc-3', now: T0 }), field);
+  }
+  const blocked = counting({ ...base, blockedReason: '等审批' },
+    { state: ['blocked', 'ready'] });
+  const bp = JSON.parse(signPresence(blocked.o, priv));
+  assert.strictEqual(bp.state, 'blocked');
+  assert.strictEqual(bp.blockedReason, '等审批');
+  // Parse opts read once each; judgment uses the first values.
+  const text = signPresence(base, priv);
+  const opts = counting({}, { expectFrom: ['mua', 'taotao'],
+    room: ['muc-3', 'other'], now: [T0, T0 - 365 * 86400000] });
+  assert.strictEqual(parsePresence(text, pub, opts.o).state, 'ready');
+  assert.deepStrictEqual(opts.counts, { expectFrom: 1, room: 1, now: 1 });
+  // Normalize surfaces: judged value is the stored value, read once.
+  const sup = counting({ supervised: true, updatedAt: iso(T0),
+    lastExit: counting({}, { signal: ['SIGKILL', 'SIGTERM'],
+      code: [null, 3] }).o },
+    { degradedReason: ['x'.repeat(400), 'y'] });
+  const ns = normalizeSupervisor(sup.o);
+  assert.strictEqual(ns.degradedReason.length, 300);
+  assert.strictEqual(ns.lastExit.signal, 'SIGKILL');
+  assert.strictEqual(ns.lastExit.code, null);
+  const health = counting({}, { lastOutageMs: [100.6, 99999],
+    monotonicMs: [7.4, 99999], degradedReason: ['first', 'second'] });
+  const nh = normalizeHealth(health.o);
+  assert.strictEqual(nh.lastOutageMs, 101);
+  assert.strictEqual(nh.monotonicMs, 7);
+  assert.strictEqual(nh.degradedReason, 'first');
+  // Throwing getters: fixed TypeError naming the field only.
+  noEchoType(() => signPresence(throwing(base, 'bootId'), priv),
+    /presence fields\.bootId unreadable/);
+  noEchoType(() => parsePresence(text, pub, throwing({}, 'now')),
+    /presence opts\.now unreadable/);
+  noEchoType(() => normalizeSupervisor(throwing({}, 'degradedReason')),
+    /supervisor\.degradedReason unreadable/);
+  noEchoType(() => normalizeSupervisor(
+    { lastExit: throwing({}, 'signal') }),
+    /supervisor\.lastExit\.signal unreadable/);
+  noEchoType(() => normalizeHealth(throwing({}, 'monotonicMs')),
+    /health\.monotonicMs unreadable/);
+  noEchoType(() => new PresencePublisher(
+    throwing({ self: 'mua', selfEd: priv }, 'endpoint')),
+    /PresencePublisher opts\.endpoint unreadable/);
+  const pubr = new PresencePublisher({ self: 'mua', selfEd: priv });
+  noEchoType(() => pubr.setAgent('blocked', throwing({}, 'blockedReason')),
+    /setAgent opts\.blockedReason unreadable/);
+  // Revoked proxies: fixed TypeError on throwing surfaces.
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  noEchoType(() => signPresence(proxy, priv), /presence fields/);
+  noEchoType(() => parsePresence(text, pub, proxy), /presence opts/);
+  noEchoType(() => new PresencePublisher(proxy), /PresencePublisher opts/);
+  noEchoType(() => normalizeSupervisor(proxy), /supervisor unreadable/);
+  noEchoType(() => normalizeHealth(proxy), /health unreadable/);
+  noEchoType(() => pubr.setAgent('ready', proxy), /setAgent opts/);
+});
+
+check('G38 configFromEnv getter falls back + warns, never crashes', () => {
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  let cfg;
+  try {
+    const env = {};
+    for (const k of ['MB_ENDPOINT', 'MB_GUARDIAN_SOURCE', 'MB_PRESENCE',
+        'MB_PRESENCE_HEARTBEAT_MS'])
+      Object.defineProperty(env, k, { enumerable: true,
+        get() { throw new Error('pasted-secret-getter'); } });
+    cfg = configFromEnv(env);
+    const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+    assert.deepStrictEqual(configFromEnv(proxy), configFromEnv({}));
+  } finally { console.error = orig; }
+  // Endpoint/guardian defaults; numeric/boolean existing fallback.
+  assert.deepStrictEqual(cfg, { enabled: true, heartbeatMs: 45000,
+    suspectMs: 90000, offlineMs: 180000, endpoint: 'resident',
+    guardianSource: null });
+  const joined = errs.join('\n');
+  assert.ok(/MB_ENDPOINT/.test(joined), joined);
+  assert.ok(/MB_GUARDIAN_SOURCE/.test(joined), joined);
+  assert.ok(!joined.includes('pasted-secret'), joined);
+});
+
+check('G38 constants frozen; tracker opts reject array, getter defaults', () => {
+  for (const v of [PRESENCE_STATES, AGENT_STATES, ENDPOINTS,
+      GUARDIAN_SOURCES, DEFAULTS])
+    assert.ok(Object.isFrozen(v));
+  assert.throws(() => PRESENCE_STATES.push('bogus'), TypeError);
+  assert.throws(() => ENDPOINTS.push('bogus'), TypeError);
+  try { DEFAULTS.heartbeatMs = 1; } catch (e) { /* strict hosts */ }
+  assert.strictEqual(DEFAULTS.heartbeatMs, 45000);
+  assert.deepStrictEqual([...PRESENCE_STATES],
+    ['offline', 'transport-only', 'ready', 'working', 'blocked']);
+  // Array opts rejected as opts, even carrying the fields.
+  const arr = [20000, 40000];
+  arr.suspectMs = 20000; arr.offlineMs = 40000;
+  for (const bad of [[20000, 40000], arr]) {
+    const tr = new PresenceTracker(bad);
+    assert.deepStrictEqual([tr.suspectMs, tr.offlineMs], [90000, 180000]);
+  }
+  // Throwing getter / revoked proxy: whole-group defaults.
+  const half = throwing({ suspectMs: 20000 }, 'offlineMs');
+  const trHalf = new PresenceTracker(half);
+  assert.deepStrictEqual([trHalf.suspectMs, trHalf.offlineMs],
+    [90000, 180000]);
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  const trRev = new PresenceTracker(proxy);
+  assert.deepStrictEqual([trRev.suspectMs, trRev.offlineMs],
+    [90000, 180000]);
+  // Changing getter read once; judged pair is the stored pair.
+  const { o, counts } = counting({ offlineMs: 40000 },
+    { suspectMs: [20000, 9999999] });
+  const tr = new PresenceTracker(o);
+  assert.strictEqual(counts.suspectMs, 1);
+  assert.deepStrictEqual([tr.suspectMs, tr.offlineMs], [20000, 40000]);
 });
 
 console.log(`presence-test: ${n} passed`);

@@ -35,11 +35,14 @@ const c = require('crypto');
 const { checkName } = require('./crypto');
 const { envInt, envBool } = require('./env-int');
 
-const PRESENCE_STATES = ['offline', 'transport-only', 'ready', 'working', 'blocked'];
-const ENDPOINTS = ['resident', 'mobile'];
-const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown'];
-const AGENT_STATES = ['ready', 'working', 'blocked'];
-const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
+// G38: exported constants are frozen — a caller mutating them
+// (push a bogus state, rewrite DEFAULTS) must not change what
+// sign/parse/apply accept or what the tracker defaults to.
+const PRESENCE_STATES = Object.freeze(['offline', 'transport-only', 'ready', 'working', 'blocked']);
+const ENDPOINTS = Object.freeze(['resident', 'mobile']);
+const GUARDIAN_SOURCES = Object.freeze(['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown']);
+const AGENT_STATES = Object.freeze(['ready', 'working', 'blocked']);
+const DEFAULTS = Object.freeze({ heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 });
 // Slow-heartbeat caps (batch F2): suspect <= 450s, offline <= 900s
 // on the client, clamped BEFORE the relation guard so an over-cap
 // legal custom value is pulled to the cap and then judged, instead
@@ -64,6 +67,31 @@ function clampAgentTtlMs(v) {
 // derived topic/payload. normalize* below keep their existing
 // strict口径 unchanged (batch G29 point 5).
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// G38 getter/snapshot guards: every judgment surface reads each
+// input field exactly once into a local (never a spread of the
+// caller's object, which would invoke every enumerable getter
+// and could store a different value than the one validated —
+// epoch/seq/from/state TOCTOU poisoned tracker records, and
+// signPresence could sign a bootId/seq/ts its own parse rejects).
+// A throwing getter / revoked Proxy surfaces as a fixed TypeError
+// naming the field only; the original error is never echoed (it
+// may carry secret material). Surfaces whose contract is
+// never-throw (Tracker.apply -> false, configFromEnv -> default
+// + warning, Tracker construction -> whole-group defaults) catch
+// the same unreadable read and degrade instead.
+const shapeOf = (v) => { // true/false, null = revoked proxy
+  try { return isObj(v); } catch (e) { return null; }
+};
+function readField(obj, field, label) {
+  try { return obj[field]; } catch (e) {
+    throw new TypeError(label + '.' + field + ' unreadable');
+  }
+}
+function snapshotFields(obj, fields, label) {
+  const out = {};
+  for (const f of fields) out[f] = readField(obj, f, label);
+  return out;
+}
 // room: a string, or empty (null/undefined/'') for the no-room case.
 function checkRoom(room) {
   if (room === null || room === undefined || room === '') return null;
@@ -92,8 +120,20 @@ function presenceTopic(baseTopic, room, epoch, member) {
 }
 
 const endpointWarned = new Set();
+let endpointGetterWarned = false;
 function endpointFromEnv(env) {
-  const raw = env.MB_ENDPOINT;
+  // G38: a throwing MB_ENDPOINT getter falls back to the default
+  // with a warning naming the variable only — config must never
+  // crash the daemon (numeric/boolean fields already degrade
+  // this way inside envInt/envBool).
+  let raw;
+  try { raw = env.MB_ENDPOINT; } catch (e) {
+    if (!endpointGetterWarned) {
+      endpointGetterWarned = true;
+      console.error('[env] MB_ENDPOINT 读取失败，按 resident 处理');
+    }
+    return 'resident';
+  }
   if (raw === undefined || raw === '') return 'resident';
   if (ENDPOINTS.includes(raw)) return raw;
   if (!endpointWarned.has(raw)) {
@@ -106,7 +146,8 @@ let relationWarned = false;
 function configFromEnv(env = process.env) {
   // G29: a non-object env (null/string/array direct call) reads as
   // empty and returns defaults — config must never crash the daemon.
-  if (!isObj(env)) env = {};
+  // G38: a revoked-Proxy env is the same empty read, not a throw.
+  if (shapeOf(env) !== true) env = {};
   // Clamped to the wire range [1000,300000]: an out-of-range env
   // value must not crash PresencePublisher construction. 0 and
   // illegal literals fall back to the default; wire sign/parse
@@ -162,8 +203,18 @@ function configFromEnv(env = process.env) {
 // and never accidental-stale.
 function normalizeSupervisor(sup) {
   if (sup === null || sup === undefined) return null;
-  if (typeof sup !== 'object' || Array.isArray(sup))
+  // G38: snapshot each field once; judgment and the stored value
+  // use the same local (degradedReason/stopReason were read up to
+  // three times). A throwing getter is a fixed TypeError naming
+  // the field, never the original error.
+  if (shapeOf(sup) === null)
+    throw new TypeError('supervisor unreadable');
+  if (!isObj(sup))
     throw new Error('invalid supervisor status');
+  sup = snapshotFields(sup, ['supervised', 'consecutiveRestarts',
+    'totalRestarts', 'gaveUp', 'degraded', 'degradedReason',
+    'intentionalStop', 'stopReason', 'heartbeatMs', 'lastExit',
+    'updatedAt'], 'supervisor');
   const count = (v) => {
     if (v === null || v === undefined) return null;
     if (!Number.isInteger(v) || v < 0)
@@ -188,9 +239,12 @@ function normalizeSupervisor(sup) {
   };
   let lastExit = null;
   if (sup.lastExit !== null && sup.lastExit !== undefined) {
-    const e = sup.lastExit;
-    if (typeof e !== 'object' || Array.isArray(e))
+    if (shapeOf(sup.lastExit) === null)
+      throw new TypeError('supervisor.lastExit unreadable');
+    if (!isObj(sup.lastExit))
       throw new Error('invalid supervisor lastExit');
+    const e = snapshotFields(sup.lastExit, ['at', 'code', 'signal'],
+      'supervisor.lastExit');
     lastExit = { at: stamp(e.at),
       code: Number.isInteger(e.code) ? e.code : null,
       signal: typeof e.signal === 'string' && e.signal ? e.signal : null };
@@ -233,8 +287,22 @@ function normalizeConnId(v) {
 // Guardian source as measured/configured on that machine. Missing
 // (old peer) = null -> shown unknown; 'unknown' is an explicit
 // report; anything else is rejected, never silently rewritten.
+let guardianGetterWarned = false;
 function guardianSourceFromEnv(env) {
-  const v = env.MB_GUARDIAN_SOURCE || null;
+  // G38: same never-crash口径 as MB_ENDPOINT — a throwing getter
+  // falls back to the default (null = not configured) with a
+  // warning naming the variable only. An illegal *value* still
+  // degrades to 'unknown' below; unreadable is not a value.
+  let raw;
+  try { raw = env.MB_GUARDIAN_SOURCE; } catch (e) {
+    if (!guardianGetterWarned) {
+      guardianGetterWarned = true;
+      console.error('warning: unreadable MB_GUARDIAN_SOURCE' +
+        ', reporting guardianSource=null');
+    }
+    return null;
+  }
+  const v = raw || null;
   if (v === null) return null;
   if (GUARDIAN_SOURCES.includes(v)) return v;
   console.error('warning: invalid MB_GUARDIAN_SOURCE' +
@@ -259,8 +327,19 @@ function normalizeEndpoint(v) {
 // lastPresenceAt prove end-to-end life, wall + monotonic clocks.
 function normalizeHealth(h) {
   if (h === null || h === undefined) return null;
-  if (typeof h !== 'object' || Array.isArray(h))
+  // G38: snapshot each field once (degradedReason/lastOutageMs/
+  // monotonicMs were judged on one read and stored from another);
+  // a throwing getter is a fixed TypeError naming the field.
+  if (shapeOf(h) === null)
+    throw new TypeError('health unreadable');
+  if (!isObj(h))
     throw new Error('invalid health');
+  h = snapshotFields(h, ['brokerConnected', 'subscribed', 'endpoint',
+    'connectedSince', 'subscribedSince', 'disconnectedSince',
+    'reconnectAttempts', 'lastAckAt', 'lastPresenceAt',
+    'degradedReason', 'lastDisconnectedSince', 'lastOutageMs',
+    'lastReconnectAttempts', 'disconnectCount', 'totalOutageMs',
+    'updatedAt', 'monotonicMs'], 'health');
   const stamp = (v) => {
     if (v === null || v === undefined) return null;
     if (!Number.isFinite(Date.parse(v))) throw new Error('invalid health timestamp');
@@ -331,40 +410,49 @@ function signPresence(fields, selfEdPem) {
   // property-read TypeError, and values parsePresence would reject
   // (room/epoch/bootId/seq/ts/ttlMs/lwt) are never signed silently.
   // Omitted room/epoch/ttlMs/lwt keep their defaults (null/0/0/false).
-  if (!isObj(fields))
+  // G38: snapshot every field once up front — bootId/seq/ts/state
+  // were validated on one read and signed from a later one, so a
+  // changing getter could sign a heartbeat parsePresence rejects
+  // (or a blocked state whose reason was judged against 'ready').
+  if (shapeOf(fields) !== true)
     throw new TypeError('presence fields must be an object');
-  const room = checkRoom(fields.room);
-  const epoch = fields.epoch === undefined || fields.epoch === null
-    ? 0 : checkEpoch(fields.epoch);
-  if (typeof fields.bootId !== 'string' || !fields.bootId)
+  const f = snapshotFields(fields, ['room', 'epoch', 'from', 'bootId',
+    'connId', 'seq', 'state', 'ts', 'ttlMs', 'blockedReason',
+    'queuePending', 'supervisor', 'peerBinding', 'endpoint',
+    'guardianSource', 'health', 'presenceHeartbeatMs', 'lwt'],
+    'presence fields');
+  const room = checkRoom(f.room);
+  const epoch = f.epoch === undefined || f.epoch === null
+    ? 0 : checkEpoch(f.epoch);
+  if (typeof f.bootId !== 'string' || !f.bootId)
     throw new TypeError('presence bootId must be a non-empty string');
-  if (!Number.isSafeInteger(fields.seq) || fields.seq < 0)
+  if (!Number.isSafeInteger(f.seq) || f.seq < 0)
     throw new TypeError('presence seq must be a non-negative integer');
-  if (typeof fields.ts !== 'string' ||
-      !Number.isFinite(Date.parse(fields.ts)))
+  if (typeof f.ts !== 'string' ||
+      !Number.isFinite(Date.parse(f.ts)))
     throw new TypeError('presence ts must be a date string');
-  const ttlMs = fields.ttlMs === undefined || fields.ttlMs === null
-    ? 0 : fields.ttlMs;
+  const ttlMs = f.ttlMs === undefined || f.ttlMs === null
+    ? 0 : f.ttlMs;
   if (!Number.isFinite(ttlMs) || ttlMs < 0 || ttlMs > AGENT_TTL_CAP_MS)
     throw new TypeError('presence ttlMs out of range');
-  if (fields.lwt !== undefined && typeof fields.lwt !== 'boolean')
+  if (f.lwt !== undefined && typeof f.lwt !== 'boolean')
     throw new TypeError('presence lwt must be a boolean');
   const obj = {
     v: 1, kind: 'presence',
     room, epoch,
-    from: checkName(fields.from), bootId: fields.bootId,
-    connId: normalizeConnId(fields.connId),
-    seq: fields.seq, state: fields.state,
-    ts: fields.ts, ttlMs,
-    blockedReason: normalizeBlockedReason(fields.state, fields.blockedReason),
-    queuePending: normalizeQueuePending(fields.queuePending),
-    supervisor: normalizeSupervisor(fields.supervisor),
-    peerBinding: normalizePeerBinding(fields.peerBinding),
-    endpoint: normalizeEndpoint(fields.endpoint),
-    guardianSource: normalizeGuardianSource(fields.guardianSource),
-    health: normalizeHealth(fields.health),
-    presenceHeartbeatMs: normalizePresenceHeartbeatMs(fields.presenceHeartbeatMs),
-    lwt: !!fields.lwt,
+    from: checkName(f.from), bootId: f.bootId,
+    connId: normalizeConnId(f.connId),
+    seq: f.seq, state: f.state,
+    ts: f.ts, ttlMs,
+    blockedReason: normalizeBlockedReason(f.state, f.blockedReason),
+    queuePending: normalizeQueuePending(f.queuePending),
+    supervisor: normalizeSupervisor(f.supervisor),
+    peerBinding: normalizePeerBinding(f.peerBinding),
+    endpoint: normalizeEndpoint(f.endpoint),
+    guardianSource: normalizeGuardianSource(f.guardianSource),
+    health: normalizeHealth(f.health),
+    presenceHeartbeatMs: normalizePresenceHeartbeatMs(f.presenceHeartbeatMs),
+    lwt: !!f.lwt,
   };
   if (!PRESENCE_STATES.includes(obj.state))
     throw new Error('invalid presence state');
@@ -385,15 +473,21 @@ function parsePresence(text, senderEdPem, opts = {}) {
   // G29: malformed payload/opts throw fixed wording; opts null in
   // particular must not bare-throw reading expectFrom. Omitted
   // opts/fields keep defaults; a present malformed field throws.
-  if (!isObj(opts))
+  // G38: snapshot opts once — expectFrom was read five times and
+  // now four, so a changing getter could validate against one
+  // sender/clock and judge against another. A throwing getter is
+  // a fixed TypeError naming the field, never the original error.
+  if (shapeOf(opts) !== true)
     throw new TypeError('presence opts must be an object');
-  if (opts.expectFrom !== undefined && opts.expectFrom !== null) {
-    try { checkName(opts.expectFrom); } catch (e) {
+  const o = snapshotFields(opts, ['expectFrom', 'room', 'now'],
+    'presence opts');
+  if (o.expectFrom !== undefined && o.expectFrom !== null) {
+    try { checkName(o.expectFrom); } catch (e) {
       throw new TypeError('presence opts.expectFrom must be a member name');
     }
   }
-  const expectRoom = checkRoom(opts.room);
-  if (opts.now !== undefined && !Number.isFinite(opts.now))
+  const expectRoom = checkRoom(o.room);
+  if (o.now !== undefined && !Number.isFinite(o.now))
     throw new TypeError('presence opts.now must be a finite number');
   if (typeof text !== 'string')
     throw new TypeError('presence payload must be a string');
@@ -403,56 +497,69 @@ function parsePresence(text, senderEdPem, opts = {}) {
   try { p = JSON.parse(text); } catch (e) { throw new Error('presence not JSON'); }
   if (!isObj(p) || p.v !== 1 || p.kind !== 'presence')
     throw new Error('not a presence payload');
-  checkName(p.from);
-  if (opts.expectFrom && p.from !== opts.expectFrom)
+  // p is JSON.parse output (plain data, no getters); still judge
+  // from one local per field so validation reads stay single.
+  const from = p.from, room = p.room, lwt = p.lwt, state = p.state;
+  const blockedReason = p.blockedReason, queuePending = p.queuePending;
+  const bootId = p.bootId, connId = p.connId, seq = p.seq, ts = p.ts;
+  const epoch = p.epoch, ttlMs = p.ttlMs, supervisor = p.supervisor;
+  const peerBinding = p.peerBinding, endpoint = p.endpoint;
+  const guardianSource = p.guardianSource, health = p.health;
+  const presenceHeartbeatMs = p.presenceHeartbeatMs;
+  checkName(from);
+  if (o.expectFrom && from !== o.expectFrom)
     throw new Error('presence from mismatch');
-  if (p.room !== undefined && p.room !== null &&
-      typeof p.room !== 'string')
+  if (room !== undefined && room !== null &&
+      typeof room !== 'string')
     throw new Error('presence invalid room');
-  if ((p.room || null) !== expectRoom)
+  if ((room || null) !== expectRoom)
     throw new Error('presence room mismatch');
-  if (p.lwt !== undefined && typeof p.lwt !== 'boolean')
+  if (lwt !== undefined && typeof lwt !== 'boolean')
     throw new Error('presence invalid lwt');
-  if (!PRESENCE_STATES.includes(p.state))
+  if (!PRESENCE_STATES.includes(state))
     throw new Error('invalid presence state');
-  normalizeBlockedReason(p.state, p.blockedReason);
-  normalizeQueuePending(p.queuePending);
-  if (typeof p.bootId !== 'string' || !p.bootId)
+  normalizeBlockedReason(state, blockedReason);
+  normalizeQueuePending(queuePending);
+  if (typeof bootId !== 'string' || !bootId)
     throw new Error('presence missing bootId');
-  if (p.connId !== undefined) normalizeConnId(p.connId);
-  if (!Number.isSafeInteger(p.seq) || p.seq < 0)
+  if (connId !== undefined) normalizeConnId(connId);
+  if (!Number.isSafeInteger(seq) || seq < 0)
     throw new Error('presence invalid seq');
-  if (!Number.isFinite(Date.parse(p.ts)))
+  const tsMs = Date.parse(ts);
+  if (!Number.isFinite(tsMs))
     throw new Error('presence invalid ts');
   // Future-ts poison guard (tracker apply() repeats it for records
   // built without parse): >5min ahead of the receiver clock is
   // rejected outright, LWT included. opts.now is injectable for tests.
-  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
-  if (Date.parse(p.ts) - now > 5 * 60 * 1000)
+  const now = Number.isFinite(o.now) ? o.now : Date.now();
+  if (tsMs - now > 5 * 60 * 1000)
     throw new Error('presence ts in future');
   // epoch/ttlMs feed tracker ordering and agent-state expiry: a
   // huge epoch would block every later real-epoch heartbeat, a
   // huge ttlMs would pin an agent state. Bound both.
-  if (p.epoch !== undefined &&
-      (!Number.isSafeInteger(p.epoch) || p.epoch < 0))
+  if (epoch !== undefined &&
+      (!Number.isSafeInteger(epoch) || epoch < 0))
     throw new Error('presence invalid epoch');
-  if (p.ttlMs !== undefined &&
-      (!Number.isFinite(p.ttlMs) || p.ttlMs < 0 ||
-       p.ttlMs > AGENT_TTL_CAP_MS))
+  if (ttlMs !== undefined &&
+      (!Number.isFinite(ttlMs) || ttlMs < 0 ||
+       ttlMs > AGENT_TTL_CAP_MS))
     throw new Error('presence invalid ttlMs');
-  if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
-  if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
-  if (p.endpoint !== undefined) normalizeEndpoint(p.endpoint);
-  if (p.guardianSource !== undefined) normalizeGuardianSource(p.guardianSource);
-  if (p.health !== undefined) normalizeHealth(p.health);
-  if (p.presenceHeartbeatMs !== undefined) normalizePresenceHeartbeatMs(p.presenceHeartbeatMs);
+  if (supervisor !== undefined) normalizeSupervisor(supervisor);
+  if (peerBinding !== undefined) normalizePeerBinding(peerBinding);
+  if (endpoint !== undefined) normalizeEndpoint(endpoint);
+  if (guardianSource !== undefined) normalizeGuardianSource(guardianSource);
+  if (health !== undefined) normalizeHealth(health);
+  if (presenceHeartbeatMs !== undefined) normalizePresenceHeartbeatMs(presenceHeartbeatMs);
+  // Signed-content view: p is plain JSON data, so this rest copy
+  // invokes no getters and preserves wire field order/extras.
   const { sig_b64, ...unsigned } = p;
   let verified = false;
   try {
-    verified = typeof sig_b64 === 'string' &&
-      Buffer.from(sig_b64, 'base64').length === 64 &&
+    const sig = typeof sig_b64 === 'string'
+      ? Buffer.from(sig_b64, 'base64') : null;
+    verified = !!sig && sig.length === 64 &&
       c.verify(null, Buffer.from(JSON.stringify(unsigned)), senderEdPem,
-        Buffer.from(sig_b64, 'base64'));
+        sig);
   } catch (e) { verified = false; } // malformed key: same fixed failure
   if (!verified)
     throw new Error('presence signature verify failed');
@@ -477,7 +584,18 @@ class PresenceTracker {
     // never a half-legal pair. Finite over-cap values clamp to
     // the F2 caps first (clamp-then-guard), so a legal over-cap
     // pair is kept at 450s/900s instead of falling back.
-    const o = opts && typeof opts === 'object' ? opts : {};
+    // G38: array opts are rejected as opts (an array carrying
+    // suspectMs/offlineMs properties no longer smuggles a custom
+    // pair past the shape check), each field is read once, and a
+    // throwing getter / revoked Proxy falls back as a whole
+    // group — construction keeps its never-throw口径.
+    let o = {};
+    if (shapeOf(opts) === true) {
+      try {
+        o = snapshotFields(opts, ['suspectMs', 'offlineMs'],
+          'PresenceTracker opts');
+      } catch (e) { o = {}; }
+    }
     let suspectMs = o.suspectMs === undefined
       ? DEFAULTS.suspectMs : o.suspectMs;
     let offlineMs = o.offlineMs === undefined
@@ -509,12 +627,52 @@ class PresenceTracker {
     // ordering the same way. Reject both. ttlMs is clamped to
     // [0, 24h] instead of rejected, matching setAgent, so a huge
     // ttlMs cannot pin an agent state past the parse bound.
-    if (!p || typeof p !== 'object') return false;
-    const ts = Date.parse(p.ts);
+    // G38: snapshot every field once and validate/normalize ALL
+    // of them before any record is stored — judgment and the
+    // stored record use the same locals. Previously a changing
+    // getter stored an unvalidated epoch (999999, blocking every
+    // later real heartbeat), a pinned seq, a from that disagreed
+    // with the Map key, or a blocked state judged as 'ready';
+    // state/presenceHeartbeatMs were not validated at all, so a
+    // bogus state landed and evaluate() threw on the stored
+    // presenceHeartbeatMs. Now state must be legal and
+    // presenceHeartbeatMs is stored normalized (parse同界, plus
+    // from/bootId/seq/connId/lwt), so evaluate() never throws on
+    // a stored record. Every failure — malformed field, throwing
+    // getter, revoked Proxy — returns false; apply never throws
+    // and a rejected record leaves the previous one untouched.
+    try {
+    if (shapeOf(p) !== true) return false;
+    const f = snapshotFields(p, ['from', 'bootId', 'connId', 'seq',
+      'state', 'ts', 'epoch', 'ttlMs', 'blockedReason',
+      'queuePending', 'supervisor', 'peerBinding', 'endpoint',
+      'guardianSource', 'health', 'presenceHeartbeatMs', 'lwt'],
+      'presence record');
+    checkName(f.from);
+    if (typeof f.bootId !== 'string' || !f.bootId) return false;
+    if (!Number.isSafeInteger(f.seq) || f.seq < 0) return false;
+    if (!PRESENCE_STATES.includes(f.state)) return false;
+    if (f.lwt !== undefined && typeof f.lwt !== 'boolean')
+      return false;
+    const ts = Date.parse(f.ts);
     if (!Number.isFinite(ts)) return false;
-    if (p.epoch !== undefined &&
-        (!Number.isSafeInteger(p.epoch) || p.epoch < 0)) return false;
-    const prev = this.records.get(p.from);
+    if (f.epoch !== undefined &&
+        (!Number.isSafeInteger(f.epoch) || f.epoch < 0)) return false;
+    const epoch = f.epoch || 0;
+    const connId = normalizeConnId(f.connId);
+    const blockedReason = normalizeBlockedReason(f.state,
+      f.blockedReason);
+    const queuePending = normalizeQueuePending(f.queuePending);
+    const supervisor = normalizeSupervisor(f.supervisor);
+    const peerBinding = normalizePeerBinding(f.peerBinding);
+    const endpoint = normalizeEndpoint(f.endpoint);
+    const guardianSource = normalizeGuardianSource(f.guardianSource);
+    const health = normalizeHealth(f.health);
+    const presenceHeartbeatMs =
+      normalizePresenceHeartbeatMs(f.presenceHeartbeatMs);
+    const ttlMs = clampAgentTtlMs(f.ttlMs);
+    if (!Number.isFinite(now)) now = Date.now();
+    const prev = this.records.get(f.from);
     // A ts far in the future would poison the record: lastSeen never
     // ages past suspect/offline and every real heartbeat after it is
     // rejected as older. Reject beyond 5min future skew (the doctor
@@ -522,7 +680,7 @@ class PresenceTracker {
     // block the boot's later real LWT/heartbeat ordering the same
     // way). Skew within tolerance still lands and ages out in <=5min.
     if (ts - now > 5 * 60 * 1000) return false;
-    if (p.lwt) {
+    if (f.lwt) {
       // LWT only marks SUSPECT (degraded), never offline: the same
       // boot may reconnect and heartbeat again. The will is signed at
       // connect time, so its ts predates that connection's heartbeats
@@ -535,55 +693,53 @@ class PresenceTracker {
       // connId on either side keep the old ts rule. The LWT seq is
       // MAX_SAFE_INTEGER, so it is never stored as record seq — that
       // would block the boot's next real heartbeat.
-      if (prev && prev.bootId !== p.bootId) return false;
-      if (prev && (prev.connId || p.connId)) {
-        if (!prev.connId || !p.connId || prev.connId !== p.connId)
+      if (prev && prev.bootId !== f.bootId) return false;
+      if (prev && (prev.connId || connId)) {
+        if (!prev.connId || !connId || prev.connId !== connId)
           return false;
       } else if (prev && ts < prev.ts) return false;
       if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
-      if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-      this.records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
-        connId: prev ? prev.connId || null : p.connId || null,
+      if (prev && epoch < (prev.epoch || 0)) return false;
+      // Explicit record, no spread of prev: every stored field is
+      // a validated local or the previous validated record's.
+      this.records.set(f.from, { from: f.from, bootId: f.bootId,
+        connId: prev ? prev.connId || null : connId,
         seq: prev ? prev.seq : 0,
         state: prev ? prev.state : 'unknown',
         ts: prev ? prev.ts : ts,
-        lastSeen: prev ? prev.lastSeen : ts, epoch: p.epoch || 0,
+        lastSeen: prev ? prev.lastSeen : ts, epoch,
         ttlMs: prev ? prev.ttlMs || 0 : 0,
         blockedReason: prev ? prev.blockedReason : null,
         queuePending: prev ? prev.queuePending : null,
         supervisor: prev ? prev.supervisor || null : null,
         peerBinding: prev ? prev.peerBinding ?? null : null,
-        endpoint: prev ? prev.endpoint : normalizeEndpoint(p.endpoint),
+        endpoint: prev ? prev.endpoint : endpoint,
         guardianSource: prev ? prev.guardianSource ?? null
-          : normalizeGuardianSource(p.guardianSource),
+          : guardianSource,
         health: prev ? prev.health || null : null,
-        presenceHeartbeatMs: prev ? prev.presenceHeartbeatMs : undefined,
+        presenceHeartbeatMs: prev ? prev.presenceHeartbeatMs
+          : presenceHeartbeatMs,
         lwtAt: ts, deadBoot: null });
       return true;
     }
-    if (prev && prev.bootId === p.bootId && p.seq <= prev.seq &&
+    if (prev && prev.bootId === f.bootId && f.seq <= prev.seq &&
         !(prev.lwtAt && ts > prev.ts)) return false;
     // Same boot, higher seq but older ts (clock step / delayed retained
     // copy): accepting it would regress lastSeen and could flip a live
     // member straight to offline. ts must not go backwards within a boot.
-    if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
-    if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
+    if (prev && prev.bootId === f.bootId && ts < prev.ts) return false;
+    if (prev && prev.bootId !== f.bootId && ts <= prev.ts) return false;
     // Epoch transition: once a current-epoch record exists, older-epoch
     // presence for that member is rejected (old topic cut over).
-    if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-    this.records.set(p.from, { from: p.from, bootId: p.bootId,
-      connId: p.connId || null, seq: p.seq,
-      state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
-      ttlMs: clampAgentTtlMs(p.ttlMs),
-      blockedReason: normalizeBlockedReason(p.state, p.blockedReason),
-      queuePending: normalizeQueuePending(p.queuePending),
-      supervisor: normalizeSupervisor(p.supervisor),
-      peerBinding: normalizePeerBinding(p.peerBinding),
-      endpoint: normalizeEndpoint(p.endpoint),
-      guardianSource: normalizeGuardianSource(p.guardianSource),
-      health: normalizeHealth(p.health),
-      presenceHeartbeatMs: p.presenceHeartbeatMs, lwtAt: null, deadBoot: null });
+    if (prev && epoch < (prev.epoch || 0)) return false;
+    this.records.set(f.from, { from: f.from, bootId: f.bootId,
+      connId, seq: f.seq,
+      state: f.state, ts, lastSeen: ts, epoch,
+      ttlMs, blockedReason, queuePending, supervisor, peerBinding,
+      endpoint, guardianSource, health,
+      presenceHeartbeatMs, lwtAt: null, deadBoot: null });
     return true;
+    } catch (e) { return false; }
   }
   // Roster leave: drop the presence record so a later rejoin's
   // fresh heartbeat (new boot, low seq) is not rejected against
@@ -591,6 +747,13 @@ class PresenceTracker {
   // separate record and are NOT touched here.
   forget(member) { return this.records.delete(member); }
   evaluate(member, now = Date.now()) {
+    // G38: evaluate never throws on a stored record — apply()
+    // stores only validated/normalized fields, and the reads
+    // below stay defensive (non-finite now falls back to the
+    // wall clock; an out-of-range stored presenceHeartbeatMs or
+    // lastSeen degrades to the default/null instead of throwing
+    // out of normalizePresenceHeartbeatMs/toISOString).
+    if (!Number.isFinite(now)) now = Date.now();
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
       degraded: false, degradedReason: null, endpoint: 'resident',
@@ -638,7 +801,10 @@ class PresenceTracker {
     // Stale threshold: presence interval + 3 sup heartbeats
     // (default 45s + 45s = 90s, aligned with suspectMs). Old peers
     // without the field fall back to the default interval.
-    const staleMs = normalizePresenceHeartbeatMs(r.presenceHeartbeatMs) +
+    const phb = Number.isInteger(r.presenceHeartbeatMs) &&
+      r.presenceHeartbeatMs >= 1000 && r.presenceHeartbeatMs <= 300000
+      ? r.presenceHeartbeatMs : DEFAULTS.heartbeatMs;
+    const staleMs = phb +
       3 * (sup && Number.isInteger(sup.heartbeatMs) && sup.heartbeatMs > 0
         ? Math.min(60000, Math.max(1000, sup.heartbeatMs)) : 15000);
     // A future updatedAt beyond clock tolerance (5s) must not mask
@@ -647,7 +813,8 @@ class PresenceTracker {
     const clockSkew = Number.isFinite(updated) && updated - now > 5000;
     return { id: member, presence, suspect, degraded, degradedReason,
       endpoint, health: r.health || null,
-      lastSeen: new Date(r.lastSeen).toISOString(),
+      lastSeen: Number.isFinite(r.lastSeen)
+        ? new Date(r.lastSeen).toISOString() : null,
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
       supervisor: sup,
@@ -671,10 +838,17 @@ class PresencePublisher {
     // — a publisher built on a malformed room/epoch/callback would
     // otherwise sign heartbeats peers reject. Omitted optional
     // fields keep their defaults; docs record this choice.
-    if (!isObj(opts))
+    // G38: snapshot each opts field once (destructuring read each
+    // once but let a throwing getter surface its original error);
+    // unreadable is a fixed TypeError naming the field.
+    if (shapeOf(opts) !== true)
       throw new TypeError('PresencePublisher opts must be an object');
     const { self, room, epoch, selfEd, queuePending, supervisor,
-      peerBinding, endpoint, guardianSource, health, heartbeatMs } = opts;
+      peerBinding, endpoint, guardianSource, health, heartbeatMs } =
+      snapshotFields(opts, ['self', 'room', 'epoch', 'selfEd',
+        'queuePending', 'supervisor', 'peerBinding', 'endpoint',
+        'guardianSource', 'health', 'heartbeatMs'],
+        'PresencePublisher opts');
     const callback = (name, v) => {
       if (v === undefined || v === null) return null;
       if (typeof v !== 'function')
@@ -713,7 +887,14 @@ class PresencePublisher {
       throw new Error('agent presence must be ready|working|blocked|transport-only');
     // Same strictness as signPresence: a whitespace-only reason must
     // fail here at set time, not silently kill heartbeats at payload().
-    const o = opts && typeof opts === 'object' ? opts : {};
+    // G38: snapshot opts once; a throwing getter is a fixed
+    // TypeError naming the field. Non-object opts (incl. null and
+    // arrays) keep the tolerant empty read; a revoked Proxy does not.
+    if (shapeOf(opts) === null)
+      throw new TypeError('setAgent opts unreadable');
+    const o = shapeOf(opts) === true
+      ? snapshotFields(opts, ['blockedReason', 'ttlMs'], 'setAgent opts')
+      : {};
     const blockedReason = normalizeBlockedReason(state, o.blockedReason);
     // ttlMs arrives straight from daemon IPC: non-finite/<=0 takes
     // the 5min default, over-cap clamps to 24h (batch G9) so the
