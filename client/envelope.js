@@ -11,12 +11,33 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DEFAULT_MAX_AGE_MS = 10 * 60 * 1000;
 const DEFAULT_FUTURE_SKEW_MS = 2 * 60 * 1000;
 
+// Direct-call window guards (batch G12): a NaN now/maxAgeMs/
+// futureSkewMs would make every comparison false and let stale
+// or future envelopes/ACKs through. opts non-object -> {}; now
+// non-finite -> Date.now(); maxAgeMs undefined -> default, 0
+// disables (kept), finite positive passes through, anything
+// else (NaN/Infinity/negative/non-numeric) -> default: illegal
+// is NOT disable. futureSkewMs finite >=0 passes, else default.
+function normWindowOpts(opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  return { o,
+    now: Number.isFinite(o.now) ? o.now : Date.now(),
+    maxAgeMs: o.maxAgeMs === undefined ? DEFAULT_MAX_AGE_MS
+      : o.maxAgeMs === 0 ? 0
+      : Number.isFinite(o.maxAgeMs) && o.maxAgeMs > 0
+        ? o.maxAgeMs : DEFAULT_MAX_AGE_MS,
+    futureSkewMs: Number.isFinite(o.futureSkewMs) && o.futureSkewMs >= 0
+      ? o.futureSkewMs : DEFAULT_FUTURE_SKEW_MS };
+}
+
 function validateEnvelope(d, opts = {}) {
-  const { peer, peers, now = Date.now(),
-    maxAgeMs = DEFAULT_MAX_AGE_MS,
-    futureSkewMs = DEFAULT_FUTURE_SKEW_MS } = opts;
+  const { o, now, maxAgeMs, futureSkewMs } = normWindowOpts(opts);
+  const { peer, peers } = o;
   if (!d || typeof d !== 'object' || Array.isArray(d)) return '信封不是 JSON 对象';
   if (typeof d.from !== 'string' || !d.from) return '信封缺少 from';
+  // peers undefined/[] = unrestricted; a non-array truthy peers
+  // (e.g. 'alice') fails closed instead of silently unrestricted.
+  if (peers && !Array.isArray(peers)) return '信封 peers 列表不合法';
   if (Array.isArray(peers) && peers.length && !peers.includes(d.from))
     return '信封 from 不在预期对方列表';
   if (peer && d.from !== peer) return '信封 from 不是预期对方';
@@ -44,8 +65,7 @@ function innerMaxAgeFromEnv(env = process.env) {
 // queued, so it must be recent (same window as the envelope).
 // Missing/invalid/stale/future ts -> not a countable ACK.
 function ackTsFresh(ts, opts = {}) {
-  const { now = Date.now(), maxAgeMs = DEFAULT_MAX_AGE_MS,
-    futureSkewMs = DEFAULT_FUTURE_SKEW_MS } = opts;
+  const { now, maxAgeMs, futureSkewMs } = normWindowOpts(opts);
   const t = Date.parse(ts);
   if (!Number.isFinite(t)) return false;
   if (t - now > futureSkewMs) return false;
