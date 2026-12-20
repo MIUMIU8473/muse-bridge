@@ -192,5 +192,19 @@ check('G25 guards: attempts/file/data/mode/warnUnlink log', () => {
     () => { throw new Error('log boom'); }); // must not throw
 });
 
+check('G33 warnUnlink getter/Symbol guards', () => {
+  const boom = () => { throw new Error('SECRET'); };
+  const lines = [];
+  warnUnlink('/x/tmp', Object.defineProperty({}, 'code', { get: boom }),
+    'tmp 文件', (m) => lines.push(m)); // must not throw
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('unknown') && !lines[0].includes('SECRET'), lines[0]);
+  warnUnlink(Symbol('f'), { code: 'EPERM' }, Symbol('l'),
+    (m) => lines.push(m));
+  assert.ok(lines[1].includes('<path>'), lines[1]);
+  warnUnlink('/x', { code: 'ENOENT' }, 'l', (m) => lines.push(m));
+  assert.strictEqual(lines.length, 2, 'ENOENT still silent');
+});
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`atomic-test: ${passed} passed`);
