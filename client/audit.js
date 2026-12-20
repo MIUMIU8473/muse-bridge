@@ -47,7 +47,7 @@ function parseRetentionDays(value) {
   const ok = (typeof value === 'number' && Number.isFinite(value) && value >= 0) ||
     (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim()));
   if (!ok)
-    throw new Error('auditRetentionDays must be a number >= 0');
+    throw new TypeError('auditRetentionDays must be a number >= 0');
   // Bounded: an unbounded retention defeats pruning entirely.
   return Math.min(Number(value), MAX_RETENTION_DAYS);
 }
@@ -61,12 +61,17 @@ function visibilityLabel(scope, ownerVisible) {
         ? '项目私聊 · ownerVisible 已开启（只对开启后的新消息生效，owner 可读；关闭后开启期间的消息仍可被 owner 解密）'
         : '项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）';
     case 'personal-private': return '个人私聊 · 永不含 owner（owner 不可读）';
-    default: throw new Error('unknown visibility scope');
+    default: throw new TypeError('unknown visibility scope');
   }
 }
 
 function defaultAuditFile(env = process.env) {
-  return env.MB_AUDIT_FILE ||
+  // Direct-call guard (batch G31): env non-object used to bare-throw
+  // reading MB_AUDIT_FILE; a non-string/empty override falls back to
+  // the default path instead of landing in fs calls.
+  const e = env && typeof env === 'object' && !Array.isArray(env)
+    ? env : {};
+  return (typeof e.MB_AUDIT_FILE === 'string' && e.MB_AUDIT_FILE) ||
     path.join(os.homedir(), '.muse-bridge', 'audit.jsonl');
 }
 

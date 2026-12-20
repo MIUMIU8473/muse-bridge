@@ -219,6 +219,8 @@ test('AckTracker: only encrypted signed inner ACKs resolve waiters', async () =>
 test('queue env config: disable, file path, retry defaults/overrides', () => {
   assert.equal(queueEnabled({}), true);
   assert.equal(queueEnabled({ MB_QUEUE: '0' }), false);
+  assert.equal(queueEnabled(null), true);
+  assert.equal(queueEnabled(42), true);
   assert.equal(openQueue({ MB_QUEUE: '0' }, keysDir), null);
   assert.equal(queueFileFromEnv({}, '/x/keys'), path.join('/x', 'outbox-queue.json'));
   assert.equal(queueFileFromEnv({ MB_QUEUE_FILE: '/y/q.json' }, '/x/keys'), '/y/q.json');

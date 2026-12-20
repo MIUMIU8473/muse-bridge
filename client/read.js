@@ -31,7 +31,9 @@ function readReceiptsEnabled(env = process.env) {
 function readFor(msg, self, ts) {
   const read_id = typeof msg === 'string' ? msg : msg && msg.id;
   if (!read_id || typeof read_id !== 'string')
-    throw new Error('read receipt needs the original message id');
+    throw new TypeError('read receipt needs the original message id');
+  if (typeof self !== 'string' || !self)
+    throw new TypeError('read receipt needs a self name');
   return { from: self, type: 'read', read_id, ts: ts || new Date().toISOString() };
 }
 
@@ -70,7 +72,12 @@ function readLogLine(from, readId, { approved, count } = {}) {
 // Pairwise read-receipt payload text for readId, bound (mid/mts) to
 // the receipt envelope's own id like an ACK. Caller wraps it in an
 // outer envelope {from:self, id, ts, text}.
-function pairwiseReadText({ keys, self, peer, readId, id, ts }) {
+function pairwiseReadText(opts) {
+  // Direct-call guard (batch G31): non-object opts used to bare-throw
+  // a destructuring message; fixed TypeError, ids never echoed.
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts))
+    throw new TypeError('pairwiseReadText needs an options object');
+  const { keys, self, peer, readId, id, ts } = opts;
   const envId = id || crypto.randomUUID();
   const when = ts || new Date().toISOString();
   const inner = JSON.stringify(readFor(readId, self, when));

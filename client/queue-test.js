@@ -355,6 +355,26 @@ try{
     assert.ok(q4.corruptBackup&&fs.existsSync(q4.corruptBackup));
     ok('queue enqueue id contract + attempts quarantine (G11)');
   }
+  // G31: malformed payload/opts rejected before any disk write;
+  // ack/drop/recordFailure malformed id returns null, head intact.
+  {
+    const f=path.join(dir,'g31.json'); const q=new OfflineQueue(f);
+    q.enqueue({text:'cipher-g31'},{id:'g31-1'});
+    const before=fs.readFileSync(f,'utf8');
+    for(const bad of [null,42,true,[],''])
+      assert.throws(()=>q.enqueue(bad),TypeError,String(bad));
+    for(const bad of [null,42,'x',[]])
+      assert.throws(()=>q.enqueue({text:'x'},bad),TypeError,String(bad));
+    assert.strictEqual(fs.readFileSync(f,'utf8'),before);
+    assert.strictEqual(q.size,1);
+    for(const bad of [null,42,{},[]]){
+      assert.strictEqual(q.ack(bad),null);
+      assert.strictEqual(q.drop(bad),null);
+      assert.strictEqual(q.recordFailure(bad),null);
+    }
+    assert.strictEqual(q.peek().id,'g31-1');
+    ok('G31 enqueue payload/opts guards, ack/drop/recordFailure null');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
-const { parseRetentionDays, visibilityLabel, createAuditLog } =
+const { parseRetentionDays, visibilityLabel, createAuditLog, defaultAuditFile } =
   require('./audit');
 
 let passed = 0;
@@ -242,6 +242,23 @@ check('G13: audit direct-construction + now guards', () => {
   assert.throws(() => log2.list(NOW), /log boom/);
   assert.strictEqual(fs.readFileSync(f, 'utf8'), damaged);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G31 audit guards: TypeError wording, env/file defaults', () => {
+  assert.throws(() => parseRetentionDays('x'), TypeError);
+  assert.throws(() => visibilityLabel('dm'), TypeError);
+  assert.throws(() => visibilityLabel(null), TypeError);
+  const dflt = defaultAuditFile({});
+  assert.strictEqual(defaultAuditFile(null), dflt);
+  assert.strictEqual(defaultAuditFile(42), dflt);
+  assert.strictEqual(defaultAuditFile({ MB_AUDIT_FILE: 42 }), dflt);
+  assert.strictEqual(defaultAuditFile({ MB_AUDIT_FILE: '/x/a.jsonl' }), '/x/a.jsonl');
+  const f = path.join(tmp, 'g31.jsonl');
+  assert.ok(createAuditLog(null));
+  assert.ok(createAuditLog(42));
+  assert.strictEqual(createAuditLog({ file: 42 }).file, dflt);
+  assert.ok(createAuditLog({ file: f, retentionDays: 30 }));
+  assert.throws(() => createAuditLog({ file: f, retentionDays: 'x' }), TypeError);
 });
 
 console.log(`audit-test: ${passed} passed`);

@@ -148,7 +148,19 @@ class OfflineQueue{
   // already queued is a no-op returning the existing item (idempotent,
   // matching reliability.js dedup); an id in dead letters is revived.
   // Throws an error with code QUEUE_FULL when the cap is reached.
-  enqueue(payload,{id}={}){
+  enqueue(payload,opts={}){
+    // Direct-call guards (batch G31): payload must be a non-empty
+    // string or a non-array object (production enqueues objects,
+    // tests strings); null/number/boolean/array/empty-string used
+    // to silently land on disk. opts non-object bare-threw on
+    // destructuring (null) or silently passed (42). Both guards run
+    // before _mutate: zero mutation, zero disk write on rejection.
+    if(!((typeof payload==='string'&&payload)||
+         (payload&&typeof payload==='object'&&!Array.isArray(payload))))
+      throw new TypeError('queue payload must be a non-empty string or an object');
+    if(!opts||typeof opts!=='object'||Array.isArray(opts))
+      throw new TypeError('queue enqueue options must be an object');
+    const {id}=opts;
     let serialized;
     try{ serialized=JSON.stringify(payload); }catch(e){ serialized=undefined; }
     if(serialized===undefined) throw new TypeError('payload must be JSON-serializable');
