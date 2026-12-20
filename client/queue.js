@@ -239,6 +239,64 @@ class OfflineQueue{
       return clone(item);
     });
   }
+  // G49: atomic multi-enqueue in ONE lock+load+persist: every entry
+  // is pre-validated and both caps are checked for the whole batch
+  // before any mutation, so a failure lands zero items (never a
+  // partial batch a caller might re-send direct and duplicate).
+  enqueueMany(entries){
+    if(!Array.isArray(entries)||!entries.length)
+      throw new TypeError('queue enqueueMany entries must be a non-empty array');
+    const prepared=entries.map((entry)=>{
+      let payload,id;
+      try{ payload=entry&&entry.payload; id=entry&&entry.id; }
+      catch{ throw new TypeError('queue enqueueMany entry unreadable'); }
+      let payloadOk=false;
+      try{ payloadOk=(typeof payload==='string'&&!!payload)||
+        (!!payload&&typeof payload==='object'&&!Array.isArray(payload)); }
+      catch{ payloadOk=false; }
+      if(!payloadOk)
+        throw new TypeError('queue payload must be a non-empty string or an object');
+      let serialized;
+      try{ serialized=JSON.stringify(payload); }catch{ serialized=undefined; }
+      if(serialized===undefined) throw new TypeError('payload must be JSON-serializable');
+      let reparsed;
+      try{ reparsed=JSON.parse(serialized); }catch{ reparsed=undefined; }
+      if(!((typeof reparsed==='string'&&reparsed)||
+           (reparsed&&typeof reparsed==='object'&&!Array.isArray(reparsed))))
+        throw new TypeError('queue payload must be a non-empty string or an object');
+      if(id!==undefined&&(typeof id!=='string'||!id))
+        throw new TypeError('queue id must be a non-empty string');
+      return {id:id===undefined?crypto.randomUUID():id,
+        payload:JSON.parse(serialized)};
+    });
+    const seen=new Set();
+    for(const e of prepared){
+      if(seen.has(e.id)) throw new TypeError('queue enqueueMany duplicate id');
+      seen.add(e.id);
+    }
+    return this._mutate(()=>{
+      const fresh=prepared.filter(e=>!this.items.some(i=>i.id===e.id));
+      if(this.items.length+fresh.length>this.max){
+        const err=new Error('offline queue full (max '+this.max+')');
+        err.code='QUEUE_FULL'; throw err;
+      }
+      const now=new Date().toISOString();
+      const newItems=fresh.map(e=>({id:e.id,payload:e.payload,attempts:0,
+        enqueuedAt:now,lastAttemptAt:null,nextRetryAt:null}));
+      const bytes=this.items.reduce((n,i)=>n+itemBytes(i),0)+
+        newItems.reduce((n,i)=>n+itemBytes(i),0);
+      if(bytes>this.maxBytes){
+        const err=new Error('offline queue full (bytes '+bytes+' > maxBytes '+this.maxBytes+')');
+        err.code='QUEUE_FULL'; throw err;
+      }
+      for(const item of newItems){
+        this.dead=this.dead.filter(i=>i.id!==item.id);
+        this.items.push(item);
+      }
+      if(newItems.length)this._persist();
+      return prepared.map(e=>clone(this.items.find(i=>i.id===e.id)));
+    });
+  }
   peek(){ this._load(); return this.items.length?clone(this.items[0]):null; }
   list(){ this._load(); return clone(this.items); }
   deadLetters(){ this._load(); return clone(this.dead); }

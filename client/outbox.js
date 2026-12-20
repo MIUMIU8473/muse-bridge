@@ -182,6 +182,34 @@ function enqueueMessage(queue, msg) {
     { from: snap.from, to: snap.to, text: snap.text }, { id: snap.id });
 }
 
+// G49: batch form of enqueueMessage — snapshot+validate ALL
+// messages first, then one atomic queue.enqueueMany, so send.js
+// never lands a partial batch it might re-send direct.
+function enqueueMessages(queue, msgs) {
+  if (!Array.isArray(msgs) || !msgs.length)
+    throw new TypeError('enqueueMessages: messages array required');
+  const entries = msgs.map((msg) => {
+    if (!safeIsObj(msg))
+      throw new TypeError('enqueueMessages: message object required');
+    const snap = snapshotFields(msg, ['id', 'from', 'to', 'text'],
+      'enqueueMessages message');
+    if (!isQueuedMessage(snap))
+      throw new TypeError(
+        'enqueueMessages: message must be a ciphertext envelope {from,to,text}');
+    if (snap.id !== undefined &&
+        (typeof snap.id !== 'string' || !snap.id))
+      throw new TypeError('enqueueMessages: id must be a non-empty string');
+    return { payload: { from: snap.from, to: snap.to, text: snap.text },
+      id: snap.id };
+  });
+  if (!queue || (typeof queue !== 'object' && typeof queue !== 'function'))
+    throw new TypeError('enqueueMessages: queue required');
+  const enqueueMany = readStrict(queue, 'enqueueMany', 'enqueueMessages queue');
+  if (typeof enqueueMany !== 'function')
+    throw new TypeError('enqueueMessages: queue required');
+  return enqueueMany.call(queue, entries);
+}
+
 // Tracks encrypted inner ACKs for in-flight sends. Only an ACK that
 // decrypts, verifies, and names the peer as its authenticated inner
 // `from` counts; a plaintext outer ACK is unauthenticated and ignored.
@@ -618,7 +646,7 @@ function makeSameErrorLogger(prefix, log = console.error) {
 }
 
 module.exports = {
-  AckTracker, flushQueue, enqueueMessage, isQueuedMessage, makePublish,
+  AckTracker, flushQueue, enqueueMessage, enqueueMessages, isQueuedMessage, makePublish,
   openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
   makeSameErrorLogger, queuePollMsFromEnv,
   DEFAULT_MAX_RETRIES,
