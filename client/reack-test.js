@@ -175,4 +175,91 @@ t('direct construction guards: window/capacity/log (G2)', () => {
   assert.strictEqual(g.allow('ack', ID, 'mua', APPR, 2000), false);
   assert.strictEqual(g.rate.size, 1);
 });
+
+t('G43 record state snapshot: unreadable zero-mutation, ===true, kind present strict', () => {
+  const g = new DuplicateGate();
+  g.record(ID, 'mua', 'a', { acked: true, kind: 'msg' });
+  g.record(ID2, 'mua', 'b', { read: true });
+  const order = [...g.delivered.keys()];
+  const revoked = Proxy.revocable({}, {}); revoked.revoke();
+  for (const bad of [null, 42, 'x', [], revoked.proxy,
+      { get acked() { throw new Error('pasted-secret'); } },
+      { acked: true, get kind() { throw new Error('pasted-secret'); } },
+      { kind: '' }, { kind: null }, { kind: 42 }, { kind: {} }]) {
+    assert.strictEqual(g.record(ID, 'mua', 'a', bad), false);
+    assert.deepStrictEqual([...g.delivered.keys()], order);
+  }
+  assert.deepStrictEqual(g.lookup(ID, 'mua', 'a'),
+    { acked: true, read: false, kind: 'msg' });
+  // Illegal present kind on a fresh key creates nothing.
+  assert.strictEqual(g.record(ID2, 'mua', 'c', { kind: '' }), false);
+  assert.strictEqual(g.lookup(ID2, 'mua', 'c'), null);
+  // acked/read truthy is not true; only === true upgrades.
+  const g2 = new DuplicateGate();
+  g2.record(ID, 'mua', 'a', { acked: 1, read: 'yes' });
+  assert.deepStrictEqual(g2.lookup(ID, 'mua', 'a'),
+    { acked: false, read: false, kind: 'msg' });
+  g2.record(ID, 'mua', 'a', { acked: true, read: {} });
+  assert.deepStrictEqual(g2.lookup(ID, 'mua', 'a'),
+    { acked: true, read: false, kind: 'msg' });
+  // Absent kind defaults msg; present valid kind kept, and a
+  // later valid kind never rewrites the recorded one.
+  g2.record(ID2, 'mua', 'd', { kind: 'group-key' });
+  assert.strictEqual(g2.lookup(ID2, 'mua', 'd').kind, 'group-key');
+  g2.record(ID2, 'mua', 'd', { kind: 'msg' });
+  assert.strictEqual(g2.lookup(ID2, 'mua', 'd').kind, 'group-key');
+  // Single snapshot: each state field read exactly once, the
+  // first (flipping) value is the one judged.
+  const reads = { acked: 0, read: 0, kind: 0 };
+  const flip = {
+    get acked() { return ++reads.acked === 1; },
+    get read() { reads.read++; return true; },
+    get kind() { return ++reads.kind === 1 ? 'msg' : 'group-key'; },
+  };
+  const g3 = new DuplicateGate();
+  assert.strictEqual(g3.record(ID, 'mua', 'a', flip), true);
+  assert.deepStrictEqual(reads, { acked: 1, read: 1, kind: 1 });
+  assert.deepStrictEqual(g3.lookup(ID, 'mua', 'a'),
+    { acked: true, read: true, kind: 'msg' });
+});
+t('G43 allow approved Set copy: includes/has/iterator hijack, alias, unreadable fail-closed', () => {
+  const g = new DuplicateGate();
+  const hijack = ['mua'];
+  hijack.includes = () => true;
+  hijack[Symbol.iterator] = function* () { yield 'mallory'; };
+  assert.strictEqual(g.allow('ack', ID, 'mallory', hijack, 0), false);
+  hijack.includes = () => false;
+  assert.strictEqual(g.allow('ack', ID, 'mua', hijack, 0), true);
+  const set = new Set(['mua', 42]);
+  set.has = () => true;
+  assert.strictEqual(g.allow('ack', ID, 'mallory', set, 0), false);
+  set.has = () => false;
+  assert.strictEqual(g.allow('read', ID, 'mua', set, 0), true);
+  // Alias: mutating an already-copied slot mid-copy cannot
+  // smuggle a new member into the judged copy.
+  const alias = ['mua', null];
+  Object.defineProperty(alias, '1', {
+    get() { alias[0] = 'mallory'; return 'x'; },
+  });
+  assert.strictEqual(g.allow('ack', ID2, 'mallory', alias, 0), false);
+  // Unreadable / wrong-shape approved fails closed, no record.
+  const revokedA = Proxy.revocable(['mua'], {}); revokedA.revoke();
+  const revokedS = Proxy.revocable(new Set(['mua']), {}); revokedS.revoke();
+  const throwing = ['mua'];
+  Object.defineProperty(throwing, '0', {
+    get() { throw new Error('pasted-secret'); },
+  });
+  const before = g.rate.size;
+  for (const bad of [revokedA.proxy, revokedS.proxy, throwing,
+      'mua', null, 42, { mua: true }])
+    assert.strictEqual(g.allow('ack', ID2, 'mua', bad, 0), false);
+  assert.strictEqual(g.rate.size, before);
+  // Constructor opts getter/revoked reads as defaults (G2/G43).
+  const boom = { get windowMs() { throw new Error('pasted-secret'); } };
+  assert.strictEqual(new DuplicateGate(boom).windowMs, 10000);
+  const revokedO = Proxy.revocable({}, {}); revokedO.revoke();
+  assert.strictEqual(new DuplicateGate(revokedO.proxy).windowMs, 10000);
+  assert.strictEqual(new FailureLogThrottle(revokedO.proxy).windowMs, 60000);
+});
+
 console.log(`reack-test: ${pass} passed`);

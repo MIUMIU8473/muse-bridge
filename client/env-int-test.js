@@ -194,9 +194,12 @@ t('envInt clamp exact bounds + zero-trap guard', () => {
 });
 
 t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, null), 5);
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, []), 5);
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, 'junk'), 5);
+  // G43 tightening: present non-object/array opts falls back
+  // wholesale; only absent opts reads as defaults.
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, null), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, []), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, 'junk'), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, undefined), 5);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: NaN }), 5);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, { max: NaN }), 5);
   assert.strictEqual(envInt({ X: '999999' }, 'X', 7,
@@ -209,7 +212,8 @@ t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
     { clampMin: 100, clampMax: 10 }), 5);
   assert.strictEqual(cliInt(42), null);
   assert.strictEqual(cliInt(null), null);
-  assert.strictEqual(cliInt('42', null), 42);
+  assert.strictEqual(cliInt('42', null), null); // G43 present opts
+  assert.strictEqual(cliInt('42', undefined), 42);
   assert.strictEqual(cliInt('42', { min: NaN, max: NaN }), 42);
   assert.strictEqual(envBool({}, 'X', 'yes'), false);
   assert.strictEqual(envBool({}, 'X', 1), false);
@@ -242,6 +246,73 @@ t('G32 guards: env/name/toString/opts getter fallback', () => {
   assert.strictEqual(cliInt('42', boom('min')), null);
   for (const badName of [42, null, undefined, '', {}, 'bad name'])
     assert.strictEqual(envBool({ X: '1' }, badName, false), false);
+});
+
+
+t('G43 allowZero ===true only, raw must be string, no String() coercion', () => {
+  const errs = []; const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    for (const [name, az] of [['MB_G43_AZ1', 1], ['MB_G43_AZ2', 'yes'],
+        ['MB_G43_AZ3', {}], ['MB_G43_AZ4', false]])
+      assert.strictEqual(envInt({ [name]: '0' }, name, 5000,
+        { clampMin: 250, clampMax: 300000, allowZero: az }), 5000, name);
+    assert.strictEqual(envInt({ MB_G43_AZ5: '0' }, 'MB_G43_AZ5', 5000,
+      { clampMin: 250, clampMax: 300000, allowZero: true }), 0);
+    // Present non-string raw warns + falls back; toString of an
+    // object raw is never called (no coercion into a literal).
+    let calls = 0;
+    const obj = { toString() { calls++; return '5'; } };
+    for (const [name, raw] of [['MB_G43_R1', 5], ['MB_G43_R2', true],
+        ['MB_G43_R3', null], ['MB_G43_R4', obj], ['MB_G43_R5', 0]])
+      assert.strictEqual(envInt({ [name]: raw }, name, 7), 7, name);
+    assert.strictEqual(calls, 0);
+    for (const f of ['MB_G43_R1', 'MB_G43_R4'])
+      assert.ok(errs.some(e => e.includes(f)), errs.join('\n'));
+    // envBool same口径: non-string present raw warns + default.
+    let bcalls = 0;
+    const bobj = { toString() { bcalls++; return '1'; } };
+    assert.strictEqual(envBool({ MB_G43_B1: 1 }, 'MB_G43_B1', false), false);
+    assert.strictEqual(envBool({ MB_G43_B2: true }, 'MB_G43_B2', false), false);
+    assert.strictEqual(envBool({ MB_G43_B3: bobj }, 'MB_G43_B3', false), false);
+    assert.strictEqual(bcalls, 0);
+    assert.ok(errs.some(e => e.includes('MB_G43_B3')), errs.join('\n'));
+  } finally { console.error = orig; }
+});
+
+t('G43 opts shape revoked-safe present fallback, snapshot once, fallback finite', () => {
+  const revoked = Proxy.revocable({}, {}); revoked.revoke();
+  for (const bad of [null, [], 'junk', 42, true, revoked.proxy,
+      () => {}]) {
+    assert.strictEqual(envInt({ X: '5' }, 'X', 7, bad), 7);
+    assert.strictEqual(cliInt('42', bad), null);
+  }
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, undefined), 5);
+  assert.strictEqual(cliInt('42', undefined), 42);
+  // Each named opts field read exactly once; first value judged.
+  const reads = {};
+  const opts = {};
+  for (const f of ['min', 'max', 'clampMin', 'clampMax', 'allowZero'])
+    Object.defineProperty(opts, f, {
+      get() { reads[f] = (reads[f] || 0) + 1; return undefined; },
+    });
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, opts), 5);
+  assert.deepStrictEqual(reads,
+    { min: 1, max: 1, clampMin: 1, clampMax: 1, allowZero: 1 });
+  // Fallback must be a finite number: fixed TypeError, the
+  // value never echoed and its toString never called.
+  let calls = 0;
+  const secret = { toString() { calls++; return 'pasted-secret'; } };
+  for (const bad of ['7', NaN, Infinity, -Infinity, null, undefined,
+      secret, Symbol('x'), 7n])
+    assert.throws(() => envInt({}, 'X', bad),
+      e => e instanceof TypeError &&
+        e.message === 'envInt fallback must be a finite number' &&
+        !e.message.includes('pasted-secret'));
+  assert.strictEqual(calls, 0);
+  // A finite fallback is returned as-is when unset.
+  assert.strictEqual(envInt({}, 'X', -1.5), -1.5);
+  assert.strictEqual(envInt({}, 'X', 0), 0);
 });
 
 console.log(`env-int-test: ${pass} passed`);

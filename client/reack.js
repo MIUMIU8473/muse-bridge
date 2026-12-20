@@ -77,13 +77,69 @@ function guardMaxEntries(value) {
   return Number.isInteger(value) && value > 0
     ? Math.min(value, REACK_MAX_ENTRIES) : REACK_MAX_ENTRIES;
 }
-function optsObject(opts) {
-  return opts && typeof opts === 'object' ? opts : {};
+// G43 getter/snapshot guards: record() snapshots its state
+// {acked, read, kind} exactly once at entry, before any map
+// mutation; a non-object/array/revoked state or a throwing
+// getter returns false with the delivered map untouched (LRU
+// order included). acked/read count only when strictly ===
+// true, and a present kind must be a non-empty string — only
+// an absent (undefined) kind defaults to 'msg', an illegal
+// present kind never downgrades. allow() judges membership
+// from an internal Set copy holding strings only, so a
+// hijacked includes/has/iterator or later alias mutation of
+// the caller's list cannot forge approval; an unreadable
+// approved list (revoked, throwing element) fails closed.
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
+const isPlainObj = (v) => {
+  try { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  catch { return false; } // revoked proxy: shape unreadable
+};
+const APPROVED_COPY_MAX = 100000;
+function approvedSetCopy(approved) {
+  const out = new Set();
+  try {
+    if (Array.isArray(approved)) {
+      // Index copy: never the caller's includes/iterator.
+      const len = approved.length;
+      if (!Number.isSafeInteger(len) || len < 0 ||
+          len > APPROVED_COPY_MAX) return null;
+      for (let i = 0; i < len; i++) {
+        const r = safeRead(approved, i);
+        if (!r.ok) return null;
+        if (typeof r.value === 'string') out.add(r.value);
+      }
+      return out;
+    }
+    if (approved instanceof Set) {
+      // Intrinsic iterator: never the caller's has/values.
+      let n = 0;
+      for (const v of Set.prototype.values.call(approved)) {
+        if (++n > APPROVED_COPY_MAX) return null;
+        if (typeof v === 'string') out.add(v);
+      }
+      return out;
+    }
+  } catch { return null; } // revoked / unreadable: fail closed
+  return null;
+}
+function snapshotOpts(opts, fields) {
+  // Constructor opts keep G2 per-field fallback: a non-object
+  // or revoked opts, or an unreadable field, reads as absent.
+  const out = {};
+  if (!opts || typeof opts !== 'object') return out;
+  for (const f of fields) {
+    const r = safeRead(opts, f);
+    out[f] = r.ok ? r.value : undefined;
+  }
+  return out;
 }
 
 class DuplicateGate {
   constructor(opts = {}) {
-    const o = optsObject(opts);
+    const o = snapshotOpts(opts, ['windowMs', 'maxEntries']);
     this.windowMs = guardWindowMs(o.windowMs, REACK_WINDOW_MS);
     this.maxEntries = guardMaxEntries(o.maxEntries);
     this.rate = new Map();      // kind|id|from -> last reply ms
@@ -93,9 +149,8 @@ class DuplicateGate {
     const nid = normId(id);
     if (!nid || (kind !== 'ack' && kind !== 'read')) return false;
     if (typeof from !== 'string' || !from) return false;
-    const ok = approved instanceof Set ? approved.has(from)
-      : Array.isArray(approved) && approved.includes(from);
-    if (!ok) return false;
+    const members = approvedSetCopy(approved);
+    if (!members || !members.has(from)) return false;
     const key = kind + '|' + nid + '|' + from;
     const last = this.rate.get(key);
     if (last !== undefined && now - last < this.windowMs) return false;
@@ -108,15 +163,27 @@ class DuplicateGate {
     return true;
   }
   record(id, from, text, state = {}) {
+    // G43: snapshot state once at entry; every field is read
+    // before the delivered map is touched, so an unreadable
+    // state is a zero-mutation false.
+    if (!isPlainObj(state)) return false;
+    const ackedR = safeRead(state, 'acked');
+    const readR = safeRead(state, 'read');
+    const kindR = safeRead(state, 'kind');
+    if (!ackedR.ok || !readR.ok || !kindR.ok) return false;
+    if (kindR.value !== undefined &&
+        (typeof kindR.value !== 'string' || !kindR.value))
+      return false;
     const nid = normId(id), digest = digestText(text);
     if (!nid || !digest || typeof from !== 'string' || !from) return false;
     const key = nid + '|' + from + '|' + digest;
     const prev = this.delivered.get(key);
     this.delivered.delete(key); // LRU refresh
     this.delivered.set(key, {
-      acked: !!(prev && prev.acked) || !!state.acked,
-      read: !!(prev && prev.read) || !!state.read,
-      kind: (prev && prev.kind) || state.kind || 'msg',
+      acked: (prev && prev.acked === true) || ackedR.value === true,
+      read: (prev && prev.read === true) || readR.value === true,
+      kind: (prev && prev.kind) ||
+        (kindR.value === undefined ? 'msg' : kindR.value),
       origId: (prev && prev.origId) || id,
     });
     evictOldest(this.delivered, this.maxEntries);
@@ -136,7 +203,7 @@ class DuplicateGate {
 
 class FailureLogThrottle {
   constructor(opts = {}) {
-    const o = optsObject(opts);
+    const o = snapshotOpts(opts, ['windowMs', 'maxKeys', 'log']);
     this.windowMs = guardWindowMs(o.windowMs, FAILURE_LOG_WINDOW_MS);
     this.maxKeys = guardMaxEntries(o.maxKeys);
     // A non-function log would throw on first report/reset.
