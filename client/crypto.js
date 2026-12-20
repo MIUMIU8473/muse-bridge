@@ -112,15 +112,24 @@ function loadKeysMulti(dir,self,peers){
 function keysForPeer(keys,peer){
   // Malformed/reserved peer: return keys unchanged, never read the
   // prototype chain (peer='__proto__' must not yield Object.prototype).
-  // G37: peers/entry/spread getter throw also returns keys unchanged;
-  // downstream requireKeys then throws its fixed error.
+  // G37补正: getter throw is a fixed TypeError (returning keys would
+  // silently route to the default peer); peers/entry snapshot once,
+  // view built from known fields only, never spread all fields.
   if(typeof peer!=='string'||RESERVED_NAMES.has(peer))return keys;
-  const peersR=keys&&typeof keys==='object'?safeRead(keys,'peers'):{ok:false};
-  if(peersR.ok&&isObj(peersR.value)&&
+  const peersR=keys&&typeof keys==='object'?safeRead(keys,'peers'):{ok:true,value:undefined};
+  if(!peersR.ok)throw new TypeError('keys.peers unreadable');
+  if(isObj(peersR.value)&&
      Object.prototype.hasOwnProperty.call(peersR.value,peer)){
     const entryR=safeRead(peersR.value,peer);
-    if(entryR.ok&&entryR.value){
-      try{return {...keys,peer:entryR.value}}catch{return keys}
+    if(!entryR.ok)throw new TypeError('keys.peers entry unreadable');
+    if(entryR.value){
+      const view={peers:peersR.value,peer:entryR.value};
+      for(const f of ['selfX','selfEd']){
+        const r=safeRead(keys,f);
+        if(!r.ok)throw new TypeError('keys.'+f+' unreadable');
+        if(r.value!==undefined)view[f]=r.value;
+      }
+      return view;
     }
   }
   return keys;

@@ -532,11 +532,11 @@ test('G37 crypto binding getters fail closed / current unchanged', () => {
     null);
   // keysForPeer getter/spread throw -> keys unchanged.
   const k1 = Object.defineProperty({ selfEd: 'x' }, 'peers', boom());
-  assert.equal(keysForPeer(k1, 'b'), k1);
+  assert.throws(() => keysForPeer(k1, 'b'), TypeError);
   const k2 = { peers: { b: { x25519: 'k' } } };
   Object.defineProperty(k2, 'selfEd',
     { enumerable: true, get() { throw new Error('boom-secret'); } });
-  assert.equal(keysForPeer(k2, 'b'), k2);
+  assert.throws(() => keysForPeer(k2, 'b'), TypeError);
   // 定版校准: payload non-object, meta, snapshot judgment.
   assert.throws(() => checkBinding('x', {}), TypeError);
   assert.throws(() => checkBinding(42, {}), TypeError);
