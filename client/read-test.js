@@ -344,6 +344,25 @@ test('G12: envelope/read/checkBinding direct-call guards', () => {
     { maxAgeMs: 60000, now: NaN }), /replay window/);
 });
 
+test('G31 guards: pairwiseReadText/readFor TypeError, env/tracker/envelope defaults', () => {
+  for (const bad of [null, 42, 'x', []])
+    assert.throws(() => pairwiseReadText(bad),
+      e => e instanceof TypeError && /options object/.test(e.message));
+  assert.throws(() => readFor({}, 'b'), TypeError);
+  assert.throws(() => readFor('y', null), TypeError);
+  assert.throws(() => readFor('y', ''), TypeError);
+  assert.equal(readReceiptsEnabled(null), true);
+  assert.equal(readReceiptsEnabled(42), true);
+  const t = new ReadTracker(null, null);
+  assert.equal(t.status('x').total, 0);
+  assert.equal(t.record('b', 'not-a-uuid').readCount, 0);
+  const { ackTsFresh, validateEnvelope } = require('./envelope');
+  assert.equal(ackTsFresh(null, null), false);
+  assert.equal(ackTsFresh(new Date().toISOString(), null), true);
+  assert.ok(validateEnvelope(null, null));
+  assert.ok(validateEnvelope({ from: 'a' }, 42));
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
