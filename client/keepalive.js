@@ -16,10 +16,22 @@
 
 const { envInt } = require('./env-int');
 const { brokerErrLabel } = require('./broker');
+// G30: a hostile err getter must read as 'unknown', not throw
+// into the disconnect handler (broker.js itself is a later batch).
+function safeErrLabel(err) {
+  try { return brokerErrLabel(err); } catch (e) { return 'unknown'; }
+}
 const BROKER_RECONNECT_STEPS_MS = [1000, 2000, 5000, 10000, 20000, 30000];
 const DEGRADED_STEPS = [1, 2, 5]; // × degradedBackoffMs → 60/120/300 s
 
 function supervisorConfigFromEnv(env = process.env) {
+  // G30: a hostile env getter must not throw into startup; the
+  // whole config falls back to defaults (envInt itself is the
+  // shared layer, left for its own batch).
+  try { return supervisorConfigFromEnvInner(env); }
+  catch (e) { return supervisorConfigFromEnvInner({}); }
+}
+function supervisorConfigFromEnvInner(env) {
   const int = (name, d, min = 0) => envInt(env, name, d, { min });
   return {
     // Legacy name kept: consecutive restarts before degraded (was
@@ -91,14 +103,42 @@ function restartDelayMs(n, cfg) {
   return Math.min(cfg.maxBackoffMs, cfg.backoffMs * 2 ** (n - 1));
 }
 
+// Judgment-surface guards (batch G30): malformed count/cfg read
+// as not-degraded / the default threshold instead of throwing
+// into the supervisor loop or coercing ('9' >= 5). A well-formed
+// cfg (incl. threshold 0, env min 0) is used unchanged.
+function degradedThresholdOf(cfg) {
+  let v;
+  try {
+    v = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+      ? cfg.degradedThreshold : undefined;
+  } catch (e) { v = undefined; } // hostile getter: default, no throw
+  return Number.isInteger(v) && v >= 0
+    ? v : supervisorConfigFromEnv({}).degradedThreshold;
+}
+
 function isDegraded(consecutiveRestarts, cfg) {
-  return consecutiveRestarts >= cfg.degradedThreshold;
+  if (!Number.isInteger(consecutiveRestarts) ||
+      consecutiveRestarts < 0) return false;
+  return consecutiveRestarts >= degradedThresholdOf(cfg);
 }
 
 function degradedReasonFor(consecutiveRestarts, lastExit, cfg) {
   if (!isDegraded(consecutiveRestarts, cfg)) return null;
-  const exit = lastExit
-    ? ' lastExit=' + (lastExit.signal || ('code ' + lastExit.code)) : '';
+  // lastExit is state-file shaped; only a well-formed signal name
+  // or integer code is spliced in — never 'code undefined' and
+  // never an arbitrary object's string form (no echo).
+  let exit = '';
+  try {
+    if (lastExit && typeof lastExit === 'object' &&
+        !Array.isArray(lastExit)) {
+      if (typeof lastExit.signal === 'string' &&
+          /^[A-Z][A-Z0-9]*$/.test(lastExit.signal))
+        exit = ' lastExit=' + lastExit.signal;
+      else if (Number.isInteger(lastExit.code))
+        exit = ' lastExit=code ' + lastExit.code;
+    }
+  } catch (e) { exit = ''; }
   return 'crash-loop: ' + consecutiveRestarts +
     ' consecutive restarts, slow-retrying (never gives up);' + exit;
 }
@@ -113,22 +153,33 @@ function brokerReconnectDelayMs(n, opts = {}) {
   // would fire immediately or never). Illegal values fall back to
   // the defaults; unitMs is capped like brokerConfigFromEnv.
   if (!opts || typeof opts !== 'object') opts = {};
-  const unitMs = Number.isFinite(opts.unitMs) && opts.unitMs > 0
-    ? Math.min(opts.unitMs, 60000) : 1000;
+  // G30: hostile getters / a throwing rng fall back like any
+  // other malformed opts instead of throwing into the reconnect
+  // timer.
+  const field = (name) => { try { return opts[name]; }
+    catch (e) { return undefined; } };
+  const unitRaw = field('unitMs');
+  const rngFn = typeof field('rng') === 'function' ? field('rng') : null;
+  const jitterOff = field('jitter') === false;
+  const unitMs = Number.isFinite(unitRaw) && unitRaw > 0
+    ? Math.min(unitRaw, 60000) : 1000;
   const attempt = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 1;
   const idx = Math.min(attempt, BROKER_RECONNECT_STEPS_MS.length) - 1;
   const base = (BROKER_RECONNECT_STEPS_MS[idx] / 1000) * unitMs;
-  const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
-  let r = opts.jitter === false ? 0.5 : rng();
+  const rng = rngFn || Math.random;
+  let r;
+  try { r = jitterOff ? 0.5 : rng(); } catch (e) { r = 0.5; }
   if (!Number.isFinite(r)) r = 0.5; // broken rng: no jitter, not NaN
   r = Math.min(1, Math.max(0, r));
-  const jitter = opts.jitter === false ? 0 : (r * 0.4 - 0.2);
+  const jitter = jitterOff ? 0 : (r * 0.4 - 0.2);
   return Math.round(base * (1 + jitter));
 }
 
 function brokerConfigFromEnv(env = process.env) {
-  return { unitMs: envInt(env, 'MB_BROKER_RECONNECT_UNIT_MS', 1000,
-    { min: 1, clampMin: 50, clampMax: 60000 }) };
+  try {
+    return { unitMs: envInt(env, 'MB_BROKER_RECONNECT_UNIT_MS', 1000,
+      { min: 1, clampMin: 50, clampMax: 60000 }) };
+  } catch (e) { return { unitMs: 1000 }; } // hostile env getter (G30)
 }
 
 // Split health, wall + monotonic clocks. brokerConnected and
@@ -140,22 +191,33 @@ class HealthTracker {
     // non-function clocks fall back to the defaults instead of
     // throwing on first use; endpoint must be a non-empty string.
     if (!opts || typeof opts !== 'object') opts = {};
+    // G30: hostile opts getters read as absent fields.
+    const field = (name) => { try { return opts[name]; }
+      catch (e) { return undefined; } };
     // Wrap injected clocks too: a function returning NaN/non-finite
     // would make snapshot() throw (Invalid time value), so fall
     // back to the default clock for that call. Legal fake clocks
-    // (tests) pass through unchanged.
-    const nowFn = typeof opts.now === 'function' ? opts.now : null;
+    // (tests) pass through unchanged. G30: a throwing clock, or a
+    // finite time outside Date range, falls back the same way.
+    const nowFn = typeof field('now') === 'function' ? field('now') : null;
     this.now = () => {
-      const t = nowFn ? nowFn() : Date.now();
-      return Number.isFinite(t) ? t : Date.now();
+      let t;
+      try { t = nowFn ? nowFn() : Date.now(); }
+      catch (e) { t = NaN; }
+      return Number.isFinite(t) && Math.abs(t) <= 8.64e15
+        ? t : Date.now();
     };
-    const monoFn = typeof opts.mono === 'function' ? opts.mono : null;
+    const monoFn = typeof field('mono') === 'function'
+      ? field('mono') : null;
     this.mono = () => {
-      const t = monoFn ? monoFn() : Math.round(performance.now());
+      let t;
+      try { t = monoFn ? monoFn() : Math.round(performance.now()); }
+      catch (e) { t = NaN; }
       return Number.isFinite(t) ? t : Math.round(performance.now());
     };
-    this.endpoint = typeof opts.endpoint === 'string' && opts.endpoint
-      ? opts.endpoint : 'resident';
+    this.endpoint = typeof field('endpoint') === 'string' &&
+        field('endpoint')
+      ? field('endpoint') : 'resident';
     const t = this.now();
     this.brokerConnected = false;
     this.subscribed = false;
@@ -176,10 +238,10 @@ class HealthTracker {
     // Cumulative observability (2026-12-19 audit): seeded from the
     // supervisor state file so counts survive daemon restarts.
     // Startup time before the first subscribe is not an outage.
-    this.disconnectCount = Number.isInteger(opts.disconnectCount) &&
-      opts.disconnectCount >= 0 ? opts.disconnectCount : 0;
-    this.totalOutageMs = Number.isInteger(opts.totalOutageMs) &&
-      opts.totalOutageMs >= 0 ? opts.totalOutageMs : 0;
+    this.disconnectCount = Number.isInteger(field('disconnectCount')) &&
+      field('disconnectCount') >= 0 ? field('disconnectCount') : 0;
+    this.totalOutageMs = Number.isInteger(field('totalOutageMs')) &&
+      field('totalOutageMs') >= 0 ? field('totalOutageMs') : 0;
     this._outagePending = false;
   }
   onBrokerConnected() {
@@ -208,7 +270,7 @@ class HealthTracker {
   onDisconnected(err) {
     if (!this.brokerConnected && !this.subscribed &&
         this.disconnectedSince !== null) {
-      if (err) this.lastError = brokerErrLabel(err);
+      if (err) this.lastError = safeErrLabel(err);
       return;
     }
     this.brokerConnected = false;
@@ -218,7 +280,7 @@ class HealthTracker {
     this.disconnectedSince = this.now();
     this.disconnectCount++;
     this._outagePending = true;
-    if (err) this.lastError = brokerErrLabel(err);
+    if (err) this.lastError = safeErrLabel(err);
   }
   onReconnectAttempt() {
     this.reconnectAttempts++;
@@ -276,14 +338,21 @@ class StableHealthGate {
       ? stableMs : 120000;
     const monoFn = typeof mono === 'function' ? mono : null;
     this.mono = () => {
-      const t = monoFn ? monoFn() : performance.now();
+      let t;
+      try { t = monoFn ? monoFn() : performance.now(); }
+      catch (e) { t = NaN; } // throwing mono: default clock (G30)
       return Number.isFinite(t) ? t : performance.now();
     };
     this.sinceMono = null;
     this.fired = false;
   }
   observe(health) {
-    if (!health || !health.brokerConnected || !health.subscribed) {
+    let healthy = false;
+    try {
+      healthy = !!health && typeof health === 'object' &&
+        !!health.brokerConnected && !!health.subscribed;
+    } catch (e) { healthy = false; } // hostile getter (G30)
+    if (!healthy) {
       this.sinceMono = null;
       this.fired = false;
       return false;
@@ -305,17 +374,50 @@ class StableHealthGate {
 // still advancing (real broker outage), disabled (watchdogMs 0),
 // or missing health all return fire:false — a null health is the
 // supervisor's separate IPC-unreachable tracking, not this check.
+// Watchdog cfg normalization (batch G30): a malformed cfg reads
+// as disabled (the pre-G30 shape, locked — never silently enable
+// a kill switch from a broken config), a malformed stale bound
+// falls back to the 60 s default, and a non-finite clock never
+// fires (NaN comparisons previously fell through to fire:true
+// with a 'NaNms' reason).
+function watchdogCfgOf(cfg) {
+  let watchdogMs, staleMs;
+  try {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg))
+      return null;
+    watchdogMs = cfg.watchdogMs;
+    staleMs = cfg.watchdogAttemptStaleMs;
+  } catch (e) { return null; }
+  if (!Number.isFinite(watchdogMs) || watchdogMs <= 0) return null;
+  return { watchdogMs,
+    watchdogAttemptStaleMs: Number.isFinite(staleMs) && staleMs >= 0
+      ? staleMs
+      : supervisorConfigFromEnv({}).watchdogAttemptStaleMs };
+}
+
 function watchdogDecision(health, nowMs, cfg) {
   const no = (reason) => ({ fire: false, reason });
-  if (!cfg || !(cfg.watchdogMs > 0)) return no('disabled');
-  if (!health) return no('no-health');
-  if (health.brokerConnected && health.subscribed) return no('healthy');
-  const since = Date.parse(health.disconnectedSince || '');
+  cfg = watchdogCfgOf(cfg);
+  if (!cfg) return no('disabled');
+  if (!Number.isFinite(nowMs)) return no('no-clock');
+  if (!health || typeof health !== 'object' || Array.isArray(health))
+    return no('no-health');
+  // G30: hostile health getters read as no-health, never throw
+  // into the supervisor loop and never fire on unreadable state.
+  let connected, subscribed, disconnectedSince, attemptAts;
+  try {
+    connected = health.brokerConnected;
+    subscribed = health.subscribed;
+    disconnectedSince = health.disconnectedSince;
+    attemptAts = [health.lastReconnectAttemptAt,
+      health.lastSubscribeRetryAt];
+  } catch (e) { return no('no-health'); }
+  if (connected && subscribed) return no('healthy');
+  const since = Date.parse(disconnectedSince || '');
   if (!Number.isFinite(since)) return no('no-disconnected-since');
   const unhealthyMs = nowMs - since;
   if (unhealthyMs < cfg.watchdogMs) return no('within-watchdog-window');
-  const attempts = [health.lastReconnectAttemptAt,
-    health.lastSubscribeRetryAt]
+  const attempts = attemptAts
     .map((t) => Date.parse(t || ''))
     .filter(Number.isFinite);
   const lastAttempt = attempts.length ? Math.max(...attempts) : null;
@@ -338,8 +440,9 @@ function watchdogDecision(health, nowMs, cfg) {
 // is 2 s here — the loop is already dead, unlike the
 // attempt-frozen shape above which keeps 5 s for clean exit.
 function ipcWatchdogDecision(nullSinceMs, nowMs, cfg) {
-  if (!cfg || !(cfg.watchdogMs > 0) || nullSinceMs === null ||
-      nullSinceMs === undefined) {
+  cfg = watchdogCfgOf(cfg);
+  if (!cfg || !Number.isFinite(nullSinceMs) ||
+      !Number.isFinite(nowMs)) {
     return { fire: false, reason: 'ipc-reachable-or-disabled' };
   }
   const unreachableMs = nowMs - nullSinceMs;
