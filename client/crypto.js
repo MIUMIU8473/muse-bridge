@@ -12,12 +12,25 @@ function checkName(n){
     throw new Error('invalid member name');
   return n}
 function requireDir(dir){if(typeof dir!=='string'||!dir)throw new TypeError('keys dir must be a non-empty string')}
+// G40: validate-and-snapshot in one pass. Each path segment is read
+// exactly once and the returned snapshot is what callers must use, so
+// a getter that swaps keys.peer.x25519/selfEd/selfX after validation
+// (or throws) can never redirect the operation or echo its error.
 function requireKeys(keys,fields){
-  if(!isObj(keys))throw new TypeError('keys must be an object');
+  if(!safeIsObj(keys))throw new TypeError('keys must be an object');
+  const snap={};
   for(const f of fields){
-    const v=f.split('.').reduce((o,k)=>isObj(o)?o[k]:undefined,keys);
+    let o=keys,v;
+    for(const k of f.split('.')){
+      if(!safeIsObj(o)){v=undefined;break}
+      const r=safeRead(o,k);
+      if(!r.ok)throw new TypeError('keys.'+f+' unreadable');
+      v=r.value;o=v;
+    }
     if(typeof v!=='string'||!v)throw new TypeError('keys.'+f+' must be a non-empty string');
+    snap[f]=v;
   }
+  return snap;
 }
 // Canonical base64 only: Buffer.from(s,'base64') silently ignores
 // whitespace/illegal chars, accepts missing/excess padding, urlsafe
@@ -83,9 +96,20 @@ function loadKeys(dir,self,peer){
 // ACK/read receipts are encrypted back to that sender. MB_PEER stays
 // the default outbound target.
 function peersFromEnv(env=process.env){
-  if(!isObj(env))throw new TypeError('peersFromEnv env must be an object');
+  // G40: non-object/revoked env and unreadable MB_PEERS/MB_PEER fail
+  // closed with fixed wording; an unreadable MB_PEERS must never
+  // silently downgrade to MB_PEER or the 'miumiu' default. A present
+  // but non-string/empty value keeps the existing fallback chain.
+  if(!safeIsObj(env))throw new TypeError('peersFromEnv env must be an object');
   const pick=v=>typeof v==='string'&&v?v:null;
-  const raw=pick(env.MB_PEERS)||pick(env.MB_PEER)||'miumiu';
+  const peersR=safeRead(env,'MB_PEERS');
+  if(!peersR.ok)throw new TypeError('peersFromEnv env unreadable');
+  let raw=pick(peersR.value);
+  if(!raw){
+    const peerR=safeRead(env,'MB_PEER');
+    if(!peerR.ok)throw new TypeError('peersFromEnv env unreadable');
+    raw=pick(peerR.value)||'miumiu';
+  }
   const peers=[...new Set(raw.split(',').map(s=>s.trim()).filter(Boolean))];
   if(!peers.length)throw new Error('MB_PEERS/MB_PEER is empty');
   peers.forEach(checkName);
@@ -118,19 +142,37 @@ function keysForPeer(keys,peer){
   if(typeof peer!=='string'||RESERVED_NAMES.has(peer))return keys;
   const peersR=keys&&typeof keys==='object'?safeRead(keys,'peers'):{ok:true,value:undefined};
   if(!peersR.ok)throw new TypeError('keys.peers unreadable');
-  if(isObj(peersR.value)&&
-     Object.prototype.hasOwnProperty.call(peersR.value,peer)){
+  // G40: peers absent (undefined, single-peer mode) returns keys;
+  // peers present but not a readable object (revoked proxy, null,
+  // array, ...) fails closed instead of routing to the default peer.
+  if(peersR.value===undefined)return keys;
+  if(!safeIsObj(peersR.value))throw new TypeError('keys.peers must be an object');
+  let own;
+  try{own=Object.prototype.hasOwnProperty.call(peersR.value,peer)}
+  catch{throw new TypeError('keys.peers unreadable')}
+  if(own){
     const entryR=safeRead(peersR.value,peer);
     if(!entryR.ok)throw new TypeError('keys.peers entry unreadable');
-    if(entryR.value){
-      const view={peers:peersR.value,peer:entryR.value};
-      for(const f of ['selfX','selfEd']){
-        const r=safeRead(keys,f);
-        if(!r.ok)throw new TypeError('keys.'+f+' unreadable');
-        if(r.value!==undefined)view[f]=r.value;
-      }
-      return view;
+    // G40: an own entry that is falsy/non-object is a broken
+    // multi-peer config, never a silent fallback to the default peer.
+    if(!safeIsObj(entryR.value))
+      throw new TypeError('keys.peers entry must be an object');
+    // G40定版②: view.peer is a snapshot of the entry's known fields,
+    // each read once; later entry mutation/getter flips cannot
+    // redirect the bound peer keys.
+    const peerSnap={};
+    for(const f of ['x25519','ed25519','from']){
+      const r=safeRead(entryR.value,f);
+      if(!r.ok)throw new TypeError('keys.peers entry unreadable');
+      if(r.value!==undefined)peerSnap[f]=r.value;
     }
+    const view={peers:peersR.value,peer:peerSnap};
+    for(const f of ['selfX','selfEd']){
+      const r=safeRead(keys,f);
+      if(!r.ok)throw new TypeError('keys.'+f+' unreadable');
+      if(r.value!==undefined)view[f]=r.value;
+    }
+    return view;
   }
   return keys;
 }
@@ -142,7 +184,7 @@ function binding(meta){
   // G37: undefined/null = no binding; other non-object is a caller
   // bug, never silently downgrade. id/ts snapshot once.
   if(meta===undefined||meta===null)return {};
-  if(!isObj(meta))throw new TypeError('meta must be an object');
+  if(!safeIsObj(meta))throw new TypeError('meta must be an object');
   const idR=safeRead(meta,'id'),tsR=safeRead(meta,'ts');
   if(!idR.ok)throw new TypeError('meta.id must be a string');
   if(!tsR.ok)throw new TypeError('meta.ts must be a string');
@@ -160,12 +202,18 @@ function checkBinding(payload,opts={}){
   // missing/invalid and walks the existing fixed errors, original
   // error never echoed. Unreadable requireBinding/expectId fail
   // closed (missing/mismatch), unreadable now falls back.
-  if(!isObj(payload))throw new TypeError('payload must be an object');
-  if(!isObj(opts))opts={};
+  if(!safeIsObj(payload))throw new TypeError('payload must be an object');
+  // G40: explicit non-object opts fail closed, never downgrade to {}.
+  if(!safeIsObj(opts))throw new TypeError('payload binding opts must be an object');
   const maxR=safeRead(opts,'maxAgeMs'),reqR=safeRead(opts,'requireBinding');
   const expR=safeRead(opts,'expectId'),nowR=safeRead(opts,'now');
   if(!maxR.ok||!reqR.ok||!expR.ok||!nowR.ok)
     throw new TypeError('payload binding opts unreadable');
+  // G40: a present expectId must be a non-empty string; ''/null/
+  // non-string never silently skip the inner-id check.
+  if(expR.value!==undefined&&
+     (typeof expR.value!=='string'||!expR.value))
+    throw new TypeError('opts.expectId must be a non-empty string');
   const maxAgeMs=maxR.value;
   if(maxAgeMs!==undefined&&maxAgeMs!==0&&
      !(Number.isFinite(maxAgeMs)&&maxAgeMs>0))
@@ -246,16 +294,16 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
 }
 function encryptText(text,keys,from,to,meta){
   if(typeof text!=='string')throw new TypeError('text must be a string');
-  requireKeys(keys,['peer.x25519','selfEd']);checkName(from);checkName(to);
+  const k=requireKeys(keys,['peer.x25519','selfEd']);checkName(from);checkName(to);
   const bind=binding(meta);
   const eph=c.generateKeyPairSync('x25519');
-  const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(keys.peer.x25519)});
+  const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(k['peer.x25519'])});
   const key=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1',32));
   const nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',key,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
   const out={v:1,alg:ALG,from,to,...bind,ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
-  out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
+  out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),k.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
 const MAX_WIRE=1024*1024;
@@ -277,8 +325,11 @@ function parsePayload(text){
   return payload;
 }
 // G37: one opts snapshot shared by expect checks + checkBinding.
+// G40: explicit non-object/revoked opts fail closed with fixed
+// wording instead of silently downgrading to {} (which would drop
+// expectFrom/expectTo/binding checks); omitted opts keep defaults.
 function snapshotDecryptOpts(opts){
-  if(!isObj(opts))return {};
+  if(!safeIsObj(opts))throw new TypeError('decrypt opts must be an object');
   const snap={};
   for(const f of ['expectFrom','expectTo','expectId','requireBinding','maxAgeMs','now']){
     const r=safeRead(opts,f);
@@ -287,19 +338,27 @@ function snapshotDecryptOpts(opts){
   }
   return snap;
 }
+// G40: a present expectFrom/expectTo must be a legal member name;
+// ''/null/non-string/reserved never silently skip the check.
+function checkExpectName(v,field){
+  if(v===undefined)return;
+  try{checkName(v)}catch{throw new TypeError('opts.'+field+' must be a member name')}
+}
 function decryptText(text,keys,opts={}){
   opts=snapshotDecryptOpts(opts);
-  requireKeys(keys,['peer.ed25519','selfX']);
+  checkExpectName(opts.expectFrom,'expectFrom');
+  checkExpectName(opts.expectTo,'expectTo');
+  const k=requireKeys(keys,['peer.ed25519','selfX']);
   const payload=parsePayload(text);
   if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
   // Signed inner from/to must match the expected peer/self: the outer
   // envelope from is unauthenticated and spoofable (PROTOCOL §10).
-  if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
-  if(opts.expectTo&&payload.to!==opts.expectTo) throw new Error('payload to mismatch');
+  if(opts.expectFrom!==undefined&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
+  if(opts.expectTo!==undefined&&payload.to!==opts.expectTo) throw new Error('payload to mismatch');
   checkBinding(payload,opts);
   const {sig_b64,...unsigned}=payload;
-  if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),keys.peer.ed25519,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
-  const shared=c.diffieHellman({privateKey:c.createPrivateKey(keys.selfX),publicKey:c.createPublicKey(payload.ephemeral_public_pem)});
+  if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),k['peer.ed25519'],Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
+  const shared=c.diffieHellman({privateKey:c.createPrivateKey(k.selfX),publicKey:c.createPublicKey(payload.ephemeral_public_pem)});
   const key=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1',32));
   const dec=c.createDecipheriv('aes-256-gcm',key,Buffer.from(payload.nonce_b64,'base64'));
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
@@ -326,23 +385,42 @@ function wrapKey(msgKey,recipientX25519Pem){
 function unwrapKey(w,selfX25519Pem){
   if(typeof selfX25519Pem!=='string'||!selfX25519Pem)
     throw new TypeError('self private key must be a non-empty string');
-  if(!isObj(w)||typeof w.ephemeral_public_pem!=='string')
+  // G40: snapshot the four wrap fields once; a throwing/changing
+  // getter fails with fixed wording, never the original error, and
+  // validation and use see the same values.
+  if(!safeIsObj(w))throw new Error('invalid key wrap');
+  const snap={};
+  for(const f of ['ephemeral_public_pem','nonce_b64','wrapped_key_b64','tag_b64']){
+    const r=safeRead(w,f);
+    if(!r.ok)throw new Error('invalid key wrap');
+    snap[f]=r.value;
+  }
+  if(typeof snap.ephemeral_public_pem!=='string')
     throw new Error('invalid key wrap');
-  for(const f of ['nonce_b64','wrapped_key_b64','tag_b64']) strictB64(w[f],f);
-  if(Buffer.from(w.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
-  if(Buffer.from(w.tag_b64,'base64').length!==16) throw new Error('invalid tag length');
-  const shared=c.diffieHellman({privateKey:c.createPrivateKey(selfX25519Pem),publicKey:c.createPublicKey(w.ephemeral_public_pem)});
+  for(const f of ['nonce_b64','wrapped_key_b64','tag_b64']) strictB64(snap[f],f);
+  if(Buffer.from(snap.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
+  if(Buffer.from(snap.tag_b64,'base64').length!==16) throw new Error('invalid tag length');
+  const shared=c.diffieHellman({privateKey:c.createPrivateKey(selfX25519Pem),publicKey:c.createPublicKey(snap.ephemeral_public_pem)});
   const kek=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1-wrap',32));
-  const dec=c.createDecipheriv('aes-256-gcm',kek,Buffer.from(w.nonce_b64,'base64'));
-  dec.setAuthTag(Buffer.from(w.tag_b64,'base64'));
-  return Buffer.concat([dec.update(Buffer.from(w.wrapped_key_b64,'base64')),dec.final()]);
+  const dec=c.createDecipheriv('aes-256-gcm',kek,Buffer.from(snap.nonce_b64,'base64'));
+  dec.setAuthTag(Buffer.from(snap.tag_b64,'base64'));
+  return Buffer.concat([dec.update(Buffer.from(snap.wrapped_key_b64,'base64')),dec.final()]);
 }
 function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {name:x25519Pem}
   if(typeof text!=='string')throw new TypeError('text must be a string');
-  requireKeys(keys,['selfEd']);checkName(from);
-  if(!isObj(recipients)||!Object.keys(recipients).length)
+  const k=requireKeys(keys,['selfEd']);checkName(from);
+  // G40: one entries snapshot for validation and wraps. A second
+  // enumeration could add an unvalidated recipient or redirect a
+  // validated name to another key; a throwing getter/ownKeys trap
+  // fails with fixed wording, never the original error.
+  if(!safeIsObj(recipients))
     throw new TypeError('recipients must be a non-empty object');
-  for(const [name,pem] of Object.entries(recipients)){
+  let entries;
+  try{entries=Object.entries(recipients)}
+  catch{throw new TypeError('recipients unreadable')}
+  if(!entries.length)
+    throw new TypeError('recipients must be a non-empty object');
+  for(const [name,pem] of entries){
     checkName(name);
     if(typeof pem!=='string'||!pem)
       throw new TypeError('recipient public key must be a non-empty string');
@@ -351,24 +429,31 @@ function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {n
   const msgKey=c.randomBytes(32),nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',msgKey,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
-  const wraps={}; for(const [name,pem] of Object.entries(recipients)) wraps[name]=wrapKey(msgKey,pem);
+  const wraps={}; for(const [name,pem] of entries) wraps[name]=wrapKey(msgKey,pem);
   const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,...bind,nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
-  out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
+  out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),k.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
   opts=snapshotDecryptOpts(opts);
-  requireKeys(keys,['selfX']);
+  checkExpectName(opts.expectFrom,'expectFrom');
+  checkExpectName(opts.expectTo,'expectTo');
+  const k=requireKeys(keys,['selfX']);
   if(typeof senderEd25519Pem!=='string'||!senderEd25519Pem)
     throw new TypeError('sender public key must be a non-empty string');
   checkName(selfName);
+  // G40: no single signed `to` here, so a present expectTo must name
+  // this recipient exactly; anything else is a fixed mismatch, never
+  // silently ignored.
+  if(opts.expectTo!==undefined&&opts.expectTo!==selfName)
+    throw new TypeError('opts.expectTo mismatch');
   const payload=parsePayload(text);
-  if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
+  if(opts.expectFrom!==undefined&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');
   checkBinding(payload,opts);
   if(!payload.wraps||!payload.wraps[selfName]) throw new Error('not a recipient: '+selfName);
   const {sig_b64,...unsigned}=payload;
   if(!c.verify(null,Buffer.from(JSON.stringify(unsigned)),senderEd25519Pem,Buffer.from(sig_b64,'base64'))) throw new Error('signature verify failed');
-  const msgKey=unwrapKey(payload.wraps[selfName],keys.selfX);
+  const msgKey=unwrapKey(payload.wraps[selfName],k.selfX);
   const dec=c.createDecipheriv('aes-256-gcm',msgKey,Buffer.from(payload.nonce_b64,'base64'));
   dec.setAuthTag(Buffer.from(payload.tag_b64,'base64'));
   return Buffer.concat([dec.update(Buffer.from(payload.ciphertext_b64,'base64')),dec.final()]).toString();

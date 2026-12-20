@@ -964,8 +964,8 @@ test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
   assert.throws(() => encryptText('x', ka, 'a', 'b', { id: 42 }), TypeError);
   assert.throws(() => encryptText('x', ka, 'a', 'b', []), TypeError,
     'G37 meta non-object rejects, no silent downgrade');
-  assert.equal(decryptText(encryptText('x', ka, 'a', 'b'), kb, null), 'x',
-    'decrypt opts non-object = default');
+  assert.throws(() => decryptText(encryptText('x', ka, 'a', 'b'), kb, null),
+    TypeError, 'G40 explicit null opts fail closed, no downgrade to {}');
   assert.throws(() => decryptText('payload={}', null), TypeError);
   assert.throws(() => encryptForRecipients('x', ka, 'a', {}), TypeError);
   assert.throws(() => encryptForRecipients('x', ka, 'a', []), TypeError);
@@ -991,8 +991,263 @@ test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
   fs.writeFileSync(pubFile, JSON.stringify({ from: 'pasted-secret', ...pub.b }));
   try {
     assert.throws(() => loadPeerPublic(dir, 'b'),
-      (e) => /from mismatch/.test(String(e)) && !String(e).includes('pasted-secret'));
+      (ex) => /from mismatch/.test(String(ex)) && !String(ex).includes('pasted-secret'));
   } finally { fs.writeFileSync(pubFile, orig); }
+});
+
+test('G40 recipients/keys snapshot: one read, no redirect, fixed errors', () => {
+  const boom = () => ({ get() { throw new Error('boom-secret'); } });
+  const noBoom = (fn, re) => assert.throws(fn,
+    (ex) => ex instanceof TypeError && re.test(ex.message) &&
+      !String(ex).includes('boom-secret'));
+  // Recipients: validation and wraps share one entries snapshot.
+  let rReads = 0;
+  const flipRecips = { get b() {
+    rReads++; return rReads === 1 ? pub.b.x25519 : pub.c.x25519; } };
+  const wire1 = encryptForRecipients('snap', ka, 'a', flipRecips);
+  assert.equal(rReads, 1);
+  assert.deepEqual(Object.keys(parsePayload(wire1).wraps), ['b']);
+  assert.equal(decryptAsRecipient(wire1, kb, 'b', pub.a.ed25519), 'snap',
+    'wrap must use the validated first pem, not the flipped second');
+  let ownKeysCalls = 0;
+  const proxyRecips = new Proxy({ b: pub.b.x25519 }, {
+    ownKeys(t) { ownKeysCalls++; return ownKeysCalls === 1 ?
+      Reflect.ownKeys(t) : ['b', 'c']; } });
+  const wire2 = encryptForRecipients('snap', ka, 'a', proxyRecips);
+  assert.equal(ownKeysCalls, 1, 'recipients enumerated exactly once');
+  assert.deepEqual(Object.keys(parsePayload(wire2).wraps), ['b'],
+    'second enumeration must not add an unvalidated recipient');
+  noBoom(() => encryptForRecipients('x', ka, 'a',
+    Object.defineProperty({}, 'b', { enumerable: true, ...boom() })),
+    /recipients unreadable/);
+  noBoom(() => encryptForRecipients('x', ka, 'a',
+    new Proxy({ b: pub.b.x25519 },
+      { ownKeys() { throw new Error('boom-secret'); } })),
+    /recipients unreadable/);
+  const revRecips = Proxy.revocable({ b: pub.b.x25519 }, {});
+  revRecips.revoke();
+  noBoom(() => encryptForRecipients('x', ka, 'a', revRecips.proxy),
+    /recipients must be a non-empty object/);
+  // A recipients/meta getter swapping keys after requireKeys is inert.
+  const swapKeys = { selfEd: ka.selfEd };
+  const wire3 = encryptForRecipients('snap', swapKeys, 'a',
+    { get b() { swapKeys.selfEd = kcFromA.selfEd; return pub.b.x25519; } });
+  assert.equal(verifySig(parsePayload(wire3), pub.a.ed25519), true);
+  // encryptText: peer/selfEd read once, snapshot values used.
+  let peerReads = 0, edReads = 0;
+  const flipKeys = {
+    get peer() { peerReads++; return { x25519:
+      peerReads === 1 ? pub.b.x25519 : pub.c.x25519 }; },
+    get selfEd() { edReads++;
+      return edReads === 1 ? ka.selfEd : kcFromA.selfEd; } };
+  const wire4 = encryptText('snap', flipKeys, 'a', 'b');
+  assert.equal(peerReads, 1); assert.equal(edReads, 1);
+  assert.equal(decryptText(wire4, kb), 'snap');
+  assert.equal(verifySig(parsePayload(wire4), pub.a.ed25519), true);
+  let xReads = 0;
+  const flipNested = { peer: { get x25519() { xReads++;
+      return xReads === 1 ? pub.b.x25519 : pub.c.x25519; } },
+    selfEd: ka.selfEd };
+  assert.equal(decryptText(encryptText('snap', flipNested, 'a', 'b'), kb),
+    'snap');
+  assert.equal(xReads, 1);
+  noBoom(() => encryptText('x',
+    Object.defineProperty({ selfEd: ka.selfEd }, 'peer', boom()), 'a', 'b'),
+    /keys\.peer\.x25519 unreadable/);
+  noBoom(() => encryptText('x',
+    { peer: Object.defineProperty({}, 'x25519', boom()),
+      selfEd: ka.selfEd }, 'a', 'b'), /keys\.peer\.x25519 unreadable/);
+  noBoom(() => encryptText('x',
+    Object.defineProperty({ peer: { x25519: pub.b.x25519 } },
+      'selfEd', boom()), 'a', 'b'), /keys\.selfEd unreadable/);
+  const revKeys = Proxy.revocable({ ...ka }, {}); revKeys.revoke();
+  noBoom(() => encryptText('x', revKeys.proxy, 'a', 'b'),
+    /keys must be an object/);
+  // decryptText/decryptAsRecipient: peer.ed25519/selfX snapshot.
+  const wire5 = encryptText('snap', ka, 'a', 'b');
+  let dPeerReads = 0, dSelfReads = 0;
+  const flipDecKeys = {
+    get peer() { dPeerReads++; return { ed25519:
+      dPeerReads === 1 ? pub.a.ed25519 : pub.c.ed25519 }; },
+    get selfX() { dSelfReads++;
+      return dSelfReads === 1 ? kb.selfX : kcFromA.selfX; } };
+  assert.equal(decryptText(wire5, flipDecKeys), 'snap');
+  assert.equal(dPeerReads, 1); assert.equal(dSelfReads, 1);
+  noBoom(() => decryptText(wire5,
+    Object.defineProperty({ selfX: kb.selfX }, 'peer', boom())),
+    /keys\.peer\.ed25519 unreadable/);
+  noBoom(() => decryptText(wire5,
+    Object.defineProperty({ peer: { ed25519: pub.a.ed25519 } },
+      'selfX', boom())), /keys\.selfX unreadable/);
+  let rSelfReads = 0;
+  const flipRecipKeys = { get selfX() { rSelfReads++;
+    return rSelfReads === 1 ? kb.selfX : kcFromA.selfX; } };
+  assert.equal(decryptAsRecipient(wire1, flipRecipKeys, 'b',
+    pub.a.ed25519), 'snap');
+  assert.equal(rSelfReads, 1);
+  noBoom(() => decryptAsRecipient(wire1,
+    Object.defineProperty({}, 'selfX', boom()), 'b', pub.a.ed25519),
+    /keys\.selfX unreadable/);
+});
+
+test('G40 keysForPeer/peersFromEnv/unwrapKey fail closed', () => {
+  const boom = () => ({ get() { throw new Error('boom-secret'); } });
+  const noBoom = (fn, re) => assert.throws(fn,
+    (ex) => ex instanceof TypeError && re.test(ex.message) &&
+      !String(ex).includes('boom-secret'));
+  // Own falsy/non-object entry: no fallback to the default peer.
+  for (const bad of [null, undefined, 0, '', false, 'str', 42])
+    noBoom(() => keysForPeer({ peers: { b: bad }, peer: pub.a }, 'b'),
+      /keys\.peers entry must be an object/);
+  const revEntry = Proxy.revocable({ ...pub.b }, {}); revEntry.revoke();
+  noBoom(() => keysForPeer({ peers: { b: revEntry.proxy } }, 'b'),
+    /keys\.peers entry must be an object/);
+  // Peers present but unreadable/non-object: fixed TypeError.
+  const revPeers = Proxy.revocable({ b: pub.b }, {}); revPeers.revoke();
+  for (const bad of [revPeers.proxy, null, [], 'x', 42])
+    noBoom(() => keysForPeer({ peers: bad, peer: pub.a }, 'b'),
+      /keys\.peers must be an object/);
+  noBoom(() => keysForPeer({ peers: new Proxy({ b: pub.b }, {
+    getOwnPropertyDescriptor() { throw new Error('boom-secret'); } }) },
+    'b'), /keys\.peers unreadable/);
+  noBoom(() => keysForPeer(
+    { peers: Object.defineProperty({}, 'b', boom()) }, 'b'),
+    /keys\.peers entry unreadable/);
+  // Preserved contracts: absent peers / malformed peer return keys.
+  const single = { peer: pub.b, selfX: kb.selfX, selfEd: kb.selfEd };
+  assert.equal(keysForPeer(single, 'b'), single);
+  assert.equal(keysForPeer({ ...single, peers: undefined }, 'b').peer, pub.b);
+  assert.equal(keysForPeer({ peers: revPeers.proxy }, '__proto__').peers,
+    revPeers.proxy);
+  assert.equal(keysForPeer(single, 42), single);
+  // peers getter read once; view binds the first snapshot.
+  let peersReads = 0;
+  const flipPeers = { selfEd: ka.selfEd, get peers() { peersReads++;
+    return { b: peersReads === 1 ? pub.b : pub.c }; } };
+  assert.equal(keysForPeer(flipPeers, 'b').peer.x25519, pub.b.x25519);
+  assert.equal(peersReads, 1);
+  // No own entry keeps the default-peer fallback.
+  const noOwn = { peers: { c: pub.c }, peer: pub.a };
+  assert.equal(keysForPeer(noOwn, 'b'), noOwn);
+  // View peer is a field snapshot, not the original entry object.
+  let entryXReads = 0, entryEdReads = 0;
+  const flipEntry = {
+    get x25519() { entryXReads++;
+      return entryXReads === 1 ? pub.b.x25519 : pub.c.x25519; },
+    get ed25519() { entryEdReads++;
+      return entryEdReads === 1 ? pub.b.ed25519 : pub.c.ed25519; },
+    from: 'b' };
+  const view = keysForPeer({ peers: { b: flipEntry },
+    selfX: kb.selfX, selfEd: kb.selfEd }, 'b');
+  assert.notEqual(view.peer, flipEntry);
+  assert.equal(view.peer.x25519, pub.b.x25519);
+  assert.equal(view.peer.ed25519, pub.b.ed25519);
+  assert.equal(view.peer.from, 'b');
+  assert.equal(entryXReads, 1); assert.equal(entryEdReads, 1);
+  noBoom(() => keysForPeer({ peers: { b:
+    Object.defineProperty({ ed25519: pub.b.ed25519 }, 'x25519', boom()) } },
+    'b'), /keys\.peers entry unreadable/);
+  // peersFromEnv: unreadable never downgrades; valid MB_PEERS does
+  // not touch MB_PEER; each field read once.
+  noBoom(() => peersFromEnv(Object.defineProperty(
+    { MB_PEER: 'bob' }, 'MB_PEERS', boom())), /env unreadable/);
+  noBoom(() => peersFromEnv(
+    Object.defineProperty({}, 'MB_PEER', boom())), /env unreadable/);
+  let peerEnvReads = 0;
+  assert.deepEqual(peersFromEnv({ MB_PEERS: 'b,c',
+    get MB_PEER() { peerEnvReads++; throw new Error('boom-secret'); } }),
+    ['b', 'c']);
+  assert.equal(peerEnvReads, 0);
+  let peersEnvReads = 0;
+  assert.deepEqual(peersFromEnv({ get MB_PEERS() { peersEnvReads++;
+    return peersEnvReads === 1 ? 'b' : 'c'; } }), ['b']);
+  assert.equal(peersEnvReads, 1);
+  const revEnv = Proxy.revocable({}, {}); revEnv.revoke();
+  for (const bad of [null, [], 'x', 42, revEnv.proxy])
+    noBoom(() => peersFromEnv(bad), /env must be an object/);
+  assert.deepEqual(peersFromEnv({ MB_PEERS: 42, MB_PEER: 'b' }), ['b'],
+    'present non-string MB_PEERS keeps existing fallback');
+  // unwrapKey: four fields read once, snapshot used, fixed errors.
+  const msgKey = c.randomBytes(32);
+  const wrap = wrapKey(msgKey, pub.b.x25519);
+  const counts = {};
+  const countingWrap = {};
+  for (const f of ['ephemeral_public_pem', 'nonce_b64',
+                   'wrapped_key_b64', 'tag_b64'])
+    Object.defineProperty(countingWrap, f, { get() {
+      counts[f] = (counts[f] || 0) + 1;
+      return counts[f] === 1 ? wrap[f] : 'junk'; } });
+  assert.deepEqual(unwrapKey(countingWrap, kb.selfX), msgKey);
+  assert.deepEqual(counts, { ephemeral_public_pem: 1, nonce_b64: 1,
+    wrapped_key_b64: 1, tag_b64: 1 });
+  for (const f of ['ephemeral_public_pem', 'nonce_b64',
+                   'wrapped_key_b64', 'tag_b64'])
+    assert.throws(() => unwrapKey(
+      Object.defineProperty({ ...wrap }, f, boom()), kb.selfX),
+      (ex) => /invalid key wrap/.test(ex.message) &&
+        !String(ex).includes('boom-secret'), f);
+  const revWrap = Proxy.revocable({ ...wrap }, {}); revWrap.revoke();
+  assert.throws(() => unwrapKey(revWrap.proxy, kb.selfX),
+    /invalid key wrap/);
+});
+
+test('G40 expect/opts validation: present must be legal, no skipping', () => {
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  const wire = encryptText('hi', ka, 'a', 'b', { id, ts });
+  const multi = encryptForRecipients('hi', ka, 'a',
+    { b: pub.b.x25519, owner: pub.owner.x25519 }, { id, ts });
+  const badNames = ['', null, 42, '__proto__', 'a/b', Symbol('s')];
+  for (const bad of badNames) {
+    assert.throws(() => decryptText(wire, kb, { expectFrom: bad }),
+      (ex) => ex instanceof TypeError &&
+        /expectFrom must be a member name/.test(ex.message));
+    assert.throws(() => decryptText(wire, kb, { expectTo: bad }),
+      (ex) => ex instanceof TypeError &&
+        /expectTo must be a member name/.test(ex.message));
+    assert.throws(() => decryptAsRecipient(multi, kb, 'b',
+      pub.a.ed25519, { expectFrom: bad }), TypeError);
+    assert.throws(() => decryptAsRecipient(multi, kb, 'b',
+      pub.a.ed25519, { expectTo: bad }), TypeError);
+  }
+  assert.equal(decryptText(wire, kb,
+    { expectFrom: undefined, expectTo: undefined, expectId: id }), 'hi');
+  assert.equal(decryptText(wire, kb, { expectFrom: 'a', expectTo: 'b' }),
+    'hi', 'existing expectTo caller path unchanged');
+  // decryptAsRecipient: expectTo must name this recipient exactly.
+  assert.equal(decryptAsRecipient(multi, kb, 'b', pub.a.ed25519,
+    { expectFrom: 'a', expectTo: 'b', expectId: id }), 'hi');
+  assert.throws(() => decryptAsRecipient(multi, kb, 'b', pub.a.ed25519,
+    { expectTo: 'owner' }),
+    (ex) => ex instanceof TypeError && /expectTo mismatch/.test(ex.message));
+  assert.throws(() => decryptAsRecipient(multi, kb, 'b', pub.a.ed25519,
+    { expectFrom: 'c' }), /from mismatch/);
+  // expectId present-but-falsy/non-string fails closed everywhere.
+  for (const bad of ['', null, 0, false, 42, {}]) {
+    assert.throws(() => decryptText(wire, kb, { expectId: bad }),
+      (ex) => ex instanceof TypeError && /expectId/.test(ex.message));
+    assert.throws(() => decryptAsRecipient(multi, kb, 'b',
+      pub.a.ed25519, { expectId: bad }), TypeError);
+    assert.throws(() => checkBinding(parsePayload(wire),
+      { expectId: bad }), TypeError);
+  }
+  let idReads = 0;
+  assert.equal(decryptText(wire, kb, { get expectId() { idReads++;
+    return idReads === 1 ? id : 'other'; } }), 'hi');
+  assert.equal(idReads, 1);
+  // Explicit non-object opts/env-style downgrade is refused;
+  // omitted/undefined opts keep defaults.
+  const revOpts = Proxy.revocable({}, {}); revOpts.revoke();
+  for (const bad of [null, [], 'x', 42, revOpts.proxy]) {
+    assert.throws(() => decryptText(wire, kb, bad),
+      (ex) => ex instanceof TypeError &&
+        /decrypt opts must be an object/.test(ex.message));
+    assert.throws(() => decryptAsRecipient(multi, kb, 'b',
+      pub.a.ed25519, bad), TypeError);
+    assert.throws(() => checkBinding(parsePayload(wire), bad), TypeError);
+  }
+  assert.equal(decryptText(wire, kb, undefined), 'hi');
+  assert.equal(decryptAsRecipient(multi, kb, 'b', pub.a.ed25519,
+    undefined), 'hi');
 });
 
 (async () => {
@@ -1017,4 +1272,4 @@ test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
   } else {
     console.log(`all tests passed (${tests.length} tests)`);
   }
-})().catch((e) => { console.error(e); process.exitCode = 1; });
+})().catch((ex) => { console.error(e); process.exitCode = 1; });
