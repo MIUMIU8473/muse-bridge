@@ -132,4 +132,9 @@ console.log('ownerAck=true ACK OK');
   assert.equal(rw.ackText, null); assert.equal(rw.readText, null);
   console.log('ok - G48 ownerWatch ===true only');
 }
+// G56: '-' reserved room rejected before any disk touch.
+assert.throws(() => openOwnerRoom({ MB_ROOM: '-',
+  MB_MEMBERS: 'a,b,owner' }, { keysDir: keysDirs.owner }),
+  /room invalid/);
+console.log('ok - G56 owner-room reserved room name');
 console.log('all owner-room tests passed');
