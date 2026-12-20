@@ -58,10 +58,35 @@ function clampAgentTtlMs(v) {
     ? Math.min(v, AGENT_TTL_CAP_MS) : 0;
 }
 
+// Direct-call guards (batch G29): entry shape is validated with
+// fixed wording — malformed values are never echoed (baseTopic is
+// the MB_TOPIC secret) and never String()-coerced into a silently
+// derived topic/payload. normalize* below keep their existing
+// strict口径 unchanged (batch G29 point 5).
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// room: a string, or empty (null/undefined/'') for the no-room case.
+function checkRoom(room) {
+  if (room === null || room === undefined || room === '') return null;
+  if (typeof room !== 'string')
+    throw new TypeError('room must be a string or empty');
+  return room;
+}
+function checkEpoch(epoch) {
+  if (!Number.isSafeInteger(epoch) || epoch < 0)
+    throw new TypeError('epoch must be a non-negative integer');
+  return epoch;
+}
+
 function presenceTopic(baseTopic, room, epoch, member) {
+  // baseTopic is the HMAC key: a null/object baseTopic previously
+  // String()-coerced to a predictable key ('null'/'[object Object]').
+  if (typeof baseTopic !== 'string' || !baseTopic)
+    throw new TypeError('baseTopic must be a non-empty string');
+  const roomPart = checkRoom(room) || '-';
+  checkEpoch(epoch);
   checkName(member);
-  const mac = c.createHmac('sha256', String(baseTopic))
-    .update(['muse-bridge-presence-v1', room || '-', epoch || 0, member].join('|'))
+  const mac = c.createHmac('sha256', baseTopic)
+    .update(['muse-bridge-presence-v1', roomPart, epoch, member].join('|'))
     .digest('hex');
   return 'mb-presence/' + mac;
 }
@@ -79,6 +104,9 @@ function endpointFromEnv(env) {
 }
 let relationWarned = false;
 function configFromEnv(env = process.env) {
+  // G29: a non-object env (null/string/array direct call) reads as
+  // empty and returns defaults — config must never crash the daemon.
+  if (!isObj(env)) env = {};
   // Clamped to the wire range [1000,300000]: an out-of-range env
   // value must not crash PresencePublisher construction. 0 and
   // illegal literals fall back to the default; wire sign/parse
@@ -299,13 +327,35 @@ function normalizeBlockedReason(state, v) {
 
 // Canonical signed object; field order is part of the wire format.
 function signPresence(fields, selfEdPem) {
+  // G29: malformed fields throw fixed wording instead of a bare
+  // property-read TypeError, and values parsePresence would reject
+  // (room/epoch/bootId/seq/ts/ttlMs/lwt) are never signed silently.
+  // Omitted room/epoch/ttlMs/lwt keep their defaults (null/0/0/false).
+  if (!isObj(fields))
+    throw new TypeError('presence fields must be an object');
+  const room = checkRoom(fields.room);
+  const epoch = fields.epoch === undefined || fields.epoch === null
+    ? 0 : checkEpoch(fields.epoch);
+  if (typeof fields.bootId !== 'string' || !fields.bootId)
+    throw new TypeError('presence bootId must be a non-empty string');
+  if (!Number.isSafeInteger(fields.seq) || fields.seq < 0)
+    throw new TypeError('presence seq must be a non-negative integer');
+  if (typeof fields.ts !== 'string' ||
+      !Number.isFinite(Date.parse(fields.ts)))
+    throw new TypeError('presence ts must be a date string');
+  const ttlMs = fields.ttlMs === undefined || fields.ttlMs === null
+    ? 0 : fields.ttlMs;
+  if (!Number.isFinite(ttlMs) || ttlMs < 0 || ttlMs > AGENT_TTL_CAP_MS)
+    throw new TypeError('presence ttlMs out of range');
+  if (fields.lwt !== undefined && typeof fields.lwt !== 'boolean')
+    throw new TypeError('presence lwt must be a boolean');
   const obj = {
     v: 1, kind: 'presence',
-    room: fields.room || null, epoch: fields.epoch || 0,
+    room, epoch,
     from: checkName(fields.from), bootId: fields.bootId,
     connId: normalizeConnId(fields.connId),
     seq: fields.seq, state: fields.state,
-    ts: fields.ts, ttlMs: fields.ttlMs || 0,
+    ts: fields.ts, ttlMs,
     blockedReason: normalizeBlockedReason(fields.state, fields.blockedReason),
     queuePending: normalizeQueuePending(fields.queuePending),
     supervisor: normalizeSupervisor(fields.supervisor),
@@ -320,23 +370,49 @@ function signPresence(fields, selfEdPem) {
     throw new Error('invalid presence state');
   if (obj.state === 'blocked' && !obj.blockedReason)
     throw new Error('blocked presence requires blockedReason');
-  obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem)
-    .toString('base64');
+  try {
+    obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem)
+      .toString('base64');
+  } catch (e) {
+    // Malformed key material: fixed wording, never the decoder's
+    // bare error and never any part of the key.
+    throw new TypeError('invalid presence signing key');
+  }
   return JSON.stringify(obj);
 }
 
 function parsePresence(text, senderEdPem, opts = {}) {
-  if (typeof text !== 'string' || text.length > 16384)
+  // G29: malformed payload/opts throw fixed wording; opts null in
+  // particular must not bare-throw reading expectFrom. Omitted
+  // opts/fields keep defaults; a present malformed field throws.
+  if (!isObj(opts))
+    throw new TypeError('presence opts must be an object');
+  if (opts.expectFrom !== undefined && opts.expectFrom !== null) {
+    try { checkName(opts.expectFrom); } catch (e) {
+      throw new TypeError('presence opts.expectFrom must be a member name');
+    }
+  }
+  const expectRoom = checkRoom(opts.room);
+  if (opts.now !== undefined && !Number.isFinite(opts.now))
+    throw new TypeError('presence opts.now must be a finite number');
+  if (typeof text !== 'string')
+    throw new TypeError('presence payload must be a string');
+  if (text.length > 16384)
     throw new Error('presence payload too large');
   let p;
   try { p = JSON.parse(text); } catch (e) { throw new Error('presence not JSON'); }
-  if (!p || p.v !== 1 || p.kind !== 'presence')
+  if (!isObj(p) || p.v !== 1 || p.kind !== 'presence')
     throw new Error('not a presence payload');
   checkName(p.from);
   if (opts.expectFrom && p.from !== opts.expectFrom)
     throw new Error('presence from mismatch');
-  if ((p.room || null) !== (opts.room || null))
+  if (p.room !== undefined && p.room !== null &&
+      typeof p.room !== 'string')
+    throw new Error('presence invalid room');
+  if ((p.room || null) !== expectRoom)
     throw new Error('presence room mismatch');
+  if (p.lwt !== undefined && typeof p.lwt !== 'boolean')
+    throw new Error('presence invalid lwt');
   if (!PRESENCE_STATES.includes(p.state))
     throw new Error('invalid presence state');
   normalizeBlockedReason(p.state, p.blockedReason);
@@ -344,7 +420,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if (typeof p.bootId !== 'string' || !p.bootId)
     throw new Error('presence missing bootId');
   if (p.connId !== undefined) normalizeConnId(p.connId);
-  if (!Number.isInteger(p.seq) || p.seq < 0)
+  if (!Number.isSafeInteger(p.seq) || p.seq < 0)
     throw new Error('presence invalid seq');
   if (!Number.isFinite(Date.parse(p.ts)))
     throw new Error('presence invalid ts');
@@ -371,10 +447,14 @@ function parsePresence(text, senderEdPem, opts = {}) {
   if (p.health !== undefined) normalizeHealth(p.health);
   if (p.presenceHeartbeatMs !== undefined) normalizePresenceHeartbeatMs(p.presenceHeartbeatMs);
   const { sig_b64, ...unsigned } = p;
-  if (typeof sig_b64 !== 'string' ||
-      Buffer.from(sig_b64, 'base64').length !== 64 ||
-      !c.verify(null, Buffer.from(JSON.stringify(unsigned)), senderEdPem,
-        Buffer.from(sig_b64, 'base64')))
+  let verified = false;
+  try {
+    verified = typeof sig_b64 === 'string' &&
+      Buffer.from(sig_b64, 'base64').length === 64 &&
+      c.verify(null, Buffer.from(JSON.stringify(unsigned)), senderEdPem,
+        Buffer.from(sig_b64, 'base64'));
+  } catch (e) { verified = false; } // malformed key: same fixed failure
+  if (!verified)
     throw new Error('presence signature verify failed');
   return p;
 }
@@ -585,10 +665,27 @@ class PresenceTracker {
 
 // Publisher side state for one daemon boot.
 class PresencePublisher {
-  constructor({ self, room, epoch, selfEd, queuePending, supervisor, peerBinding, endpoint, guardianSource, health, heartbeatMs }) {
+  constructor(opts) {
+    // G29 point 6, chosen口径: malformed opts throw explicitly
+    // (fixed wording, no echo) instead of falling back to defaults
+    // — a publisher built on a malformed room/epoch/callback would
+    // otherwise sign heartbeats peers reject. Omitted optional
+    // fields keep their defaults; docs record this choice.
+    if (!isObj(opts))
+      throw new TypeError('PresencePublisher opts must be an object');
+    const { self, room, epoch, selfEd, queuePending, supervisor,
+      peerBinding, endpoint, guardianSource, health, heartbeatMs } = opts;
+    const callback = (name, v) => {
+      if (v === undefined || v === null) return null;
+      if (typeof v !== 'function')
+        throw new TypeError(
+          'PresencePublisher ' + name + ' must be a function');
+      return v;
+    };
     this.self = checkName(self);
-    this.room = room || null;
-    this.epoch = epoch || 0;
+    this.room = checkRoom(room);
+    this.epoch = epoch === undefined || epoch === null
+      ? 0 : checkEpoch(epoch);
     this.selfEd = selfEd;
     this.bootId = c.randomUUID();
     // Connection generation: starts with the first connection; the
@@ -596,12 +693,13 @@ class PresencePublisher {
     // reconnect, so will + that connection's heartbeats share connId.
     this.connId = c.randomUUID();
     this.seq = 0;
-    this.queuePending = queuePending || (() => null);
-    this.supervisor = supervisor || null;
-    this.peerBinding = peerBinding || null;
+    this.queuePending = callback('queuePending', queuePending) ||
+      (() => null);
+    this.supervisor = callback('supervisor', supervisor);
+    this.peerBinding = callback('peerBinding', peerBinding);
     this.endpoint = normalizeEndpoint(endpoint);
     this.guardianSource = normalizeGuardianSource(guardianSource);
-    this.health = health || null;
+    this.health = callback('health', health);
     this.heartbeatMs = normalizePresenceHeartbeatMs(heartbeatMs);
     this.agent = null; // {state, blockedReason, expiresAt}
   }
