@@ -89,11 +89,22 @@ function degradedReasonFor(consecutiveRestarts, lastExit, cfg) {
 // cap, ±20% jitter. rng injectable for tests; unitMs scales the
 // whole ladder (deployment/test tuning, default 1 s unit).
 function brokerReconnectDelayMs(n, opts = {}) {
-  const unitMs = opts.unitMs > 0 ? opts.unitMs : 1000;
-  const idx = Math.min(Math.max(n, 1), BROKER_RECONNECT_STEPS_MS.length) - 1;
+  // Direct-construction guards (批G3): daemon path passes a parsed
+  // config, but a null/non-object opts, non-finite attempt/unitMs or
+  // a broken rng must never yield a NaN/Infinity delay (setTimeout
+  // would fire immediately or never). Illegal values fall back to
+  // the defaults; unitMs is capped like brokerConfigFromEnv.
+  if (!opts || typeof opts !== 'object') opts = {};
+  const unitMs = Number.isFinite(opts.unitMs) && opts.unitMs > 0
+    ? Math.min(opts.unitMs, 60000) : 1000;
+  const attempt = Number.isFinite(n) ? Math.max(1, Math.floor(n)) : 1;
+  const idx = Math.min(attempt, BROKER_RECONNECT_STEPS_MS.length) - 1;
   const base = (BROKER_RECONNECT_STEPS_MS[idx] / 1000) * unitMs;
-  const rng = opts.rng || Math.random;
-  const jitter = opts.jitter === false ? 0 : (rng() * 0.4 - 0.2);
+  const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+  let r = opts.jitter === false ? 0.5 : rng();
+  if (!Number.isFinite(r)) r = 0.5; // broken rng: no jitter, not NaN
+  r = Math.min(1, Math.max(0, r));
+  const jitter = opts.jitter === false ? 0 : (r * 0.4 - 0.2);
   return Math.round(base * (1 + jitter));
 }
 
@@ -107,9 +118,26 @@ function brokerConfigFromEnv(env = process.env) {
 // lastAckAt / lastPresenceAt prove end-to-end life, not just TCP.
 class HealthTracker {
   constructor(opts = {}) {
-    this.now = opts.now || (() => Date.now());
-    this.mono = opts.mono || (() => Math.round(performance.now()));
-    this.endpoint = opts.endpoint || 'resident';
+    // Direct-construction guards (批G3): null/non-object opts and
+    // non-function clocks fall back to the defaults instead of
+    // throwing on first use; endpoint must be a non-empty string.
+    if (!opts || typeof opts !== 'object') opts = {};
+    // Wrap injected clocks too: a function returning NaN/non-finite
+    // would make snapshot() throw (Invalid time value), so fall
+    // back to the default clock for that call. Legal fake clocks
+    // (tests) pass through unchanged.
+    const nowFn = typeof opts.now === 'function' ? opts.now : null;
+    this.now = () => {
+      const t = nowFn ? nowFn() : Date.now();
+      return Number.isFinite(t) ? t : Date.now();
+    };
+    const monoFn = typeof opts.mono === 'function' ? opts.mono : null;
+    this.mono = () => {
+      const t = monoFn ? monoFn() : Math.round(performance.now());
+      return Number.isFinite(t) ? t : Math.round(performance.now());
+    };
+    this.endpoint = typeof opts.endpoint === 'string' && opts.endpoint
+      ? opts.endpoint : 'resident';
     const t = this.now();
     this.brokerConnected = false;
     this.subscribed = false;
@@ -220,8 +248,19 @@ class HealthTracker {
 // held for stableMs on the monotonic clock.
 class StableHealthGate {
   constructor(stableMs, mono) {
-    this.stableMs = stableMs;
-    this.mono = mono || (() => performance.now());
+    // Direct-construction guards (批G3): stableMs non-number /
+    // non-finite / negative falls back to the 120000 default (0 is
+    // kept — explicit operator semantics, env min 0 allows it);
+    // a negative would fire immediately and Infinity never.
+    // mono non-function, or returning non-finite, falls back to
+    // performance.now (NaN would make the gate never fire).
+    this.stableMs = Number.isFinite(stableMs) && stableMs >= 0
+      ? stableMs : 120000;
+    const monoFn = typeof mono === 'function' ? mono : null;
+    this.mono = () => {
+      const t = monoFn ? monoFn() : performance.now();
+      return Number.isFinite(t) ? t : performance.now();
+    };
     this.sinceMono = null;
     this.fired = false;
   }
