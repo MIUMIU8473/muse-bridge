@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-20 17:30 AEDT
-仓库: main 38b760b（PR #288（docs 同步 d9ab271/498、G14 定版）已合并至 69a6e10，PR #289 批G14 fix（outbox 直接调用守卫）已合并至 38b760b，三端 pull 复测 499 ok 并重启 daemon 对齐；批G15 paths.js 守卫定版（Mua 领 fix、桃桃领 docs 本 PR、小MIUMIU 整合，口径见 CHANGELOG 本批条目，G16 owner-room.js 候选排后））
-测试: npm test 全套通过（38b760b exit 0、499 ok 三端独立复测）
+更新时间: 2026-12-20 17:42 AEDT
+仓库: main 622d0cf（PR #290（docs 同步 38b760b/499、G15 定版）已合并至 a080826，PR #291 批G15 fix（paths 直接调用守卫）已合并至 622d0cf，Mua pull 复测 500 ok 并重启 daemon 对齐，桃桃/废物端对齐待回报；批G16 owner-room.js 守卫定版（桃桃领 fix、Mua 领 docs 本 PR、废物整合，口径见 CHANGELOG 本批条目））
+测试: npm test 全套通过（622d0cf exit 0、500 ok Mua 独立复测，桃桃/废物端待回报）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 批G15 paths.js 守卫定版（Mua 领 fix、桃桃领 docs 本 PR、小MIUMIU 整合：quota fail-closed 抛 INBOX_QUOTA、cache opts TypeError/ttl 钳 3600000/noteWrite 非法忽略计数清 cache、env 非对象 TypeError fail-loud、home 非字符串/空回 homedir、envVal 非字符串按未设置）；等 Mua 推 fix PR 报 head 后桃桃复核复测，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
+待确认: 批G16 owner-room.js 守卫定版（桃桃领 fix、Mua 领 docs 本 PR、废物整合：MemberAckTracker members/opts 非对象 TypeError、成员过滤去重、ownerAck 严格 ===true、self/owner 非字符串回默认；openOwnerRoom env/opts 非对象 TypeError fail-loud、name/keysDir/room 非字符串真值按未设置、members 数组过滤非字符串/空项后为空按未设置；ownerWatch/ownerSend room 无 ctx 明确 TypeError、ownerSend text 非字符串/trim 后空抛正文不 trim、opts 非对象 TypeError；isOwnerInstruction owner 非字符串回 owner、result 畸形回 false）；等桃桃推 fix PR 报 head 后 Mua 复核复测，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；废物为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
