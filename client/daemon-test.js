@@ -1330,5 +1330,43 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(r3.topic, 't-gone');
     assert.strictEqual(r3.wasPending, true);
   });
+
+  check('presence ledger: direct-construction guards (G10)', () => {
+    // opts null / non-object does not throw; default 15s applies.
+    for (const bad of [null, 'x', 42]) {
+      const l = createPresenceLedger(bad);
+      l.beginSubscribe('t', 0);
+      assert.deepStrictEqual(l.expirePending(14999), []);
+      assert.deepStrictEqual(l.expirePending(15000), ['t']);
+    }
+    // NaN/Infinity/<=0 pendingTimeoutMs falls back to 15000
+    // (never strands pending, never expires instantly).
+    for (const bad of [NaN, Infinity, -Infinity, 0, -1, '1000']) {
+      const l = createPresenceLedger({ pendingTimeoutMs: bad });
+      l.beginSubscribe('t', 0);
+      assert.deepStrictEqual(l.expirePending(1), [], String(bad));
+      assert.deepStrictEqual(l.expirePending(15000), ['t'], String(bad));
+    }
+    // Huge finite timeout clamps to 120s.
+    const big = createPresenceLedger({ pendingTimeoutMs: 10 ** 12 });
+    big.beginSubscribe('t', 0);
+    assert.deepStrictEqual(big.expirePending(119999), []);
+    assert.deepStrictEqual(big.expirePending(120000), ['t']);
+    // beginSubscribe now=NaN/Infinity does not strand the entry.
+    const l2 = createPresenceLedger();
+    l2.beginSubscribe('t-nan', NaN);
+    assert.ok(Number.isFinite(l2.pending.get('t-nan').since));
+    // expirePending now non-finite / desired non-Set: no throw.
+    const l3 = createPresenceLedger();
+    l3.beginSubscribe('t', 0);
+    assert.deepStrictEqual(l3.expirePending(NaN, 'nope'), ['t']);
+    // removals/toSubscribe with non-Set desired fail closed.
+    const l4 = createPresenceLedger();
+    l4.subscribeDone('t', true, l4.beginSubscribe('t'));
+    assert.deepStrictEqual(l4.removals(null), []);
+    assert.deepStrictEqual(l4.removals(['t']), []);
+    assert.ok(l4.subscribed.has('t'));
+    assert.deepStrictEqual(l4.toSubscribe(null), []);
+  });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

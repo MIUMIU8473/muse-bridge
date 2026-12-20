@@ -106,7 +106,15 @@ const IPC_MAX_BYTES = 4 * 1024 * 1024;
 // re-subscription.
 const SUBACK_TIMEOUT_MS = 15000;
 function createPresenceLedger(opts = {}) {
-  const pendingTimeoutMs = opts.pendingTimeoutMs ?? SUBACK_TIMEOUT_MS;
+  // Direct-construction guards (batch G10): a NaN/Infinity
+  // pendingTimeoutMs would make expirePending's comparison forever
+  // false and strand pending topics (the F1 failure), <=0 would
+  // expire instantly. Non-object opts and non-finite/<=0 timeout
+  // fall back to the 15s default; huge finite values clamp 120s.
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const pendingTimeoutMs = (typeof o.pendingTimeoutMs === 'number' &&
+      Number.isFinite(o.pendingTimeoutMs) && o.pendingTimeoutMs > 0)
+    ? Math.min(o.pendingTimeoutMs, 120000) : SUBACK_TIMEOUT_MS;
   const subscribed = new Set();
   const pending = new Map(); // topic -> {token, since}
   let gen = 0, seq = 0;
@@ -115,6 +123,7 @@ function createPresenceLedger(opts = {}) {
     get gen() { return gen; },
     clear() { subscribed.clear(); pending.clear(); gen++; },
     toSubscribe(desired) {
+      if (!(desired instanceof Set)) return [];
       return [...desired].filter(
         (t) => !subscribed.has(t) && !pending.has(t));
     },
@@ -128,7 +137,10 @@ function createPresenceLedger(opts = {}) {
     beginSubscribe(t, now = Date.now()) {
       if (subscribed.has(t)) return null;
       const token = ++seq;
-      pending.set(t, { token, since: now });
+      // Non-finite now would strand the entry: expirePending's
+      // age comparison against NaN/Infinity never fires.
+      pending.set(t, { token,
+        since: Number.isFinite(now) ? now : Date.now() });
       return token;
     },
     subscribeDone(t, ok, token) {
@@ -145,6 +157,10 @@ function createPresenceLedger(opts = {}) {
     // untouched — and the topic becomes subscribable again on
     // the same sync. Returns the expired topics.
     expirePending(now = Date.now(), desired = null) {
+      if (!Number.isFinite(now)) now = Date.now();
+      // Non-Set desired is treated as no desired filter (expire
+      // by age only), never a throw that kills the sync loop.
+      if (desired !== null && !(desired instanceof Set)) desired = null;
       const expired = [];
       for (const [t, entry] of pending)
         // Undesired pending is left for removals(): expiring it
@@ -160,6 +176,10 @@ function createPresenceLedger(opts = {}) {
       return expired;
     },
     removals(desired) {
+      // Fail closed: without a real desired Set we cannot know
+      // what is unwanted, so remove nothing rather than throw
+      // or tear down every subscription.
+      if (!(desired instanceof Set)) return [];
       const out = [];
       for (const t of new Set([...subscribed, ...pending.keys()])) {
         if (desired.has(t)) continue;
