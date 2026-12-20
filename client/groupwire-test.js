@@ -542,6 +542,293 @@ test('G18 direct-call guards: judgment fail-closed, actions throw clear', () => 
   assert.ok(empty.text, "'' without rotation still sends empty message");
 });
 
+// G41 getter/snapshot guards. counting(): each listed field
+// returns vals[0], vals[1], ... (last repeats) and counts reads;
+// writes land in `written` (ctx write-backs). A correct snapshot
+// reads exactly once and judges/uses vals[0].
+function counting(obj, seqs) {
+  const counts = {}, written = {};
+  const o = { ...obj };
+  for (const [k, vals] of Object.entries(seqs)) {
+    counts[k] = 0;
+    Object.defineProperty(o, k, { enumerable: true,
+      get() { return vals[Math.min(counts[k]++, vals.length - 1)]; },
+      set(v) { written[k] = v; } });
+  }
+  return { o, counts, written };
+}
+function throwing(obj, field) {
+  const o = { ...obj };
+  Object.defineProperty(o, field, { enumerable: true,
+    get() { throw new Error('pasted-secret-getter'); },
+    set() {} });
+  return o;
+}
+const noEchoType = (fn, re) => assert.throws(fn,
+  (e) => e instanceof TypeError && re.test(e.message) &&
+    !e.message.includes('pasted-secret') && !/revoked/.test(e.message));
+const g41Room = (name, room, env = {}) => openGroup(
+  { MB_ROOM: room, ...env }, { keysDir: keysDirs[name], self: name });
+
+test('G41 approved/isApproved/groupControl judgment getters fail closed, copy isolation', () => {
+  const room = 'room-g41-judge';
+  const a = g41Room('a', room);
+  const b = g41Room('b', room, { MB_MEMBERS: 'a,b' });
+  const p = prepareGroupSend(a, 'judge seed',
+    { rotate: 'init', members: 'a,b' });
+  handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  // Approved returns a copy: mutating it changes nothing inside.
+  const approved = approvedMembers(a);
+  assert.deepEqual(approved, ['a', 'b']);
+  approved.push('d');
+  assert.deepEqual(a.ring.members, ['a', 'b']);
+  assert.equal(isApproved(a, 'd'), false);
+  assert.deepEqual(approvedMembers(a), ['a', 'b']);
+  // Configured-list branch (no epoch yet) also copies.
+  const fresh = g41Room('b', 'room-g41-judge-fresh',
+    { MB_MEMBERS: 'a,b' });
+  const conf = approvedMembers(fresh);
+  conf.push('d');
+  assert.deepEqual(fresh.configuredMembers, ['a', 'b']);
+  assert.equal(isApproved(fresh, 'd'), false);
+  // Throwing getters: null/false, never the original error.
+  assert.equal(approvedMembers(throwing(a, 'ring')), null);
+  assert.equal(isApproved(throwing(a, 'ring'), 'b'), false);
+  const badEpoch = { ...a, ring: throwing(a.ring, 'currentEpoch') };
+  assert.equal(approvedMembers(badEpoch), null);
+  const badMembers = { ...a, ring: throwing(a.ring, 'members') };
+  assert.equal(approvedMembers(badMembers), null);
+  assert.equal(isApproved(badMembers, 'b'), false);
+  assert.equal(approvedMembers(
+    throwing(fresh, 'configuredMembers')), null);
+  const revoked = Proxy.revocable({}, {}); revoked.revoke();
+  assert.equal(approvedMembers(revoked.proxy), null);
+  assert.equal(isApproved(revoked.proxy, 'b'), false);
+  // groupControl: d/ctx flipping getters judged on first reads.
+  const msg = envelope('a', p.text);
+  const ack = envelope('b', groupAckText(b, msg));
+  const dC = counting({}, {
+    from: ['b', 'd'], text: [ack.text, 'payload=junk'],
+    id: [ack.id, 'junk-id'] });
+  const ctxC = counting(a, {
+    self: ['a', 'b'], room: [room, 'elsewhere'],
+    file: [a.file, path.join(dir, 'bogus-ring.json')] });
+  assert.deepEqual(groupControl(ctxC.o, dC.o),
+    { kind: 'ack', id: msg.id, from: 'b' });
+  for (const k of Object.keys(dC.counts))
+    assert.equal(dC.counts[k], 1, 'd.' + k + ' read once');
+  for (const k of Object.keys(ctxC.counts))
+    assert.equal(ctxC.counts[k], 1, 'ctx.' + k + ' read once');
+  // Throwing ctx/d getters: null, and no refresh side effect.
+  const stampBefore = a._ringStamp, lastBefore = a._lastUnapprovedRefreshAt;
+  for (const field of ['ring', 'self', 'room', 'file', 'keysDir',
+      'configuredMembers', '_ringStamp',
+      '_unapprovedRefreshMs', '_lastUnapprovedRefreshAt'])
+    assert.equal(groupControl(throwing(a, field), ack), null, field);
+  // selfX is never used by groupControl: not read, ack still counts.
+  assert.deepEqual(groupControl(throwing(a, 'selfX'), ack),
+    { kind: 'ack', id: msg.id, from: 'b' });
+  for (const field of ['from', 'text', 'id'])
+    assert.equal(groupControl(a, throwing(ack, field)), null, field);
+  assert.equal(groupControl(revoked.proxy, ack), null);
+  assert.equal(groupControl(a, revoked.proxy), null);
+  assert.equal(a._ringStamp, stampBefore);
+  assert.equal(a._lastUnapprovedRefreshAt, lastBefore);
+});
+
+test('G41 handleGroupEnvelope snapshot once, throw = fixed TypeError, no side effect', () => {
+  const room = 'room-g41-handle';
+  const a = g41Room('a', room);
+  const b = g41Room('b', room, { MB_MEMBERS: 'a,b' });
+  const p = prepareGroupSend(a, 'handle seed',
+    { rotate: 'init', members: 'a,b' });
+  // Distribution apply through counting ctx/d: first values used,
+  // ring persisted to the first-read file, write-backs land.
+  const dist = envelope('a', p.distributions[0]);
+  const dC = counting({}, {
+    from: ['a', 'd'], text: [dist.text, 'payload=junk'],
+    id: [dist.id, 'junk-id'] });
+  const bogusFile = path.join(dir, 'g41-bogus-ring.json');
+  const ctxC = counting(b, {
+    self: ['b', 'a'], room: [room, 'elsewhere'],
+    file: [b.file, bogusFile], keysDir: [keysDirs.b, '/nonexistent'],
+    selfX: [b.selfX, 'junk'] });
+  const applied = handleGroupEnvelope(ctxC.o, dC.o);
+  assert.equal(applied.kind, 'group-key');
+  assert.equal(applied.epoch, 1);
+  for (const k of Object.keys(dC.counts))
+    assert.equal(dC.counts[k], 1, 'd.' + k + ' read once');
+  for (const k of Object.keys(ctxC.counts))
+    assert.equal(ctxC.counts[k], 1, 'ctx.' + k + ' read once');
+  assert.equal(JSON.parse(fs.readFileSync(b.file, 'utf8')).currentEpoch, 1);
+  assert.ok(!fs.existsSync(bogusFile), 'second-read file never used');
+  assert.equal(b.ring.currentEpoch, 1, 'live ctx ring advanced');
+  // Room message through flipping d.
+  const msg = envelope('a', p.text);
+  const dC2 = counting({}, {
+    from: ['a', 'd'], text: [msg.text, 'payload=junk'],
+    id: [msg.id, 'junk-id'] });
+  assert.deepEqual(handleGroupEnvelope(b, dC2.o),
+    { kind: 'msg', from: 'a', plain: 'handle seed' });
+  for (const k of Object.keys(dC2.counts))
+    assert.equal(dC2.counts[k], 1, 'd.' + k + ' read once');
+  // Throwing getters: fixed TypeError, no echo, ring/file/stamps
+  // untouched (throw happens before refresh/apply/persist).
+  const p2 = prepareGroupSend(a, 'epoch two',
+    { rotate: 'join', members: 'a,b,owner' });
+  const dist2 = envelope('a', p2.distributions[0]);
+  const fileBefore = fs.readFileSync(b.file, 'utf8');
+  const stampBefore = b._ringStamp, lastBefore = b._lastUnapprovedRefreshAt;
+  for (const field of ['ring', 'self', 'room', 'file', 'keysDir',
+      'selfX', 'configuredMembers', '_ringStamp',
+      '_unapprovedRefreshMs', '_lastUnapprovedRefreshAt']) {
+    noEchoType(() => handleGroupEnvelope(throwing(b, field), dist2),
+      /unreadable/);
+    assert.equal(b.ring.currentEpoch, 1, field + ': epoch unchanged');
+  }
+  for (const field of ['from', 'text', 'id']) {
+    noEchoType(() => handleGroupEnvelope(b, throwing(dist2, field)),
+      /unreadable/);
+    assert.equal(b.ring.currentEpoch, 1, field + ': epoch unchanged');
+  }
+  assert.equal(fs.readFileSync(b.file, 'utf8'), fileBefore);
+  assert.equal(b._ringStamp, stampBefore);
+  assert.equal(b._lastUnapprovedRefreshAt, lastBefore);
+  // The same distribution still applies cleanly afterwards.
+  assert.equal(handleGroupEnvelope(b, dist2).epoch, 2);
+});
+
+test('G41 prepareGroupSend opts+ctx snapshot before rotate/persist', () => {
+  const room = 'room-g41-prepare';
+  const a = g41Room('a', room);
+  const seed = prepareGroupSend(a, 'seed',
+    { rotate: 'init', members: 'a,b' });
+  assert.equal(seed.epoch, 1);
+  const fileEpoch = () =>
+    JSON.parse(fs.readFileSync(a.file, 'utf8')).currentEpoch;
+  assert.equal(fileEpoch(), 1);
+  // Flipping opts: first rotate/members/save judged and used.
+  // save first-read false => ring advances in memory only.
+  const optsC = counting({}, {
+    rotate: ['join', 'leave'],
+    members: [['a', 'b', 'owner'], ['a']],
+    autoRotate: [false, true],
+    now: [Date.now(), 0],
+    save: [false, true] });
+  const p = prepareGroupSend(a, 'joined owner', optsC.o);
+  for (const k of Object.keys(optsC.counts))
+    assert.equal(optsC.counts[k], 1, 'opts.' + k + ' read once');
+  assert.equal(p.epoch, 2);
+  assert.deepEqual(a.ring.members, ['a', 'b', 'owner']);
+  assert.equal(fileEpoch(), 1, 'save=false first read: not persisted');
+  save(a);
+  assert.equal(fileEpoch(), 2);
+  // Flipping ctx: first file/self/room/configured/rotate used.
+  const bogusFile = path.join(dir, 'g41-prepare-bogus.json');
+  const ctxC = counting(a, {
+    self: ['a', 'b'], room: [room, 'elsewhere'],
+    file: [a.file, bogusFile], keysDir: [keysDirs.a, '/nonexistent'],
+    selfEd: [a.selfEd, 'junk'], rotate: [null, 'leave'],
+    autoRotate: [false, true] });
+  const p2 = prepareGroupSend(ctxC.o, 'ctx flip');
+  for (const k of Object.keys(ctxC.counts))
+    assert.equal(ctxC.counts[k], 1, 'ctx.' + k + ' read once');
+  assert.equal(p2.epoch, 2, 'second-read rotate=leave never ran');
+  assert.ok(p2.text);
+  assert.ok(!fs.existsSync(bogusFile));
+  assert.equal(fileEpoch(), 2);
+  // Throwing opts/ctx getters: fixed TypeError before rotate or
+  // persist — epoch, counter and file all unchanged. (opts.save
+  // throwing used to surface only after rotate+encrypt.)
+  const counterBefore = a.ring.messagesSinceRotation;
+  const fileBefore = fs.readFileSync(a.file, 'utf8');
+  for (const field of ['rotate', 'members', 'autoRotate', 'now', 'save']) {
+    noEchoType(() => prepareGroupSend(a, 'x',
+      throwing({ rotate: 'join', members: 'a,b,owner' }, field)),
+      /unreadable/);
+    assert.equal(a.ring.currentEpoch, 2, field + ': no rotate');
+  }
+  for (const field of ['ring', 'self', 'room', 'file', 'keysDir',
+      'selfX', 'selfEd', 'configuredMembers', 'rotate', 'autoRotate',
+      '_ringStamp']) {
+    noEchoType(() => prepareGroupSend(throwing(a, field), 'x',
+      { rotate: 'join', members: 'a,b,owner' }), /unreadable/);
+    assert.equal(a.ring.currentEpoch, 2, field + ': no rotate');
+  }
+  // Throwing members-array element: also before rotate.
+  const badMembers = ['a', 'b'];
+  Object.defineProperty(badMembers, '1', {
+    get() { throw new Error('pasted-secret-getter'); } });
+  noEchoType(() => prepareGroupSend(a, 'x',
+    { rotate: 'join', members: badMembers }), /unreadable/);
+  assert.equal(a.ring.currentEpoch, 2);
+  assert.equal(a.ring.messagesSinceRotation, counterBefore);
+  assert.equal(fs.readFileSync(a.file, 'utf8'), fileBefore);
+});
+
+test('G41 refresh/save snapshot before IO, file/ring snapshot values only', () => {
+  const room = 'room-g41-refresh';
+  const a = g41Room('a', room);
+  const b = g41Room('b', room, { MB_MEMBERS: 'a,b' });
+  const p = prepareGroupSend(a, 'seed',
+    { rotate: 'init', members: 'a,b' });
+  handleGroupEnvelope(b, envelope('a', p.distributions[0]));
+  // External process advances b's ring file to epoch 2.
+  const p2 = prepareGroupSend(a, 'two',
+    { rotate: 'join', members: 'a,b,owner' });
+  const bExt = g41Room('b', room, { MB_MEMBERS: 'a,b' });
+  handleGroupEnvelope(bExt, envelope('a', p2.distributions[0]));
+  const later = new Date(Date.now() + 2000);
+  fs.utimesSync(b.file, later, later);
+  // Throwing refresh getters: TypeError, ring not adopted.
+  for (const field of ['ring', 'file', 'room', '_ringStamp']) {
+    noEchoType(() => refresh(throwing(b, field)), /unreadable/);
+    assert.equal(b.ring.currentEpoch, 1, field + ': not adopted');
+  }
+  // Flipping ctx: first file/room/_ringStamp used, adopts epoch 2.
+  const bogusFile = path.join(dir, 'g41-refresh-bogus.json');
+  const ctxC = counting(b, {
+    file: [b.file, bogusFile], room: [room, 'elsewhere'],
+    _ringStamp: [b._ringStamp, 'bogus-stamp'] });
+  assert.equal(refresh(ctxC.o), true);
+  for (const k of Object.keys(ctxC.counts))
+    assert.equal(ctxC.counts[k], 1, 'ctx.' + k + ' read once');
+  assert.equal(ctxC.o.ring.currentEpoch, 2, 'write-back adopted ring');
+  assert.ok(!fs.existsSync(bogusFile));
+  // Sync the adopted ring/stamp back to the live ctx for save below
+  // (the counting wrapper is a copy; write-backs land on it).
+  b.ring = ctxC.o.ring;
+  b._ringStamp = ctxC.written._ringStamp;
+  // Save: throwing getters throw before落盘, file untouched.
+  const fileBefore = fs.readFileSync(b.file, 'utf8');
+  for (const field of ['ring', 'file', 'room', '_ringStamp']) {
+    noEchoType(() => save(throwing(b, field)), /unreadable/);
+    assert.equal(fs.readFileSync(b.file, 'utf8'), fileBefore, field);
+  }
+  // Flipping save ctx: persists to first-read file only.
+  const ctxC2 = counting(b, {
+    file: [b.file, bogusFile], room: [room, 'elsewhere'],
+    _ringStamp: [b._ringStamp, 'bogus-stamp'] });
+  assert.equal(save(ctxC2.o), true);
+  for (const k of Object.keys(ctxC2.counts))
+    assert.equal(ctxC2.counts[k], 1, 'ctx.' + k + ' read once');
+  assert.ok(!fs.existsSync(bogusFile));
+  assert.equal(JSON.parse(fs.readFileSync(b.file, 'utf8')).currentEpoch, 2);
+  // groupControlText: d.id snapshot once; throwing id = counter
+  // and file unchanged.
+  const msg = envelope('a', p2.text);
+  const dC = counting({}, { id: [msg.id, 'junk-id'] });
+  const ackText = groupAckText(b, dC.o);
+  assert.equal(dC.counts.id, 1);
+  assert.equal(groupAckId(a, envelope('b', ackText)), msg.id);
+  const counterBefore = b.ring.messagesSinceRotation;
+  const fileBefore2 = fs.readFileSync(b.file, 'utf8');
+  noEchoType(() => groupAckText(b, throwing(msg, 'id')), /unreadable/);
+  noEchoType(() => groupAckText(throwing(b, 'selfEd'), msg), /unreadable/);
+  assert.equal(b.ring.messagesSinceRotation, counterBefore);
+  assert.equal(fs.readFileSync(b.file, 'utf8'), fileBefore2);
+});
+
 (async () => {
   let failed = 0;
   try {

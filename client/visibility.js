@@ -32,24 +32,124 @@ const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // G36: judgment surface reads each field once via safeRead; a
 // throwing getter reads as not-provided / fail-closed, original
 // error never echoed.
+// G41: action surfaces (apply/parse/encrypt*) snapshot every field
+// they use exactly once at entry, before any state change or
+// packet is produced. A throwing getter is a fixed TypeError
+// naming the field only — never the original error, and never
+// after a side effect. The validated snapshot is the value used,
+// so a flipping getter cannot redirect scope/peer/pub keys.
 const safeRead = (o, k) => {
   try { return { ok: true, value: o[k] }; }
   catch { return { ok: false, value: undefined }; }
 };
+// true/false, null = revoked proxy (shape itself unreadable).
+const shapeOf = (v) => {
+  try { return isObj(v); } catch { return null; }
+};
+const safeIsObj = (v) => shapeOf(v) === true;
+function readStrict(obj, field, label) {
+  const r = safeRead(obj, field);
+  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
+  return r.value;
+}
+function snapshotFields(obj, fields, label) {
+  const out = {};
+  for (const f of fields) out[f] = readStrict(obj, f, label);
+  return out;
+}
 function requireState(state, fn) {
-  if (!isObj(state) || !isObj(state.peers))
+  // Returns the peers object read exactly once; callers write into
+  // that snapshot reference, never re-read state.peers.
+  if (!safeIsObj(state))
     throw new TypeError(fn + ' state 必须是带 peers 对象的状态');
+  const peers = readStrict(state, 'peers', fn + ' state');
+  if (!safeIsObj(peers))
+    throw new TypeError(fn + ' state 必须是带 peers 对象的状态');
+  return peers;
 }
 function requireFile(file, fn) {
   if (typeof file !== 'string' || !file)
     throw new TypeError(fn + ' file 必须是非空字符串');
 }
+function snapshotParams(params, fields, fn) {
+  if (!safeIsObj(params)) throw new TypeError(fn + ' 参数必须是对象');
+  return snapshotFields(params, fields, fn + ' params');
+}
 function requireParams(params, fn) {
-  if (!isObj(params)) throw new TypeError(fn + ' 参数必须是对象');
+  if (!safeIsObj(params)) throw new TypeError(fn + ' 参数必须是对象');
+}
+// Snapshot the keys fields encrypt* actually use: peers (recipient
+// entries are read from this one reference) and selfEd (signing).
+// selfX / keys.peer are only read on the pairwise fallback path,
+// at that point and still before any packet exists.
+function snapshotKeys(keys, fn) {
+  if (!safeIsObj(keys)) throw new TypeError(fn + ' keys 畸形');
+  const peers = readStrict(keys, 'peers', fn + ' keys');
+  const selfEd = readStrict(keys, 'selfEd', fn + ' keys');
+  if (peers !== undefined && !safeIsObj(peers))
+    throw new TypeError(fn + ' keys 畸形');
+  return { peers, selfEd };
+}
+// meta {id,ts} snapshot at entry (crypto binding validates types);
+// non-object meta passes through so binding keeps its fixed error.
+function snapshotMeta(meta, fn) {
+  if (meta === undefined || meta === null || !safeIsObj(meta))
+    return meta;
+  return snapshotFields(meta, ['id', 'ts'], fn + ' meta');
 }
 function requireKeys(keys, fn) {
-  if (!isObj(keys) || (keys.peers !== undefined && !isObj(keys.peers)))
+  if (!safeIsObj(keys)) throw new TypeError(fn + ' keys 畸形');
+  const peers = readStrict(keys, 'peers', fn + ' keys');
+  if (peers !== undefined && !safeIsObj(peers))
     throw new TypeError(fn + ' keys 畸形');
+}
+// Pairwise keys view from snapshots: keysForPeer (G40) snapshots
+// the peers entry itself; the keys.peer fallback (single-peer
+// shape, or no own entry) is snapshotted here, once, before any
+// packet exists. selfEd comes from the entry snapshot.
+function pairwiseKeys(keys, keysSnap, peer, fn) {
+  const { keysForPeer } = require('./crypto');
+  let needFallback = keysSnap.peers === undefined;
+  if (!needFallback) {
+    let own;
+    try {
+      own = Object.prototype.hasOwnProperty.call(keysSnap.peers, peer);
+    } catch {
+      throw new TypeError(fn + ' keys.peers unreadable');
+    }
+    needFallback = !own;
+  }
+  let peerSnap;
+  if (needFallback) {
+    const peerEntry = readStrict(keys, 'peer', fn + ' keys');
+    peerSnap = safeIsObj(peerEntry)
+      ? snapshotFields(peerEntry, ['x25519', 'ed25519', 'from'],
+          fn + ' keys.peer')
+      : peerEntry;
+  }
+  return keysForPeer(
+    { selfEd: keysSnap.selfEd, peer: peerSnap, peers: keysSnap.peers },
+    peer);
+}
+// Recipient wraps from one peers snapshot: each entry and its
+// x25519 are read exactly once, and that same value is both
+// validated (present) and wrapped to. All reads finish before
+// encryptForRecipients runs, so a throwing getter produces no
+// packet. missing(name) builds the existing fail-loud error.
+function snapshotWraps(peers, names, fn, missing) {
+  const wraps = {};
+  for (const name of names) {
+    if (peers === undefined) throw missing(name);
+    const pub = readStrict(peers, name, fn + ' keys.peers');
+    if (shapeOf(pub) === null)
+      throw new TypeError(fn + ' keys.peers.' + name + ' unreadable');
+    if (!safeIsObj(pub)) throw missing(name);
+    const x25519 = readStrict(pub, 'x25519',
+      fn + ' keys.peers.' + name);
+    if (!x25519) throw missing(name);
+    wraps[name] = x25519;
+  }
+  return wraps;
 }
 const finiteNow = (now) => Number.isFinite(now) ? now : Date.now();
 function requireOwnerVisible(v, fn) {
@@ -227,9 +327,22 @@ function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
   lines.push('personal-private: 永不含 owner（owner 不可读）');
   return lines.join('\n');
 }
+function writeOwnerVisible(peers, peer, ownerVisible, by, now, eventTs,
+    fn) {
+  // Only strict true turns visibility ON: !!'false' is fail-open.
+  const rec = { ownerVisible,
+    updatedAt: new Date(now).toISOString(), by: by || null,
+    // eventTs is the monotonic replay guard for remote events; a
+    // local set stamps its own time so an older remote replay
+    // cannot undo it either.
+    eventTs: eventTs || new Date(now).toISOString() };
+  try { peers[peer] = rec; }
+  catch { throw new TypeError(fn + ' state.peers unwritable'); }
+  return rec;
+}
 function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
     eventTs) {
-  requireState(state, 'setOwnerVisible');
+  const peers = requireState(state, 'setOwnerVisible');
   requirePeerName(peer, 'setOwnerVisible');
   requireOwnerVisible(ownerVisible, 'setOwnerVisible');
   if (by !== undefined && by !== null && typeof by !== 'string')
@@ -239,14 +352,8 @@ function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
       (typeof eventTs !== 'string' ||
        !Number.isFinite(Date.parse(eventTs))))
     throw new TypeError('setOwnerVisible eventTs 必须是合法时间字符串');
-  // Only strict true turns visibility ON: !!'false' is fail-open.
-  state.peers[peer] = { ownerVisible,
-    updatedAt: new Date(now).toISOString(), by: by || null,
-    // eventTs is the monotonic replay guard for remote events; a
-    // local set stamps its own time so an older remote replay
-    // cannot undo it either.
-    eventTs: eventTs || new Date(now).toISOString() };
-  return state.peers[peer];
+  return writeOwnerVisible(peers, peer, ownerVisible, by, now, eventTs,
+    'setOwnerVisible');
 }
 
 // Apply a remote visibility-change event monotonically: an event at
@@ -254,30 +361,43 @@ function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
 // it without touching state (never flips ON back to OFF). Returns
 // 'applied' or 'stale'; persistence is the caller's job, before ACK.
 function applyVisibilityChange(state, peer, ev, now = Date.now()) {
-  requireState(state, 'applyVisibilityChange');
+  const peers = requireState(state, 'applyVisibilityChange');
   requirePeerName(peer, 'applyVisibilityChange');
+  if (!safeIsObj(ev))
+    throw new TypeError('applyVisibilityChange ev 畸形');
+  // G41: snapshot ev + prev record before touching state; a
+  // throwing getter is a fixed TypeError with zero side effects.
+  const snap = snapshotFields(ev, ['scope', 'ownerVisible', 'ts'],
+    'applyVisibilityChange ev');
   // Invalid ev.ts must throw: Date.parse NaN comparisons are always
   // false, so it would "apply" and poison the stored eventTs guard.
-  if (!isObj(ev) || ev.scope !== 'project-private' ||
-      typeof ev.ownerVisible !== 'boolean' ||
-      typeof ev.ts !== 'string' || !Number.isFinite(Date.parse(ev.ts)))
+  if (snap.scope !== 'project-private' ||
+      typeof snap.ownerVisible !== 'boolean' ||
+      typeof snap.ts !== 'string' || !Number.isFinite(Date.parse(snap.ts)))
     throw new TypeError('applyVisibilityChange ev 畸形');
   now = finiteNow(now);
-  if (Date.parse(ev.ts) - now > 5 * 60 * 1000)
+  if (Date.parse(snap.ts) - now > 5 * 60 * 1000)
     throw new TypeError('applyVisibilityChange ev.ts 超未来');
-  const prev = state.peers[peer];
-  const prevTs = prev && prev.eventTs ? Date.parse(prev.eventTs) : NaN;
-  if (Number.isFinite(prevTs) && Date.parse(ev.ts) <= prevTs)
+  const prev = readStrict(peers, peer, 'applyVisibilityChange state.peers');
+  if (shapeOf(prev) === null)
+    throw new TypeError(
+      'applyVisibilityChange state.peers.' + peer + ' unreadable');
+  const prevEventTs = safeIsObj(prev)
+    ? readStrict(prev, 'eventTs', 'applyVisibilityChange state.peers.' + peer)
+    : undefined;
+  const prevTs = prevEventTs ? Date.parse(prevEventTs) : NaN;
+  if (Number.isFinite(prevTs) && Date.parse(snap.ts) <= prevTs)
     return 'stale';
-  setOwnerVisible(state, peer, ev.ownerVisible, peer, now, ev.ts);
+  writeOwnerVisible(peers, peer, snap.ownerVisible, peer, now, snap.ts,
+    'applyVisibilityChange');
   return 'applied';
 }
 
 // Who gets a wrap for body traffic. Personal-private never includes
 // the owner; project-private only when the switch is on.
 function bodyRecipients(params) {
-  requireParams(params, 'bodyRecipients');
-  const { scope, peer, ownerName, ownerVisible } = params;
+  const { scope, peer, ownerName, ownerVisible } = snapshotParams(params,
+    ['scope', 'peer', 'ownerName', 'ownerVisible'], 'bodyRecipients');
   requirePeerName(peer, 'bodyRecipients');
   if (typeof ownerName !== 'string')
     throw new TypeError('bodyRecipients ownerName 必须是字符串');
@@ -292,8 +412,8 @@ function bodyRecipients(params) {
 }
 
 function buildVisibilityChange(params) {
-  requireParams(params, 'buildVisibilityChange');
-  const { scope, ownerVisible, peer, ts } = params;
+  const { scope, ownerVisible, peer, ts } = snapshotParams(params,
+    ['scope', 'ownerVisible', 'peer', 'ts'], 'buildVisibilityChange');
   requireOwnerVisible(ownerVisible, 'buildVisibilityChange');
   if (peer !== undefined && peer !== null)
     requirePeerName(peer, 'buildVisibilityChange');
@@ -308,21 +428,43 @@ function buildVisibilityChange(params) {
     ts: ts || new Date().toISOString() };
 }
 function parseVisibilityChange(inner, opts = {}) {
-  if (!isObj(opts)) opts = {};
-  if (!isObj(inner) || inner.type !== 'visibility-change') return null;
-  if (inner.scope !== 'project-private' ||
-      typeof inner.ownerVisible !== 'boolean' || 'body' in inner)
+  const shape = shapeOf(inner);
+  if (shape === null)
+    throw new TypeError('parseVisibilityChange inner unreadable');
+  if (!shape) return null;
+  // G41: type is read once; a non-event returns null without
+  // touching the remaining fields. An event's fields + opts.now
+  // are snapshotted once, a throwing getter is a fixed TypeError,
+  // and the return is a snapshot copy of the known fields — never
+  // the live object, so later mutation either way cannot leak.
+  const type = readStrict(inner, 'type', 'parseVisibilityChange inner');
+  if (type !== 'visibility-change') return null;
+  const snap = snapshotFields(inner,
+    ['scope', 'ownerVisible', 'peer', 'ts'],
+    'parseVisibilityChange inner');
+  let hasBody;
+  try { hasBody = 'body' in inner; }
+  catch {
+    throw new TypeError('parseVisibilityChange inner.body unreadable');
+  }
+  if (snap.scope !== 'project-private' ||
+      typeof snap.ownerVisible !== 'boolean' || hasBody)
     throw new Error('invalid visibility-change event');
-  if (inner.peer !== undefined && inner.peer !== null)
-    requirePeerName(inner.peer, 'parseVisibilityChange');
+  if (snap.peer !== undefined && snap.peer !== null)
+    requirePeerName(snap.peer, 'parseVisibilityChange');
   // ts drives the monotonic replay guard, so it must be a real
   // timestamp and not future-poisoned (>5min ahead would block
   // every later legit event as "stale"). opts.now injectable.
-  const ts = Date.parse(inner.ts);
-  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  const optsNow = safeIsObj(opts)
+    ? readStrict(opts, 'now', 'parseVisibilityChange opts') : undefined;
+  const ts = Date.parse(snap.ts);
+  const now = Number.isFinite(optsNow) ? optsNow : Date.now();
   if (!Number.isFinite(ts) || ts - now > 5 * 60 * 1000)
     throw new Error('invalid visibility-change ts');
-  return inner;
+  const out = { type, scope: snap.scope, ownerVisible: snap.ownerVisible };
+  if (snap.peer !== undefined) out.peer = snap.peer;
+  out.ts = snap.ts;
+  return out;
 }
 
 // Encrypt one private (non-group) message honouring the switch.
@@ -332,12 +474,15 @@ function parseVisibilityChange(inner, opts = {}) {
 // downgrades to peer-only while claiming owner-visible, and never
 // silently adds the owner when off.
 function encryptPrivateMessage(params) {
-  requireParams(params, 'encryptPrivateMessage');
-  const { body, scope, peer, ownerName = 'owner',
-    ownerVisible, keys, self, meta } = params;
+  const snap = snapshotParams(params,
+    ['body', 'scope', 'peer', 'ownerName', 'ownerVisible', 'keys',
+     'self', 'meta'], 'encryptPrivateMessage');
+  const { body, scope, peer, ownerVisible, keys, self } = snap;
+  const ownerName = snap.ownerName === undefined ? 'owner' : snap.ownerName;
+  const meta = snapshotMeta(snap.meta, 'encryptPrivateMessage');
   if (typeof body !== 'string')
     throw new TypeError('encryptPrivateMessage body 必须是字符串');
-  requireKeys(keys, 'encryptPrivateMessage');
+  const keysSnap = snapshotKeys(keys, 'encryptPrivateMessage');
   requireOwnerVisible(ownerVisible, 'encryptPrivateMessage');
   requirePeerName(peer, 'encryptPrivateMessage');
   if (typeof ownerName !== 'string')
@@ -353,28 +498,29 @@ function encryptPrivateMessage(params) {
     { scope: s, peer, ownerName, ownerVisible });
   if (recipients.length === 1) {
     // Off / personal: plain pairwise, byte-compatible with before.
-    const { keysForPeer } = require('./crypto');
-    return encryptText(body, keysForPeer(keys, peer), self, peer, meta);
+    return encryptText(body,
+      pairwiseKeys(keys, keysSnap, peer, 'encryptPrivateMessage'),
+      self, peer, meta);
   }
-  const wraps = {};
-  for (const name of recipients) {
-    const pub = keys.peers && keys.peers[name];
-    if (!pub || !pub.x25519)
-      throw new Error('ownerVisible 已开启但缺 ' + name +
-        ' 的公钥（' + name + '-public-keys.json），拒绝静默降级发送');
-    wraps[name] = pub.x25519;
-  }
+  const wraps = snapshotWraps(keysSnap.peers, recipients,
+    'encryptPrivateMessage', (name) => new Error(
+      'ownerVisible 已开启但缺 ' + name +
+      ' 的公钥（' + name + '-public-keys.json），拒绝静默降级发送'));
   const inner = JSON.stringify({ type: 'msg', body, scope: s,
     ownerVisible: true });
-  return encryptForRecipients(inner, keys, self, wraps, meta);
+  return encryptForRecipients(inner, { selfEd: keysSnap.selfEd },
+    self, wraps, meta);
 }
 
 // Visibility-change event: always peer + owner wraps (metadata only).
 function encryptVisibilityChange(params) {
-  requireParams(params, 'encryptVisibilityChange');
-  const { peer, ownerName = 'owner',
-    ownerVisible, keys, self, meta, ts } = params;
-  requireKeys(keys, 'encryptVisibilityChange');
+  const snap = snapshotParams(params,
+    ['peer', 'ownerName', 'ownerVisible', 'keys', 'self', 'meta', 'ts'],
+    'encryptVisibilityChange');
+  const { peer, ownerVisible, keys, self, ts } = snap;
+  const ownerName = snap.ownerName === undefined ? 'owner' : snap.ownerName;
+  const meta = snapshotMeta(snap.meta, 'encryptVisibilityChange');
+  const keysSnap = snapshotKeys(keys, 'encryptVisibilityChange');
   requireOwnerVisible(ownerVisible, 'encryptVisibilityChange');
   requirePeerName(peer, 'encryptVisibilityChange');
   if (typeof ownerName !== 'string')
@@ -385,14 +531,11 @@ function encryptVisibilityChange(params) {
     throw new TypeError('encryptVisibilityChange peer 不能等于 ownerName');
   const inner = JSON.stringify(buildVisibilityChange(
     { scope: 'project-private', ownerVisible, peer, ts }));
-  const wraps = {};
-  for (const name of [peer, ownerName]) {
-    const pub = keys.peers && keys.peers[name];
-    if (!pub || !pub.x25519)
-      throw new Error('visibility-change 缺 ' + name + ' 的公钥，无法发出');
-    wraps[name] = pub.x25519;
-  }
-  return encryptForRecipients(inner, keys, self, wraps, meta);
+  const wraps = snapshotWraps(keysSnap.peers, [peer, ownerName],
+    'encryptVisibilityChange', (name) => new Error(
+      'visibility-change 缺 ' + name + ' 的公钥，无法发出'));
+  return encryptForRecipients(inner, { selfEd: keysSnap.selfEd },
+    self, wraps, meta);
 }
 
 // Decrypt a private message addressed to self: pairwise or

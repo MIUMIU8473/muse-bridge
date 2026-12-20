@@ -52,9 +52,9 @@ for (const [file, labels] of [
 }
 console.log('ok - queue/group-key catches log label only, no e.message');
 // e.message classification guard: exactly the 25 retained local-
-// operator sites (startup/config/key-load/CLI own wording) plus 1
-// internal regex check (groupwire; daemon/listen visibility checks
-// moved to inner.type in batch 3a) remain;
+// operator sites (startup/config/key-load/CLI own wording) remain
+// (the groupwire internal regex check moved to safeRead in G41;
+// daemon/listen visibility checks moved to inner.type in batch 3a);
 // any new e.message site must be classified before it lands.
 {
   const fs = require('fs'), path = require('path');
@@ -64,9 +64,9 @@ console.log('ok - queue/group-key catches log label only, no e.message');
       if (f.endsWith('.js') && !f.endsWith('-test.js'))
         count += (fs.readFileSync(path.join(__dirname, '..', dir, f),
           'utf8').match(/\b(?:e|err)\.message\b/g) || []).length;
-  assert.strictEqual(count, 26);
+  assert.strictEqual(count, 25);
 }
-console.log('ok - e.message sites = 25 retained + 1 internal regex');
+console.log('ok - e.message sites = 25 retained');
 // Crash stack: label + frame lines only; multi-line message
 // continuations and non-Error throws never echo the raw string.
 {

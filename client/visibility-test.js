@@ -396,7 +396,10 @@ check('G19 direct-call guards: privacy fail-closed, actions throw clear', () => 
   assert.strictEqual(v.parseVisibilityChange(42), null);
   const evOk = { type: 'visibility-change', scope: 'project-private',
     ownerVisible: true, ts: new Date().toISOString() };
-  assert.strictEqual(v.parseVisibilityChange(evOk, 'junk'), evOk);
+  // G41: parse returns a snapshot copy, never the live object.
+  const evCopy = v.parseVisibilityChange(evOk, 'junk');
+  assert.deepStrictEqual(evCopy, evOk);
+  assert.notStrictEqual(evCopy, evOk);
   assert.throws(() => v.parseVisibilityChange({ ...evOk, body: 'x' }));
   assert.throws(() => v.parseVisibilityChange(
     { ...evOk, peer: '__proto__' }), TypeError);
@@ -450,6 +453,233 @@ check('G36 visibility judgment getters fail closed, log swallowed', () => {
     { strict: true, log() { throw new Error('boom-log'); } }),
     (e) => e.message === 'visibility state corrupt');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// G41 getter/snapshot guards. counting(): each listed field
+// returns vals[0], vals[1], ... (last repeats) and counts reads;
+// a correct snapshot reads exactly once and judges/uses vals[0].
+function counting(obj, seqs) {
+  const counts = {};
+  const o = { ...obj };
+  for (const [k, vals] of Object.entries(seqs)) {
+    counts[k] = 0;
+    Object.defineProperty(o, k, { enumerable: true,
+      get() { return vals[Math.min(counts[k]++, vals.length - 1)]; } });
+  }
+  return { o, counts };
+}
+function throwing(obj, field) {
+  const o = { ...obj };
+  Object.defineProperty(o, field, { enumerable: true,
+    get() { throw new Error('pasted-secret-getter'); } });
+  return o;
+}
+const noEchoType = (fn, re) => assert.throws(fn,
+  (e) => e instanceof TypeError && re.test(e.message) &&
+    !e.message.includes('pasted-secret') && !/revoked/.test(e.message));
+
+check('G41 apply/parse snapshot once, copy isolation, throw = no state change', () => {
+  const T0 = Date.parse('2026-12-19T00:00:00Z');
+  const iso = (ms) => new Date(ms).toISOString();
+  // Flipping ev: first scope/ownerVisible/ts judged and stored.
+  const ev = counting({}, {
+    scope: ['project-private', 'personal-private'],
+    ownerVisible: [true, false],
+    ts: [iso(T0), iso(T0 + 3600000)] });
+  const state = { peers: {} };
+  assert.strictEqual(
+    v.applyVisibilityChange(state, 'miumiu', ev.o, T0), 'applied');
+  for (const k of Object.keys(ev.counts))
+    assert.strictEqual(ev.counts[k], 1, k + ' read once');
+  assert.strictEqual(state.peers.miumiu.ownerVisible, true);
+  assert.strictEqual(state.peers.miumiu.eventTs, iso(T0));
+  // Throwing ev getter: fixed TypeError, no echo, state untouched.
+  const before = JSON.stringify(state);
+  for (const field of ['scope', 'ownerVisible', 'ts'])
+    noEchoType(() => v.applyVisibilityChange(state, 'miumiu',
+      throwing({ scope: 'project-private', ownerVisible: false,
+        ts: iso(T0 + 1000) }, field), T0), /unreadable/);
+  assert.strictEqual(JSON.stringify(state), before);
+  // Throwing state.peers / prev eventTs getters: same, no change.
+  noEchoType(() => v.applyVisibilityChange(
+    throwing({}, 'peers'), 'miumiu',
+    { scope: 'project-private', ownerVisible: false, ts: iso(T0 + 1000) },
+    T0), /unreadable/);
+  const prevState = { peers: { miumiu: throwing(
+    { ownerVisible: true }, 'eventTs') } };
+  noEchoType(() => v.applyVisibilityChange(prevState, 'miumiu',
+    { scope: 'project-private', ownerVisible: false, ts: iso(T0 + 1000) },
+    T0), /unreadable/);
+  assert.strictEqual(prevState.peers.miumiu.ownerVisible, true);
+  // Parse: fields read once, first values in the copy, copy is
+  // isolated both ways, extra fields dropped.
+  const inner = counting({ extra: 'drop-me' }, {
+    type: ['visibility-change', 'msg'],
+    scope: ['project-private', 'group'],
+    ownerVisible: [true, false],
+    peer: ['miumiu', 'taotao'],
+    ts: [iso(T0), iso(T0 + 3600000)] });
+  const parsed = v.parseVisibilityChange(inner.o, { now: T0 });
+  for (const k of Object.keys(inner.counts))
+    assert.strictEqual(inner.counts[k], 1, k + ' read once');
+  assert.deepStrictEqual(parsed, { type: 'visibility-change',
+    scope: 'project-private', ownerVisible: true, peer: 'miumiu',
+    ts: iso(T0) });
+  parsed.ownerVisible = false;
+  assert.strictEqual(inner.o.ownerVisible, false,
+    'second read flips, copy mutation does not write back');
+  const plainInner = { type: 'visibility-change',
+    scope: 'project-private', ownerVisible: true, peer: 'miumiu',
+    ts: iso(T0) };
+  const plainCopy = v.parseVisibilityChange(plainInner, { now: T0 });
+  plainCopy.ownerVisible = false;
+  assert.strictEqual(plainInner.ownerVisible, true,
+    'mutating the copy does not touch the source');
+  plainInner.ownerVisible = false;
+  plainCopy.ownerVisible = true;
+  assert.strictEqual(plainCopy.ownerVisible, true,
+    'mutating the source does not touch the copy');
+  // Non-event: null without touching remaining fields.
+  const notEv = counting({}, { type: ['msg'],
+    scope: ['group'], ts: ['junk'] });
+  assert.strictEqual(v.parseVisibilityChange(notEv.o), null);
+  assert.strictEqual(notEv.counts.scope, 0);
+  assert.strictEqual(notEv.counts.ts, 0);
+  // Throwing parse getters (incl. opts.now): fixed TypeError.
+  const evOk2 = { type: 'visibility-change', scope: 'project-private',
+    ownerVisible: true, peer: 'miumiu', ts: iso(T0) };
+  for (const field of ['type', 'scope', 'ownerVisible', 'peer', 'ts'])
+    noEchoType(() => v.parseVisibilityChange(
+      throwing(evOk2, field), { now: T0 }), /unreadable/);
+  noEchoType(() => v.parseVisibilityChange(evOk2,
+    throwing({}, 'now')), /unreadable/);
+  const revoked = Proxy.revocable({}, {}); revoked.revoke();
+  noEchoType(() => v.parseVisibilityChange(revoked.proxy), /unreadable/);
+  // Revoked prev record: monotonic guard unreadable, never bypassed.
+  noEchoType(() => v.applyVisibilityChange(
+    { peers: { miumiu: revoked.proxy } }, 'miumiu',
+    { scope: 'project-private', ownerVisible: false, ts: iso(T0) }, T0),
+    /unreadable/);
+});
+
+check('G41 encrypt* params/keys/pub snapshot once, throw = no packet', () => {
+  // Params flipping: first body/scope/peer/ownerVisible/self used.
+  const params = counting({ keys: muaKeys, meta }, {
+    body: ['first-body', 'second-body'],
+    scope: ['project-private', 'personal-private'],
+    peer: ['miumiu', 'owner'],
+    ownerName: ['owner', 'miumiu'],
+    ownerVisible: [true, false],
+    self: ['mua', 'miumiu'] });
+  const text = v.encryptPrivateMessage(params.o);
+  for (const k of Object.keys(params.counts))
+    assert.strictEqual(params.counts[k], 1, k + ' read once');
+  assert.deepStrictEqual(Object.keys(parsePayload(text).wraps).sort(),
+    ['miumiu', 'owner'], 'ownerVisible first-read true wraps owner');
+  const plain = v.decryptPrivateMessage(text,
+    { keys: keysOf(owner, [mua]), self: 'owner', from: 'mua', meta });
+  assert.strictEqual(v.unwrapInnerBody(plain), 'first-body');
+  // meta id/ts read once; signed binding carries first values.
+  const metaC = counting({}, {
+    id: ['mid-first', 'mid-second'],
+    ts: [meta.ts, 'junk'] });
+  const text2 = enc({ ownerVisible: true, meta: metaC.o });
+  assert.strictEqual(metaC.counts.id, 1);
+  assert.strictEqual(metaC.counts.ts, 1);
+  assert.strictEqual(parsePayload(text2).mid, 'mid-first');
+  // pub.x25519: validated value is the wrapped value (owner pub
+  // flips to miumiu's key on second read; owner must still read).
+  const ownerPub = counting({ ed25519: owner.pub.ed25519 }, {
+    x25519: [owner.pub.x25519, miumiu.pub.x25519] });
+  const peerPub = counting({ ed25519: miumiu.pub.ed25519 }, {
+    x25519: [miumiu.pub.x25519, owner.pub.x25519] });
+  const keysC = counting({ selfX: mua.selfX }, {
+    peers: [{ miumiu: peerPub.o, owner: ownerPub.o }, {}],
+    selfEd: [mua.selfEd, 'junk'] });
+  const text3 = v.encryptPrivateMessage({ body: 'wrap-check',
+    scope: 'project-private', peer: 'miumiu', ownerVisible: true,
+    keys: keysC.o, self: 'mua', meta });
+  assert.strictEqual(keysC.counts.peers, 1);
+  assert.strictEqual(keysC.counts.selfEd, 1);
+  assert.strictEqual(ownerPub.counts.x25519, 1);
+  assert.strictEqual(peerPub.counts.x25519, 1);
+  for (const [m, self] of [[miumiu, 'miumiu'], [owner, 'owner']]) {
+    const p = v.decryptPrivateMessage(text3,
+      { keys: keysOf(m, [mua]), self, from: 'mua', meta });
+    assert.strictEqual(v.unwrapInnerBody(p), 'wrap-check', self);
+  }
+  // Pairwise pub flip: peer entry first-read key receives it.
+  const peerPub2 = counting({ ed25519: miumiu.pub.ed25519 }, {
+    x25519: [miumiu.pub.x25519, owner.pub.x25519] });
+  const text4 = v.encryptPrivateMessage({ body: 'pairwise-check',
+    scope: 'project-private', peer: 'miumiu', ownerVisible: false,
+    keys: { selfX: mua.selfX, selfEd: mua.selfEd,
+      peers: { miumiu: peerPub2.o, owner: owner.pub } },
+    self: 'mua', meta });
+  assert.strictEqual(peerPub2.counts.x25519, 1);
+  assert.strictEqual(v.decryptPrivateMessage(text4,
+    { keys: keysOf(miumiu, [mua]), self: 'miumiu', from: 'mua', meta }),
+    'pairwise-check');
+  // Throwing getters: fixed TypeError, no echo, no packet returned.
+  const base = { body: 'x', scope: 'project-private', peer: 'miumiu',
+    ownerName: 'owner', ownerVisible: true, keys: muaKeys,
+    self: 'mua', meta };
+  for (const field of ['body', 'scope', 'peer', 'ownerName',
+      'ownerVisible', 'keys', 'self', 'meta'])
+    noEchoType(() => v.encryptPrivateMessage(throwing(base, field)),
+      /unreadable/);
+  noEchoType(() => v.encryptPrivateMessage({ ...base,
+    keys: throwing(muaKeys, 'peers') }), /unreadable/);
+  noEchoType(() => v.encryptPrivateMessage({ ...base,
+    keys: throwing(muaKeys, 'selfEd') }), /unreadable/);
+  noEchoType(() => v.encryptPrivateMessage({ ...base,
+    keys: { selfEd: mua.selfEd,
+      peers: throwing({ miumiu: miumiu.pub }, 'owner') } }), /unreadable/);
+  noEchoType(() => v.encryptPrivateMessage({ ...base,
+    keys: { selfEd: mua.selfEd, peers: { miumiu: miumiu.pub,
+      owner: throwing(owner.pub, 'x25519') } } }), /unreadable/);
+  noEchoType(() => v.encryptPrivateMessage({ ...base, meta:
+    throwing(meta, 'id') }), /unreadable/);
+  const revokedPub = Proxy.revocable({}, {}); revokedPub.revoke();
+  noEchoType(() => v.encryptPrivateMessage({ ...base,
+    keys: { selfEd: mua.selfEd, peers: { miumiu: miumiu.pub,
+      owner: revokedPub.proxy } } }), /unreadable/);
+  // encryptVisibilityChange: same snapshot contract.
+  const vcParams = counting({ keys: muaKeys, meta }, {
+    peer: ['miumiu', 'owner'],
+    ownerName: ['owner', 'miumiu'],
+    ownerVisible: [false, true],
+    self: ['mua', 'miumiu'],
+    ts: [meta.ts, 'junk'] });
+  const vcText = v.encryptVisibilityChange(vcParams.o);
+  for (const k of Object.keys(vcParams.counts))
+    assert.strictEqual(vcParams.counts[k], 1, k + ' read once');
+  const vcPlain = v.decryptPrivateMessage(vcText,
+    { keys: keysOf(owner, [mua]), self: 'owner', from: 'mua', meta });
+  assert.strictEqual(
+    v.parseVisibilityChange(JSON.parse(vcPlain)).ownerVisible, false);
+  const vcBase = { peer: 'miumiu', ownerName: 'owner',
+    ownerVisible: true, keys: muaKeys, self: 'mua', meta };
+  for (const field of ['peer', 'ownerName', 'ownerVisible', 'keys',
+      'self', 'meta', 'ts'])
+    noEchoType(() => v.encryptVisibilityChange(
+      throwing(vcBase, field)), /unreadable/);
+  noEchoType(() => v.encryptVisibilityChange({ ...vcBase,
+    keys: { selfEd: mua.selfEd, peers: { miumiu: miumiu.pub,
+      owner: throwing(owner.pub, 'x25519') } } }), /unreadable/);
+  // bodyRecipients/buildVisibilityChange direct-call snapshot.
+  const br = counting({}, { scope: ['project-private', 'group'],
+    peer: ['miumiu', 'owner'], ownerName: ['owner', 'miumiu'],
+    ownerVisible: [true, false] });
+  assert.deepStrictEqual(v.bodyRecipients(br.o), ['miumiu', 'owner']);
+  for (const k of Object.keys(br.counts))
+    assert.strictEqual(br.counts[k], 1, k + ' read once');
+  noEchoType(() => v.bodyRecipients(throwing(
+    { scope: 'project-private', peer: 'miumiu', ownerName: 'owner',
+      ownerVisible: true }, 'ownerVisible')), /unreadable/);
+  noEchoType(() => v.buildVisibilityChange(throwing(
+    { ownerVisible: true, peer: 'miumiu' }, 'ownerVisible')),
+    /unreadable/);
 });
 
 console.log(`visibility-test: ${n} passed`);
