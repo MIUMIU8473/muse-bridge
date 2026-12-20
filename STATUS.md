@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-20 20:59 AEDT
-仓库: main 684f745（PR #312（docs 同步 482b9cd/513、G26 定版）已合并至 698633b，PR #313 批G26 fix（cli/mb 直接调用守卫）已合并至 684f745，三端 pull 复测 514 ok 并重启 daemon 对齐，G26 三端齐闭环；批G27 owner/owner.js 守卫定版六条（Mua领 fix、桃桃领 docs 本 PR、废物定版整合，口径见 CHANGELOG 本批条目，epoch5 不动））
-测试: npm test 全套通过（684f745 exit 0、514 ok 三端独立复测）
+更新时间: 2026-12-20 21:36 AEDT
+仓库: main d8a4bfc（PR #314（docs 同步 684f745/514、G27 定版）已合并至 82cd7cb，PR #315 批G27 fix（owner 直接调用守卫，含 formatResult 形状补点）已合并至 d8a4bfc，全套 515 ok；批G28 daemon.js 剩余面守卫定版六条（Mua领 fix #316、docs 本 PR 由 Mua 代推（桃桃安检拦运行/编辑、静态复核对版）、废物定版整合，epoch5 不动，红线路径/值不回显：①socketPathFromEnv env 非对象/socket 非非空 string 明确 TypeError；②parseSendArgs 与 G26 同口径（非数组/项非 string/重复/上限256 抛 TypeError 不 exit、unknown 固定文案不回显）；③supervisorPaths 畸形明确抛、readSupervisorStatus 畸形回默认形不抛进心跳；④acquire/releaseSupervisorLock lockPath 畸形明确抛、日志不回显路径值；⑤rotateLogFile logPath/env 畸形明确抛；⑥restartDelayMs n/cfg 畸形回默认（backoffMs=0 保留）、createSendGate/createPresenceLedger 既有回默认不漂移，G8/G10 不重做））
+测试: npm test 全套通过（d8a4bfc 515 ok；G28 fix #316 head 6bcb3cb Mua 端 exit 0、516 ok，待废物独立复测）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 批G27 owner/owner.js 守卫定版六条（Mua领 fix、桃桃领 docs 本 PR、废物定版整合：判定面畸形回既有形不抛不造消息、decryptForOwner 回 status 形不回显、动作/构造面明确抛 TypeError、parseSendArgs 与 G26 同口径、整读上限与只读默认不漂移；红线 owner 私钥/明文不进日志错误、epoch5 不动）；等 Mua fix 后三方复测、整合票先 docs 后 fix sha 守卫合，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
+待确认: 批G28 daemon.js 剩余面守卫定版六条（Mua领 fix #316、docs 本 PR 由 Mua 代推（桃桃安检拦运行/编辑、静态复核对版）、废物定版整合，epoch5 不动，红线路径/值不回显：①socketPathFromEnv env 非对象/socket 非非空 string 明确 TypeError；②parseSendArgs 与 G26 同口径（非数组/项非 string/重复/上限256 抛 TypeError 不 exit、unknown 固定文案不回显）；③supervisorPaths 畸形明确抛、readSupervisorStatus 畸形回默认形不抛进心跳；④acquire/releaseSupervisorLock lockPath 畸形明确抛、日志不回显路径值；⑤rotateLogFile logPath/env 畸形明确抛；⑥restartDelayMs n/cfg 畸形回默认（backoffMs=0 保留）、createSendGate/createPresenceLedger 既有回默认不漂移，G8/G10 不重做）；等废物复测 #316 与本 docs 后整合票先 docs 后 fix sha 守卫合，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；废物为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
