@@ -5,7 +5,8 @@
 // pruned on every append/read. MB_AUDIT=0 disables. Owner viewing is
 // itself an auditable event (owner-view), as are visibility changes.
 const fs = require('fs');
-const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink,
+  MAX_STATE_FILE_BYTES } = require('./atomic');
 const { envBool } = require('./env-int');
 const os = require('os');
 const path = require('path');
@@ -14,6 +15,12 @@ const DEFAULT_RETENTION_DAYS = 30;
 const MAX_RETENTION_DAYS = 3650;
 const MAX_ENTRIES = 10000;
 const DAY_MS = 86400000;
+// G53: stored-ts future skew allowance for prune. Audit ts is
+// locally generated, so only clock jitter is legitimate; 5min
+// aligns with the visibility-change future guard. Beyond it an
+// entry would dodge retention pruning effectively forever, so
+// it counts invalid and is dropped with a reported count.
+const AUDIT_FUTURE_SKEW_MS = 5 * 60 * 1000;
 // Whitelist, not blacklist: only these metadata fields may land on
 // disk. Anything else — body/text/key at any nesting, free-text
 // detail, caller-supplied ts — is dropped, never stored.
@@ -162,9 +169,36 @@ function createAuditLog(opts = {}) {
   // history is exactly what this log exists to prevent. After the
   // write-back the damage is gone, so this does not repeat.
   function readAll() {
+    // G53: stat byte gate before any read/parse (shared
+    // MAX_STATE_FILE_BYTES with visibility). Over-cap is
+    // quarantined: original file untouched, never truncated
+    // and never write-back-overwritten by record/list; fixed
+    // log + fixed error, so callers on the send path degrade
+    // by catching one known wording. Any other read failure
+    // is likewise the fixed 'audit file unreadable' — raw fs
+    // errors (paths/fragments) never echo. ENOENT (incl. a
+    // delete racing stat/read) is the normal empty state.
+    let size;
+    try { size = fs.statSync(file).size; }
+    catch (e) {
+      if (e && e.code === 'ENOENT') return [];
+      log('警告：audit 文件不可读，已隔离不读取/不截断 (' + file +
+        ')，请人工检查');
+      throw new Error('audit file unreadable');
+    }
+    if (size > MAX_STATE_FILE_BYTES) {
+      log('警告：audit 文件超过大小上限，已隔离不读取/不截断 (' + file +
+        ')，请人工检查后修复或删除');
+      throw new Error('audit file too large');
+    }
     let raw;
     try { raw = fs.readFileSync(file, 'utf8'); }
-    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+    catch (e) {
+      if (e && e.code === 'ENOENT') return [];
+      log('警告：audit 文件不可读，已隔离不读取/不截断 (' + file +
+        ')，请人工检查');
+      throw new Error('audit file unreadable');
+    }
     const out = [];
     let corrupt = 0;
     for (const line of raw.split('\n')) {
@@ -201,8 +235,13 @@ function createAuditLog(opts = {}) {
     for (const e of entries) {
       const tsRaw = e && typeof e === 'object' ? tryRead(e, 'ts')
         : undefined;
-      const ts = tsRaw === UNREADABLE ? NaN : Date.parse(tsRaw);
-      if (!Number.isFinite(ts)) { invalidTs++; continue; }
+      // G53: string ts only (Date.parse coerces arrays/numbers)
+      // and not beyond now + AUDIT_FUTURE_SKEW_MS; future/array
+      // ts counts invalid, is dropped, and is reported below.
+      const ts = typeof tsRaw === 'string' ? Date.parse(tsRaw) : NaN;
+      if (!Number.isFinite(ts) || ts > now + AUDIT_FUTURE_SKEW_MS) {
+        invalidTs++; continue;
+      }
       if (ts >= cutoff) clean.push(sanitizeEntry(e, tsRaw));
     }
     if (invalidTs)
@@ -273,5 +312,6 @@ function createAuditLog(opts = {}) {
 }
 
 module.exports = { DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS,
-                   MAX_ENTRIES, parseRetentionDays, visibilityLabel,
+                   MAX_ENTRIES, AUDIT_FUTURE_SKEW_MS,
+                   parseRetentionDays, visibilityLabel,
                    defaultAuditFile, createAuditLog };

@@ -50,8 +50,12 @@ test('config: enabled by default, MB_READ_RECEIPTS=0 disables', () => {
   assert.equal(readReceiptsEnabled({}), true);
   assert.equal(readReceiptsEnabled({ MB_READ_RECEIPTS: '1' }), true);
   assert.equal(readReceiptsEnabled({ MB_READ_RECEIPTS: '0' }), false);
-  assert.deepEqual(readFor({ id: 'x' }, 'b').type, 'read');
-  assert.equal(readFor('y', 'b').read_id, 'y');
+  assert.deepEqual(
+    readFor({ id: '11111111-1111-4111-8111-111111111111' }, 'b').type,
+    'read');
+  assert.equal(
+    readFor('11111111-1111-4111-8111-111111111111', 'b').read_id,
+    '11111111-1111-4111-8111-111111111111');
   assert.throws(() => readFor({}, 'b'), /original message id/);
   // send-read CLI refuses while disabled, before any broker contact.
   const r = spawnSync(process.execPath,
@@ -351,8 +355,10 @@ test('G31 guards: pairwiseReadText/readFor TypeError, env/tracker/envelope defau
     assert.throws(() => pairwiseReadText(bad),
       e => e instanceof TypeError && /options object/.test(e.message));
   assert.throws(() => readFor({}, 'b'), TypeError);
-  assert.throws(() => readFor('y', null), TypeError);
-  assert.throws(() => readFor('y', ''), TypeError);
+  assert.throws(() => readFor(
+    '11111111-1111-4111-8111-111111111111', null), TypeError);
+  assert.throws(() => readFor(
+    '11111111-1111-4111-8111-111111111111', ''), TypeError);
   assert.equal(readReceiptsEnabled(null), true);
   assert.equal(readReceiptsEnabled(42), true);
   assert.throws(() => new ReadTracker(null, null), TypeError);
@@ -482,10 +488,11 @@ test('G43 readLogLine approved Set copy, from string, count pair strict', () => 
 
 test('G43 read id/ts present strict TypeError, absent defaults', () => {
   const ts = new Date().toISOString();
-  assert.deepEqual(readFor('msg-1', 'b', ts),
-    { from: 'b', type: 'read', read_id: 'msg-1', ts });
-  assert.ok(Number.isFinite(Date.parse(readFor('msg-1', 'b').ts)));
-  assert.ok(Number.isFinite(Date.parse(readFor('msg-1', 'b', undefined).ts)));
+  assert.deepEqual(readFor('11111111-1111-4111-8111-111111111111', 'b', ts),
+    { from: 'b', type: 'read',
+    read_id: '11111111-1111-4111-8111-111111111111', ts });
+  assert.ok(Number.isFinite(Date.parse(readFor('11111111-1111-4111-8111-111111111111', 'b').ts)));
+  assert.ok(Number.isFinite(Date.parse(readFor('11111111-1111-4111-8111-111111111111', 'b', undefined).ts)));
   const revoked = Proxy.revocable({ id: 'x' }, {}); revoked.revoke();
   for (const bad of ['', null, 42, {}, [], { id: '' }, { id: null },
       { id: 42 }, revoked.proxy,
@@ -494,7 +501,7 @@ test('G43 read id/ts present strict TypeError, absent defaults', () => {
       e => e instanceof TypeError &&
         !e.message.includes('pasted-secret'));
   for (const bad of ['', null, 0, 42, 'junk', {}, new Date()])
-    assert.throws(() => readFor('msg-1', 'b', bad),
+    assert.throws(() => readFor('11111111-1111-4111-8111-111111111111', 'b', bad),
       e => e instanceof TypeError && /valid ts/.test(e.message));
   // pairwiseReadText: present id/ts strict, absent defaults,
   // opts snapshot unreadable is a fixed TypeError.
@@ -574,6 +581,35 @@ test('G43 ReadTracker self/owner/members present strict, setMembers zero-mutatio
   t.setMembers(undefined);
   assert.deepEqual(t.required, []);
   assert.equal(t.byId.size, 1);
+});
+
+test('G53④ read_id lowercase at readFor/parse/tracker, non-UUID fixed', () => {
+  const upper = 'AAAAAAAA-1111-4111-8111-111111111111';
+  const lower = upper.toLowerCase();
+  const ts = new Date().toISOString();
+  assert.equal(readFor(upper, 'b', ts).read_id, lower);
+  assert.equal(readFor({ id: upper }, 'b', ts).read_id, lower);
+  for (const bad of ['msg-1', 'SECRET-ID', '', 42, null, [upper],
+      { id: 'msg-1' }])
+    assert.throws(() => readFor(bad, 'b', ts),
+      e => e instanceof TypeError &&
+        e.message === 'read receipt needs the original message id' &&
+        !e.message.includes('SECRET'));
+  assert.equal(parseReadInner(
+    { type: 'read', from: 'b', read_id: upper, ts }, { from: 'b' }),
+    lower);
+  const t = new ReadTracker(['a', 'b', 'owner'], { self: 'a' });
+  const s = t.record('b', upper);
+  assert.equal(s.read_id, lower);
+  assert.equal(s.readCount, 1);
+  assert.deepEqual([...t.byId.keys()], [lower]);
+  assert.equal(t.count(lower), 1);
+  assert.equal(t.count(upper), 1);
+  assert.equal(t.status(upper).read_id, lower);
+  // Same member, other case: still one distinct reader.
+  assert.equal(t.record('b', lower).readCount, 1);
+  assert.equal(readLogLine('b', upper, { approved: ['b'] }),
+    '[已读] b 已读 ' + lower);
 });
 
 (async () => {

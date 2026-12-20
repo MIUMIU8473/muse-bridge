@@ -682,4 +682,145 @@ check('G41 encrypt* params/keys/pub snapshot once, throw = no packet', () => {
     /unreadable/);
 });
 
+check('G53① prev eventTs corrupt = fixed corrupt, zero flip; array ts invalid', () => {
+  const T0 = Date.parse('2026-12-19T00:00:00Z');
+  const iso = (ms) => new Date(ms).toISOString();
+  const ev = { scope: 'project-private', ownerVisible: false,
+    ts: iso(T0 + 5000) };
+  // Present prev without a valid string eventTs: corrupt, never
+  // "no guard" (writeOwnerVisible always writes eventTs).
+  for (const prev of [{ ownerVisible: true },
+      { ownerVisible: true, eventTs: [iso(T0)] },
+      { ownerVisible: true, eventTs: 42 },
+      { ownerVisible: true, eventTs: 'not-a-time' },
+      { ownerVisible: true, eventTs: null },
+      'junk', true, []]) {
+    const state = { peers: { miumiu: prev } };
+    const before = JSON.stringify(state);
+    assert.throws(() => v.applyVisibilityChange(state, 'miumiu', ev, T0),
+      (e) => e.message === 'visibility state corrupt',
+      JSON.stringify(prev));
+    assert.strictEqual(JSON.stringify(state), before, 'zero flip');
+  }
+  // Absent prev still applies; valid prev still guards replay.
+  const fresh = { peers: {} };
+  assert.strictEqual(
+    v.applyVisibilityChange(fresh, 'miumiu', ev, T0), 'applied');
+  assert.strictEqual(
+    v.applyVisibilityChange(fresh, 'miumiu',
+      { ...ev, ownerVisible: true, ts: iso(T0) }, T0), 'stale');
+  // parse: array/number ts is invalid, never coerced into apply.
+  for (const ts of [[iso(T0)], 42, {}, null])
+    assert.throws(() => v.parseVisibilityChange(
+      { type: 'visibility-change', scope: 'project-private',
+        ownerVisible: true, peer: 'miumiu', ts }, { now: T0 }),
+      /invalid visibility-change ts/, String(ts));
+});
+
+check('G53② visibility load stat byte gate: oversize quarantined untouched', () => {
+  const { MAX_STATE_FILE_BYTES } = require('./atomic');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-g53-'));
+  const file = path.join(dir, 'visibility.json');
+  const lines = [];
+  const log = (s) => lines.push(String(s));
+  fs.writeFileSync(file, JSON.stringify({ peers: {} }));
+  fs.truncateSync(file, MAX_STATE_FILE_BYTES + 1);
+  assert.deepStrictEqual(v.loadVisibilityState(file, { log }),
+    { peers: {} }, 'non-strict defaults off');
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /超过大小上限，已隔离不读取\/不截断/);
+  assert.ok(lines[0].includes(file), lines[0]);
+  assert.throws(() => v.loadVisibilityState(file, { log, strict: true }),
+    (e) => e.message === 'visibility state corrupt');
+  assert.strictEqual(fs.statSync(file).size, MAX_STATE_FILE_BYTES + 1,
+    'original file untouched, not truncated');
+  // Exactly at cap still loads (gate is >, not >=).
+  const body = JSON.stringify({ peers: {} });
+  fs.writeFileSync(file, body + ' '.repeat(MAX_STATE_FILE_BYTES -
+    body.length));
+  assert.deepStrictEqual(v.loadVisibilityState(file, { log }),
+    { peers: {} });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G53⑤ decrypt/save single snapshot, whitelist-only save', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-g53s-'));
+  const file = path.join(dir, 'visibility.json');
+  const T0 = '2026-12-19T00:00:00.000Z';
+  // Extra fields (incl. throwing getters) are never read/stored;
+  // flipping whitelist getters are read once, first value lands.
+  const rec = counting({ updatedAt: T0, by: 'mua' }, {
+    ownerVisible: [true, false], eventTs: [T0, 'junk'] });
+  Object.defineProperty(rec.o, 'extra', { enumerable: true,
+    get() { throw new Error('pasted-secret-extra'); } });
+  const state = { peers: { miumiu: rec.o },
+    get topExtra() { throw new Error('pasted-secret-top'); } };
+  v.saveVisibilityState(file, state);
+  assert.strictEqual(rec.counts.ownerVisible, 1);
+  assert.strictEqual(rec.counts.eventTs, 1);
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.ok(!raw.includes('pasted-secret'), raw);
+  assert.deepStrictEqual(JSON.parse(raw), { peers: { miumiu: {
+    ownerVisible: true, updatedAt: T0, by: 'mua', eventTs: T0 } } });
+  // Throwing whitelist getter / malformed record: fixed wording,
+  // no echo, old file untouched.
+  const before = raw;
+  noEchoType(() => v.saveVisibilityState(file, { peers: { miumiu:
+    throwing({ ownerVisible: true, updatedAt: T0, by: 'mua',
+      eventTs: T0 }, 'ownerVisible') } }), /unreadable/);
+  for (const bad of [{ ownerVisible: true, updatedAt: T0, by: 'mua' },
+      { ownerVisible: 'true', updatedAt: T0, by: 'mua', eventTs: T0 },
+      { ownerVisible: true, updatedAt: T0, by: 'mua', eventTs: [T0] },
+      'junk'])
+    assert.throws(() => v.saveVisibilityState(file,
+      { peers: { miumiu: bad } }),
+      (e) => e instanceof TypeError && /record 畸形/.test(e.message));
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  fs.rmSync(dir, { recursive: true, force: true });
+  // decrypt pairwise: params/meta/keys fields read once.
+  const text = enc({ ownerVisible: false });
+  const metaC = counting({}, { id: [meta.id, 'junk'],
+    requireBinding: [undefined, true], maxAgeMs: [undefined, 1] });
+  const keysC = counting({ selfEd: miumiu.selfEd }, {
+    peers: [{ mua: mua.pub }, {}],
+    selfX: [miumiu.selfX, 'junk'] });
+  const params = counting({ keys: keysC.o, meta: metaC.o }, {
+    self: ['miumiu', 'owner'], from: ['mua', 'owner'] });
+  assert.strictEqual(v.decryptPrivateMessage(text, params.o),
+    '项目私聊正文');
+  for (const k of Object.keys(params.counts))
+    assert.strictEqual(params.counts[k], 1, 'params.' + k);
+  for (const k of Object.keys(metaC.counts))
+    assert.strictEqual(metaC.counts[k], 1, 'meta.' + k);
+  for (const k of Object.keys(keysC.counts))
+    assert.strictEqual(keysC.counts[k], 1, 'keys.' + k);
+  // decrypt wraps: sender ed25519 read once, first value verifies.
+  const onText = enc({ ownerVisible: true });
+  const senderPub = counting({ x25519: mua.pub.x25519 },
+    { ed25519: [mua.pub.ed25519, 'junk'] });
+  const plain = v.decryptPrivateMessage(onText, {
+    keys: { selfX: owner.selfX, peers: { mua: senderPub.o } },
+    self: 'owner', from: 'mua', meta });
+  assert.strictEqual(v.unwrapInnerBody(plain), '项目私聊正文');
+  assert.strictEqual(senderPub.counts.ed25519, 1);
+  // Throwing getters: fixed TypeError, original never echoed.
+  const base = { keys: keysOf(miumiu, [mua]), self: 'miumiu',
+    from: 'mua', meta };
+  for (const field of ['keys', 'self', 'from', 'meta'])
+    noEchoType(() => v.decryptPrivateMessage(text,
+      throwing(base, field)), /unreadable/);
+  noEchoType(() => v.decryptPrivateMessage(text, { ...base,
+    meta: throwing(meta, 'id') }), /unreadable/);
+  noEchoType(() => v.decryptPrivateMessage(text, { ...base,
+    keys: throwing(base.keys, 'peers') }), /unreadable/);
+  noEchoType(() => v.decryptPrivateMessage(text, { ...base,
+    keys: throwing(base.keys, 'selfX') }), /unreadable/);
+  noEchoType(() => v.decryptPrivateMessage(onText, {
+    keys: { selfX: owner.selfX,
+      peers: { mua: throwing(mua.pub, 'ed25519') } },
+    self: 'owner', from: 'mua', meta }), /unreadable/);
+  assert.throws(() => v.decryptPrivateMessage(text,
+    { ...base, meta: 'junk' }), TypeError);
+});
+
 console.log(`visibility-test: ${n} passed`);

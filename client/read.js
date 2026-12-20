@@ -94,6 +94,12 @@ function copyMembers(members) {
 }
 const isDateString = (v) =>
   typeof v === 'string' && !!v && Number.isFinite(Date.parse(v));
+// G53: read_id is a UUID, normalized to lowercase at every
+// boundary (readFor / parseReadInner / ReadTracker / log line)
+// so an uppercase receipt and a lowercase original are the
+// same id, never two tracker entries. Null = not a UUID.
+const normReadId = (v) =>
+  typeof v === 'string' && UUID_RE.test(v) ? v.toLowerCase() : null;
 
 function readReceiptsEnabled(env = process.env) {
   return envBool(env, 'MB_READ_RECEIPTS', true);
@@ -111,14 +117,17 @@ function readFor(msg, self, ts) {
     const snap = snapshotOrNull(msg, ['id']);
     read_id = snap ? snap.id : undefined;
   }
-  if (typeof read_id !== 'string' || !read_id)
+  // G53: a present id must be a UUID (fixed TypeError, value
+  // never echoed); the emitted read_id is lowercase-normalized.
+  const normId = normReadId(read_id);
+  if (!normId)
     throw new TypeError('read receipt needs the original message id');
   if (typeof self !== 'string' || !self)
     throw new TypeError('read receipt needs a self name');
   if (ts !== undefined && !isDateString(ts))
     throw new TypeError('read receipt needs a valid ts');
   return {
-    from: self, type: 'read', read_id,
+    from: self, type: 'read', read_id: normId,
     ts: ts === undefined ? new Date().toISOString() : ts,
   };
 }
@@ -142,13 +151,13 @@ function parseReadInner(inner, opts = {}) {
       (typeof o.from !== 'string' || !o.from)) return null;
   if (inn.type !== 'read') return null;
   if (o.from !== undefined && inn.from !== o.from) return null;
-  if (typeof inn.read_id !== 'string' || !UUID_RE.test(inn.read_id))
-    return null;
+  const normId = normReadId(inn.read_id);
+  if (!normId) return null;
   if (!ackTsFresh(inn.ts, {
     now: o.now,
     maxAgeMs: o.maxAgeMs === undefined ? maxAgeFromEnv() : o.maxAgeMs,
   })) return null;
-  return inn.read_id;
+  return normId;
 }
 
 // Safe 已读 log line: read_id must be a UUID (else no line at all,
@@ -166,7 +175,8 @@ function readLogLine(from, readId, opts = {}) {
   if (!isPlainObj(opts)) return null;
   const approvedR = safeRead(opts, 'approved');
   const countR = safeRead(opts, 'count');
-  if (typeof readId !== 'string' || !UUID_RE.test(readId)) return null;
+  const normId = normReadId(readId);
+  if (!normId) return null;
   const members = approvedR.ok ? approvedSetCopy(approvedR.value) : null;
   const who = typeof from === 'string' && !!from && members &&
       members.has(from) ? from : 'unknown';
@@ -185,7 +195,7 @@ function readLogLine(from, readId, opts = {}) {
     } catch { pair = null; } // revoked count: omit suffix
     if (pair) suffix = '，群已读人数 ' + pair[0] + '/' + pair[1];
   }
-  return '[已读] ' + who + ' 已读 ' + readId + suffix;
+  return '[已读] ' + who + ' 已读 ' + normId + suffix;
 }
 
 // Pairwise read-receipt payload text for readId, bound (mid/mts) to
@@ -272,26 +282,32 @@ class ReadTracker {
   record(from, readId) {
     // Only UUID read ids are recorded (batch G12): a forged
     // non-UUID id must not occupy the bounded byId map.
-    if (typeof readId === 'string' && UUID_RE.test(readId) &&
-        this.required.includes(from)) {
-      if (!this.byId.has(readId)) {
+    // G53: stored under the lowercase-normalized id.
+    const normId = normReadId(readId);
+    if (normId && this.required.includes(from)) {
+      if (!this.byId.has(normId)) {
         // Bounded: forged valid-UUID receipts must not grow this
         // without limit; evict oldest past 1024 (its status then
         // reads as unread again).
         while (this.byId.size >= 1024)
           this.byId.delete(this.byId.keys().next().value);
-        this.byId.set(readId, new Set());
+        this.byId.set(normId, new Set());
       }
-      this.byId.get(readId).add(from);
+      this.byId.get(normId).add(from);
     }
     return this.status(readId);
   }
   status(readId) {
-    const seen = this.byId.get(readId) || new Set();
+    // G53: lookup + reported read_id are lowercase-normalized
+    // for UUIDs; a non-UUID keeps its existing pass-through
+    // status shape (never recorded, reads as unread).
+    const normId = normReadId(readId);
+    const id = normId || readId;
+    const seen = this.byId.get(id) || new Set();
     const read = this.required.filter(m => seen.has(m));
     const pending = this.required.filter(m => !seen.has(m));
     return {
-      read_id: readId, read, readCount: read.length,
+      read_id: id, read, readCount: read.length,
       pending, total: this.required.length,
       complete: pending.length === 0,
     };

@@ -8,6 +8,13 @@
 // (log-and-land vs throw-and-keep-old differs per state file).
 const crypto = require('crypto'), fs = require('fs');
 
+// G53: single-source byte cap for whole-file state reads
+// (visibility state, audit log). Callers stat before reading /
+// parsing; an over-cap file is quarantined untouched (never
+// truncated, never silently dropped), aligned with the 16MiB
+// join/dedup persisted-file caps.
+const MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+
 // Cleanup unlink that fails leaves a tmp/partial behind (possibly
 // key material); ENOENT means already gone, anything else warns
 // with path + error code only, never contents. Callers keep their
@@ -163,6 +170,7 @@ function writeExclusiveDurable(file, data, mode = 0o600) {
 }
 
 module.exports = {
+  MAX_STATE_FILE_BYTES,
   writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
   writeExclusiveDurable, warnUnlink,
 };
