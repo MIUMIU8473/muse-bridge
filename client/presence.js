@@ -99,8 +99,13 @@ function snapshotFields(obj, fields, label) {
 // ("false" must not read as true and mask staleness).
 const cleanReason = (v) => {
   if (typeof v !== 'string') return null;
-  const out = v.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
-  return out ? out : null;
+  // G56: also strip C1 controls, U+2028/U+2029 line separators and
+  // bidi controls (U+202A-202E/U+2066-2069) so a peer reason cannot
+  // spoof display lines/direction; whitespace-only reads as null.
+  const out = v.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
+    '').trim().slice(0, 300);
+  return out.trim() ? out : null;
 };
 const strictBool = (v, label) => {
   if (v === null || v === undefined) return false;
@@ -119,6 +124,10 @@ function checkRoom(room) {
   if (room === null || room === undefined || room === '') return null;
   if (typeof room !== 'string')
     throw new TypeError('room must be a string or empty');
+  // G56: '-' is the no-room sentinel in presenceTopic derivation;
+  // a real room named '-' would collide topics across rooms, so
+  // it is a reserved room name on every end (wire/epoch unchanged).
+  if (room === '-') throw new TypeError('room name is reserved');
   return room;
 }
 function checkEpoch(epoch) {
@@ -735,7 +744,7 @@ class PresenceTracker {
         health: prev ? prev.health || null : null,
         presenceHeartbeatMs: prev ? prev.presenceHeartbeatMs
           : presenceHeartbeatMs,
-        lwtAt: ts, deadBoot: null });
+        lwtAt: ts, lwtReceivedAt: now, deadBoot: null });
       return true;
     }
     if (prev && prev.bootId === f.bootId && f.seq <= prev.seq &&
@@ -753,7 +762,8 @@ class PresenceTracker {
       state: f.state, ts, lastSeen: ts, epoch,
       ttlMs, blockedReason, queuePending, supervisor, peerBinding,
       endpoint, guardianSource, health,
-      presenceHeartbeatMs, lwtAt: null, deadBoot: null });
+      presenceHeartbeatMs, lwtAt: null, lwtReceivedAt: null,
+      deadBoot: null });
     return true;
     } catch (e) { return false; }
   }
@@ -780,8 +790,18 @@ class PresenceTracker {
     const endpoint = r.endpoint || 'resident';
     let presence = r.state, suspect = false;
     let degraded = false, degradedReason = null;
-    if (r.state === 'unknown') { suspect = true; degraded = true;
-      degradedReason = 'lwt-received'; }
+    if (r.state === 'unknown') {
+      // G56: an LWT-only record ages by lwtReceivedAt (when the
+      // will arrived), never lwtAt (signed at connect, possibly
+      // long before death): resident past offlineMs -> offline,
+      // mobile stays unknown, fresh LWT stays unknown/suspect.
+      if (endpoint !== 'mobile' &&
+          Number.isFinite(r.lwtReceivedAt) &&
+          now - r.lwtReceivedAt > this.offlineMs) {
+        presence = 'offline';
+      } else { suspect = true; degraded = true;
+        degradedReason = 'lwt-received'; }
+    }
     else if (r.state !== 'offline') {
       if (age > this.offlineMs) {
         if (endpoint === 'mobile') {
@@ -828,12 +848,17 @@ class PresenceTracker {
     // until wall-clock catches up.
     const clockSkew = Number.isFinite(updated) && updated - now > 5000;
     return { id: member, presence, suspect, degraded, degradedReason,
-      endpoint, health: r.health || null,
+      endpoint,
+      // G56: copies, not live references — a caller mutating the
+      // returned supervisor/health (incl. lastExit) must not
+      // poison the stored record or the next evaluate().
+      health: r.health ? { ...r.health } : null,
       lastSeen: Number.isFinite(r.lastSeen)
         ? new Date(r.lastSeen).toISOString() : null,
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
-      supervisor: sup,
+      supervisor: sup ? { ...sup,
+        lastExit: sup.lastExit ? { ...sup.lastExit } : null } : null,
       supervisorClockSkew: clockSkew,
       supervisorStale: !!sup && sup.supervised && !sup.intentionalStop &&
         (clockSkew || !(now - updated <= staleMs)),

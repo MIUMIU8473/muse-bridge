@@ -39,8 +39,12 @@ function brokerError(broker) {
   try { url = new URL(broker); } catch (e) {
     return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
   }
+  // G56: scheme is case-insensitive (WSS:// is legal); port 0 and
+  // any fragment (including a bare '#', where url.hash reads '')
+  // are rejected with the same fixed wording.
   if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') ||
-      url.hostname === '' || !/^wss?:\/\/[^/\s]/.test(broker))
+      url.hostname === '' || url.port === '0' ||
+      broker.includes('#') || !/^wss?:\/\/[^/\s]/i.test(broker))
     return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
   return null;
 }

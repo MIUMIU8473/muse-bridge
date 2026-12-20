@@ -239,7 +239,7 @@ const MB = (() => {
   const GROUP_REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
   const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
   function createGroupState(room, approvedMembers) {
-    if (!NAME_RE.test(room || '')) throw new Error('房间名不合法：' + room);
+    if (room === '-' || !NAME_RE.test(room || '')) throw new Error('房间名不合法：' + room);
     const approved = approvedMembers && approvedMembers.length
       ? [...new Set(approvedMembers)] : null;
     if (approved) for (const n of approved)
@@ -371,6 +371,8 @@ const MB = (() => {
   // Presence (PROTOCOL §6.6): per-member HMAC topic (epoch mixed in),
   // signed retained payload verified like every other payload.
   async function presenceTopic(baseTopic, room, epoch, member) {
+    // G56: '-' is the reserved no-room sentinel, never a real room.
+    if (room === '-') throw new Error('room name is reserved');
     const key = await subtle.importKey('raw', enc.encode(baseTopic),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const mac = await subtle.sign('HMAC', key, enc.encode(

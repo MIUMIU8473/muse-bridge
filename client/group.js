@@ -162,7 +162,9 @@ function checkMembers(members) {
 }
 
 function checkRoom(room) {
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(room || '')) throw new Error('invalid room name');
+  // G56: '-' is reserved (presence no-room sentinel) on every end.
+  if (room === '-' || !/^[A-Za-z0-9_-]{1,64}$/.test(room || ''))
+    throw new Error('invalid room name');
   return room;
 }
 function aad(room, epoch, from) {

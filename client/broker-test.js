@@ -199,4 +199,13 @@ console.log('ok - G32 getter guards: label/stack/resolveBroker/topic');
 }
 console.log('ok - G44 broker/topic guards: scheme/host/falsy/label/hijack');
 
-console.log('broker-test: 10 passed');
+
+// G56: uppercase scheme legal; port 0 / fragment / bare '#' rejected.
+assert.strictEqual(brokerError('WSS://broker.emqx.io:8084/mqtt'), null);
+assert.strictEqual(brokerError('Ws://broker.emqx.io:8084/mqtt'), null);
+assert.ok(brokerError('wss://broker.emqx.io:0/mqtt'));
+assert.ok(brokerError('wss://broker.emqx.io:8084/mqtt#frag'));
+assert.ok(brokerError('wss://broker.emqx.io:8084/mqtt#'));
+console.log('ok - G56 broker scheme case/port0/fragment');
+
+console.log('broker-test: 11 passed');
