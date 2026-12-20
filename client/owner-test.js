@@ -6,7 +6,9 @@
 const assert = require('assert'), c = require('crypto'), fs = require('fs'),
   os = require('os'), path = require('path');
 const {loadKeys, encryptForRecipients, decryptAsRecipient} = require('./crypto');
-const {joinOwner, loadOwner, viewMessage, sendMessage} = require('./owner');
+const {Dedup} = require('./reliability');
+const {joinOwner, loadOwner, viewMessage, sendMessage, publishMessage,
+  watch, createWatchGate, createSkipLogger} = require('./owner');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-'));
 function agent(name) { // same on-disk format as client/test.js
@@ -248,6 +250,48 @@ try {
     assert.strictEqual(g3.process({ id: u(1000) }), null);
     assert.strictEqual(g3.process({ id: u(0) }).text, 'hi');
     console.log('ok - owner watch dedup gate + skip throttle');
+  }
+  // G21 direct-call guards.
+  {
+    for (const bad of [null, 42, 'x', []]) {
+      assert.throws(() => loadOwner(bad), TypeError);
+      assert.throws(() => joinOwner(bad), TypeError);
+      assert.throws(() => viewMessage('payload={}', bad), TypeError);
+      assert.throws(() => sendMessage('x', bad), TypeError);
+      assert.throws(() => publishMessage({}, bad), TypeError);
+      assert.throws(() => watch(bad), TypeError);
+    }
+    assert.throws(() => loadOwner({name: 42, keysDir: dir}), TypeError);
+    assert.throws(() => loadOwner({name: '__proto__', keysDir: dir}));
+    assert.throws(() => loadOwner({keysDir: 42}), TypeError);
+    // Illegal join writes nothing.
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-g21-'));
+    assert.throws(() => joinOwner({keysDir: empty, name: '../evil'}));
+    assert.deepStrictEqual(fs.readdirSync(empty), []);
+    fs.rmSync(empty, {recursive: true, force: true});
+    assert.throws(() => sendMessage(42, {keysDir: dir, allowSend: true,
+      recipients: ['miumiu']}), TypeError);
+    assert.throws(() => sendMessage('x', {keysDir: dir, allowSend: true,
+      recipients: ['__proto__']}));
+    assert.throws(() => sendMessage('x', {keysDir: dir, allowSend: 'true',
+      recipients: ['miumiu']}), /read-only/);
+    // Listing the owner among recipients collapses to the owner wrap.
+    const selfEnv = sendMessage('note to self', {keysDir: dir,
+      allowSend: true, recipients: ['owner', 'miumiu']});
+    assert.strictEqual(viewMessage(selfEnv.text, {keysDir: dir}).text,
+      'note to self');
+    for (const bad of [42, null, []])
+      assert.throws(() => viewMessage(bad, {keysDir: dir}), TypeError);
+    assert.throws(() => viewMessage('payload=null', {keysDir: dir}));
+    assert.throws(() => viewMessage('payload=[]', {keysDir: dir}));
+    assert.throws(() => viewMessage('payload="x"', {keysDir: dir}));
+    assert.throws(() => publishMessage(null, {}), TypeError);
+    assert.throws(() => watch({keysDir: dir, seconds: -1}), TypeError);
+    assert.throws(() => watch({keysDir: dir, seconds: NaN}), TypeError);
+    assert.throws(() => createWatchGate(null, () => {}), TypeError);
+    assert.throws(() => createWatchGate(new Dedup(), null), TypeError);
+    assert.strictEqual(typeof createSkipLogger('junk'), 'function');
+    console.log('ok - G21 owner direct-call guards');
   }
   console.log('owner-test OK');
 } finally {
