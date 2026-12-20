@@ -445,6 +445,200 @@ test('direct-call guards (G17)', () => {
   assert.ok(Number.isFinite(rb.lastRotatedAt));
 });
 
+
+test('G42 expectFrom present must be legal; memberless current epoch fails closed', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const dist = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' });
+  apply(rb, dist, 'b');
+  const wire = send(ra, 'hello');
+  for (const bad of ['', null, 42, {}, [], 'bad name', '__proto__']) {
+    assert.throws(() => decryptGroupMessage(rb, wire,
+      { senderEd: members.a.edPub, expectFrom: bad }),
+      (e) => e instanceof TypeError &&
+        /expectFrom must be a member name/.test(e.message), String(bad));
+    assert.throws(() => applyGroupKey(new GroupKeyRing('room1'), dist,
+      { selfName: 'b', selfX: members.b.xPriv,
+        senderEd: members.a.edPub, expectFrom: bad }),
+      (e) => e instanceof TypeError &&
+        /expectFrom must be a member name/.test(e.message), String(bad));
+  }
+  assert.equal(decryptGroupMessage(rb, wire,
+    { senderEd: members.a.edPub, expectFrom: undefined }), 'hello',
+    'omitted expectFrom keeps working');
+  // Current-epoch members emptied by hand: decrypt fails closed
+  // instead of skipping the sender check.
+  const memberless = GroupKeyRing.fromJSON(rb.toJSON());
+  memberless.members = [];
+  assert.throws(() => recv(memberless, wire),
+    /sender not in member list/);
+  // fromJSON: currentEpoch > 0 requires a non-empty legal member
+  // list; present-but-null never downgrades.
+  const k = Buffer.alloc(32).toString('base64');
+  const base = { v: 1, room: 'room1', keys: { 1: k },
+    currentEpoch: 1, members: ['a'] };
+  for (const badMembers of [[], undefined, null, 'a', ['a', 'a'],
+      ['bad name'], [42]])
+    assert.throws(
+      () => GroupKeyRing.fromJSON({ ...base, members: badMembers }),
+      /stored ring|invalid/, String(badMembers));
+  assert.throws(() => GroupKeyRing.fromJSON(
+    { v: 1, room: 'room1', keys: {}, currentEpoch: 0, members: null }),
+    /stored ring members/);
+  assert.equal(GroupKeyRing.fromJSON(
+    { v: 1, room: 'room1', keys: {}, currentEpoch: 0 }).currentEpoch, 0,
+    'epoch 0 without members still loads');
+  assert.throws(() => GroupKeyRing.fromJSON(
+    { ...base, keepEpochs: null }), /keepEpochs/);
+  assert.throws(() => GroupKeyRing.fromJSON(
+    { ...base, lastRotatedAt: null }), /stored ring lastRotatedAt/);
+  assert.throws(() => new GroupKeyRing('room1', { keepEpochs: null }),
+    /keepEpochs/);
+});
+
+test('G42 ring snapshot: flipping ring getters read once, epoch/key/room same source', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  apply(rb, rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' }), 'b');
+  const flipRing = (ring, evilEpoch) => {
+    const counts = {};
+    const real = { room: ring.room, currentEpoch: ring.currentEpoch,
+      keys: ring.keys, members: ring.members,
+      keepEpochs: ring.keepEpochs };
+    const evil = { room: 'evilroom', currentEpoch: evilEpoch,
+      keys: new Map(), members: ['evil'], keepEpochs: 1 };
+    for (const f of Object.keys(real)) {
+      counts[f] = 0;
+      Object.defineProperty(ring, f, { configurable: true,
+        enumerable: true,
+        get() { counts[f]++;
+          return counts[f] === 1 ? real[f] : evil[f]; },
+        set(v) { real[f] = v; } });
+    }
+    return counts;
+  };
+  const encCounts = flipRing(ra, 99);
+  const wire = send(ra, 'snapshot hello');
+  assert.deepEqual(encCounts,
+    { room: 1, currentEpoch: 1, keys: 1, members: 1, keepEpochs: 1 },
+    'encrypt reads each ring field exactly once');
+  assert.equal(recv(rb, wire), 'snapshot hello',
+    'wire carries snapshot room/epoch/key');
+  const decCounts = flipRing(rb, 99);
+  assert.equal(decryptGroupMessage(rb, wire,
+    { senderEd: members.a.edPub, expectFrom: 'a' }), 'snapshot hello');
+  assert.deepEqual(decCounts,
+    { room: 1, currentEpoch: 1, keys: 1, members: 1, keepEpochs: 1 },
+    'decrypt reads each ring field exactly once');
+  // Unreadable params field: fixed TypeError, original error not
+  // echoed, ring counter/epoch untouched.
+  const rc = new GroupKeyRing('room1');
+  apply(rc, rotateGroupKey(new GroupKeyRing('room1'),
+    { from: 'a', selfEd: members.a.edPriv,
+      members: xPubs('a', 'b'), reason: 'init' }), 'b');
+  const counterBefore = rc.messagesSinceRotation;
+  assert.throws(() => encryptGroupMessage(rc, 'x',
+    { from: 'a', get selfEd() { throw new Error('pasted-secret'); } }),
+    (e) => e instanceof TypeError &&
+      /params\.selfEd unreadable/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+  assert.equal(rc.messagesSinceRotation, counterBefore);
+  assert.throws(() => new GroupKeyRing('room1',
+    { get keepEpochs() { throw new Error('pasted-secret'); } }),
+    (e) => e instanceof TypeError &&
+      /opts\.keepEpochs unreadable/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+  assert.throws(() => rc.needsRotation(
+    { get now() { throw new Error('pasted-secret'); } }),
+    (e) => e instanceof TypeError &&
+      /opts\.now unreadable/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+});
+
+test('G42 members snapshot copy: alias-proof install/fromJSON/toJSON/apply return', () => {
+  const ring = new GroupKeyRing('room1');
+  const input = ['a', 'b'];
+  ring.install(1, Buffer.alloc(32, 1), input, 1000);
+  input.push('evil'); input[0] = 'evil';
+  assert.deepEqual(ring.members, ['a', 'b'],
+    'install stores a copy, not the caller array');
+  const json = ring.toJSON();
+  json.members.push('evil');
+  assert.deepEqual(ring.members, ['a', 'b'],
+    'toJSON returns a copy, not the live list');
+  const stored = ring.toJSON();
+  const loaded = GroupKeyRing.fromJSON(stored);
+  stored.members.push('evil'); stored.members[0] = 'evil';
+  assert.deepEqual(loaded.members, ['a', 'b'],
+    'fromJSON stores a copy, not the input array');
+  // Element getters: each element read exactly once at entry.
+  let reads = 0;
+  const flipping = ['a', 'b'];
+  Object.defineProperty(flipping, '0', { enumerable: true,
+    get() { reads++; return reads === 1 ? 'a' : 'evil'; } });
+  const ring2 = new GroupKeyRing('room1');
+  ring2.install(1, Buffer.alloc(32, 2), flipping, 1000);
+  assert.equal(reads, 1);
+  assert.deepEqual(ring2.members, ['a', 'b']);
+  // apply return value is a copy.
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const dist = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' });
+  const applied = apply(rb, dist, 'b');
+  applied.members.push('evil');
+  assert.deepEqual(rb.members, ['a', 'b']);
+});
+
+test('G42 install zero mutation on throw; rotate members snapshot', () => {
+  const ring = new GroupKeyRing('room1');
+  ring.install(1, Buffer.alloc(32, 1), ['a', 'b'], 1000);
+  ring.messagesSinceRotation = 7;
+  const before = { epoch: ring.currentEpoch, members: [...ring.members],
+    epochs: [...ring.keys.keys()], lastRotatedAt: ring.lastRotatedAt,
+    counter: ring.messagesSinceRotation };
+  const unchanged = () => {
+    assert.equal(ring.currentEpoch, before.epoch);
+    assert.deepEqual(ring.members, before.members);
+    assert.deepEqual([...ring.keys.keys()], before.epochs);
+    assert.equal(ring.lastRotatedAt, before.lastRotatedAt);
+    assert.equal(ring.messagesSinceRotation, before.counter);
+  };
+  assert.throws(() => ring.install(2, Buffer.alloc(32), ['a', 'a']),
+    /invalid member list/); unchanged();
+  assert.throws(() => ring.install(2, Buffer.alloc(31), ['a', 'b']),
+    /32 bytes/); unchanged();
+  assert.throws(() => ring.install(0, Buffer.alloc(32), ['a', 'b']),
+    /invalid epoch/); unchanged();
+  assert.throws(() => ring.install(2, Buffer.alloc(32), null),
+    /invalid member list/); unchanged();
+  const throwingMembers = ['a', 'b'];
+  Object.defineProperty(throwingMembers, '1', { enumerable: true,
+    get() { throw new Error('pasted-secret'); } });
+  assert.throws(() => ring.install(2, Buffer.alloc(32), throwingMembers),
+    (e) => /invalid member list/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+  unchanged();
+  // Rotate: members map values read once (flipping wrap key), a
+  // present-but-null members map is a fixed TypeError, ring intact.
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  let reads = 0;
+  const memberMap = { a: members.a.xPub };
+  Object.defineProperty(memberMap, 'b', { enumerable: true,
+    get() { reads++;
+      return reads === 1 ? members.b.xPub : 'pasted-secret'; } });
+  const dist = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: memberMap, reason: 'init' });
+  assert.equal(reads, 1, 'wrap key read exactly once');
+  apply(rb, dist, 'b');
+  assert.equal(recv(rb, send(ra, 'rotated')), 'rotated');
+  const epochBefore = ra.currentEpoch;
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+      selfEd: members.a.edPriv, members: null, reason: 'periodic' }),
+    (e) => e instanceof TypeError &&
+      /params\.members must be an object/.test(e.message));
+  assert.equal(ra.currentEpoch, epochBefore);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

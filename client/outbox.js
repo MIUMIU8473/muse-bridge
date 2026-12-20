@@ -22,7 +22,7 @@ const path = require('path');
 const { OfflineQueue } = require('./queue');
 const { envInt, envBool } = require('./env-int');
 const { sendWithRetry } = require('./reliability');
-const { decryptText, keysForPeer } = require('./crypto');
+const { decryptText, keysForPeer, checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
 const { UUID_RE, validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv } = require('./envelope');
@@ -30,7 +30,57 @@ const { UUID_RE, validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
 // A peer can be offline for a long time; at the queue's 60 s backoff
 // cap, 100 failed rounds is roughly 100 minutes of outage before an
 // item is dead-lettered instead of retried.
+
 const DEFAULT_MAX_RETRIES = 100;
+
+// G42 getter/snapshot guards: every judgment/action surface below
+// reads each field it uses exactly once via safeRead into a plain
+// snapshot, and validates/acts on that snapshot only, so a getter
+// that flips or throws after validation can never redirect a
+// publish/ack/drop or echo its original error. Judgment surfaces
+// (isQueuedMessage, AckTracker.handle) fail closed without
+// throwing; action surfaces (enqueueMessage, queueFileFromEnv)
+// throw a fixed TypeError naming the field only, before any disk
+// write. flushQueue dead-letters a poison head by its snapshot id;
+// a head whose id itself is unreadable cannot be dead-lettered
+// safely, so the whole round fails closed with fixed wording.
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
+// true/false, null = revoked proxy (shape itself unreadable).
+const shapeOf = (v) => {
+  try { return isObj(v); } catch { return null; }
+};
+const safeIsObj = (v) => shapeOf(v) === true;
+function readStrict(obj, field, label) {
+  const r = safeRead(obj, field);
+  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
+  return r.value;
+}
+function snapshotFields(obj, fields, label) {
+  const out = {};
+  for (const f of fields) out[f] = readStrict(obj, f, label);
+  return out;
+}
+// Copy an array's elements, each read once; null when the array or
+// any element is unreadable (judgment surfaces fail closed).
+function copyArrayOrNull(v) {
+  let len;
+  try {
+    if (!Array.isArray(v)) return null;
+    len = v.length;
+  } catch { return null; }
+  if (!Number.isSafeInteger(len) || len < 0 || len > 10000) return null;
+  const out = [];
+  for (let i = 0; i < len; i++) {
+    const r = safeRead(v, i);
+    if (!r.ok) return null;
+    out.push(r.value);
+  }
+  return out;
+}
 
 function positiveInt(env, name, fallback) {
   return envInt(env, name, fallback, { min: 1 });
@@ -46,7 +96,20 @@ function queuePollMsFromEnv(env = process.env) {
 function queueEnabled(env = process.env) { return envBool(env, 'MB_QUEUE', true); }
 
 function queueFileFromEnv(env = process.env, keysDir) {
-  if (env && env.MB_QUEUE_FILE) return env.MB_QUEUE_FILE;
+  // G42: a non-object env is a caller bug (fixed TypeError, never
+  // silently the keysDir default); MB_QUEUE_FILE is read exactly
+  // once, and a present value must be a non-empty string — an
+  // empty/null/non-string/unreadable value never downgrades to
+  // the default path, which would split the queue across files.
+  if (!safeIsObj(env))
+    throw new TypeError('queueFileFromEnv env must be an object');
+  const file = readStrict(env, 'MB_QUEUE_FILE', 'queueFileFromEnv env');
+  if (file !== undefined) {
+    if (typeof file !== 'string' || !file)
+      throw new TypeError(
+        'queueFileFromEnv MB_QUEUE_FILE must be a non-empty string');
+    return file;
+  }
   // Fail loud (批G14): without MB_QUEUE_FILE or a keysDir there is no
   // safe default — guessing a path would write the queue somewhere
   // the reader never looks.
@@ -60,6 +123,13 @@ function queueFileFromEnv(env = process.env, keysDir) {
 
 // Returns an OfflineQueue, or null when queueing is disabled.
 function openQueue(env = process.env, keysDir) {
+  // G42: same env-object contract as queueFileFromEnv, checked
+  // before the MB_QUEUE switch so a malformed env cannot read as
+  // "disabled" or as the default queue file. queueEnabled /
+  // queuePollMsFromEnv keep their envBool/envInt fallback
+  // semantics (批G14/G32) for direct callers.
+  if (!safeIsObj(env))
+    throw new TypeError('openQueue env must be an object');
   if (!queueEnabled(env)) return null;
   return new OfflineQueue(queueFileFromEnv(env, keysDir), {
     max: positiveInt(env, 'MB_QUEUE_MAX', 1000),
@@ -70,21 +140,46 @@ function openQueue(env = process.env, keysDir) {
 
 // Only ciphertext envelopes are queued: {from,to,text} where text is
 // the encryptText() output. Anything else is a poison item that can
-// never be delivered and is dead-lettered by flushQueue.
+// never be delivered and is dead-lettered by flushQueue. G42:
+// judgment surface — each field is read exactly once via safeRead
+// and judged from that snapshot; an unreadable field is simply
+// not a queued message, never a bare throw or an echoed error.
 function isQueuedMessage(p) {
-  return !!p && typeof p === 'object' &&
-    typeof p.from === 'string' && !!p.from &&
-    typeof p.to === 'string' && !!p.to &&
-    typeof p.text === 'string' && p.text.startsWith('payload=');
+  if (!safeIsObj(p)) return false;
+  const from = safeRead(p, 'from');
+  const to = safeRead(p, 'to');
+  const text = safeRead(p, 'text');
+  if (!from.ok || !to.ok || !text.ok) return false;
+  return typeof from.value === 'string' && !!from.value &&
+    typeof to.value === 'string' && !!to.value &&
+    typeof text.value === 'string' && text.value.startsWith('payload=');
 }
 
 function enqueueMessage(queue, msg) {
   // Explicit TypeError (批G14), before touching the queue: a null /
-  // non-object message must never reach disk.
-  if (!msg || typeof msg !== 'object' || Array.isArray(msg))
+  // non-object message must never reach disk. G42: snapshot
+  // {id,from,to,text} once and pre-validate the snapshot with
+  // isQueuedMessage — a plaintext/malformed/unreadable message is
+  // a fixed TypeError with zero disk write, never a poison item
+  // discovered only at flush time; what is validated is exactly
+  // what is enqueued.
+  if (!safeIsObj(msg))
     throw new TypeError('enqueueMessage: message object required');
-  const { id, from, to, text } = msg;
-  return queue.enqueue({ from, to, text }, { id });
+  const snap = snapshotFields(msg, ['id', 'from', 'to', 'text'],
+    'enqueueMessage message');
+  if (!isQueuedMessage(snap))
+    throw new TypeError(
+      'enqueueMessage: message must be a ciphertext envelope {from,to,text}');
+  if (snap.id !== undefined &&
+      (typeof snap.id !== 'string' || !snap.id))
+    throw new TypeError('enqueueMessage: id must be a non-empty string');
+  if (!queue || (typeof queue !== 'object' && typeof queue !== 'function'))
+    throw new TypeError('enqueueMessage: queue required');
+  const enqueue = readStrict(queue, 'enqueue', 'enqueueMessage queue');
+  if (typeof enqueue !== 'function')
+    throw new TypeError('enqueueMessage: queue required');
+  return enqueue.call(queue,
+    { from: snap.from, to: snap.to, text: snap.text }, { id: snap.id });
 }
 
 // Tracks encrypted inner ACKs for in-flight sends. Only an ACK that
@@ -103,14 +198,25 @@ class AckTracker {
   constructor(opts) {
     // Direct-construction guards (批G7): a malformed opts/callback/clock
     // must fail closed, never throw or silently widen what counts as
-    // an ACK. keys are deliberately not validated here.
-    const { keys, self, peer, peers, onAck, onRead, extraAck, extraControl, now } =
-      (opts && typeof opts === 'object' && !Array.isArray(opts)) ? opts : {};
+    // an ACK. keys are deliberately not validated here. G42: each
+    // opts field is read exactly once via safeRead; an unreadable
+    // field reads as not provided, and peers is copied element by
+    // element so a flipping array cannot change the allowlist.
+    const o = safeIsObj(opts) ? opts : {};
+    const field = (f) => {
+      const r = safeRead(o, f);
+      return r.ok ? r.value : undefined;
+    };
+    const keys = field('keys'), self = field('self'), peer = field('peer');
+    const peers = field('peers'), onAck = field('onAck');
+    const onRead = field('onRead'), extraAck = field('extraAck');
+    const extraControl = field('extraControl'), now = field('now');
     const fn = (v) => (typeof v === 'function' ? v : null);
     const name = (v) => (typeof v === 'string' && v ? v : null);
     this.keys = keys; this.self = name(self); this.peer = name(peer);
     this.onAck = fn(onAck);
-    const peerList = Array.isArray(peers) ? peers.filter(name) : [];
+    const peerCopy = copyArrayOrNull(peers);
+    const peerList = peerCopy ? peerCopy.filter(name) : [];
     this.peers = peerList.length ? peerList : null;
     this.onRead = fn(onRead);
     const nowFn = fn(now);
@@ -126,50 +232,96 @@ class AckTracker {
   }
   // Feed a parsed outer envelope. Returns true when it was an ACK or
   // read receipt for us (consumed; never delivered, never re-ACKed),
-  // false otherwise.
+  // false otherwise. G42: the envelope {from,text,id,ts,attempt},
+  // the extraControl/extraAck references and every tracker field
+  // used are snapshotted exactly once at entry; validateEnvelope,
+  // extraControl/extraAck and the pairwise path all judge that one
+  // plain snapshot, and the extraControl result is snapshotted
+  // {kind,id,from} once so validation and assignment cannot
+  // diverge. Any unreadable field fails closed (false / malformed
+  // control), never a bare throw or an echoed original error.
   handle(d) {
+    const self = {};
+    for (const f of ['extraControl', 'extraAck', 'peers', 'peer',
+        'keys', 'self', 'onAck', 'onRead', 'now', 'waiters', 'early']) {
+      const r = safeRead(this, f);
+      if (!r.ok) return false;
+      self[f] = r.value;
+    }
+    if (!safeIsObj(d)) return false;
+    const env = {};
+    for (const f of ['from', 'text', 'id', 'ts', 'attempt']) {
+      const r = safeRead(d, f);
+      if (!r.ok) return false;
+      env[f] = r.value;
+    }
+    const peers = self.peers === null || self.peers === undefined
+      ? null : copyArrayOrNull(self.peers);
+    if (self.peers !== null && self.peers !== undefined && !peers)
+      return false;
+    const nowFn = typeof self.now === 'function' ? self.now : null;
+    let nowMs;
+    try {
+      const v = nowFn ? nowFn() : Date.now();
+      nowMs = Number.isFinite(v) ? v : Date.now();
+    } catch { nowMs = Date.now(); }
+    const extraControl = typeof self.extraControl === 'function'
+      ? self.extraControl : null;
+    const extraAck = typeof self.extraAck === 'function'
+      ? self.extraAck : null;
     let ackId = null, readId = null, readFrom = null;
-    if ((this.extraControl || this.extraAck) &&
-        !validateEnvelope(d, { maxAgeMs: maxAgeFromEnv() })) {
+    if ((extraControl || extraAck) &&
+        !validateEnvelope(env, { maxAgeMs: maxAgeFromEnv() })) {
       try {
-        if (this.extraControl) {
-          const ctl = this.extraControl(d);
-          // Shape-check the control result (批G7): anything malformed
-          // counts as null and falls through to the pairwise path.
-          if (ctl && typeof ctl === 'object' &&
-              typeof ctl.id === 'string' && UUID_RE.test(ctl.id)) {
-            if (ctl.kind === 'ack') ackId = ctl.id;
-            else if (ctl.kind === 'read' &&
-                typeof ctl.from === 'string' && ctl.from) {
-              readId = ctl.id; readFrom = ctl.from;
+        if (extraControl) {
+          const ctl = extraControl(env);
+          // Shape-check the control snapshot (批G7/G42): kind/id/from
+          // are each read exactly once; anything malformed or
+          // unreadable counts as null and falls through to the
+          // pairwise path.
+          if (safeIsObj(ctl)) {
+            const kind = safeRead(ctl, 'kind');
+            const id = safeRead(ctl, 'id');
+            const from = safeRead(ctl, 'from');
+            if (kind.ok && id.ok && from.ok &&
+                typeof id.value === 'string' && UUID_RE.test(id.value)) {
+              if (kind.value === 'ack') ackId = id.value;
+              else if (kind.value === 'read' &&
+                  typeof from.value === 'string' && from.value) {
+                readId = id.value; readFrom = from.value;
+              }
             }
           }
         } else {
-          const id = this.extraAck(d);
+          const id = extraAck(env);
           if (typeof id === 'string' && UUID_RE.test(id)) ackId = id;
         }
-      } catch (e) { ackId = null; readId = null; }
+      } catch (e) { ackId = null; readId = null; readFrom = null; }
     }
     if (!ackId && !readId) {
-      const sender = this.peers
-        ? (d && this.peers.includes(d.from) ? d.from : null)
-        : this.peer;
+      const sender = peers
+        ? (peers.includes(env.from) ? env.from : null)
+        : (typeof self.peer === 'string' && self.peer ? self.peer : null);
       if (!sender) return false;
-      if (validateEnvelope(d, { peer: sender, maxAgeMs: maxAgeFromEnv() })) return false;
+      if (validateEnvelope(env, { peer: sender, maxAgeMs: maxAgeFromEnv() }))
+        return false;
       try {
-        const inner = JSON.parse(decryptText(d.text, keysForPeer(this.keys, sender),
-          { expectFrom: sender, expectTo: this.self, expectId: d.id,
+        const inner = JSON.parse(decryptText(env.text,
+          keysForPeer(self.keys, sender),
+          { expectFrom: sender,
+            expectTo: self.self,
+            expectId: env.id,
             requireBinding: requireBindingFromEnv(),
-            maxAgeMs: innerMaxAgeFromEnv(), now: this.now() }));
+            maxAgeMs: innerMaxAgeFromEnv(), now: nowMs }));
         // Inner ACK ts must be fresh: a replayed old ACK (even under a
         // fresh envelope) must not resolve a waiter / drop the queue.
         if (inner && inner.type === 'ack' && inner.from === sender &&
             typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
-            ackTsFresh(inner.ts, { now: this.now(), maxAgeMs: maxAgeFromEnv() }))
+            ackTsFresh(inner.ts, { now: nowMs, maxAgeMs: maxAgeFromEnv() }))
           ackId = inner.ack_id;
         else {
           readId = parseReadInner(inner,
-            { from: sender, now: this.now(), maxAgeMs: maxAgeFromEnv() });
+            { from: sender, now: nowMs, maxAgeMs: maxAgeFromEnv() });
           if (readId) readFrom = sender;
         }
       } catch (e) { /* not an ACK/read we can verify: caller treats as message */ }
@@ -177,30 +329,45 @@ class AckTracker {
     if (readId) {
       // Callback faults are isolated (批G7): a throwing onRead must
       // not un-consume the receipt.
-      if (this.onRead) { try { this.onRead(readId, readFrom); } catch (e) {} }
+      if (typeof self.onRead === 'function') {
+        try { self.onRead(readId, readFrom); } catch (e) {}
+      }
       return true; // consumed; never ACK a read receipt
     }
     if (!ackId) return false;
-    if (this.onAck) { try { this.onAck(ackId); } catch (e) {} }
-    if (this.waiters.has(ackId)) {
-      const resolvers = this.waiters.get(ackId);
-      this.waiters.delete(ackId);
+    if (typeof self.onAck === 'function') {
+      try { self.onAck(ackId); } catch (e) {}
+    }
+    const waiters = self.waiters, early = self.early;
+    if (!waiters || typeof waiters.has !== 'function' ||
+        !early || typeof early.has !== 'function')
+      return true; // consumed; bookkeeping unreadable, nothing to wake
+    if (waiters.has(ackId)) {
+      const resolvers = waiters.get(ackId);
+      waiters.delete(ackId);
       for (const resolve of resolvers) resolve(true);
     }
     else {
       // Bounded: forged valid-UUID ACKs must not grow this without
       // limit; evict oldest (insertion order) past 1024.
-      if (!this.early.has(ackId)) {
-        while (this.early.size >= 1024)
-          this.early.delete(this.early.values().next().value);
-        this.early.add(ackId);
+      if (!early.has(ackId)) {
+        while (early.size >= 1024)
+          early.delete(early.values().next().value);
+        early.add(ackId);
       }
     }
     return true;
   }
   waitAck(id, ms) {
     if (typeof id !== 'string' || !id) return Promise.resolve(false);
-    if (this.early.has(id)) { this.early.delete(id); return Promise.resolve(true); }
+    const earlyR = safeRead(this, 'early');
+    const waitersR = safeRead(this, 'waiters');
+    if (!earlyR.ok || !waitersR.ok ||
+        !earlyR.value || typeof earlyR.value.has !== 'function' ||
+        !waitersR.value || typeof waitersR.value.has !== 'function')
+      return Promise.resolve(false);
+    const early = earlyR.value, waiters = waitersR.value;
+    if (early.has(id)) { early.delete(id); return Promise.resolve(true); }
     // Only a finite positive ms is honoured (clamped to the timer
     // ceiling); anything else gets the 6s default instead of a
     // 1ms false timeout or an overflowing timer (批G7).
@@ -211,15 +378,15 @@ class AckTracker {
       const t = setTimeout(() => {
         // Timeout removes only this waiter; other waiters on the
         // same id keep waiting (批G7 multi-resolver).
-        const resolvers = this.waiters.get(id);
+        const resolvers = waiters.get(id);
         if (resolvers) {
           resolvers.delete(resolve);
-          if (!resolvers.size) this.waiters.delete(id);
+          if (!resolvers.size) waiters.delete(id);
         }
         res(false);
       }, waitMs);
-      if (!this.waiters.has(id)) this.waiters.set(id, new Set());
-      this.waiters.get(id).add(resolve);
+      if (!waiters.has(id)) waiters.set(id, new Set());
+      waiters.get(id).add(resolve);
     });
   }
 }
@@ -229,15 +396,50 @@ class AckTracker {
 function nextFlushDelayMs(queue, now = Date.now()) {
   // Direct-call guards (批G14): a malformed queue reads as empty, a
   // non-finite clock falls back to the real one, and an unparseable
-  // nextRetryAt means due now — never NaN into a poll timer.
-  if (!queue || typeof queue.peek !== 'function') return null;
-  const head = queue.peek();
+  // nextRetryAt means due now — never NaN into a poll timer. G42:
+  // peek/nextRetryAt are each read exactly once; an unreadable
+  // nextRetryAt means due now, never a bare throw.
+  if (!queue || (typeof queue !== 'object' &&
+      typeof queue !== 'function')) return null;
+  const peekR = safeRead(queue, 'peek');
+  if (!peekR.ok || typeof peekR.value !== 'function') return null;
+  const head = peekR.value.call(queue);
   if (!head) return null;
-  if (!head.nextRetryAt) return 0;
-  const due = Date.parse(head.nextRetryAt);
+  const retryR = (typeof head === 'object' || typeof head === 'function')
+    ? safeRead(head, 'nextRetryAt') : { ok: false, value: undefined };
+  if (!retryR.ok || !retryR.value) return 0;
+  const due = Date.parse(retryR.value);
   if (!Number.isFinite(due)) return 0;
   const at = Number.isFinite(now) ? now : Date.now();
   return Math.max(0, due - at);
+}
+
+// Snapshot one queue head {id,from,to,text,nextRetryAt}: head.id,
+// head.payload, head.nextRetryAt and payload.from/to/text are each
+// read exactly once. Returns {snap, unreadable}; snap fields are
+// undefined where unreadable, and isQueuedMessage(snap) is the one
+// validation every later step (defer/publish/ack/drop/
+// recordFailure/result) shares.
+function snapshotHead(head) {
+  const snap = { id: undefined, from: undefined, to: undefined,
+    text: undefined, nextRetryAt: undefined };
+  if (!head || (typeof head !== 'object' && typeof head !== 'function'))
+    return { snap, unreadable: true };
+  let unreadable = false;
+  const idR = safeRead(head, 'id');
+  if (idR.ok) snap.id = idR.value; else unreadable = true;
+  const retryR = safeRead(head, 'nextRetryAt');
+  if (retryR.ok) snap.nextRetryAt = retryR.value; else unreadable = true;
+  const payloadR = safeRead(head, 'payload');
+  if (!payloadR.ok || !safeIsObj(payloadR.value)) {
+    unreadable = true;
+    return { snap, unreadable };
+  }
+  for (const f of ['from', 'to', 'text']) {
+    const r = safeRead(payloadR.value, f);
+    if (r.ok) snap[f] = r.value; else unreadable = true;
+  }
+  return { snap, unreadable };
 }
 
 // Flush due items FIFO, one sendWithRetry round each. Stops at the
@@ -252,61 +454,124 @@ function nextFlushDelayMs(queue, now = Date.now()) {
 async function flushQueue(queue, opts) {
   // Direct-call guards (批G14): malformed queue/opts/callbacks fail
   // closed — nothing is published, dropped, or failure-counted for a
-  // caller bug; the queue is returned untouched.
+  // caller bug; the queue is returned untouched. G42: queue methods
+  // and opts fields are snapshotted once at entry (size is re-read
+  // per round, it legitimately changes), and each round's head is
+  // snapshotted once (snapshotHead) — validation, defer, publish,
+  // ack, drop, recordFailure and the result all use that snapshot
+  // id/from/text, never a re-read. A poison/unreadable head with a
+  // readable id is dead-lettered by that id; a head whose id is
+  // unreadable/invalid fails the whole round closed with fixed
+  // wording (dropping "the head" without an id could dead-letter
+  // a different item another process just queued).
   const empty = { sent: [], dropped: [], failed: null, deferred: null, remaining: 0 };
-  if (!queue || typeof queue.peek !== 'function' ||
-      !Number.isFinite(queue.size)) return empty;
-  const o = (opts && typeof opts === 'object' && !Array.isArray(opts)) ? opts : {};
-  const { publish, waitAck, backoffMs, force = false } = o;
-  const retriesForItem = o.retriesForItem === undefined ? () => 0 : o.retriesForItem;
+  if (!queue || (typeof queue !== 'object' &&
+      typeof queue !== 'function')) return empty;
+  const sizeOf = () => {
+    const r = safeRead(queue, 'size');
+    return r.ok && Number.isFinite(r.value) ? r.value : null;
+  };
+  const initialSize = sizeOf();
+  if (initialSize === null) return empty;
+  const methods = {};
+  for (const f of ['peek', 'drop', 'ack', 'recordFailure']) {
+    const r = safeRead(queue, f);
+    if (!r.ok || typeof r.value !== 'function')
+      return { ...empty, remaining: initialSize };
+    methods[f] = r.value;
+  }
+  const o = safeIsObj(opts) ? opts : {};
+  const opt = {};
+  for (const f of ['publish', 'waitAck', 'backoffMs', 'force',
+      'retriesForItem', 'shouldStop', 'now', 'timeoutMs', 'budgetMs']) {
+    const r = safeRead(o, f);
+    if (!r.ok) return { ...empty, remaining: initialSize };
+    opt[f] = r.value;
+  }
+  const publish = opt.publish, waitAck = opt.waitAck;
+  const backoffMs = opt.backoffMs, force = !!opt.force;
+  const retriesForItem = opt.retriesForItem === undefined
+    ? () => 0 : opt.retriesForItem;
   if (typeof publish !== 'function' || typeof waitAck !== 'function' ||
       typeof retriesForItem !== 'function')
-    return { ...empty, remaining: queue.size };
-  const shouldStop = typeof o.shouldStop === 'function' ? o.shouldStop : () => false;
-  const nowFn = typeof o.now === 'function' ? o.now : null;
+    return { ...empty, remaining: initialSize };
+  const shouldStop = typeof opt.shouldStop === 'function'
+    ? opt.shouldStop : () => false;
+  const nowFn = typeof opt.now === 'function' ? opt.now : null;
   const now = () => {
-    const v = nowFn ? nowFn() : Date.now();
+    let v;
+    try { v = nowFn ? nowFn() : Date.now(); }
+    catch { v = NaN; }
     return Number.isFinite(v) ? v : Date.now();
   };
   const ms = (v, dflt) => (Number.isFinite(v) && v > 0)
     ? Math.min(v, 2147483647) : dflt;
-  const timeoutMs = ms(o.timeoutMs, 6000);
-  const budgetMs = ms(o.budgetMs, 30000);
-  const result = { sent: [], dropped: [], failed: null, deferred: null, remaining: queue.size };
+  const timeoutMs = ms(opt.timeoutMs, 6000);
+  const budgetMs = ms(opt.budgetMs, 30000);
+  const result = { sent: [], dropped: [], failed: null, deferred: null,
+    remaining: initialSize };
   const deadline = now() + budgetMs;
-  while (queue.size > 0) {
-    if (shouldStop()) break;
-    if (result.sent.length + result.dropped.length > 0 && now() >= deadline) break;
-    const head = queue.peek();
+  for (;;) {
+    const size = sizeOf();
+    if (size === null || size <= 0) break;
+    result.remaining = size;
+    let stop;
+    try { stop = shouldStop(); } catch { stop = true; }
+    if (stop) break;
+    if (result.sent.length + result.dropped.length > 0 &&
+        now() >= deadline) break;
+    const head = methods.peek.call(queue);
     if (!head) break;
-    if (!isQueuedMessage(head.payload)) {
-      // Poison item (corrupt/foreign queue content): dead-letter it so
-      // it cannot block the FIFO forever, then keep flushing.
-      queue.drop(head.id);
-      result.dropped.push(head.id);
+    const { snap, unreadable } = snapshotHead(head);
+    if (typeof snap.id !== 'string' || !snap.id)
+      throw new TypeError('flushQueue: queue head unreadable');
+    let fromOk = true;
+    try { checkName(snap.from); } catch { fromOk = false; }
+    if (unreadable || !isQueuedMessage(snap) || !fromOk) {
+      // Poison item (corrupt/foreign/unreadable queue content, or a
+      // sender name that can never go on the wire): dead-letter it
+      // by the snapshot id so it cannot block the FIFO forever,
+      // then keep flushing.
+      methods.drop.call(queue, snap.id);
+      result.dropped.push(snap.id);
       continue;
     }
-    if (!force && head.nextRetryAt && Date.parse(head.nextRetryAt) > now()) {
-      result.deferred = head.id;
+    if (!force && snap.nextRetryAt &&
+        Date.parse(snap.nextRetryAt) > now()) {
+      result.deferred = snap.id;
+      break;
+    }
+    let retries;
+    try {
+      // retriesForItem sees a plain item built from the snapshot,
+      // never the live head object.
+      retries = retriesForItem({ id: snap.id,
+        payload: { from: snap.from, to: snap.to, text: snap.text },
+        nextRetryAt: snap.nextRetryAt });
+    } catch {
+      result.failed = snap.id;
       break;
     }
     const r = await sendWithRetry({
-      id: head.id, from: head.payload.from, text: head.payload.text,
-      publish, waitAck, timeoutMs, backoffMs,
-      retries: retriesForItem(head),
+      id: snap.id, from: snap.from, text: snap.text,
+      publish, waitAck, timeoutMs, backoffMs, retries,
     });
     if (r.acked) {
-      queue.ack(head.id);
-      result.sent.push(head.id);
+      methods.ack.call(queue, snap.id);
+      result.sent.push(snap.id);
       continue;
     }
-    const rec = queue.recordFailure(head.id);
+    const rec = methods.recordFailure.call(queue, snap.id);
     if (!rec) continue; // another process acked/removed it meanwhile
-    if (rec.dropped) { result.dropped.push(head.id); continue; }
-    result.failed = head.id;
+    const droppedR = (typeof rec === 'object' || typeof rec === 'function')
+      ? safeRead(rec, 'dropped') : { ok: false, value: undefined };
+    if (!droppedR.ok) { result.failed = snap.id; break; }
+    if (droppedR.value) { result.dropped.push(snap.id); continue; }
+    result.failed = snap.id;
     break;
   }
-  result.remaining = queue.size;
+  const finalSize = sizeOf();
+  if (finalSize !== null) result.remaining = finalSize;
   return result;
 }
 

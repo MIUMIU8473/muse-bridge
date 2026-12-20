@@ -42,31 +42,122 @@ const MAX_MEMBERS = 256;
 // throw); a non-finite clock reads as now, and a non-finite policy
 // bound falls back to its default instead of comparing NaN and
 // silently disabling rotation. Epoch/key semantics unchanged.
+//
+// G42 getter/snapshot guards: every entry snapshots the ring
+// {room,currentEpoch,keys,members,keepEpochs} and its opts/params
+// fields exactly once via safeRead before any validation or side
+// effect, and the whole call judges/acts on that one snapshot, so
+// epoch, key, room and member set can never fork mid-call and a
+// flipping/throwing getter can never redirect a rotation or echo
+// its original error. Unreadable opts/params/ring fields are a
+// fixed TypeError naming the field only. Member lists are copied
+// element by element (each read once) at entry and stored/returned
+// as copies, never aliases of the caller's array; a present-but-
+// null members/keepEpochs/counter never downgrades to a default.
+// Wire format and epoch semantics are unchanged.
 const isOpts = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const nowOr = (v) => (Number.isFinite(v) ? v : Date.now());
-function requireRing(ring, fn) {
-  if (!ring || typeof ring !== 'object' ||
-      !(ring.keys instanceof Map) ||
-      !Number.isSafeInteger(ring.currentEpoch) || ring.currentEpoch < 0)
-    throw new TypeError(fn + ': GroupKeyRing required');
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
+// true/false, null = revoked proxy (shape itself unreadable).
+const shapeOf = (v) => {
+  try { return isOpts(v); } catch { return null; }
+};
+const safeIsObj = (v) => shapeOf(v) === true;
+function readStrict(obj, field, label) {
+  const r = safeRead(obj, field);
+  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
+  return r.value;
 }
-function requireParams(params, fn) {
-  if (!isOpts(params)) throw new TypeError(fn + ': params object required');
-  return params;
+function snapshotFields(obj, fields, label) {
+  const out = {};
+  for (const f of fields) out[f] = readStrict(obj, f, label);
+  return out;
+}
+// Snapshot opts/params: non-object (incl. explicit null/array) and
+// any unreadable field are a fixed TypeError, original error
+// never echoed. Returns a plain object of the named fields.
+function snapshotParams(params, fields, fn, kind = 'params') {
+  if (!safeIsObj(params))
+    throw new TypeError(fn + ': ' + kind + ' object required');
+  return snapshotFields(params, fields, fn + ' ' + kind);
+}
+// Copy a member-list array, each element read exactly once.
+// Returns null when the value is not an array or any element /
+// the length is unreadable; validation is checkMembers' job.
+function copyMembersOrNull(members) {
+  let len;
+  try {
+    if (!Array.isArray(members)) return null;
+    len = members.length;
+  } catch { return null; }
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_MEMBERS)
+    return null;
+  const out = [];
+  for (let i = 0; i < len; i++) {
+    const r = safeRead(members, i);
+    if (!r.ok) return null;
+    out.push(r.value);
+  }
+  return out;
+}
+// Snapshot the ring fields a call uses, exactly once. members is
+// stored in the snapshot as a copy when it is an array (elements
+// read once, unreadable element = fixed TypeError); a non-array
+// members value is carried raw so each caller can fail closed in
+// its own terms (decrypt: empty/non-array current-epoch member
+// set never decrypts; install/rotate/apply overwrite it).
+function snapshotRing(ring, fn, extraFields = []) {
+  if (!safeIsObj(ring))
+    throw new TypeError(fn + ': GroupKeyRing required');
+  const snap = snapshotFields(ring,
+    ['room', 'currentEpoch', 'keys', 'members', 'keepEpochs',
+      ...extraFields], fn + ' ring');
+  let keysOk = false;
+  try { keysOk = snap.keys instanceof Map; } catch { keysOk = false; }
+  if (!keysOk || !Number.isSafeInteger(snap.currentEpoch) ||
+      snap.currentEpoch < 0)
+    throw new TypeError(fn + ': GroupKeyRing required');
+  let membersIsArray = false;
+  try { membersIsArray = Array.isArray(snap.members); }
+  catch { membersIsArray = false; }
+  if (membersIsArray) {
+    const copy = copyMembersOrNull(snap.members);
+    if (!copy)
+      throw new TypeError(fn + ' ring.members unreadable');
+    snap.members = copy;
+  }
+  return snap;
+}
+// A present expectFrom (!== undefined) must be a legal member
+// name: ''/null/non-string/illegal is a fixed TypeError, never a
+// silently skipped sender check (G42, same口径 as crypto G40).
+function checkExpectFrom(expectFrom, fn) {
+  if (expectFrom === undefined) return;
+  try { checkName(expectFrom); }
+  catch {
+    throw new TypeError(fn + ' params.expectFrom must be a member name');
+  }
 }
 function checkEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch > MAX_EPOCH)
     throw new Error('invalid epoch');
   return epoch;
 }
+// Validate a member list from its entry snapshot copy and return
+// that copy (never the caller's array): non-empty, capped, every
+// name legal, no duplicates. Present-but-null/non-array and
+// unreadable elements are invalid, never downgraded.
 function checkMembers(members) {
-  if (!Array.isArray(members) || !members.length ||
-      members.length > MAX_MEMBERS)
+  const copy = copyMembersOrNull(members);
+  if (!copy || !copy.length)
     throw new Error('invalid member list');
-  members.forEach(checkName);
-  if (new Set(members).size !== members.length)
+  copy.forEach(checkName);
+  if (new Set(copy).size !== copy.length)
     throw new Error('invalid member list');
-  return members;
+  return copy;
 }
 
 function checkRoom(room) {
@@ -96,13 +187,58 @@ function parseSigned(text, senderEd25519Pem, kind) {
   return p;
 }
 
+// Install a validated epoch key into `ring` from its entry
+// snapshot: every input (epoch, key bytes, member snapshot copy,
+// keepEpochs, clock) is validated and every stored value prepared
+// BEFORE the ring is touched, then applied in one block, so a
+// validation throw leaves the ring with zero mutation (G42).
+// Returns the stored member copy.
+function installInto(ring, snap, epoch, key, members, now) {
+  now = nowOr(now);
+  checkEpoch(epoch);
+  const names = checkMembers(members);
+  let keyCopy = null;
+  try {
+    if (Buffer.isBuffer(key)) keyCopy = Buffer.from(key);
+  } catch { keyCopy = null; }
+  if (!keyCopy || keyCopy.length !== 32)
+    throw new Error('group key must be 32 bytes');
+  if (!Number.isInteger(snap.keepEpochs) || snap.keepEpochs < 1)
+    throw new Error('keepEpochs must be a positive integer');
+  const keep = Math.min(snap.keepEpochs, 16);
+  const isCurrent = epoch >= snap.currentEpoch;
+  const currentEpoch = isCurrent ? epoch : snap.currentEpoch;
+  const floor = currentEpoch - keep + 1;
+  // Prune list from one keys snapshot iteration, before mutating.
+  let prune;
+  try {
+    prune = [...snap.keys.keys()].filter((e) => e < floor);
+  } catch {
+    throw new TypeError('install ring.keys unreadable');
+  }
+  const storedMembers = [...names];
+  // One-shot apply: nothing below validates or reads caller input.
+  snap.keys.set(epoch, keyCopy);
+  for (const e of prune) snap.keys.delete(e);
+  if (isCurrent) {
+    ring.currentEpoch = epoch;
+    ring.members = storedMembers;
+    ring.lastRotatedAt = now;
+    ring.messagesSinceRotation = 0;
+  }
+  return storedMembers;
+}
+
 // A member's local view of one room: keys by epoch + membership + policy state.
 class GroupKeyRing {
   constructor(room, opts = {}) {
-    if (!isOpts(opts))
-      throw new TypeError('GroupKeyRing: opts object required');
+    // G42: opts.keepEpochs read exactly once; unreadable is a fixed
+    // TypeError, present-but-null/non-integer never downgrades to
+    // the default retention window.
+    const o = snapshotParams(opts, ['keepEpochs'], 'GroupKeyRing', 'opts');
     this.room = checkRoom(room);
-    const keep = opts.keepEpochs ?? DEFAULT_KEEP_EPOCHS;
+    const keep = o.keepEpochs === undefined
+      ? DEFAULT_KEEP_EPOCHS : o.keepEpochs;
     if (!Number.isInteger(keep) || keep < 1)
       throw new Error('keepEpochs must be a positive integer');
     // Clamp retention (batch G17): an unbounded keepEpochs would
@@ -114,68 +250,95 @@ class GroupKeyRing {
     this.lastRotatedAt = 0;      // ms epoch of last rotation applied/created
     this.messagesSinceRotation = 0;
   }
-  has(epoch) { return this.keys.has(epoch); }
+  has(epoch) {
+    const r = safeRead(this, 'keys');
+    if (!r.ok) return false;
+    try { return r.value instanceof Map && r.value.has(epoch); }
+    catch { return false; }
+  }
   currentKey() {
-    const k = this.keys.get(this.currentEpoch);
-    if (!k) throw new Error('no group key for room ' + this.room + ' (not joined / no distribution applied)');
+    const snap = snapshotRing(this, 'currentKey');
+    const k = snap.keys.get(snap.currentEpoch);
+    if (!k) throw new Error('no group key for room ' +
+      (typeof snap.room === 'string' ? snap.room : '') +
+      ' (not joined / no distribution applied)');
     return k;
   }
   // Install a key for `epoch`, make it current, prune beyond the transition window.
   install(epoch, key, members, now = Date.now()) {
-    now = nowOr(now);
-    checkEpoch(epoch);
-    checkMembers(members);
-    if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('group key must be 32 bytes');
-    this.keys.set(epoch, Buffer.from(key));
-    if (epoch >= this.currentEpoch) {
-      this.currentEpoch = epoch;
-      this.members = [...members];
-      this.lastRotatedAt = now;
-      this.messagesSinceRotation = 0;
-    }
-    const floor = this.currentEpoch - this.keepEpochs + 1;
-    for (const e of [...this.keys.keys()]) if (e < floor) this.keys.delete(e);
+    const snap = snapshotRing(this, 'install');
+    installInto(this, snap, epoch, key, members, now);
   }
   // Periodic-rotation policy check (membership changes rotate immediately,
   // see rotateGroupKey; this covers age / volume only).
   needsRotation(opts = {}) {
-    if (!isOpts(opts))
-      throw new TypeError('needsRotation: opts object required');
-    if (!this.currentEpoch) return true;
-    const now = nowOr(opts.now);
+    const o = snapshotParams(opts, ['now', 'maxAgeMs', 'maxMessages'],
+      'needsRotation', 'opts');
+    const snap = snapshotRing(this, 'needsRotation',
+      ['lastRotatedAt', 'messagesSinceRotation']);
+    if (!snap.currentEpoch) return true;
+    const now = nowOr(o.now);
     // 0 keeps its disable-this-trigger meaning; non-finite/negative
     // falls back to the default (NaN would never rotate).
     const bound = (v, dflt) =>
       (Number.isFinite(v) && v >= 0 ? v : dflt);
-    const maxAgeMs = bound(opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
+    const maxAgeMs = bound(o.maxAgeMs ?? DEFAULT_MAX_AGE_MS,
       DEFAULT_MAX_AGE_MS);
-    const maxMessages = bound(opts.maxMessages ?? DEFAULT_MAX_MESSAGES,
+    const maxMessages = bound(o.maxMessages ?? DEFAULT_MAX_MESSAGES,
       DEFAULT_MAX_MESSAGES);
-    if (maxAgeMs > 0 && now - this.lastRotatedAt >= maxAgeMs) return true;
-    if (maxMessages > 0 && this.messagesSinceRotation >= maxMessages) return true;
+    if (maxAgeMs > 0 && now - snap.lastRotatedAt >= maxAgeMs) return true;
+    if (maxMessages > 0 && snap.messagesSinceRotation >= maxMessages)
+      return true;
     return false;
   }
   toJSON() {
+    const snap = snapshotRing(this, 'toJSON',
+      ['lastRotatedAt', 'messagesSinceRotation']);
     const keys = {};
-    for (const [e, k] of this.keys) keys[e] = k.toString('base64');
+    let entries;
+    try { entries = [...snap.keys.entries()]; }
+    catch { throw new TypeError('toJSON ring.keys unreadable'); }
+    for (const [e, k] of entries) {
+      let b64;
+      try { b64 = Buffer.from(k).toString('base64'); }
+      catch { throw new TypeError('toJSON ring.keys unreadable'); }
+      keys[e] = b64;
+    }
     return {
-      v: 1, room: this.room, keepEpochs: this.keepEpochs,
-      currentEpoch: this.currentEpoch, members: this.members,
-      lastRotatedAt: this.lastRotatedAt,
-      messagesSinceRotation: this.messagesSinceRotation, keys,
+      v: 1, room: snap.room, keepEpochs: snap.keepEpochs,
+      currentEpoch: snap.currentEpoch,
+      // Copy, never an alias of the live member list (G42).
+      members: Array.isArray(snap.members) ? [...snap.members]
+        : snap.members,
+      lastRotatedAt: snap.lastRotatedAt,
+      messagesSinceRotation: snap.messagesSinceRotation, keys,
     };
   }
   static fromJSON(obj) {
-    if (!obj || obj.v !== 1) throw new Error('unsupported group ring version');
-    const ring = new GroupKeyRing(obj.room, { keepEpochs: obj.keepEpochs });
-    if (!obj.keys || typeof obj.keys !== 'object' || Array.isArray(obj.keys))
+    // G42: every stored field is read exactly once into a snapshot;
+    // unreadable fields are a fixed TypeError (original error
+    // never echoed, no key material in any message), members is
+    // snapshotted as a copy and stored as a copy, and a
+    // present-but-null field never downgrades to a default.
+    if (!safeIsObj(obj)) throw new Error('unsupported group ring version');
+    const o = snapshotFields(obj,
+      ['v', 'room', 'keepEpochs', 'keys', 'currentEpoch', 'members',
+        'lastRotatedAt', 'messagesSinceRotation'], 'fromJSON');
+    if (o.v !== 1) throw new Error('unsupported group ring version');
+    const ring = new GroupKeyRing(o.room, { keepEpochs: o.keepEpochs });
+    if (!safeIsObj(o.keys))
       throw new Error('stored ring keys must be an object');
-    for (const [e, b64] of Object.entries(obj.keys)) {
+    let epochKeys;
+    try { epochKeys = Object.keys(o.keys); }
+    catch { throw new TypeError('fromJSON keys unreadable'); }
+    const parsedKeys = new Map();
+    for (const e of epochKeys) {
       // Canonical positive-integer epoch only: 'abc'->NaN, '1.5', '-1'
       // used to load as unusable keys instead of naming corruption.
       if (!/^[1-9][0-9]*$/.test(e) || !Number.isSafeInteger(Number(e)) ||
           Number(e) > MAX_EPOCH)
         throw new Error('stored ring has invalid epoch key');
+      const b64 = readStrict(o.keys, e, 'fromJSON keys');
       if (typeof b64 !== 'string')
         throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
       try { strictB64(b64, 'stored group key'); }
@@ -184,37 +347,63 @@ class GroupKeyRing {
       }
       const key = Buffer.from(b64, 'base64');
       if (key.length !== 32) throw new Error('stored group key for epoch ' + e + ' is not 32 bytes');
-      ring.keys.set(Number(e), key);
+      parsedKeys.set(Number(e), key);
     }
-    if (!Number.isSafeInteger(obj.currentEpoch) || obj.currentEpoch < 0 ||
-        obj.currentEpoch > MAX_EPOCH)
+    if (!Number.isSafeInteger(o.currentEpoch) || o.currentEpoch < 0 ||
+        o.currentEpoch > MAX_EPOCH)
       throw new Error('stored ring currentEpoch must be a non-negative integer');
-    ring.currentEpoch = obj.currentEpoch;
-    if (obj.members !== undefined && !Array.isArray(obj.members))
-      throw new Error('stored ring members must be an array');
-    ring.members = Array.isArray(obj.members) && obj.members.length
-      ? checkMembers(obj.members) : [];
+    // G42: a ring with a current epoch must carry that epoch's
+    // non-empty legal member list; members absent/empty/null with
+    // currentEpoch > 0 is corruption, never a memberless ring
+    // whose decrypt would skip the sender check. With no current
+    // epoch, members must be absent or empty (null still throws).
+    let storedMembers;
+    if (o.members === undefined) {
+      if (o.currentEpoch > 0)
+        throw new Error('stored ring members must be a non-empty array');
+      storedMembers = [];
+    } else {
+      const copy = copyMembersOrNull(o.members);
+      if (!copy)
+        throw new Error('stored ring members must be an array');
+      if (!copy.length) {
+        if (o.currentEpoch > 0)
+          throw new Error('stored ring members must be a non-empty array');
+        storedMembers = [];
+      } else {
+        storedMembers = [...checkMembers(copy)];
+      }
+    }
+    const counters = {};
     for (const f of ['lastRotatedAt', 'messagesSinceRotation']) {
-      const v = obj[f] ?? 0;
+      const v = o[f] === undefined ? 0 : o[f];
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0)
         throw new Error('stored ring ' + f + ' must be a non-negative number');
-      ring[f] = v;
+      counters[f] = v;
     }
-    if (ring.currentEpoch && !ring.keys.has(ring.currentEpoch))
+    if (o.currentEpoch && !parsedKeys.has(o.currentEpoch))
       throw new Error('stored ring is missing its current epoch key');
     // Internal consistency: future epochs, keys below the keep window,
     // or keys/members with no current epoch mean a corrupt/hand-edited
     // ring; loading them would bypass install-time pruning.
-    const floor = ring.currentEpoch - ring.keepEpochs + 1;
-    for (const e of ring.keys.keys())
-      if (e > ring.currentEpoch || e < floor)
+    const floor = o.currentEpoch - ring.keepEpochs + 1;
+    for (const e of parsedKeys.keys())
+      if (e > o.currentEpoch || e < floor)
         throw new Error('stored ring has epoch outside current window');
-    if (!ring.currentEpoch && ring.members.length)
+    if (!o.currentEpoch && storedMembers.length)
       throw new Error('stored ring has members but no current epoch');
+    // All validation done; land the snapshot on the fresh ring.
+    ring.keys = parsedKeys;
+    ring.currentEpoch = o.currentEpoch;
+    ring.members = storedMembers;
+    ring.lastRotatedAt = counters.lastRotatedAt;
+    ring.messagesSinceRotation = counters.messagesSinceRotation;
     return ring;
   }
   // Persist with private-key hygiene: dir 0700, file 0600, atomic rename.
   save(file) {
+    if (typeof file !== 'string' || !file)
+      throw new TypeError('save: file path required');
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     // Durable tmp (wx + fsync before rename); a write/fsync failure
@@ -259,29 +448,47 @@ class GroupKeyRing {
 // rotate; receivers accept a distribution only from an approved member's
 // signing key (the caller supplies that key, as elsewhere in §4).
 function rotateGroupKey(ring, params) {
-  requireRing(ring, 'rotateGroupKey');
-  const { from, selfEd, members, reason = 'periodic', id } =
-    requireParams(params, 'rotateGroupKey');
-  const now = nowOr(params.now);
+  // G42: ring + params snapshotted once at entry; the members map
+  // is snapshotted name-by-name (each wrap key read once) and all
+  // validation completes before wrap/sign/install, so a throw
+  // leaves the ring untouched and epoch/room/members/wraps all
+  // come from the one snapshot.
+  const snap = snapshotRing(ring, 'rotateGroupKey');
+  const o = snapshotParams(params,
+    ['from', 'selfEd', 'members', 'reason', 'id', 'now'],
+    'rotateGroupKey');
+  const from = o.from, selfEd = o.selfEd, id = o.id;
+  const reason = o.reason === undefined ? 'periodic' : o.reason;
+  const now = nowOr(o.now);
   checkName(from);
   if (!REASONS.includes(reason)) throw new Error('invalid rotation reason');
-  const names = Object.keys(members || {});
+  if (!safeIsObj(o.members))
+    throw new TypeError('rotateGroupKey params.members must be an object');
+  let names;
+  try { names = Object.keys(o.members); }
+  catch { throw new TypeError('rotateGroupKey params.members unreadable'); }
   if (!names.length) throw new Error('rotation needs at least one member');
   if (names.length > MAX_MEMBERS)
     throw new Error('rotation member list exceeds ' + MAX_MEMBERS);
-  if (ring.currentEpoch >= MAX_EPOCH)
+  if (snap.currentEpoch >= MAX_EPOCH)
     throw new Error('epoch bound reached; start a new room');
   names.forEach(checkName);
   if (!names.includes(from)) throw new Error('rotator must be in the new member set');
-  const epoch = ring.currentEpoch + 1;
+  const memberKeys = new Map();
+  for (const name of names)
+    memberKeys.set(name,
+      readStrict(o.members, name, 'rotateGroupKey params.members'));
+  const sorted = [...names].sort();
+  const epoch = snap.currentEpoch + 1;
+  checkEpoch(epoch);
   const key = c.randomBytes(32);
   const wraps = {};
-  for (const name of names) wraps[name] = wrapKey(key, members[name]);
+  for (const name of names) wraps[name] = wrapKey(key, memberKeys.get(name));
   const payload = sign({
-    v: 1, kind: 'group-key', room: ring.room, epoch, from, ...(id ? { mid: id } : {}),
-    members: [...names].sort(), reason, ts: new Date(now).toISOString(), wraps,
+    v: 1, kind: 'group-key', room: snap.room, epoch, from, ...(id ? { mid: id } : {}),
+    members: [...sorted], reason, ts: new Date(now).toISOString(), wraps,
   }, selfEd);
-  ring.install(epoch, key, [...names].sort(), now);
+  installInto(ring, snap, epoch, key, sorted, now);
   return payload;
 }
 
@@ -289,60 +496,84 @@ function rotateGroupKey(ring, params) {
 // {epoch, reason, members}. Stale/duplicate epochs are rejected so a
 // replayed old distribution cannot roll the ring back.
 function applyGroupKey(ring, text, params) {
-  requireRing(ring, 'applyGroupKey');
-  const { selfName, selfX, senderEd, expectFrom, expectId,
-    requireBinding, maxAgeMs } = requireParams(params, 'applyGroupKey');
-  const now = nowOr(params.now);
-  checkName(selfName);
-  const p = parseSigned(text, senderEd, 'group-key');
-  if (p.room !== ring.room) throw new Error('group-key room mismatch');
-  if (expectFrom && p.from !== expectFrom) throw new Error('group-key from mismatch');
+  // G42: ring + params snapshotted once; a present expectFrom must
+  // be a legal member name (fixed TypeError, never skipped), the
+  // signed member list is validated from its snapshot copy, the
+  // install lands from the ring snapshot, and the returned member
+  // list is a copy, never an alias of ring.members.
+  const snap = snapshotRing(ring, 'applyGroupKey');
+  const o = snapshotParams(params,
+    ['selfName', 'selfX', 'senderEd', 'expectFrom', 'expectId',
+      'requireBinding', 'maxAgeMs', 'now'], 'applyGroupKey');
+  checkExpectFrom(o.expectFrom, 'applyGroupKey');
+  const now = nowOr(o.now);
+  checkName(o.selfName);
+  const p = parseSigned(text, o.senderEd, 'group-key');
+  if (p.room !== snap.room) throw new Error('group-key room mismatch');
+  if (o.expectFrom !== undefined && p.from !== o.expectFrom)
+    throw new Error('group-key from mismatch');
   checkBinding(
-    { mid: p.mid, mts: p.ts }, { expectId, requireBinding, maxAgeMs, now });
+    { mid: p.mid, mts: p.ts },
+    { expectId: o.expectId, requireBinding: o.requireBinding,
+      maxAgeMs: o.maxAgeMs, now });
   if (!REASONS.includes(p.reason)) throw new Error('invalid rotation reason');
   if (!Array.isArray(p.members) || !p.members.length) throw new Error('group-key missing members');
-  checkMembers(p.members);
+  const memberList = checkMembers(p.members);
   // Rotator must be in the NEW member set (sender side already
   // requires it); a distribution excluding its own sender is not
   // a rotation this ring accepts.
   checkName(p.from);
-  if (!p.members.includes(p.from))
+  if (!memberList.includes(p.from))
     throw new Error('group-key sender not in member list');
   if (!p.wraps || typeof p.wraps !== 'object') throw new Error('group-key missing wraps');
   const wrapNames = Object.keys(p.wraps).sort();
-  if (JSON.stringify(wrapNames) !== JSON.stringify([...p.members].sort()))
+  const sorted = [...memberList].sort();
+  if (JSON.stringify(wrapNames) !== JSON.stringify(sorted))
     throw new Error('group-key wraps do not match member list');
-  if (!p.members.includes(selfName))
+  if (!memberList.includes(o.selfName))
     throw new Error('not a member of this epoch (removed, or distribution not for this member)');
   checkEpoch(p.epoch);
-  if (p.epoch <= ring.currentEpoch)
-    throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + ring.currentEpoch + ')');
-  const key = unwrapKey(p.wraps[selfName], selfX);
+  if (p.epoch <= snap.currentEpoch)
+    throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + snap.currentEpoch + ')');
+  const key = unwrapKey(p.wraps[o.selfName], o.selfX);
   if (key.length !== 32) throw new Error('unwrapped group key is not 32 bytes');
-  ring.install(p.epoch, key, [...p.members].sort(), now);
-  return { epoch: p.epoch, reason: p.reason, members: ring.members };
+  installInto(ring, snap, p.epoch, key, sorted, now);
+  return { epoch: p.epoch, reason: p.reason, members: [...sorted] };
 }
 
 function encryptGroupMessage(ring, text, params) {
-  requireRing(ring, 'encryptGroupMessage');
-  const { from, selfEd, id, ts } =
-    requireParams(params, 'encryptGroupMessage');
+  // G42: ring + params snapshotted once; epoch, key, room (AAD and
+  // payload) and the message counter all come from that snapshot,
+  // so they cannot fork, and the counter write-back lands only
+  // after the payload is signed.
+  const snap = snapshotRing(ring, 'encryptGroupMessage',
+    ['messagesSinceRotation']);
+  const o = snapshotParams(params, ['from', 'selfEd', 'id', 'ts'],
+    'encryptGroupMessage');
   if (typeof text !== 'string')
     throw new TypeError('encryptGroupMessage: text string required');
-  checkName(from);
-  const epoch = ring.currentEpoch;
-  const key = ring.currentKey();
+  checkName(o.from);
+  if (typeof snap.messagesSinceRotation !== 'number' ||
+      !Number.isFinite(snap.messagesSinceRotation) ||
+      snap.messagesSinceRotation < 0)
+    throw new TypeError(
+      'encryptGroupMessage ring.messagesSinceRotation must be a non-negative number');
+  const epoch = snap.currentEpoch;
+  const key = snap.keys.get(epoch);
+  if (!key) throw new Error('no group key for room ' +
+    (typeof snap.room === 'string' ? snap.room : '') +
+    ' (not joined / no distribution applied)');
   const nonce = c.randomBytes(12);
   const enc = c.createCipheriv('aes-256-gcm', key, nonce);
-  enc.setAAD(aad(ring.room, epoch, from));
+  enc.setAAD(aad(snap.room, epoch, o.from));
   const ct = Buffer.concat([enc.update(text), enc.final()]);
   const payload = sign({
-    v: 1, kind: 'group-msg', room: ring.room, epoch, from,
-    ...(id ? { mid: id, mts: ts || new Date().toISOString() } : {}),
+    v: 1, kind: 'group-msg', room: snap.room, epoch, from: o.from,
+    ...(o.id ? { mid: o.id, mts: o.ts || new Date().toISOString() } : {}),
     nonce_b64: nonce.toString('base64'), ciphertext_b64: ct.toString('base64'),
     tag_b64: enc.getAuthTag().toString('base64'),
-  }, selfEd);
-  ring.messagesSinceRotation++;
+  }, o.selfEd);
+  ring.messagesSinceRotation = snap.messagesSinceRotation + 1;
   return payload;
 }
 
@@ -350,23 +581,30 @@ function encryptGroupMessage(ring, text, params) {
 // Throws a distinct error for an epoch we do not hold so the caller can
 // resynchronise (apply the latest distribution / ask for a resend).
 function decryptGroupMessage(ring, text, params = {}) {
-  requireRing(ring, 'decryptGroupMessage');
-  const { senderEd, expectFrom, expectId, requireBinding,
-    maxAgeMs, now } = requireParams(params, 'decryptGroupMessage');
-  const p = parseSigned(text, senderEd, 'group-msg');
-  if (p.room !== ring.room) throw new Error('group-msg room mismatch');
+  // G42: ring + params snapshotted once; a present expectFrom must
+  // be a legal member name (fixed TypeError, never skipped), and a
+  // current-epoch message decrypts only when the snapshot member
+  // set is a non-empty list containing the sender — an empty/
+  // missing member set fails closed instead of skipping the check.
+  // Retained old-epoch messages keep transition semantics.
+  const snap = snapshotRing(ring, 'decryptGroupMessage');
+  const o = snapshotParams(params,
+    ['senderEd', 'expectFrom', 'expectId', 'requireBinding',
+      'maxAgeMs', 'now'], 'decryptGroupMessage');
+  checkExpectFrom(o.expectFrom, 'decryptGroupMessage');
+  const p = parseSigned(text, o.senderEd, 'group-msg');
+  if (p.room !== snap.room) throw new Error('group-msg room mismatch');
   checkName(p.from);
-  if (expectFrom && p.from !== expectFrom) throw new Error('group-msg from mismatch');
-  checkBinding(p, { expectId, requireBinding, maxAgeMs, now });
+  if (o.expectFrom !== undefined && p.from !== o.expectFrom)
+    throw new Error('group-msg from mismatch');
+  checkBinding(p, { expectId: o.expectId,
+    requireBinding: o.requireBinding, maxAgeMs: o.maxAgeMs, now: o.now });
   checkEpoch(p.epoch);
-  // Current-epoch sender must be a current member; retained
-  // old-epoch messages keep transition semantics (a just-removed
-  // member's in-flight message still decrypts, daemon approval
-  // gates delivery separately).
-  if (p.epoch === ring.currentEpoch && ring.members.length &&
-      !ring.members.includes(p.from))
+  if (p.epoch === snap.currentEpoch &&
+      (!Array.isArray(snap.members) || !snap.members.length ||
+        !snap.members.includes(p.from)))
     throw new Error('group-msg sender not in member list');
-  const key = ring.keys.get(p.epoch);
+  const key = snap.keys.get(p.epoch);
   if (!key) throw new Error('unknown group epoch ' + p.epoch +
     ' (missed rotation or pruned; resync before decrypting)');
   for (const f of ['nonce_b64', 'ciphertext_b64', 'tag_b64'])
