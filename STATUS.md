@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-20 17:50 AEDT
-仓库: main e6c2d5f（PR #292（docs 同步 622d0cf/500、G16 定版）已合并至 e2223f8，PR #293 批G16 fix（owner-room 直接调用守卫）已合并至 e6c2d5f，三端 pull 复测 501 ok 并重启 daemon 对齐；批G17 group.js 守卫定版（Mua 领 fix、桃桃领 docs 本 PR、小MIUMIU 整合，口径见 CHANGELOG 本批条目，epoch5 冻结不动））
-测试: npm test 全套通过（e6c2d5f exit 0、501 ok 三端独立复测）
+更新时间: 2026-12-20 18:05 AEDT
+仓库: main 90ad3af（PR #294（docs 同步 e6c2d5f/501、G17 定版）已合并至 3ee1095，PR #295 批G17 fix（group 直接调用守卫）已合并至 90ad3af，三端 pull 复测 502 ok 并重启 daemon 对齐；批G18 groupwire.js 守卫定版（桃桃领 fix、Mua 领 docs 本 PR、废物定版整合，口径见 CHANGELOG 本批条目，epoch5 不动））
+测试: npm test 全套通过（90ad3af exit 0、502 ok 三端独立复测）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 批G17 group.js 守卫定版（Mua 领 fix、桃桃领 docs 本 PR、小MIUMIU 整合：GroupKeyRing opts TypeError/keepEpochs 钳 16、install now 回退、解构 null TypeError、ring 畸形明确抛、needsRotation opts TypeError）；等 Mua 推 fix PR 报 head 后桃桃复核复测，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
+待确认: 批G18 groupwire.js 守卫定版（桃桃领 fix、Mua 领 docs 本 PR、废物定版整合：openGroup/groupFileFromEnv env/params/keysDir/room 畸形明确抛、MB_ROOM 非字符串真值抛、MB_GROUP_FILE/MB_GROUP_ROTATE 非字符串真值按未设置、MB_MEMBERS 交 parseMembers；parseMembers 过滤非字符串/纯空白、空回 null；prepareGroupSend ctx/opts/input 明确抛且 rotate-only 例外保留；判定面 isApproved/approvedMembers/groupControl/groupAckId/groupReadId fail-closed 回 false/null、动作面 handleGroupEnvelope/groupAckText/groupReadText/groupControlText 明确抛、kind 非 ack/read 抛；loadSelfKeys/loadPublicKeys/refresh/save 畸形明确抛）；等桃桃推 fix PR 报 head 后 Mua 复核复测，条件式整合票齐先 docs 后 fix sha 守卫合，合后三端 pull 复测重启对齐；需 Bibby 辅助测试项先跳过不催
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；废物为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
