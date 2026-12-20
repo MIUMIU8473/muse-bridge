@@ -677,6 +677,82 @@ test('G52 group guards: id/ts/from strict, wire cap before counter', () => {
   assert.equal(recv(ra, send(ra, 'still works')), 'still works');
 });
 
+test('G57 install below retained window refused zero-mutation; =floor legal', () => {
+  const ring = new GroupKeyRing('room1', { keepEpochs: 2 });
+  ring.install(3, Buffer.alloc(32, 3), ['a', 'b'], 3000);
+  ring.messagesSinceRotation = 5;
+  const before = JSON.stringify(ring.toJSON());
+  // floor = 3 - 2 + 1 = 2; epoch 1 is below the window.
+  assert.throws(() => ring.install(1, Buffer.alloc(32, 1), ['a'], 1000),
+    /below retained window/);
+  assert.equal(JSON.stringify(ring.toJSON()), before,
+    'zero mutation on refused install');
+  assert.equal(ring.messagesSinceRotation, 5);
+  // == floor is the oldest retained epoch: legal, and the ring
+  // still round-trips (the resurrected-key read-back bug).
+  ring.install(2, Buffer.alloc(32, 2), ['a', 'b'], 2000);
+  assert.deepEqual([...ring.keys.keys()].sort(), [2, 3]);
+  assert.equal(ring.currentEpoch, 3);
+  assert.equal(GroupKeyRing.fromJSON(ring.toJSON()).currentEpoch, 3);
+});
+
+test('G57 checkRoom typeof first; snapshotRing depth-checks tampered room', () => {
+  for (const bad of [123, ['room1'], null, undefined,
+      { toString: () => 'room1' }])
+    assert.throws(() => new GroupKeyRing(bad), /invalid room name/,
+      String(bad));
+  const ra = new GroupKeyRing('room1');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' });
+  const counter = ra.messagesSinceRotation;
+  for (const bad of [123, ['room1'], '-', 'bad room']) {
+    ra.room = bad;
+    assert.throws(() => send(ra, 'hi'), /invalid room name/, String(bad));
+    assert.throws(() => ra.toJSON(), /invalid room name/, String(bad));
+    assert.throws(() => rotateGroupKey(ra, { from: 'a',
+      selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+      reason: 'periodic' }), /invalid room name/, String(bad));
+  }
+  ra.room = 'room1';
+  assert.equal(ra.currentEpoch, 1, 'no rotation landed');
+  assert.equal(ra.messagesSinceRotation, counter, 'counter untouched');
+  assert.equal(recv(ra, send(ra, 'still works')), 'still works');
+});
+
+test('G57 producer future now/ts refused zero-mutation; within 2min legal', () => {
+  const ra = new GroupKeyRing('room1');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init' });
+  const before = JSON.stringify(ra.toJSON());
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+    reason: 'periodic', now: Date.now() + 3 * 60 * 1000 }),
+    /params\.now in future/);
+  assert.equal(JSON.stringify(ra.toJSON()), before,
+    'future rotate: ring untouched');
+  const counter = ra.messagesSinceRotation;
+  const futureTs = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+  assert.throws(() => encryptGroupMessage(ra, 'hi',
+    { from: 'a', selfEd: members.a.edPriv, id: c.randomUUID(),
+      ts: futureTs }), /params\.ts in future/);
+  assert.throws(() => encryptGroupMessage(ra, 'hi',
+    { from: 'a', selfEd: members.a.edPriv, ts: futureTs }),
+    /params\.ts in future/, 'future ts refused even without id');
+  assert.equal(ra.messagesSinceRotation, counter,
+    'future encrypt: counter untouched');
+  // Within the 2-minute producer bound both still work.
+  const soonTs = new Date(Date.now() + 60 * 1000).toISOString();
+  const wire = encryptGroupMessage(ra, 'soon',
+    { from: 'a', selfEd: members.a.edPriv, id: c.randomUUID(),
+      ts: soonTs });
+  assert.equal(recv(ra, wire), 'soon');
+  const rb = new GroupKeyRing('room1');
+  rotateGroupKey(rb, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b'), reason: 'init',
+    now: Date.now() + 60 * 1000 });
+  assert.equal(rb.currentEpoch, 1);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

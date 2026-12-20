@@ -66,7 +66,7 @@ t('MB_TIMING=yes warns in send.js, stays off', () => {
 });
 t('doctor MB_DEDUP=false/MB_AUDIT=off warn, stay enabled', () => {
   const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'mb-envbool-doc-'));
-  const r = spawn('doctor.js', [], { MB_TOPIC: 'test-topic',
+  const r = spawn('doctor.js', [], { MB_TOPIC: 'test-topic-123456',
     MB_KEYS_DIR: path2.join(dir, 'keys'),
     MB_DAEMON_SOCKET: path2.join(dir, 'daemon.sock'),
     MB_DEDUP: 'false', MB_AUDIT: 'off', HOME: dir });

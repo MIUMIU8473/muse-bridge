@@ -60,7 +60,7 @@ test('config: enabled by default, MB_READ_RECEIPTS=0 disables', () => {
   // send-read CLI refuses while disabled, before any broker contact.
   const r = spawnSync(process.execPath,
     [path.join(__dirname, 'send-read.js'), c.randomUUID()],
-    { env: { ...process.env, MB_TOPIC: 't', MB_READ_RECEIPTS: '0' }, encoding: 'utf8' });
+    { env: { ...process.env, MB_TOPIC: 'test-topic-123456', MB_READ_RECEIPTS: '0' }, encoding: 'utf8' });
   assert.equal(r.status, 4);
   assert.match(r.stdout, /disabled/);
 });

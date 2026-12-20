@@ -37,6 +37,17 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // MAX_EPOCH in ~19000 years; jumping straight to the newest epoch
 // stays legal (no +1 requirement).
 const MAX_EPOCH = 1000000;
+// G57 producer clock guard: rotate/encrypt refuse a now/ts more
+// than 2 minutes in the future, before wrap/sign/install or
+// encrypt/counter, so a skewed producer never lands a local
+// epoch/message the binding check would reject everywhere else
+// (epoch fork). Stricter than the 5-minute receiver skew used
+// elsewhere, deliberately: producers must not mint future work.
+const PRODUCER_FUTURE_MS = 2 * 60 * 1000;
+function checkProducerTime(ms, label) {
+  if (ms > Date.now() + PRODUCER_FUTURE_MS)
+    throw new Error(label + ' in future');
+}
 // MAX_MEMBERS / MAX_WIRE: single source in crypto.js (G52).
 // Direct-call guards (batch G17): malformed opts/ring/params are a
 // caller bug (explicit TypeError, never a deep destructure/crypto
@@ -121,6 +132,10 @@ function snapshotRing(ring, fn, extraFields = []) {
   if (!keysOk || !Number.isSafeInteger(snap.currentEpoch) ||
       snap.currentEpoch < 0)
     throw new TypeError(fn + ': GroupKeyRing required');
+  // G57 depth check: a hand-tampered ring.room (number/array/'-'
+  // reserved/invalid) fails here, before any wire is produced
+  // carrying a room the receiver side would reject.
+  checkRoom(snap.room);
   let membersIsArray = false;
   try { membersIsArray = Array.isArray(snap.members); }
   catch { membersIsArray = false; }
@@ -162,8 +177,11 @@ function checkMembers(members) {
 }
 
 function checkRoom(room) {
+  // G57: typeof first -- the regex alone coerces 123 / ['room']
+  // to a passing string and stores the non-string verbatim.
   // G56: '-' is reserved (presence no-room sentinel) on every end.
-  if (room === '-' || !/^[A-Za-z0-9_-]{1,64}$/.test(room || ''))
+  if (typeof room !== 'string' || room === '-' ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(room))
     throw new Error('invalid room name');
   return room;
 }
@@ -209,6 +227,14 @@ function installInto(ring, snap, epoch, key, members, now) {
   if (!Number.isInteger(snap.keepEpochs) || snap.keepEpochs < 1)
     throw new Error('keepEpochs must be a positive integer');
   const keep = Math.min(snap.keepEpochs, 16);
+  // G57: an epoch below the retained window
+  // (floor = currentEpoch - keepEpochs + 1; == floor is the
+  // oldest retained epoch and stays legal) is refused before
+  // any mutation -- installing it used to resurrect a pruned
+  // key in memory that toJSON/fromJSON then refused to read
+  // back. A newer epoch is always >= floor, jumps stay legal.
+  if (epoch < snap.currentEpoch - keep + 1)
+    throw new Error('epoch below retained window');
   const isCurrent = epoch >= snap.currentEpoch;
   const currentEpoch = isCurrent ? epoch : snap.currentEpoch;
   const floor = currentEpoch - keep + 1;
@@ -463,6 +489,9 @@ function rotateGroupKey(ring, params) {
   const from = o.from, selfEd = o.selfEd, id = o.id;
   const reason = o.reason === undefined ? 'periodic' : o.reason;
   const now = nowOr(o.now);
+  // G57: future now refused before wrap/sign/install, zero
+  // mutation (non-finite now already fell back to real now).
+  checkProducerTime(now, 'rotateGroupKey params.now');
   checkName(from);
   // G52: a present distribution id binds to the envelope id, so
   // it must be a UUID; checked before any wrap/sign/install.
@@ -571,6 +600,11 @@ function encryptGroupMessage(ring, text, params) {
        !Number.isFinite(Date.parse(o.ts))))
     throw new TypeError(
       'encryptGroupMessage params.ts must be a parseable date string');
+  // G57: future ts refused before encrypt/sign and before the
+  // counter moves, with or without a binding id.
+  if (o.ts !== undefined)
+    checkProducerTime(Date.parse(o.ts),
+      'encryptGroupMessage params.ts');
   if (text.length > MAX_WIRE) throw new Error('message too large');
   checkName(o.from);
   if (typeof snap.messagesSinceRotation !== 'number' ||
