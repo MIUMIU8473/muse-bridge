@@ -10,7 +10,11 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   readSupervisorStatus, readSupervisorStateFile, rotateLogFile,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES,
   IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
-  createPresenceLedger,
+  createPresenceLedger, subackRefused, createSendChain,
+  VISIBILITY_GATE_BYTES, createHealthPollGuard, publishWithTimeout,
+  SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
+  IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
+  armFirstLineTimeout,
   releaseSupervisorLock } = require('./daemon');
 
 function genKeys(dir, name) {
@@ -78,6 +82,146 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.deepStrictEqual(g.snapshot(),
       { pending: 0, bytes: 0, maxPending: 2, maxBytes: 10 });
   });
+
+  // G50 unit regressions (async helpers; counted like check()).
+  {
+    // 1) Health poll guard: serialized + generation-stamped.
+    const guard = createHealthPollGuard();
+    const g1 = guard.nextGen();
+    let releasePoll, staleSeen = null;
+    const first = guard.run(g1, async (isCurrent) => {
+      await new Promise(r => { releasePoll = r; });
+      staleSeen = isCurrent();
+    });
+    assert.strictEqual(await guard.run(g1, async () => {
+      throw new Error('overlapping poll must be skipped');
+    }), false, 'second poll while one in flight is skipped');
+    guard.invalidate(); // child exited mid-poll
+    releasePoll();
+    assert.strictEqual(await first, true);
+    assert.strictEqual(staleSeen, false,
+      'poll of a dead generation sees itself stale');
+    assert.strictEqual(await guard.run(g1, async () => {}), false,
+      'stale generation never runs again');
+    const g2 = guard.nextGen();
+    let killed = false;
+    await guard.run(g2, async (isCurrent) => {
+      guard.nextGen(); // replaced before the kill decision
+      if (isCurrent()) killed = true; // kill-site re-check shape
+    });
+    assert.strictEqual(killed, false,
+      'generation re-check before kill blocks the new child');
+    const g3 = guard.nextGen();
+    let ranCurrent = false;
+    assert.strictEqual(await guard.run(g3, async (isCurrent) => {
+      ranCurrent = isCurrent();
+    }), true);
+    assert.strictEqual(ranCurrent, true);
+    passed++; console.log('ok - G50 supervisor poll serialized + generation');
+
+    // 2) SUBACK refusal口径 shared by main + presence topics.
+    assert.strictEqual(subackRefused([{ qos: 128 }]), true);
+    assert.strictEqual(subackRefused([{ qos: 1 }]), false);
+    assert.strictEqual(subackRefused([{ qos: 0 }]), false);
+    for (const bad of [null, undefined, [], [{}], 'x', 42])
+      assert.strictEqual(subackRefused(bad), false, String(bad));
+    const hostile = [];
+    Object.defineProperty(hostile, '0',
+      { get() { throw new Error('boom'); } });
+    assert.strictEqual(subackRefused(hostile), false);
+    const daemonSrc = fs.readFileSync(
+      path.join(__dirname, 'daemon.js'), 'utf8');
+    assert.ok((daemonSrc.match(/subackRefused\(granted\)/g) || [])
+      .length >= 2, 'main + presence both check granted 128');
+    passed++; console.log('ok - G50 subackRefused granted-qos-128口径');
+
+    // 3) Send chain: FIFO serialization, gate charge, reply waits.
+    assert.ok(VISIBILITY_GATE_BYTES > 0 &&
+      VISIBILITY_GATE_BYTES <= 1024, 'visibility gate charge is small');
+    const gate = createSendGate(2, 1000);
+    const chain = createSendChain(gate);
+    const order = [];
+    let releaseFirst;
+    const a = chain.enqueue(10, async () => {
+      order.push('send-start');
+      await new Promise(r => { releaseFirst = r; });
+      order.push('send-done');
+      return 'a';
+    });
+    const b = chain.enqueue(VISIBILITY_GATE_BYTES, async () => {
+      order.push('visibility');
+      return 'b';
+    });
+    assert.ok(a && b);
+    assert.strictEqual(chain.enqueue(1, async () => {}), null,
+      'gate full: visibility/send refused, nothing queued');
+    assert.deepStrictEqual(gate.snapshot(),
+      { pending: 2, bytes: 10 + VISIBILITY_GATE_BYTES,
+        maxPending: 2, maxBytes: 1000 });
+    let bSettled = false;
+    b.run.then(() => { bSettled = true; });
+    await new Promise(r => setTimeout(r, 30));
+    assert.deepStrictEqual(order, ['send-start'],
+      'visibility does not overtake the queued send');
+    assert.strictEqual(bSettled, false, 'reply waits for chain completion');
+    releaseFirst();
+    assert.strictEqual(await a.run, 'a'); a.release();
+    assert.strictEqual(await b.run, 'b'); b.release();
+    assert.deepStrictEqual(order, ['send-start', 'send-done', 'visibility']);
+    assert.deepStrictEqual(gate.snapshot().pending, 0);
+    // A rejected link does not poison the chain.
+    const bad = chain.enqueue(1, async () => { throw new Error('x'); });
+    await assert.rejects(bad.run); bad.release();
+    const after = chain.enqueue(1, async () => 'after');
+    assert.strictEqual(await after.run, 'after'); after.release();
+    assert.throws(() => createSendChain(null), TypeError);
+    assert.throws(() => chain.enqueue(1, null), TypeError);
+    passed++; console.log('ok - G50 visibility in send chain + gate');
+
+    // 4) Shutdown publish wait: callback fast path, 1s timeout cap.
+    assert.strictEqual(SHUTDOWN_PUBLISH_TIMEOUT_MS, 1000);
+    assert.strictEqual(await publishWithTimeout(cb => cb()), 'callback');
+    let doubleCb;
+    const doubleP = publishWithTimeout(cb => { doubleCb = cb; }, 50);
+    doubleCb(); doubleCb();
+    assert.strictEqual(await doubleP, 'callback');
+    const t0 = Date.now();
+    assert.strictEqual(
+      await publishWithTimeout(() => {}, 40), 'timeout');
+    assert.ok(Date.now() - t0 >= 35, 'timeout actually waited');
+    await assert.rejects(publishWithTimeout(() => {
+      throw new Error('publish boom');
+    }), /publish boom/);
+    await assert.rejects(publishWithTimeout(null), TypeError);
+    passed++; console.log('ok - G50 shutdown publish callback-or-timeout');
+
+    // 5) IPC limiter + first-line deadline.
+    assert.strictEqual(IPC_MAX_CONNECTIONS, 64);
+    assert.ok(IPC_FIRST_LINE_TIMEOUT_MS >= 10000,
+      'first-line deadline leaves a slow client margin');
+    const limiter = createIpcConnectionLimiter(2);
+    const r1 = limiter.tryAcquire(), r2 = limiter.tryAcquire();
+    assert.ok(r1 && r2);
+    assert.strictEqual(limiter.tryAcquire(), null, 'excess refused');
+    r1(); r1(); // double release does not over-credit
+    assert.deepStrictEqual(limiter.snapshot(), { active: 1, max: 2 });
+    assert.ok(limiter.tryAcquire());
+    assert.strictEqual(createIpcConnectionLimiter(NaN).snapshot().max, 64);
+    let destroyed = 0;
+    const fakeSock = { destroy() { destroyed++; } };
+    armFirstLineTimeout(fakeSock, 20);
+    await new Promise(r => setTimeout(r, 60));
+    assert.strictEqual(destroyed, 1, 'idle first line destroyed alone');
+    const clear = armFirstLineTimeout(fakeSock, 20);
+    clear(); // first line landed: deadline disarmed
+    await new Promise(r => setTimeout(r, 60));
+    assert.strictEqual(destroyed, 1, 'completed first line never cut');
+    const clearBad = armFirstLineTimeout(fakeSock, NaN);
+    await new Promise(r => setTimeout(r, 30));
+    assert.strictEqual(destroyed, 1, 'bad timeout falls back, not instant');
+    clearBad();
+    passed++; console.log('ok - G50 IPC maxConnections + first-line timeout');
+  }
 
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
@@ -459,6 +603,32 @@ const run = (args, env, input) => new Promise((resolve) => {
         'visibility-change 审计记录失败 (audit, actor=mua ' +
         'scope=project-private peer=miumiu)'), daemonErr);
       assert.strictEqual(vis.ownerVisible, true);
+    });
+    // G50: IPC connection bound — 64 idle connections admitted,
+    // the next is refused/destroyed, admitted daemon recovers
+    // once the idle ones go away.
+    const idle = [];
+    for (let i = 0; i < IPC_MAX_CONNECTIONS; i++) {
+      const c = net.connect(env.MB_DAEMON_SOCKET);
+      c.on('error', () => {});
+      idle.push(c);
+    }
+    await new Promise(r => setTimeout(r, 400));
+    let excessRefused = false;
+    try {
+      await request(env.MB_DAEMON_SOCKET, { cmd: 'ping' }, 1500);
+    } catch (e) { excessRefused = true; }
+    for (const c of idle) c.destroy();
+    let recovered = false;
+    for (let i = 0; i < 40 && !recovered; i++) {
+      try {
+        recovered = (await request(env.MB_DAEMON_SOCKET,
+          { cmd: 'ping' }, 1000)).ok === true;
+      } catch (e) { await new Promise(r => setTimeout(r, 100)); }
+    }
+    check('G50 IPC maxConnections: excess refused, then recovers', () => {
+      assert.strictEqual(excessRefused, true);
+      assert.strictEqual(recovered, true);
     });
     const stopped = await run(['stop'], env);
     check('stop accepted', () => assert.strictEqual(stopped.code, 0));
@@ -902,12 +1072,27 @@ const run = (args, env, input) => new Promise((resolve) => {
       class Fake extends EventEmitter {
         constructor(opts) { super(); this.options = opts; }
         subscribe(t, o, cb) { log({ op: 'subscribe', topic: t });
-          if (typeof o === 'function') cb = o; cb && cb(null); }
+          if (typeof o === 'function') cb = o;
+          if (t === process.env.MB_TOPIC &&
+              process.env.MB_TEST_SUBACK_REFUSE_MAIN === '1' &&
+              !this._refusedMain) {
+            this._refusedMain = true;
+            cb && cb(null, [{ topic: t, qos: 128 }]); return;
+          }
+          cb && cb(null, [{ topic: t, qos: 1 }]); }
         unsubscribe(t, cb) { log({ op: 'unsubscribe', topic: t });
           cb && cb(null); }
         publish(t, p, o, cb) { log({ op: 'publish', topic: t,
           payload: String(p) });
-          if (typeof o === 'function') cb = o; cb && cb(null); }
+          if (typeof o === 'function') cb = o;
+          const delay = Number(
+            process.env.MB_TEST_OFFLINE_PUBLISH_DELAY_MS || 0);
+          if (delay > 0 && String(p).includes('"state":"offline"')) {
+            setTimeout(() => { log({ op: 'publish-cb', topic: t });
+              cb && cb(null); }, delay);
+            return;
+          }
+          cb && cb(null); }
         end() {} reconnect() {}
       }
       let client = null;
@@ -1086,6 +1271,106 @@ const run = (args, env, input) => new Promise((resolve) => {
         await new Promise(r => daemonC.on('exit', r));
       } finally {
         try { daemonC.kill('SIGKILL'); } catch (e) {}
+      }
+    }
+
+    // (d) G50: main-topic SUBACK granted 128 = refusal. Health
+    // must stay brokerConnected+not-subscribed (never lie), then
+    // the retry ladder re-subscribes and only then connected.
+    {
+      const logD = path.join(root3, 'mqtt-d.log');
+      const envD = { ...envA, MB_TEST_MQTT_LOG: logD,
+        MB_TEST_SUBACK_REFUSE_MAIN: '1',
+        MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+        MB_DAEMON_SOCKET: path.join(root3, 'd.sock'),
+        MB_QUEUE_FILE: path.join(root3, 'd-queue.json'),
+        MB_DEDUP_FILE: path.join(root3, 'd-dedup.json'),
+        MB_BROKER_RECONNECT_UNIT_MS: '1000' };
+      const daemonD = spawn(process.execPath,
+        [path.join(__dirname, 'daemon.js')], { env: envD });
+      let errD = '';
+      daemonD.stderr.on('data', d => { errD += d; });
+      try {
+        let sawRefusedHealth = false, connectedD = false;
+        for (let i = 0; i < 100 && !connectedD; i++) {
+          try {
+            const st = await request(envD.MB_DAEMON_SOCKET,
+              { cmd: 'status' }, 1000);
+            if (st.health.brokerConnected && !st.health.subscribed &&
+                !st.connected &&
+                st.health.lastError === 'subscribe-refused')
+              sawRefusedHealth = true;
+            connectedD = st.connected === true &&
+              st.health.subscribed === true;
+          } catch (e) {}
+          if (!connectedD)
+            await new Promise(r => setTimeout(r, 50));
+        }
+        const mainSubs = mqttLog(logD).filter(e =>
+          e.op === 'subscribe' && e.topic === envD.MB_TOPIC).length;
+        check('G50 main SUBACK 128: not-subscribed, ladder retries', () => {
+          assert.strictEqual(sawRefusedHealth, true, errD);
+          assert.strictEqual(connectedD, true, errD);
+          assert.ok(mainSubs >= 2, 'main subscribes=' + mainSubs);
+          assert.ok(errD.includes('subscribe-refused'), errD);
+        });
+        await request(envD.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+        await new Promise(r => daemonD.on('exit', r));
+      } finally {
+        try { daemonD.kill('SIGKILL'); } catch (e) {}
+      }
+    }
+
+    // (e) G50: shutdown waits for the offline-presence publish
+    // callback (exit 143 preserved), and a callback that never
+    // lands forces exit at the 1s cap (exit 130 preserved).
+    for (const [name, delay, signal, wantCode, minMs, maxMs] of [
+        ['callback', '300', 'SIGTERM', 143, 250, 3000],
+        ['timeout', '5000', 'SIGINT', 130, 900, 3000]]) {
+      const logE = path.join(root3, 'mqtt-e-' + name + '.log');
+      const envE = { ...envA, MB_TEST_MQTT_LOG: logE,
+        MB_TEST_OFFLINE_PUBLISH_DELAY_MS: delay,
+        MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+        MB_DAEMON_SOCKET: path.join(root3, 'e-' + name + '.sock'),
+        MB_QUEUE_FILE: path.join(root3, 'e-' + name + '-queue.json'),
+        MB_DEDUP_FILE: path.join(root3, 'e-' + name + '-dedup.json'),
+        MB_PRESENCE: '1', MB_PRESENCE_HEARTBEAT_MS: '45000' };
+      const daemonE = spawn(process.execPath,
+        [path.join(__dirname, 'daemon.js')], { env: envE });
+      let errE = '';
+      daemonE.stderr.on('data', d => { errE += d; });
+      try {
+        assert.ok(await wait3(async () => {
+          try {
+            return (await request(envE.MB_DAEMON_SOCKET,
+              { cmd: 'status' }, 1000)).connected;
+          } catch (e) { return false; }
+        }), 'shutdown-test daemon up (' + name + '): ' + errE);
+        const exitP = new Promise(r =>
+          daemonE.on('exit', (code, sig) => r({ code, sig })));
+        const t0 = Date.now();
+        daemonE.kill(signal);
+        const exitE = await exitP;
+        const elapsed = Date.now() - t0;
+        const offline = mqttLog(logE).filter(e => e.op === 'publish' &&
+          e.payload.includes('"state":"offline"'));
+        const cbs = mqttLog(logE).filter(e => e.op === 'publish-cb');
+        check('G50 shutdown offline presence ' + name +
+            ': waits, exit ' + wantCode, () => {
+          assert.strictEqual(exitE.code, wantCode,
+            JSON.stringify(exitE) + errE);
+          assert.ok(elapsed >= minMs && elapsed < maxMs,
+            'elapsed=' + elapsed + 'ms ' + errE);
+          assert.strictEqual(offline.length, 1, errE);
+          if (name === 'callback')
+            assert.strictEqual(cbs.length, 1,
+              'exit only after publish callback');
+          else
+            assert.ok(errE.includes('离线 presence publish 回调超时'),
+              errE);
+        });
+      } finally {
+        try { daemonE.kill('SIGKILL'); } catch (e) {}
       }
     }
 

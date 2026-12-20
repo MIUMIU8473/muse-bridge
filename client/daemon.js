@@ -237,6 +237,128 @@ function createSendGate(maxPending, maxBytes) {
   };
 }
 
+// G50: SUBACK granted qos 128 is a broker refusal with err null.
+// One口径 for the main topic and presence topics: refusal is a
+// subscribe failure (retry ladder / ledger not-subscribed), never
+// a subscribed claim. Hostile granted shapes read as not-refused
+// only when no 128 is readable; err still decides failure.
+function subackRefused(granted) {
+  try {
+    return !!(granted && granted[0] && granted[0].qos === 128);
+  } catch (e) { return false; }
+}
+
+// G50: visibility IPC joins the send chain/gate at a fixed small
+// byte charge (its wire event is metadata-sized; the charge only
+// bounds pending count/bytes like any send, it is not a body).
+const VISIBILITY_GATE_BYTES = 256;
+
+// Serialized send chain over a send gate: enqueue returns
+// {run, release} or null when the gate is full (nothing queued,
+// FIFO of accepted work unchanged). The caller replies only
+// after run settles and releases in a finally — the same
+// completion semantics send always had, now shared by
+// visibility so a toggle cannot overtake a queued send (or be
+// overtaken by one) and flip ownerVisible mid-flight.
+function createSendChain(gate) {
+  if (!gate || typeof gate.tryEnter !== 'function')
+    throw new TypeError('gate must provide tryEnter');
+  let chain = Promise.resolve();
+  return {
+    enqueue(bytes, fn) {
+      if (typeof fn !== 'function')
+        throw new TypeError('send chain work must be a function');
+      const release = gate.tryEnter(bytes);
+      if (!release) return null;
+      const run = chain.then(fn);
+      chain = run.catch(() => {});
+      return { run, release };
+    },
+  };
+}
+
+// G50: supervisor health polls are serialized and stamped with
+// the child generation they belong to. A poll slower than the
+// interval (IPC timeout 800ms vs a 50ms-clamped poll) must not
+// overlap the next, and a poll that started for a dead child
+// must not touch state, feed the stable gate, or kill the new
+// child: isCurrent() is re-checked after every await and again
+// immediately before any kill.
+function createHealthPollGuard() {
+  let gen = 0, inFlight = false;
+  return {
+    nextGen() { return ++gen; },
+    invalidate() { gen++; },
+    isCurrent(g) { return g === gen; },
+    async run(g, fn) {
+      if (inFlight || g !== gen) return false;
+      inFlight = true;
+      try { await fn(() => g === gen); return true; }
+      finally { inFlight = false; }
+    },
+  };
+}
+
+// G50: shutdown waits for the offline-presence publish callback
+// (qos 1 PUBACK) up to a bounded timeout, then forces the exit
+// anyway — a hung broker must not hang SIGTERM handling, and a
+// fast callback must not pay the full timeout. Resolves
+// 'callback' | 'timeout'; a synchronous throw from start()
+// propagates to the caller. Double callbacks settle once.
+const SHUTDOWN_PUBLISH_TIMEOUT_MS = 1000;
+function publishWithTimeout(start, timeoutMs = SHUTDOWN_PUBLISH_TIMEOUT_MS) {
+  if (typeof start !== 'function')
+    return Promise.reject(new TypeError('publish start must be a function'));
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(timeoutMs, 30000) : SHUTDOWN_PUBLISH_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (how) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(how);
+    };
+    // Not unref'd: this timer is the bounded wait itself and
+    // must keep the process alive until callback-or-timeout.
+    const timer = setTimeout(() => done('timeout'), timeout);
+    try { start(() => done('callback')); }
+    catch (e) { if (!settled) { settled = true; clearTimeout(timer); reject(e); } }
+  });
+}
+
+// G50: IPC connection bound + first-line deadline. Legitimate
+// clients write their one line on connect; 30s is generous
+// margin for a slow local client while a connection that never
+// completes a first line (idle/partial) is destroyed alone —
+// other connections and in-flight replies are untouched (the
+// timer is cleared the moment the first line lands).
+const IPC_MAX_CONNECTIONS = 64;
+const IPC_FIRST_LINE_TIMEOUT_MS = 30000;
+function createIpcConnectionLimiter(max = IPC_MAX_CONNECTIONS) {
+  const limit = Number.isInteger(max) && max > 0
+    ? Math.min(max, 10000) : IPC_MAX_CONNECTIONS;
+  let active = 0;
+  return {
+    tryAcquire() {
+      if (active >= limit) return null;
+      active += 1;
+      let released = false;
+      return () => { if (!released) { released = true; active -= 1; } };
+    },
+    snapshot() { return { active, max: limit }; },
+  };
+}
+function armFirstLineTimeout(sock, timeoutMs = IPC_FIRST_LINE_TIMEOUT_MS) {
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(timeoutMs, 300000) : IPC_FIRST_LINE_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    try { sock.destroy(); } catch (e) {}
+  }, timeout);
+  timer.unref && timer.unref();
+  return () => clearTimeout(timer);
+}
+
 // One newline-JSON request/response round trip to the daemon.
 // Direct-call guards (batch G30): malformed socketPath/obj reject
 // with fixed wording (never echo the value — it may be a pasted
@@ -553,6 +675,9 @@ async function supervise(env = process.env) {
     ? setInterval(persist, cfg.heartbeatMs) : null;
   if (heartbeat) heartbeat.unref();
   let stopping = false, child = null, wakeSleep = null;
+  // G50: one guard across generations serializes health polls
+  // and stamps each child; see createHealthPollGuard.
+  const pollGuard = createHealthPollGuard();
   const onSignal = (signal) => {
     if (stopping) return;
     stopping = true;
@@ -579,6 +704,8 @@ async function supervise(env = process.env) {
         stdio: 'inherit',
         env: { ...env, MB_SUPERVISED: '1' },
       });
+      const myChild = child;
+      const myGen = pollGuard.nextGen();
       state.childPid = child.pid;
       state.nextRestartDelayMs = null;
       persist();
@@ -593,12 +720,19 @@ async function supervise(env = process.env) {
       let healthTimer = null;
       let watchdogKillReason = null, healthNullSince = null;
       if (cfg.healthPollMs > 0) {
-        healthTimer = setInterval(async () => {
+        healthTimer = setInterval(() => {
+          // Serialized: a poll still in flight skips this tick
+          // instead of stacking overlapping status requests.
+          pollGuard.run(myGen, async (isCurrent) => {
           let health = null;
           try {
             const r = await request(socketPath, { cmd: 'status' }, 800);
             if (r && r.ok) health = r.health || null;
           } catch (e) {}
+          // Child died (and maybe a new one spawned) while the
+          // request was in flight: this snapshot is the old
+          // generation's — drop it whole.
+          if (!isCurrent() || child !== myChild) return;
           state.health = health;
           // Watchdog: alive-but-stuck daemon. Two stuck shapes:
           // (a) health reports unhealthy past watchdogMs with no
@@ -618,16 +752,24 @@ async function supervise(env = process.env) {
               if (ipc.fire) decision = ipc;
             }
             if (decision.fire) {
+              // Re-check the generation immediately before the
+              // kill: never SIGTERM a child this poll did not
+              // measure.
+              if (!isCurrent() || child !== myChild) return;
               watchdogKillReason = decision.reason;
               state.watchdogRestarts++;
               state.lastWatchdog = { at: new Date().toISOString(),
-                reason: decision.reason, childPid: child.pid };
+                reason: decision.reason, childPid: myChild.pid };
               persist();
               console.error('[supervisor] watchdog 重启 daemon pid=' +
-                child.pid + '：' + decision.reason);
-              const victim = child;
+                myChild.pid + '：' + decision.reason);
+              const victim = myChild;
               try { victim.kill('SIGTERM'); } catch (e) {}
               const grace = setTimeout(() => {
+                // Only escalate if this generation is still the
+                // live child; an exited/replaced victim is done.
+                if (!pollGuard.isCurrent(myGen) || child !== victim)
+                  return;
                 try { victim.kill('SIGKILL'); } catch (e) {}
               }, decision.graceMs || 5000);
               grace.unref && grace.unref();
@@ -644,6 +786,9 @@ async function supervise(env = process.env) {
             refreshDegraded();
             persist();
           }
+          }).catch((e) => console.error(
+            '[supervisor] 健康轮询失败（' +
+            require('./broker').brokerErrLabel(e) + '）'));
         }, cfg.healthPollMs);
         healthTimer.unref();
       }
@@ -658,6 +803,9 @@ async function supervise(env = process.env) {
         child.on('exit', (code, signal) => done(code, signal));
       });
       if (healthTimer) clearInterval(healthTimer);
+      // Invalidate this generation before reading any per-child
+      // outcome: an in-flight poll settling now is stale.
+      pollGuard.invalidate();
       const uptimeMs = Date.now() - childStartedAt;
       child = null;
       state.childPid = null;
@@ -912,8 +1060,9 @@ function serve() {
   const startedAt = new Date().toISOString();
   let connected = false, flushing = null, flushAgain = false;
   let lastPeerBinding = null, received = 0, sent = 0;
-  let sendChain = Promise.resolve();
   const sendGate = createSendGate(envInt('MB_DAEMON_SEND_MAX_PENDING', 100, 1));
+  // One serialized chain for send + visibility (G50).
+  const sendChain = createSendChain(sendGate);
 
   const presenceCfg = presenceLib.configFromEnv(process.env);
   // Split health (定版): brokerConnected vs subscribed (SUBACK),
@@ -1023,7 +1172,7 @@ function serve() {
         client.subscribe(t, { qos: 1 }, (err, granted) => {
           // granted qos 128 is a broker refusal with err null;
           // a topic removed while pending must not land subscribed.
-          const refused = granted && granted[0] && granted[0].qos === 128;
+          const refused = subackRefused(granted);
           // ok is the wire result only: the token arbitrates
           // staleness, and the ledger mirrors broker state — a
           // topic since removed from desired is unsubscribed by
@@ -1169,15 +1318,25 @@ function serve() {
   }
   let subscribeAttempts = 0;
   function subscribeMain() {
-    client.subscribe(topic, { qos: 1 }, (err) => {
-      if (err) {
+    client.subscribe(topic, { qos: 1 }, (err, granted) => {
+      // Stale SUBACK (disconnected/shutting down since the SUB):
+      // neither claim subscribed nor schedule a retry against a
+      // dead connection — reconnect re-subscribes from scratch.
+      if (shuttingDown || !health.brokerConnected) return;
+      // G50: granted qos 128 is a broker refusal with err null —
+      // same口径 as presence: retry on the ladder, health stays
+      // not-subscribed, never report subscribed.
+      const refused = !err && subackRefused(granted);
+      if (err || refused) {
         subscribeAttempts++;
         health.onSubscribeRetry();
         const delayMs = keepalive.brokerReconnectDelayMs(
           subscribeAttempts, brokerCfg);
-        console.error('错误：订阅失败（' + require('./broker').brokerErrLabel(err) + '）；' + delayMs +
+        const label = refused ? 'subscribe-refused'
+          : require('./broker').brokerErrLabel(err);
+        console.error('错误：订阅失败（' + label + '）；' + delayMs +
           'ms 后重试订阅（health=not-subscribed）');
-        health.lastError = require('./broker').brokerErrLabel(err);
+        health.lastError = label;
         const t = setTimeout(() => {
           if (!shuttingDown && health.brokerConnected) subscribeMain();
         }, delayMs);
@@ -1637,8 +1796,18 @@ function serve() {
       members: group.ring.members } };
   }
 
+  const ipcLimiter = createIpcConnectionLimiter();
   const server = net.createServer((sock) => {
+    // G50: bounded connections; excess is destroyed at once,
+    // admitted connections are unaffected.
+    const releaseConn = ipcLimiter.tryAcquire();
+    if (!releaseConn) { try { sock.destroy(); } catch (e) {} return; }
     let buf = '', bufBytes = 0, handled = false;
+    // First line must complete within the deadline (generous
+    // for a legitimate slow client); cleared on the first line
+    // so a long send reply is never cut by it.
+    const clearFirstLine = armFirstLineTimeout(sock);
+    sock.on('close', () => { clearFirstLine(); releaseConn(); });
     sock.on('data', async (chunk) => {
       // One request per connection: later chunks must not re-dispatch
       // the first line (a second send would duplicate the message).
@@ -1646,6 +1815,7 @@ function serve() {
       bufBytes += chunk.length;
       if (bufBytes > IPC_MAX_BYTES && buf.indexOf('\n') < 0) {
         handled = true;
+        clearFirstLine();
         sock.end(JSON.stringify({ ok: false, error: 'request too large' }) + '\n');
         return;
       }
@@ -1653,6 +1823,7 @@ function serve() {
       const i = buf.indexOf('\n');
       if (i < 0) return;
       handled = true;
+      clearFirstLine();
       let req;
       try { req = JSON.parse(buf.slice(0, i)); }
       catch (e) { sock.end(JSON.stringify({ ok: false, error: 'bad json' }) + '\n'); return; }
@@ -1701,7 +1872,15 @@ function serve() {
           if (typeof req.ownerVisible !== 'boolean')
             return reply({ ok: false,
               error: 'visibility needs ownerVisible boolean' });
-          return reply(await doVisibility(req.peer, req.ownerVisible));
+          // G50: same chain + gate as send (fixed small charge),
+          // reply still waits for the chain work to complete —
+          // a toggle can neither overtake a queued send nor be
+          // overtaken by one.
+          const queued = sendChain.enqueue(VISIBILITY_GATE_BYTES,
+            () => doVisibility(req.peer, req.ownerVisible));
+          if (!queued) return reply({ ok: false, error: 'send queue full' });
+          try { return reply(await queued.run); }
+          finally { queued.release(); }
         }
         if (req.cmd === 'presence') {
           presencePub.setAgent(req.state || null,
@@ -1722,13 +1901,13 @@ function serve() {
           // Serialize sends so FIFO order matches call order, bounded
           // by the send gate so a stuck broker cannot pile unbounded
           // closures (each capturing its body) onto the chain.
-          const release = sendGate.tryEnter(Buffer.byteLength(body));
-          if (!release) return reply({ ok: false, error: 'send queue full' });
-          const run = sendChain.then(() => isGroup
-            ? doGroupSend(body, { rotate: req.rotate, members: req.members })
-            : doSend(body, req.to, req.scope));
-          sendChain = run.catch(() => {});
-          try { return reply(await run); } finally { release(); }
+          const queued = sendChain.enqueue(Buffer.byteLength(body),
+            () => isGroup
+              ? doGroupSend(body, { rotate: req.rotate, members: req.members })
+              : doSend(body, req.to, req.scope));
+          if (!queued) return reply({ ok: false, error: 'send queue full' });
+          try { return reply(await queued.run); }
+          finally { queued.release(); }
         }
         return reply({ ok: false, error: 'unknown cmd' });
       } catch (e) {
@@ -1749,30 +1928,57 @@ function serve() {
     sock.on('error', () => {});
   });
 
+  // G50: wait for the offline-presence publish callback (qos 1
+  // PUBACK) up to SHUTDOWN_PUBLISH_TIMEOUT_MS, then force
+  // end/exit — the old fire-and-forget publish raced
+  // client.end(true)+exit and the offline record could be lost,
+  // leaving peers to wait out a stale heartbeat. First shutdown
+  // wins (a second signal during the wait changes neither the
+  // reason nor the exit code: SIGTERM 143 / SIGINT 130 / IPC
+  // stop 0 are preserved exactly).
+  let shutdownStarted = false;
   function shutdown(code, reason) {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     shuttingDown = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     console.error('[daemon] 退出 reason=' + (reason || 'shutdown') +
       ' code=' + code + ' pid=' + process.pid + ' ' +
       new Date().toISOString());
-    if (presenceCfg.enabled && health.brokerConnected) {
-      // IPC stop is intentional: say so in the signed offline payload
-      // (the supervisor records it in the state file too, but no
-      // heartbeat follows to carry that), so it is never shown as an
-      // accidental stale/offline.
-      const supOverride = reason === 'ipc-stop'
-        ? { ...readSupervisorStatus(socketPath),
-            intentionalStop: true, stopReason: 'ipc-stop' } : undefined;
-      try { client.publish(presenceTopicFor(self, presencePub.epoch),
-        presencePub.offlinePayload(Date.now(), supOverride),
-        { qos: 1, retain: true }); }
-      catch (e) { console.error('警告：发送离线 presence 失败 (offline presence)（' + require('./broker').brokerErrLabel(e) + '）'); }
-    }
+    // Stop taking IPC first: no new work races the exit wait.
     try { server.close(); } catch (e) {}
     try { fs.unlinkSync(socketPath); }
     catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
-    try { client.end(true); } catch (e) {}
-    process.exit(code);
+    const finish = () => {
+      try { client.end(true); } catch (e) {}
+      process.exit(code);
+    };
+    if (!(presenceCfg.enabled && health.brokerConnected)) return finish();
+    // IPC stop is intentional: say so in the signed offline payload
+    // (the supervisor records it in the state file too, but no
+    // heartbeat follows to carry that), so it is never shown as an
+    // accidental stale/offline.
+    const supOverride = reason === 'ipc-stop'
+      ? { ...readSupervisorStatus(socketPath),
+          intentionalStop: true, stopReason: 'ipc-stop' } : undefined;
+    publishWithTimeout((cb) => {
+      client.publish(presenceTopicFor(self, presencePub.epoch),
+        presencePub.offlinePayload(Date.now(), supOverride),
+        { qos: 1, retain: true }, (e) => {
+          if (e) console.error('警告：发送离线 presence 失败 (offline presence)（' +
+            require('./broker').brokerErrLabel(e) + '）');
+          cb();
+        });
+    }).then((how) => {
+      if (how === 'timeout')
+        console.error('警告：离线 presence publish 回调超时 ' +
+          SHUTDOWN_PUBLISH_TIMEOUT_MS + 'ms，强制退出 (offline presence)');
+      finish();
+    }, (e) => {
+      console.error('警告：发送离线 presence 失败 (offline presence)（' +
+        require('./broker').brokerErrLabel(e) + '）');
+      finish();
+    });
   }
   process.on('SIGTERM', () => shutdown(143, 'SIGTERM'));
   process.on('SIGINT', () => shutdown(130, 'SIGINT'));
@@ -1791,6 +1997,7 @@ function serve() {
     process.exit(1);
   });
 
+  server.maxConnections = IPC_MAX_CONNECTIONS;
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   // Stale socket: warn on failure, keep starting (listen error below
   // is the hard failure if the path is still occupied).
@@ -1947,6 +2154,11 @@ if (require.main === module) {
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
   IPC_MAX_BYTES, IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
   createPresenceLedger, SUBACK_TIMEOUT_MS,
+  subackRefused, createSendChain, VISIBILITY_GATE_BYTES,
+  createHealthPollGuard, publishWithTimeout,
+  SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
+  IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
+  armFirstLineTimeout,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
