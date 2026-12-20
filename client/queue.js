@@ -17,8 +17,13 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 // A lock that cannot be unlinked blocks every queue op; ENOENT means
 // already gone, anything else warns path + error code, never payload.
-const warnLockUnlink=(log,lock,err)=>{ if(err&&err.code!=='ENOENT')
-  log('警告：离线队列锁文件 unlink 失败 ('+lock+')：'+require('./broker').brokerErrLabel(err)); };
+// G34: err.code getter throwing reads as non-ENOENT; lock non-string
+// fixed placeholder; log throwing swallowed (diagnostic only).
+const errCode=e=>{try{return e&&e.code;}catch{return undefined;}};
+const warnLockUnlink=(log,lock,err)=>{ if(err&&errCode(err)!=='ENOENT')
+  try{log('警告：离线队列锁文件 unlink 失败 ('+
+    (typeof lock==='string'&&lock?lock:'<lock>')+')：'+
+    require('./broker').brokerErrLabel(err));}catch{} };
 
 const DEFAULT_MAX_BYTES=64*1024*1024;
 const itemBytes=item=>Buffer.byteLength(JSON.stringify(item));
@@ -45,7 +50,8 @@ class OfflineQueue{
     if(!Number.isInteger(maxBytes)||maxBytes<1) throw new TypeError('maxBytes must be a positive integer');
     if(!Number.isInteger(maxRetries)||maxRetries<1) throw new TypeError('maxRetries must be a positive integer');
     this.file=file; this.max=max; this.maxBytes=maxBytes; this.maxRetries=maxRetries;
-    this.log=typeof log==='function'?log:console.error;
+    const rawLog=typeof log==='function'?log:console.error;
+    this.log=(...a)=>{try{rawLog(...a);}catch{/* G34 swallow */}};
     this.lockTimeoutMs=Number.isFinite(lockTimeoutMs)&&lockTimeoutMs>=0
       ?Math.min(lockTimeoutMs,60000):5000;
     this.lockStaleMs=Number.isFinite(lockStaleMs)&&lockStaleMs>0
@@ -61,7 +67,7 @@ class OfflineQueue{
   _load(initial=false){
     let raw;
     try{ raw=fs.readFileSync(this.file,'utf8'); }
-    catch(e){ if(e.code==='ENOENT'){ if(initial){this.items=[];this.dead=[];} return; } throw e; }
+    catch(e){ if(errCode(e)==='ENOENT'){ if(initial){this.items=[];this.dead=[];} return; } throw e; }
     try{
       const data=JSON.parse(raw);
       if(data.version!==1||!Array.isArray(data.items)||!Array.isArray(data.dead))
@@ -84,7 +90,7 @@ class OfflineQueue{
       // to warn afterwards left the main path blind.
       this.corruptBackup=this.file+'.corrupt.'+Date.now();
       try{ fs.renameSync(this.file,this.corruptBackup); }
-      catch(e2){ if(e2.code!=='ENOENT') throw e2; this.corruptBackup=null; }
+      catch(e2){ if(errCode(e2)!=='ENOENT') throw e2; this.corruptBackup=null; }
       if(this.corruptBackup)
         this.log('警告：离线队列文件损坏，已隔离到 '+this.corruptBackup+
           '（原文件 '+this.file+'），从空队列继续');
@@ -117,14 +123,14 @@ class OfflineQueue{
           throw e;
         } }
       catch(e){
-        if(e.code!=='EEXIST') throw e;
+        if(errCode(e)!=='EEXIST') throw e;
         // A lock left by a killed process must not block forever.
         let stale=false;
         try{ stale=Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs; }
-        catch(e2){ if(e2.code==='ENOENT') continue; throw e2; }
+        catch(e2){ if(errCode(e2)==='ENOENT') continue; throw e2; }
         if(stale){
           try{ fs.unlinkSync(lock); }
-          catch(e2){ if(e2.code==='ENOENT') continue;
+          catch(e2){ if(errCode(e2)==='ENOENT') continue;
             // Stale reclaim failed: warn, then keep throwing (retrying
             // here would spin until the lock timeout, spamming warns).
             warnLockUnlink(this.log,lock,e2); throw e2; }
