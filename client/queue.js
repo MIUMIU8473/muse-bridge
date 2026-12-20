@@ -20,6 +20,8 @@ const sleepSync=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms
 // G34: err.code getter throwing reads as non-ENOENT; lock non-string
 // fixed placeholder; log throwing swallowed (diagnostic only).
 const errCode=e=>{try{return e&&e.code;}catch{return undefined;}};
+const opt=(o,n)=>{try{return o[n];}catch{return undefined;}}; // G35
+const dflt=(v,d)=>v===undefined?d:v;
 const warnLockUnlink=(log,lock,err)=>{ if(err&&errCode(err)!=='ENOENT')
   try{log('警告：离线队列锁文件 unlink 失败 ('+
     (typeof lock==='string'&&lock?lock:'<lock>')+')：'+
@@ -42,8 +44,14 @@ class OfflineQueue{
     // NOT clamped (batch G11): a huge value there is explicit
     // operator configuration, i.e. intent, not poison.
     if(!opts||typeof opts!=='object')opts={};
-    const {max=1000,maxBytes=DEFAULT_MAX_BYTES,maxRetries=5,
-      lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}=opts;
+    // G35: per-field safe read; throwing getter = not provided
+    // (default), readable malformed values keep TypeError contract.
+    const max=dflt(opt(opts,'max'),1000),
+      maxBytes=dflt(opt(opts,'maxBytes'),DEFAULT_MAX_BYTES),
+      maxRetries=dflt(opt(opts,'maxRetries'),5),
+      lockTimeoutMs=dflt(opt(opts,'lockTimeoutMs'),5000),
+      lockStaleMs=dflt(opt(opts,'lockStaleMs'),10000),
+      log=dflt(opt(opts,'log'),console.error);
     if(typeof file!=='string'||!file)
       throw new TypeError('queue file path required');
     if(!Number.isInteger(max)||max<1) throw new TypeError('max must be a positive integer');
@@ -166,7 +174,7 @@ class OfflineQueue{
       throw new TypeError('queue payload must be a non-empty string or an object');
     if(!opts||typeof opts!=='object'||Array.isArray(opts))
       throw new TypeError('queue enqueue options must be an object');
-    const {id}=opts;
+    const id=opt(opts,'id'); // G35 getter throw = generate
     let serialized;
     try{ serialized=JSON.stringify(payload); }catch(e){ serialized=undefined; }
     if(serialized===undefined) throw new TypeError('payload must be JSON-serializable');
