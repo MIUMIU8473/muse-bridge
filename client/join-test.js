@@ -543,6 +543,8 @@ check('join field validation + lock-internal collision re-check', () => {
   const s = createJoinStore();
   const base = { track: 'apply', candidateId: 'fv1', room: 'muc-3',
     fingerprint: 'b'.repeat(64), expiresAt: EXP() };
+  assert.throws(() => s.submit({ ...base, room: '-' }),
+    /invalid room/); // G56 reserved
   assert.throws(() => s.submit({ ...base, room: 'bad room!' }),
     /invalid room/);
   assert.throws(() => s.submit({ ...base, invitedBy: 'bad name!' }),

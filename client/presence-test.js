@@ -1029,4 +1029,56 @@ check('G45 strict booleans/reason caps/bootId/stamp/count/ms', () => {
     false);
 });
 
+
+check('G56 reserved room/LWT aging/evaluate copies/cleanReason', () => {
+  // ① '-' reserved everywhere presence derives/checks a room.
+  assert.throws(() => presenceTopic('s', '-', 5, 'mua'), /reserved/);
+  assert.throws(() => signPresence({ room: '-', from: 'mua',
+    bootId: 'b1', seq: 1, state: 'ready', ts: iso(T0) }, priv),
+    /reserved/);
+  assert.ok(presenceTopic('s', null, 5, 'mua'));
+  // ② LWT-only ages by received time, not the old signed ts:
+  // signed a day before arrival, fresh on arrival, offline only
+  // after offlineMs since arrival; mobile stays unknown.
+  const mk = (endpoint) => {
+    const tr = new PresenceTracker({ suspectMs: 1000, offlineMs: 2000 });
+    assert.ok(tr.apply({ from: 'mua', bootId: 'b1', seq: 0,
+      state: 'offline', ts: iso(T0 - 86400000), lwt: true,
+      endpoint }, T0));
+    return tr;
+  };
+  const tr = mk('resident');
+  assert.strictEqual(tr.evaluate('mua', T0).presence, 'unknown');
+  assert.strictEqual(tr.evaluate('mua', T0 + 2000).presence, 'unknown');
+  const off = tr.evaluate('mua', T0 + 2001);
+  assert.strictEqual(off.presence, 'offline');
+  assert.strictEqual(off.suspect, false);
+  assert.strictEqual(mk('mobile').evaluate('mua', T0 + 86400000)
+    .presence, 'unknown');
+  // ③ mutating returned supervisor/health/lastExit cannot poison.
+  const tr2 = new PresenceTracker({});
+  assert.ok(tr2.apply({ from: 'mua', bootId: 'b1', seq: 1,
+    state: 'ready', ts: iso(T0),
+    supervisor: { supervised: true, degraded: false,
+      lastExit: { code: 1, signal: 'SIGTERM' } },
+    health: { brokerConnected: true, subscribed: true } }, T0));
+  const ev1 = tr2.evaluate('mua', T0);
+  ev1.supervisor.degraded = true;
+  ev1.supervisor.lastExit.code = 99;
+  ev1.health.brokerConnected = false;
+  const ev2 = tr2.evaluate('mua', T0);
+  assert.strictEqual(ev2.supervisor.degraded, false);
+  assert.strictEqual(ev2.supervisor.lastExit.code, 1);
+  assert.strictEqual(ev2.health.brokerConnected, true);
+  // ④ C1/U+2028/U+2029/bidi stripped; whitespace-only -> null.
+  const sup = normalizeSupervisor({ degradedReason:
+    'a\u0085b\u2028c\u2029d\u202ee\u2066f\u2069g',
+    stopReason: ' \u2028\u0085 ' });
+  assert.strictEqual(sup.degradedReason, 'abcdefg');
+  assert.strictEqual(sup.stopReason, null);
+  assert.throws(() => signPresence({ from: 'mua', bootId: 'b1',
+    seq: 1, state: 'blocked', ts: iso(T0),
+    blockedReason: ' \u2028 ' }, priv), /blockedReason/);
+});
+
 console.log(`presence-test: ${n} passed`);

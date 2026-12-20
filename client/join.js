@@ -191,7 +191,10 @@ function validateSubmit(input, nowIso) {
     throw new Error('join track must be invite|apply');
   if (typeof o.candidateId !== 'string' || !NAME_RE.test(o.candidateId))
     throw new Error('invalid candidateId');
-  if (typeof o.room !== 'string' || !NAME_RE.test(o.room))
+  // G56: '-' reserved room name (NAME_RE already excludes it;
+  // explicit so the reservation reads at the validation site).
+  if (typeof o.room !== 'string' || o.room === '-' ||
+      !NAME_RE.test(o.room))
     throw new Error('invalid room');
   if (o.invitedBy !== undefined && o.invitedBy !== null &&
       (typeof o.invitedBy !== 'string' || !NAME_RE.test(o.invitedBy)))

@@ -121,7 +121,9 @@ function openOwnerRoom(env = process.env, opts = {}) {
   if (!keysDir) throw new Error('MB_KEYS_DIR required');
   const room = strOr(o.room, null) || strOr(e.MB_ROOM, null);
   if (!room) throw new Error('MB_ROOM required for owner room');
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(room))
+  // G56: '-' reserved (presence no-room sentinel); reject here,
+  // before joinOwner touches disk, not downstream in openGroup.
+  if (room === '-' || !/^[A-Za-z0-9_-]{1,64}$/.test(room))
     throw new TypeError('openOwnerRoom: room invalid');
   let members = null;
   if (o.members !== undefined) members = strictMembers(o.members);

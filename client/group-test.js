@@ -148,6 +148,8 @@ test('validation: rotator must be a member, bad reason/room/name rejected', () =
     from: 'a', selfEd: members.a.edPriv, members: xPubs('a'), reason: 'whenever',
   }), /invalid rotation reason/);
   assert.throws(() => new GroupKeyRing('../etc'), /invalid room name/);
+  // G56: '-' reserved (presence no-room sentinel) on every end.
+  assert.throws(() => new GroupKeyRing('-'), /invalid room name/);
   assert.throws(() => send(new GroupKeyRing('room1'), 'no key'), /no group key/);
 });
 

@@ -181,6 +181,12 @@ const mk = () => {
   assert.deepEqual(msgs, ['hi']);
 }
 });
+await check('G56 reserved room name rejected (group + presence)', async () => {
+  assert.throws(() => MB.createGroupState('-', ['mua', 'owner']));
+  await assert.rejects(() => MB.presenceTopic('s', '-', 5, 'mua'),
+    /reserved/);
+  assert.ok(await MB.presenceTopic('s', null, 5, 'mua'));
+});
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
 })().catch((e) => { console.error(e); process.exit(1);});
