@@ -23,10 +23,22 @@ function makeSameErrorLogger(prefix,log){
 }
 class Dedup{
   constructor(max=1000,opts={}){
-    this.max=max;this.file=opts.file||null;
-    this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000:opts.maxAgeMs;
-    this.now=opts.now||(()=>Date.now());
-    const log=opts.log||console.error;
+    // Direct-construction guards (批G4): a negative max made
+    // _prune loop forever on an empty Map (size > max never
+    // false), NaN/Infinity meant unbounded growth. Illegal max
+    // falls back to the 1000 default, huge finite is clamped.
+    // opts non-object, non-function now/log, non-string file and
+    // non-finite maxAgeMs likewise fall back; maxAgeMs <= 0
+    // keeps its meaning (age pruning disabled).
+    if(!opts||typeof opts!=='object')opts={};
+    this.max=Number.isInteger(max)&&max>0?Math.min(max,100000):1000;
+    this.file=typeof opts.file==='string'&&opts.file?opts.file:null;
+    this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000
+      :Number.isFinite(opts.maxAgeMs)?opts.maxAgeMs:7*24*60*60*1000;
+    const nowFn=typeof opts.now==='function'?opts.now:null;
+    this.now=()=>{const t=nowFn?nowFn():Date.now();
+      return Number.isFinite(t)?t:Date.now();};
+    const log=typeof opts.log==='function'?opts.log:console.error;
     this._loadErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态文件读取/解析失败，重启后重放抑制可能失效 ('+
       this.file+')：',log);
@@ -44,7 +56,8 @@ class Dedup{
   _prune(){
     if(this.maxAgeMs>0){const cut=this.now()-this.maxAgeMs;
       for(const [id,ts] of this.seen) if(ts<cut) this.seen.delete(id);}
-    while(this.seen.size>this.max) this.seen.delete(this.seen.keys().next().value);
+    while(this.seen.size>this.max&&this.seen.size>0)
+      this.seen.delete(this.seen.keys().next().value);
   }
   _load(){
     if(!this.file)return;
