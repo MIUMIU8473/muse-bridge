@@ -90,6 +90,33 @@ try {
       '--force', '--id=--odd']),
       { purpose: '--hello', note: '--x', force: true, id: '--odd' });
   });
+  check('parseArgs/writeFileAtomic direct-call guards (G26)', () => {
+    for (const bad of [null, undefined, '--id', 42, [42], ['--id', 42],
+                       Array(257).fill('--force')])
+      assert.throws(() => parseArgs(bad), TypeError);
+    assert.throws(() => parseArgs(['--id=a', '--id=b']), /duplicate flag/);
+    assert.throws(() => parseArgs(['--force', '--force']), /duplicate flag/);
+    assert.throws(() => parseArgs(['--id=']), /missing value/);
+    assert.deepEqual(parseArgs(['--note=']), { note: '' });
+    assert.throws(() => parseArgs(['--' + 'x'.repeat(65)]),
+      (e) => e instanceof TypeError && !e.message.includes('xxx'));
+    assert.throws(() => parseArgs(['--a\u0001b']),
+      (e) => e instanceof TypeError && !e.message.includes('\u0001'));
+    assert.throws(() => writeFileAtomic(path.join(dir, 'm'), 'x', 'wide'),
+      TypeError);
+    assert.throws(() => writeFileAtomic(path.join(dir, 'm'), 'x', 0o1000),
+      TypeError);
+    // CLI still exits 1 with fixed wording, no raw echo.
+    const run = (args) => spawnSync(process.execPath,
+      [path.join(__dirname, 'mb.js'), ...args], { encoding: 'utf8' });
+    let r = run(['init', '--id=a', '--id=b']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /duplicate flag --id/);
+    r = run(['init', '--id', '../evil']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /invalid agent id/);
+    assert.ok(!r.stderr.includes('evil'), r.stderr);
+  });
   check('invalid JSON inputs fail fixed wording, no excerpt', () => {
     const run = (args, input) => spawnSync(process.execPath,
       [path.join(__dirname, 'mb.js'), ...args],
