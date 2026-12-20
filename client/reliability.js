@@ -21,6 +21,9 @@ function makeSameErrorLogger(prefix,log){
   report.reset=()=>{last=null;};
   return report;
 }
+const MAX_DEDUP_ID_LEN=512;
+const MAX_DEDUP_FILE_BYTES=16*1024*1024;
+const validDedupId=id=>typeof id==='string'&&id.length>0&&id.length<=MAX_DEDUP_ID_LEN;
 class Dedup{
   constructor(max=1000,opts={}){
     // Direct-construction guards (批G4): a negative max made
@@ -30,15 +33,20 @@ class Dedup{
     // opts non-object, non-function now/log, non-string file and
     // non-finite maxAgeMs likewise fall back; maxAgeMs <= 0
     // keeps its meaning (age pruning disabled).
-    if(!opts||typeof opts!=='object')opts={};
+    if(!opts||typeof opts!=='object'||Array.isArray(opts))opts={}; // G24: array opts = non-object
     this.max=Number.isInteger(max)&&max>0?Math.min(max,100000):1000;
     this.file=typeof opts.file==='string'&&opts.file?opts.file:null;
     this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000
       :Number.isFinite(opts.maxAgeMs)?opts.maxAgeMs:7*24*60*60*1000;
     const nowFn=typeof opts.now==='function'?opts.now:null;
-    this.now=()=>{const t=nowFn?nowFn():Date.now();
-      return Number.isFinite(t)?t:Date.now();};
-    const log=typeof opts.log==='function'?opts.log:console.error;
+    // G24: now/log throwing must not penetrate the delivery path
+    // (check is hot-path; a logging/clock fault must not suppress
+    // or block delivery). now throw/non-finite -> Date.now,
+    // log throw -> swallowed.
+    this.now=()=>{try{const t=nowFn?nowFn():Date.now();
+      return Number.isFinite(t)?t:Date.now();}catch{return Date.now();}};
+    const rawLog=typeof opts.log==='function'?opts.log:console.error;
+    const log=(...a)=>{try{rawLog(...a);}catch{/* swallow */}};
     this._loadErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态文件读取/解析失败，重启后重放抑制可能失效 ('+
       this.file+')：',log);
@@ -62,11 +70,17 @@ class Dedup{
   _load(){
     if(!this.file)return;
     try{
+      // G24: cap whole-file read; oversized state is ignored+logged,
+      // never blocks delivery. Future timestamps clamp to now so
+      // age pruning can still retire them.
+      if(fs.statSync(this.file).size>MAX_DEDUP_FILE_BYTES)
+        throw new Error('dedup file too large');
       const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
       if(!Array.isArray(rows)) throw new Error('dedup file is not a JSON array');
+      const now=this.now();
       for(const r of rows)
-        if(Array.isArray(r)&&typeof r[0]==='string'&&Number.isFinite(r[1]))
-          if(!this.seen.has(r[0])) this.seen.set(r[0],r[1]);
+        if(Array.isArray(r)&&validDedupId(r[0])&&Number.isFinite(r[1]))
+          if(!this.seen.has(r[0])) this.seen.set(r[0],Math.min(r[1],now));
       this._loadErrorLog.reset();
     }catch(e){
       // Missing file is the normal first-run state; anything else
@@ -102,12 +116,24 @@ class Dedup{
             this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}
       this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
-  has(id){ this._load(); return this.seen.has(id); }
-  check(id){ this._load(); if(this.seen.has(id)) return false;
+  // G24: illegal id (non-string/empty/>512) is never recorded;
+  // has=false, check=true (deliver, do not suppress), never throw.
+  has(id){ if(!validDedupId(id)) return false;
+    this._load(); return this.seen.has(id); }
+  check(id){ if(!validDedupId(id)) return true;
+    this._load(); if(this.seen.has(id)) return false;
     this.seen.set(id,this.now()); this._prune(); this._save();
     return true; }
 }
-function ackFor(msg,self){return {from:self,type:'ack',ack_id:msg.id,ts:new Date().toISOString()}}
+function ackFor(msg,self){
+  // G24: align with readFor strictness; malformed msg/id/self
+  // throws explicitly, never echoes the offending value.
+  if(!msg||typeof msg!=='object'||Array.isArray(msg)||
+     typeof msg.id!=='string'||!msg.id)
+    throw new TypeError('ack needs the original message id');
+  if(typeof self!=='string'||!self)
+    throw new TypeError('ack needs a self name');
+  return {from:self,type:'ack',ack_id:msg.id,ts:new Date().toISOString()}}
 const {readFor}=require('./read'); // §5.1 read receipt, next to ackFor
 // publish(payloadObj) -> Promise; waitAck(id,timeoutMs) -> Promise<boolean>
 // id: reuse a caller-supplied message id (offline-queue flush rounds
@@ -120,15 +146,24 @@ async function sendWithRetry(opts){
   // send once), huge finite is clamped; timeoutMs/backoffMs
   // likewise. Non-function publish/waitAck is a programming
   // error, not a transient failure: throw, do not retry-mask it.
-  if(!opts||typeof opts!=='object')
+  if(!opts||typeof opts!=='object'||Array.isArray(opts))
     throw new TypeError('sendWithRetry opts required');
   let {publish,waitAck,text,from,retries=3,timeoutMs=6000,id,backoffMs=500}=opts;
   if(typeof publish!=='function'||typeof waitAck!=='function')
     throw new TypeError('publish/waitAck must be functions');
+  // G24: caller id, when present, must be a non-empty string
+  // (same id is reused across retries for peer dedup); text/from
+  // must be strings, from a valid member name. Malformed throws
+  // explicitly instead of publishing a corrupt envelope.
+  if(id!==undefined&&(typeof id!=='string'||!id))
+    throw new TypeError('sendWithRetry id must be a non-empty string');
+  if(typeof text!=='string')
+    throw new TypeError('sendWithRetry text must be a string');
+  require('./crypto').checkName(from);
   retries=Number.isInteger(retries)&&retries>=0?Math.min(retries,10):3;
   timeoutMs=Number.isFinite(timeoutMs)&&timeoutMs>0
     ?Math.min(timeoutMs,60000):6000;
-  backoffMs=Number.isFinite(backoffMs)&&backoffMs>=0?backoffMs:500;
+  backoffMs=Number.isFinite(backoffMs)&&backoffMs>=0?Math.min(backoffMs,60000):500; // G24 clamp
   id=id||crypto.randomUUID();
   for(let attempt=0;attempt<=retries;attempt++){
     try{ await publish({from,id,ts:new Date().toISOString(),text,attempt}); }
@@ -136,7 +171,12 @@ async function sendWithRetry(opts){
       if(attempt<retries){await new Promise(r=>setTimeout(r,Math.min(backoffMs*2**attempt,4000)));continue}
       return {id,attempts:attempt+1,acked:false};
     }
-    if(await waitAck(id,timeoutMs)) return {id,attempts:attempt+1,acked:true};
+    // G24: waitAck reject/throw counts as not-acked and retries
+    // with the same id, like a publish failure; exhausting
+    // retries returns acked:false instead of throwing.
+    let acked=false;
+    try{ acked=await waitAck(id,timeoutMs); }catch{ acked=false; }
+    if(acked) return {id,attempts:attempt+1,acked:true};
     if(attempt<retries) await new Promise(r=>setTimeout(r,Math.min(backoffMs*2**attempt,4000)));
   }
   return {id,attempts:retries+1,acked:false};
