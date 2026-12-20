@@ -167,6 +167,24 @@ test('Dedup: default capacity remembers the most recent 1000 ids', () => {
   assert.equal(dedup.check('id-999'), false, 'recent ids still remembered');
 });
 
+test('Dedup: direct construction guards, negative max must not hang (G4)', () => {
+  for (const bad of [-1, 0, NaN, Infinity, 1.5, 'x', null]) {
+    const d = new Dedup(bad);
+    assert.equal(d.max, 1000);
+    assert.equal(d.check('a'), true);
+    assert.equal(d.check('a'), false);
+  }
+  assert.equal(new Dedup(1e9).max, 100000);
+  assert.equal(new Dedup(3).max, 3);
+  const d = new Dedup(10, null);
+  assert.equal(d.check('x'), true);
+  const d2 = new Dedup(10, { now: () => NaN, log: 'x', file: 42, maxAgeMs: NaN });
+  assert.equal(d2.file, null);
+  assert.equal(d2.maxAgeMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(d2.check('y'), true);
+  assert.equal(new Dedup(10, { maxAgeMs: 0 }).maxAgeMs, 0);
+});
+
 // sendWithRetry waits real backoff (0.5s, 1s, 2s) between attempts; collapse
 // those delays so the suite stays fast. Timing itself is not under test,
 // and the publish/waitAck mocks below resolve immediately.
