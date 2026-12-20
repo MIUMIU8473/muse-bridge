@@ -503,16 +503,16 @@ test('G37 crypto binding getters fail closed / current unchanged', () => {
   const bound = parsePayload(encryptText('bound', ka, 'a', 'b', { id, ts }));
   const opts = { senderEd: pub.a.ed25519, maxAgeMs: 7 * 24 * 3600 * 1000 };
   assert.throws(() => checkBinding(bound,
-    Object.defineProperty({}, 'maxAgeMs', boom())), /maxAgeMs invalid/);
+    Object.defineProperty({}, 'maxAgeMs', boom())), TypeError);
   assert.throws(() => checkBinding(
     Object.defineProperty({ mts: ts }, 'mid', boom()),
-    { requireBinding: true }), /missing inner/);
+    { requireBinding: true }), TypeError);
   assert.throws(() => checkBinding({ mid: id, mts: Symbol('s') }, {}),
     /ts invalid/);
   assert.throws(() => checkBinding({ mid: Symbol('s'), mts: ts },
     { requireBinding: true }), /missing inner/);
   assert.throws(() => checkBinding(bound,
-    Object.defineProperty({ expectId: id }, 'expectId', boom())), /mismatch/);
+    Object.defineProperty({ expectId: id }, 'expectId', boom())), TypeError);
   // maxAgeMs read exactly once.
   let reads = 0;
   const flip = { get maxAgeMs() { reads++; return reads === 1 ? 60000 : -1; } };
@@ -537,6 +537,33 @@ test('G37 crypto binding getters fail closed / current unchanged', () => {
   Object.defineProperty(k2, 'selfEd',
     { enumerable: true, get() { throw new Error('boom-secret'); } });
   assert.equal(keysForPeer(k2, 'b'), k2);
+  // 定版校准: payload non-object, meta, snapshot judgment.
+  assert.throws(() => checkBinding('x', {}), TypeError);
+  assert.throws(() => checkBinding(42, {}), TypeError);
+  assert.throws(() => encryptText('hi', ka, 'a', 'b', 'junk'), TypeError);
+  assert.throws(() => encryptText('hi', ka, 'a', 'b',
+    Object.defineProperty({}, 'id', boom())), TypeError);
+  let idReads = 0;
+  const metaFlip = { get id() { idReads++; return idReads === 1 ? id : { evil: 1 }; }, ts };
+  assert.equal(parsePayload(encryptText('hi', ka, 'a', 'b', metaFlip)).mid, id);
+  assert.equal(idReads, 1);
+  // Non-enumerable mid/mts are not signed: unbound, never true.
+  const unbound = parsePayload(encryptText('legacy', ka, 'a', 'b'));
+  Object.defineProperty(unbound, 'mid', { value: id });
+  Object.defineProperty(unbound, 'mts', { value: ts });
+  assert.equal(peerBindingUpdate(null, unbound, id,
+    { ...opts, decrypted: true }), false);
+  // Revoked proxy payload/opts: current unchanged.
+  const rev = Proxy.revocable({ ...bound }, {}); rev.revoke();
+  assert.equal(peerBindingUpdate(true, rev.proxy, id, opts), true);
+  // decrypt expect getter: fixed TypeError, fail-closed.
+  const wire = encryptText('hi', ka, 'a', 'b', { id, ts });
+  assert.throws(() => decryptText(wire, kb,
+    Object.defineProperty({}, 'expectFrom', boom())), TypeError);
+  let expReads = 0;
+  const expFlip = { get expectFrom() { expReads++; return expReads === 1 ? 'a' : 'c'; } };
+  assert.equal(decryptText(wire, kb, expFlip), 'hi');
+  assert.equal(expReads, 1);
 });
 
 test('ackTsFresh: fresh ok, stale/missing/future rejected', () => {
@@ -935,8 +962,10 @@ test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
   assert.throws(() => encryptText('x', { peer: {}, selfEd: ka.selfEd }, 'a', 'b'), TypeError);
   assert.throws(() => encryptText('x', ka, '__proto__', 'b'), /invalid member name/);
   assert.throws(() => encryptText('x', ka, 'a', 'b', { id: 42 }), TypeError);
-  assert.equal(decryptText(encryptText('x', ka, 'a', 'b', []), kb, null), 'x',
-    'meta array = no binding; decrypt opts non-object = default');
+  assert.throws(() => encryptText('x', ka, 'a', 'b', []), TypeError,
+    'G37 meta non-object rejects, no silent downgrade');
+  assert.equal(decryptText(encryptText('x', ka, 'a', 'b'), kb, null), 'x',
+    'decrypt opts non-object = default');
   assert.throws(() => decryptText('payload={}', null), TypeError);
   assert.throws(() => encryptForRecipients('x', ka, 'a', {}), TypeError);
   assert.throws(() => encryptForRecipients('x', ka, 'a', []), TypeError);

@@ -6,6 +6,7 @@ const isObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
 // G37: judgment/binding surfaces read each field once via safeRead;
 // throwing getters never echo the original error.
 const safeRead=(o,k)=>{try{return{ok:true,value:o[k]}}catch{return{ok:false,value:undefined}}};
+const safeIsObj=v=>{try{return isObj(v)}catch{return false}}; // revoked proxy
 function checkName(n){
   if(typeof n!=='string'||RESERVED_NAMES.has(n)||!/^[A-Za-z0-9_-]{1,64}$/.test(n))
     throw new Error('invalid member name');
@@ -129,11 +130,18 @@ function keysForPeer(keys,peer){
 // receivers check mid===envelope id and mts freshness, not ts equality:
 // a replay under a new envelope id fails, a same-id replay hits dedup.
 function binding(meta){
-  const o={};if(!isObj(meta))return o;
-  for(const f of ['id','ts'])
-    if(meta[f]!==undefined&&typeof meta[f]!=='string')
-      throw new TypeError('meta.'+f+' must be a string');
-  if(meta.id)o.mid=meta.id;if(meta.ts)o.mts=meta.ts;return o}
+  // G37: undefined/null = no binding; other non-object is a caller
+  // bug, never silently downgrade. id/ts snapshot once.
+  if(meta===undefined||meta===null)return {};
+  if(!isObj(meta))throw new TypeError('meta must be an object');
+  const idR=safeRead(meta,'id'),tsR=safeRead(meta,'ts');
+  if(!idR.ok)throw new TypeError('meta.id must be a string');
+  if(!tsR.ok)throw new TypeError('meta.ts must be a string');
+  if(idR.value!==undefined&&typeof idR.value!=='string')
+    throw new TypeError('meta.id must be a string');
+  if(tsR.value!==undefined&&typeof tsR.value!=='string')
+    throw new TypeError('meta.ts must be a string');
+  const o={};if(idR.value)o.mid=idR.value;if(tsR.value)o.mts=tsR.value;return o}
 function checkBinding(payload,opts={}){
   // Throwing contract kept (batch G12): illegal maxAgeMs throws
   // invalid (0 disables, undefined = no age check, finite
@@ -143,27 +151,32 @@ function checkBinding(payload,opts={}){
   // missing/invalid and walks the existing fixed errors, original
   // error never echoed. Unreadable requireBinding/expectId fail
   // closed (missing/mismatch), unreadable now falls back.
+  if(!isObj(payload))throw new TypeError('payload must be an object');
   if(!isObj(opts))opts={};
   const maxR=safeRead(opts,'maxAgeMs'),reqR=safeRead(opts,'requireBinding');
   const expR=safeRead(opts,'expectId'),nowR=safeRead(opts,'now');
-  const maxAgeMs=maxR.ok?maxR.value:NaN;
+  if(!maxR.ok||!reqR.ok||!expR.ok||!nowR.ok)
+    throw new TypeError('payload binding opts unreadable');
+  const maxAgeMs=maxR.value;
   if(maxAgeMs!==undefined&&maxAgeMs!==0&&
      !(Number.isFinite(maxAgeMs)&&maxAgeMs>0))
     throw new Error('payload inner maxAgeMs invalid');
-  const pl=isObj(payload)?payload:{};
-  const midR=safeRead(pl,'mid'),mtsR=safeRead(pl,'mts');
-  const mid=midR.ok&&typeof midR.value==='string'?midR.value:undefined;
-  const mts=mtsR.ok?mtsR.value:undefined;
-  const requireBinding=reqR.ok?reqR.value:true;
+  const midR=safeRead(payload,'mid'),mtsR=safeRead(payload,'mts');
+  if(!midR.ok||!mtsR.ok)
+    throw new TypeError('payload binding unreadable');
+  const mid=typeof midR.value==='string'?midR.value:undefined;
+  const mts=mtsR.value;
+  const requireBinding=reqR.value;
   if(requireBinding&&(!mid||typeof mts!=='string'||!mts))
     throw new Error('payload missing inner id/ts binding');
-  if(!expR.ok)throw new Error('payload inner id mismatch');
+  if(midR.value!==undefined&&typeof midR.value!=='string')
+    throw new Error('payload inner id mismatch');
   if(midR.value!==undefined&&expR.value&&mid!==expR.value)
     throw new Error('payload inner id mismatch');
   if(mts!==undefined){
     if(typeof mts!=='string')throw new Error('payload inner ts invalid');
     const ts=Date.parse(mts);if(!Number.isFinite(ts))throw new Error('payload inner ts invalid');
-    const nowV=nowR.ok?nowR.value:undefined;
+    const nowV=nowR.value;
     const now=Number.isFinite(nowV)?nowV:Date.now();
     if(ts-now>2*60*1000)throw new Error('payload inner ts in future');
     if(maxAgeMs>0&&now-ts>maxAgeMs)throw new Error('payload inner ts outside replay window');
@@ -187,7 +200,7 @@ function checkBinding(payload,opts={}){
 function peerBindingUpdate(current,payload,envelopeId,opts={}){
   // G37: snapshot each field once; any read/destructure/serialize
   // throw returns current unchanged (never paint green/alarm).
-  if(!isObj(opts))return current;
+  if(!safeIsObj(opts))return current;
   const maxR=safeRead(opts,'maxAgeMs'),senderR=safeRead(opts,'senderEd');
   const nowR=safeRead(opts,'now'),decR=safeRead(opts,'decrypted');
   if(!maxR.ok||!senderR.ok||!nowR.ok||!decR.ok)return current;
@@ -196,7 +209,7 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
   // leaves state unchanged rather than painting downgrade/ok.
   if(maxAgeMs!==undefined&&maxAgeMs!==0&&
      !(Number.isFinite(maxAgeMs)&&maxAgeMs>0))return current;
-  if(!isObj(payload))return current;
+  if(!safeIsObj(payload))return current;
   const sigR=safeRead(payload,'sig_b64');
   if(!sigR.ok||typeof sigR.value!=='string'||!senderEd)return current;
   const sig_b64=sigR.value;
@@ -207,13 +220,14 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
   try{verified=c.verify(null,Buffer.from(JSON.stringify(unsigned)),
     senderEd,Buffer.from(sig_b64,'base64'))}catch(e){}
   if(!verified)return current;
-  const midR=safeRead(payload,'mid'),mtsR=safeRead(payload,'mts');
-  if(!midR.ok||!mtsR.ok)return current;
-  const hasMid=midR.value!==undefined,hasMts=mtsR.value!==undefined;
-  if(hasMid&&midR.value!==envelopeId)return false;
+  // Judge only the signed spread snapshot: non-enumerable/proto
+  // mid/mts are not signed content and read as unbound (G37).
+  const midV=unsigned.mid,mtsV=unsigned.mts;
+  const hasMid=midV!==undefined,hasMts=mtsV!==undefined;
+  if(hasMid&&midV!==envelopeId)return false;
   if(hasMts){
-    if(typeof mtsR.value!=='string')return false;
-    const ts=Date.parse(mtsR.value);
+    if(typeof mtsV!=='string')return false;
+    const ts=Date.parse(mtsV);
     const now=Number.isFinite(nowR.value)?nowR.value:Date.now();
     if(!Number.isFinite(ts)||ts-now>2*60*1000)return false;
     if(maxAgeMs>0&&now-ts>maxAgeMs)return false;
@@ -253,8 +267,19 @@ function parsePayload(text){
   if(Buffer.from(payload.sig_b64,'base64').length!==64) throw new Error('invalid signature length');
   return payload;
 }
+// G37: one opts snapshot shared by expect checks + checkBinding.
+function snapshotDecryptOpts(opts){
+  if(!isObj(opts))return {};
+  const snap={};
+  for(const f of ['expectFrom','expectTo','expectId','requireBinding','maxAgeMs','now']){
+    const r=safeRead(opts,f);
+    if(!r.ok)throw new TypeError('payload binding opts unreadable');
+    snap[f]=r.value;
+  }
+  return snap;
+}
 function decryptText(text,keys,opts={}){
-  if(!isObj(opts))opts={}; // same fallback as checkBinding
+  opts=snapshotDecryptOpts(opts);
   requireKeys(keys,['peer.ed25519','selfX']);
   const payload=parsePayload(text);
   if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
@@ -323,7 +348,7 @@ function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {n
   return 'payload='+JSON.stringify(out);
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
-  if(!isObj(opts))opts={};
+  opts=snapshotDecryptOpts(opts);
   requireKeys(keys,['selfX']);
   if(typeof senderEd25519Pem!=='string'||!senderEd25519Pem)
     throw new TypeError('sender public key must be a non-empty string');
