@@ -317,6 +317,17 @@ test('sendWithRetry: direct construction guards (G6)', async () => {
   await assert.rejects(() => sendWithRetry({ ...never, waitAck: null }), TypeError);
 });
 
+test('G35 Dedup/sendWithRetry opts getter guards', async () => {
+  const boom = () => { throw new Error('SECRET'); };
+  const g = (o, n) => Object.defineProperty(o, n, { get: boom, enumerable: true });
+  const d = new Dedup(10, g({ maxAgeMs: 1000 }, 'file'));
+  assert.equal(d.file, null); assert.equal(d.maxAgeMs, 1000);
+  const r = await sendWithRetry(g({
+    from: 'a', text: 'x', retries: 0, backoffMs: 0,
+    publish: async () => {}, waitAck: async () => true }, 'timeoutMs'));
+  assert.equal(r.acked, true); assert.equal(r.attempts, 1);
+});
+
 test('reliability direct-call guards (G24)', async () => {
   // ① illegal dedup id: never recorded, has=false, check=true, no throw.
   const d = new Dedup(10);
