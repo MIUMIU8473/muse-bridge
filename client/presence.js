@@ -46,6 +46,17 @@ const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
 // of dragging offline detection out or tripping whole-group
 // fallback. (Owner web tracker is fixed separately at 90s/180s.)
 const SUSPECT_CAP_MS = 450000, OFFLINE_CAP_MS = 900000;
+// Agent-state TTL cap (batch G9): parsePresence rejects ttlMs over
+// 24h, so the publisher must never emit more — an over-cap ttlMs
+// set via daemon IPC would make every peer reject our own
+// heartbeat. Clamp at setAgent and again in Tracker.apply (direct
+// records built without parse) to the same bound.
+const AGENT_TTL_CAP_MS = 24 * 60 * 60 * 1000;
+const AGENT_TTL_DEFAULT_MS = 5 * 60 * 1000;
+function clampAgentTtlMs(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0
+    ? Math.min(v, AGENT_TTL_CAP_MS) : 0;
+}
 
 function presenceTopic(baseTopic, room, epoch, member) {
   checkName(member);
@@ -351,7 +362,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('presence invalid epoch');
   if (p.ttlMs !== undefined &&
       (!Number.isFinite(p.ttlMs) || p.ttlMs < 0 ||
-       p.ttlMs > 24 * 60 * 60 * 1000))
+       p.ttlMs > AGENT_TTL_CAP_MS))
     throw new Error('presence invalid ttlMs');
   if (p.supervisor !== undefined) normalizeSupervisor(p.supervisor);
   if (p.peerBinding !== undefined) normalizePeerBinding(p.peerBinding);
@@ -410,8 +421,20 @@ class PresenceTracker {
   }
   // Returns true if accepted (fresher than what we had).
   apply(p, now = Date.now()) {
-    const prev = this.records.get(p.from);
+    // Direct-record poison guard (batch G9): apply() repeats the
+    // parse bounds for records built without parsePresence. A
+    // non-finite ts would store NaN lastSeen and every later
+    // comparison would read false, pinning the record; an invalid
+    // epoch (non-safe-integer/negative) would poison epoch
+    // ordering the same way. Reject both. ttlMs is clamped to
+    // [0, 24h] instead of rejected, matching setAgent, so a huge
+    // ttlMs cannot pin an agent state past the parse bound.
+    if (!p || typeof p !== 'object') return false;
     const ts = Date.parse(p.ts);
+    if (!Number.isFinite(ts)) return false;
+    if (p.epoch !== undefined &&
+        (!Number.isSafeInteger(p.epoch) || p.epoch < 0)) return false;
+    const prev = this.records.get(p.from);
     // A ts far in the future would poison the record: lastSeen never
     // ages past suspect/offline and every real heartbeat after it is
     // rejected as older. Reject beyond 5min future skew (the doctor
@@ -471,7 +494,7 @@ class PresenceTracker {
     this.records.set(p.from, { from: p.from, bootId: p.bootId,
       connId: p.connId || null, seq: p.seq,
       state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
-      ttlMs: p.ttlMs || 0,
+      ttlMs: clampAgentTtlMs(p.ttlMs),
       blockedReason: normalizeBlockedReason(p.state, p.blockedReason),
       queuePending: normalizeQueuePending(p.queuePending),
       supervisor: normalizeSupervisor(p.supervisor),
@@ -592,10 +615,16 @@ class PresencePublisher {
       throw new Error('agent presence must be ready|working|blocked|transport-only');
     // Same strictness as signPresence: a whitespace-only reason must
     // fail here at set time, not silently kill heartbeats at payload().
-    const blockedReason = normalizeBlockedReason(state, opts.blockedReason);
-    const ttlMs = opts.ttlMs > 0 ? opts.ttlMs : 5 * 60 * 1000;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const blockedReason = normalizeBlockedReason(state, o.blockedReason);
+    // ttlMs arrives straight from daemon IPC: non-finite/<=0 takes
+    // the 5min default, over-cap clamps to 24h (batch G9) so the
+    // signed heartbeat stays inside the bound peers enforce at
+    // parse. A non-finite now would pin expiresAt at NaN/Infinity.
+    const ttlMs = clampAgentTtlMs(o.ttlMs) || AGENT_TTL_DEFAULT_MS;
+    const at = Number.isFinite(now) ? now : Date.now();
     this.agent = { state, blockedReason,
-      ttlMs, expiresAt: now + ttlMs };
+      ttlMs, expiresAt: at + ttlMs };
   }
   currentState(now = Date.now()) {
     if (this.agent && now < this.agent.expiresAt) return this.agent;
