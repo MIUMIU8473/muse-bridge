@@ -335,6 +335,74 @@ test('early ACK set bounded at 1024, oldest evicted, hit still works', async () 
   assert.equal(tracker.early.size, 1023, 'hit deletes');
 });
 
+test('AckTracker direct construction guards (G7)', async () => {
+  const c = require('crypto');
+  const env = (id) => ({ from: 'b', id: c.randomUUID(),
+    ts: new Date().toISOString(), text: id });
+  // ① Non-function / throwing callbacks are isolated.
+  const ackId = c.randomUUID();
+  const t1 = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    onAck: 'x', onRead: 1, extraAck: 'x',
+    extraControl: (d) => ({ kind: 'ack', id: d.text, from: 'b' }) });
+  assert.equal(t1.onAck, null); assert.equal(t1.onRead, null);
+  assert.equal(t1.extraAck, null);
+  const w1 = t1.waitAck(ackId, 1000);
+  assert.equal(t1.handle(env(ackId)), true);
+  assert.equal(await w1, true, 'waiter resolves despite bad onAck');
+  const t2 = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    onAck: () => { throw new Error('boom'); },
+    onRead: () => { throw new Error('boom'); },
+    extraControl: (d) => d.text === 'read'
+      ? { kind: 'read', id: c.randomUUID(), from: 'b' }
+      : { kind: 'ack', id: d.text, from: 'b' } });
+  const ack2 = c.randomUUID(), w2 = t2.waitAck(ack2, 1000);
+  assert.equal(t2.handle(env(ack2)), true, 'throwing onAck isolated');
+  assert.equal(await w2, true);
+  assert.equal(t2.handle(env('read')), true, 'throwing onRead still consumed');
+  const earlyId = c.randomUUID();
+  assert.equal(t2.handle(env(earlyId)), true);
+  assert.equal(await t2.waitAck(earlyId, 10), true, 'throwing onAck still early');
+  // ② Non-finite clock falls back; finite fake clock passes through.
+  assert.ok(Number.isFinite(new AckTracker({ now: () => NaN }).now()));
+  assert.ok(Number.isFinite(new AckTracker({ now: 'x' }).now()));
+  assert.equal(new AckTracker({ now: () => 12345 }).now(), 12345);
+  // ③ Malformed ctl shape falls through (no ack/read consumed).
+  for (const ctl of [{ kind: 'ack', id: 'not-uuid' },
+      { kind: 'read', id: c.randomUUID(), from: '' },
+      { kind: 'read', id: c.randomUUID() },
+      { kind: 'other', id: c.randomUUID(), from: 'b' }, 'x', 42]) {
+    const t = new AckTracker({ keys: null, self: 'a', peer: 'b',
+      extraControl: () => ctl });
+    assert.equal(t.handle(env('x')), false, 'bad ctl not consumed');
+    assert.equal(t.early.size, 0);
+  }
+  // ④ waitAck ms guard, multi-resolver, bad id.
+  const t4 = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    extraControl: (d) => ({ kind: 'ack', id: d.text, from: 'b' }) });
+  assert.equal(await t4.waitAck('', 10), false);
+  assert.equal(await t4.waitAck(null, 10), false);
+  const id4 = c.randomUUID();
+  const wa = t4.waitAck(id4, NaN), wb = t4.waitAck(id4, -1);
+  t4.handle(env(id4));
+  assert.equal(await wa, true, 'NaN ms does not false-timeout');
+  assert.equal(await wb, true, 'second waiter on same id also resolves');
+  const id5 = c.randomUUID();
+  const wc = t4.waitAck(id5, 20), wd = t4.waitAck(id5, 1000);
+  assert.equal(await wc, false, 'short waiter times out alone');
+  t4.handle(env(id5));
+  assert.equal(await wd, true, 'long waiter survives peer timeout');
+  // ⑤ Malformed opts/peers/self/peer fail closed, construction never throws.
+  for (const bad of [null, 'x', 42, []]) {
+    const t = new AckTracker(bad);
+    assert.equal(t.self, null); assert.equal(t.peer, null);
+    assert.equal(t.peers, null);
+  }
+  const t5 = new AckTracker({ self: '', peer: 42, peers: ['b', '', 1, null] });
+  assert.equal(t5.self, null); assert.equal(t5.peer, null);
+  assert.deepEqual(t5.peers, ['b']);
+  assert.equal(new AckTracker({ peers: ['', 1] }).peers, null);
+});
+
 (async () => {
   let failed = 0;
   try {

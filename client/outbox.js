@@ -90,14 +90,28 @@ class AckTracker {
   // a waiter or drops a queue item — only an ACK does.
   // peers (optional): multi-peer allowlist; ACK/read from any listed
   // peer is verified with that peer's keys. peer stays the default.
-  constructor({ keys, self, peer, peers, onAck, onRead, extraAck, extraControl, now } = {}) {
-    this.keys = keys; this.self = self; this.peer = peer; this.onAck = onAck;
-    this.peers = Array.isArray(peers) && peers.length ? peers : null;
-    this.onRead = onRead || null;
-    this.now = now || (() => Date.now());
-    this.extraAck = extraAck || null;
-    this.extraControl = extraControl || null;
-    this.waiters = new Map();
+  constructor(opts) {
+    // Direct-construction guards (批G7): a malformed opts/callback/clock
+    // must fail closed, never throw or silently widen what counts as
+    // an ACK. keys are deliberately not validated here.
+    const { keys, self, peer, peers, onAck, onRead, extraAck, extraControl, now } =
+      (opts && typeof opts === 'object' && !Array.isArray(opts)) ? opts : {};
+    const fn = (v) => (typeof v === 'function' ? v : null);
+    const name = (v) => (typeof v === 'string' && v ? v : null);
+    this.keys = keys; this.self = name(self); this.peer = name(peer);
+    this.onAck = fn(onAck);
+    const peerList = Array.isArray(peers) ? peers.filter(name) : [];
+    this.peers = peerList.length ? peerList : null;
+    this.onRead = fn(onRead);
+    const nowFn = fn(now);
+    // A non-finite clock reading must not bypass ACK freshness:
+    // fall back to the real clock; finite fake clocks pass through.
+    this.now = nowFn
+      ? () => { const v = nowFn(); return Number.isFinite(v) ? v : Date.now(); }
+      : () => Date.now();
+    this.extraAck = fn(extraAck);
+    this.extraControl = fn(extraControl);
+    this.waiters = new Map(); // id -> Set of resolvers (批G7)
     this.early = new Set(); // ACK arrived before waitAck registered
   }
   // Feed a parsed outer envelope. Returns true when it was an ACK or
@@ -110,9 +124,20 @@ class AckTracker {
       try {
         if (this.extraControl) {
           const ctl = this.extraControl(d);
-          if (ctl && ctl.kind === 'ack') ackId = ctl.id;
-          else if (ctl && ctl.kind === 'read') { readId = ctl.id; readFrom = ctl.from; }
-        } else ackId = this.extraAck(d);
+          // Shape-check the control result (批G7): anything malformed
+          // counts as null and falls through to the pairwise path.
+          if (ctl && typeof ctl === 'object' &&
+              typeof ctl.id === 'string' && UUID_RE.test(ctl.id)) {
+            if (ctl.kind === 'ack') ackId = ctl.id;
+            else if (ctl.kind === 'read' &&
+                typeof ctl.from === 'string' && ctl.from) {
+              readId = ctl.id; readFrom = ctl.from;
+            }
+          }
+        } else {
+          const id = this.extraAck(d);
+          if (typeof id === 'string' && UUID_RE.test(id)) ackId = id;
+        }
       } catch (e) { ackId = null; readId = null; }
     }
     if (!ackId && !readId) {
@@ -140,12 +165,18 @@ class AckTracker {
       } catch (e) { /* not an ACK/read we can verify: caller treats as message */ }
     }
     if (readId) {
-      if (this.onRead) this.onRead(readId, readFrom);
+      // Callback faults are isolated (批G7): a throwing onRead must
+      // not un-consume the receipt.
+      if (this.onRead) { try { this.onRead(readId, readFrom); } catch (e) {} }
       return true; // consumed; never ACK a read receipt
     }
     if (!ackId) return false;
-    if (this.onAck) this.onAck(ackId);
-    if (this.waiters.has(ackId)) { this.waiters.get(ackId)(true); this.waiters.delete(ackId); }
+    if (this.onAck) { try { this.onAck(ackId); } catch (e) {} }
+    if (this.waiters.has(ackId)) {
+      const resolvers = this.waiters.get(ackId);
+      this.waiters.delete(ackId);
+      for (const resolve of resolvers) resolve(true);
+    }
     else {
       // Bounded: forged valid-UUID ACKs must not grow this without
       // limit; evict oldest (insertion order) past 1024.
@@ -158,10 +189,27 @@ class AckTracker {
     return true;
   }
   waitAck(id, ms) {
+    if (typeof id !== 'string' || !id) return Promise.resolve(false);
     if (this.early.has(id)) { this.early.delete(id); return Promise.resolve(true); }
+    // Only a finite positive ms is honoured (clamped to the timer
+    // ceiling); anything else gets the 6s default instead of a
+    // 1ms false timeout or an overflowing timer (批G7).
+    const waitMs = (Number.isFinite(ms) && ms > 0)
+      ? Math.min(ms, 2147483647) : 6000;
     return new Promise((res) => {
-      const t = setTimeout(() => { this.waiters.delete(id); res(false); }, ms);
-      this.waiters.set(id, (v) => { clearTimeout(t); res(v); });
+      const resolve = (v) => { clearTimeout(t); res(v); };
+      const t = setTimeout(() => {
+        // Timeout removes only this waiter; other waiters on the
+        // same id keep waiting (批G7 multi-resolver).
+        const resolvers = this.waiters.get(id);
+        if (resolvers) {
+          resolvers.delete(resolve);
+          if (!resolvers.size) this.waiters.delete(id);
+        }
+        res(false);
+      }, waitMs);
+      if (!this.waiters.has(id)) this.waiters.set(id, new Set());
+      this.waiters.get(id).add(resolve);
     });
   }
 }
