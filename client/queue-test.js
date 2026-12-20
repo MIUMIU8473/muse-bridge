@@ -311,6 +311,25 @@ try{
     assert.ok(!lines[0].includes('pasted-secret'),lines[0]);
     ok('dedup corrupt state logs code/name only, no excerpt');
   }
+  { // Direct construction guards: lock fields (G5). NaN timeout
+    // must not wait forever, stale<=0 must not steal a live lock.
+    const gf=path.join(dir,'guard.json');
+    const g=new OfflineQueue(gf,{lockTimeoutMs:NaN,lockStaleMs:-1,log:'x'});
+    assert.strictEqual(g.lockTimeoutMs,5000);
+    assert.strictEqual(g.lockStaleMs,10000);
+    assert.strictEqual(new OfflineQueue(gf,{lockTimeoutMs:0}).lockTimeoutMs,0);
+    assert.strictEqual(new OfflineQueue(gf,{lockTimeoutMs:1e9}).lockTimeoutMs,60000);
+    assert.strictEqual(new OfflineQueue(gf,{lockStaleMs:0}).lockStaleMs,10000);
+    assert.strictEqual(new OfflineQueue(gf,{lockStaleMs:1e9}).lockStaleMs,300000);
+    assert.strictEqual(new OfflineQueue(gf,null).lockTimeoutMs,5000);
+    assert.throws(()=>new OfflineQueue(42),TypeError);
+    // Fresh live lock + staleMs=0 (falls back): times out, not stolen.
+    fs.writeFileSync(gf+'.lock','999999');
+    assert.throws(()=>new OfflineQueue(gf,{lockTimeoutMs:100,lockStaleMs:0}),
+      e=>e.code==='QUEUE_LOCK_TIMEOUT');
+    fs.unlinkSync(gf+'.lock');
+    ok('queue lock field direct construction guards (G5)');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

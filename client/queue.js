@@ -26,13 +26,28 @@ class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
   // dead letters). maxRetries: failed attempts allowed before an item
   // is moved to the dead-letter list instead of being retried again.
-  constructor(file,{max=1000,maxBytes=DEFAULT_MAX_BYTES,maxRetries=5,lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}={}){
-    if(!file) throw new TypeError('queue file path required');
+  constructor(file,opts={}){
+    // Direct-construction guards (批G5): lockTimeoutMs=NaN made
+    // the deadline NaN so a contended lock waited forever;
+    // lockStaleMs<=0 judged a live lock stale and stole it,
+    // breaking mutual exclusion. Illegal lock fields fall back
+    // to defaults (timeout 0 kept: try once, no wait), huge
+    // finite values are clamped. max/maxBytes/maxRetries keep
+    // their explicit TypeError contract.
+    if(!opts||typeof opts!=='object')opts={};
+    const {max=1000,maxBytes=DEFAULT_MAX_BYTES,maxRetries=5,
+      lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}=opts;
+    if(typeof file!=='string'||!file)
+      throw new TypeError('queue file path required');
     if(!Number.isInteger(max)||max<1) throw new TypeError('max must be a positive integer');
     if(!Number.isInteger(maxBytes)||maxBytes<1) throw new TypeError('maxBytes must be a positive integer');
     if(!Number.isInteger(maxRetries)||maxRetries<1) throw new TypeError('maxRetries must be a positive integer');
-    this.file=file; this.max=max; this.maxBytes=maxBytes; this.maxRetries=maxRetries; this.log=log;
-    this.lockTimeoutMs=lockTimeoutMs; this.lockStaleMs=lockStaleMs;
+    this.file=file; this.max=max; this.maxBytes=maxBytes; this.maxRetries=maxRetries;
+    this.log=typeof log==='function'?log:console.error;
+    this.lockTimeoutMs=Number.isFinite(lockTimeoutMs)&&lockTimeoutMs>=0
+      ?Math.min(lockTimeoutMs,60000):5000;
+    this.lockStaleMs=Number.isFinite(lockStaleMs)&&lockStaleMs>0
+      ?Math.min(lockStaleMs,300000):10000;
     this.items=[]; this.dead=[]; this.corruptBackup=null;
     this._withLock(()=>this._load(true));
   }
