@@ -60,22 +60,39 @@ function tmpName(file) {
     crypto.randomBytes(6).toString('hex');
 }
 
+// G46: failure cleanup unlinks only the file this fd created.
+// Capture dev+ino from the fd at creation; before unlink, lstat
+// the path and require the same dev+ino, so a path replaced
+// mid-write (rename over / symlink swap) is never deleted, while
+// our own partial tmp (possibly key material) is always removed.
+function fdIdentity(fd) {
+  try { const st = fs.fstatSync(fd); return { dev: st.dev, ino: st.ino }; }
+  catch { return null; }
+}
+function unlinkIfSame(file, id, label) {
+  if (!id) return; // cannot prove ownership: never delete blind
+  let st;
+  try { st = fs.lstatSync(file); }
+  catch (e) { warnUnlink(file, e, label); return; }
+  if (st.dev !== id.dev || st.ino !== id.ino) return; // replaced: keep
+  try { fs.unlinkSync(file); }
+  catch (e) { warnUnlink(file, e, label); }
+}
+
 // Write data to a fresh exclusive tmp next to file; returns tmp path.
 function writeTmpExclusive(file, data, mode = 0o600, attempts = 3) {
   guardFile(file); guardData(data); guardMode(mode);
-  attempts = guardAttempts(attempts);
-  let lastErr;
-  for (let i = 0; i < attempts; i++) {
-    const tmp = tmpName(file);
-    try {
-      fs.writeFileSync(tmp, data, { mode, flag: 'wx' });
-      return tmp;
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      lastErr = e; // name taken (pre-planted or raced): fresh name
-    }
+  const { tmp, fd } = openTmpExclusive(file, mode, attempts);
+  const id = fdIdentity(fd);
+  try {
+    fs.writeFileSync(fd, data);
+  } catch (e) {
+    try { fs.closeSync(fd); } catch {}
+    unlinkIfSame(tmp, id, 'tmp 文件');
+    throw e;
   }
-  throw lastErr;
+  try { fs.closeSync(fd); } catch {}
+  return tmp;
 }
 
 // Open a fresh exclusive tmp fd (caller writes/fsyncs/closes).
@@ -106,13 +123,13 @@ function openTmpExclusive(file, mode = 0o600, attempts = 3) {
 function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
   guardFile(file); guardData(data); guardMode(mode);
   const { tmp, fd } = openTmpExclusive(file, mode, attempts);
+  const id = fdIdentity(fd);
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
-    try { fs.unlinkSync(tmp); }
-    catch (err) { warnUnlink(tmp, err, 'tmp 文件'); }
+    unlinkIfSame(tmp, id, 'tmp 文件');
     throw e;
   }
   // Contents are complete and fsynced: a close failure here must
@@ -130,13 +147,13 @@ function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
 function writeExclusiveDurable(file, data, mode = 0o600) {
   guardFile(file); guardData(data); guardMode(mode);
   const fd = fs.openSync(file, 'wx', mode);
+  const id = fdIdentity(fd);
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
   } catch (e) {
     try { fs.closeSync(fd); } catch {}
-    try { fs.unlinkSync(file); }
-    catch (err) { warnUnlink(file, err, 'partial 文件'); }
+    unlinkIfSame(file, id, 'partial 文件');
     throw e;
   }
   // Complete + fsynced: close failure keeps the file (caller may

@@ -23,27 +23,27 @@ check('wx: pre-planted symlink at predicted tmp name not followed', () => {
 
 check('EEXIST retries with fresh name, bounded then throws', () => {
   const file = path.join(dir, 'retry.json');
-  const realWrite = fs.writeFileSync;
+  const realOpen = fs.openSync;
   let calls = 0;
-  fs.writeFileSync = (p, ...a) => {
+  fs.openSync = (p, ...a) => {
     calls++;
     if (calls <= 2)
       throw Object.assign(new Error('exists'), { code: 'EEXIST' });
-    return realWrite(p, ...a);
+    return realOpen(p, ...a);
   };
   try {
     const tmp = writeTmpExclusive(file, 'X', 0o600);
     assert.strictEqual(calls, 3, 'two collisions then success');
     fs.unlinkSync(tmp);
     calls = 0;
-    fs.writeFileSync = () => {
+    fs.openSync = () => {
       calls++;
       throw Object.assign(new Error('exists'), { code: 'EEXIST' });
     };
     assert.throws(() => writeTmpExclusive(file, 'X', 0o600),
       (e) => e.code === 'EEXIST');
     assert.strictEqual(calls, 3, 'bounded at 3 attempts');
-  } finally { fs.writeFileSync = realWrite; }
+  } finally { fs.openSync = realOpen; }
 });
 
 check('openTmpExclusive: exclusive fd, EEXIST retry', () => {
@@ -159,14 +159,14 @@ check('G25 guards: attempts/file/data/mode/warnUnlink log', () => {
   const tmp2 = writeTmpExclusive(file, 'X', 0o600, NaN);
   fs.unlinkSync(tmp2);
   // attempts clamped to 10.
-  const realWrite = fs.writeFileSync; let calls = 0;
-  fs.writeFileSync = () => { calls++;
+  const realOpen = fs.openSync; let calls = 0;
+  fs.openSync = () => { calls++;
     throw Object.assign(new Error('exists'), { code: 'EEXIST' }); };
   try {
     assert.throws(() => writeTmpExclusive(file, 'X', 0o600, 999),
       (e) => e.code === 'EEXIST');
     assert.strictEqual(calls, 10, 'attempts clamped to 10');
-  } finally { fs.writeFileSync = realWrite; }
+  } finally { fs.openSync = realOpen; }
   assert.throws(() => writeTmpExclusive(42, 'X'), TypeError);
   assert.throws(() => writeTmpExclusive('', 'X'), TypeError);
   assert.throws(() => writeTmpExclusive(file, 42), TypeError);
@@ -204,6 +204,59 @@ check('G33 warnUnlink getter/Symbol guards', () => {
   assert.ok(lines[1].includes('<path>'), lines[1]);
   warnUnlink('/x', { code: 'ENOENT' }, 'l', (m) => lines.push(m));
   assert.strictEqual(lines.length, 2, 'ENOENT still silent');
+});
+
+check('G46 cleanup: replaced path kept, own partial removed', () => {
+  const realFsync = fs.fsyncSync;
+  // Path swapped mid-write: cleanup must not delete the replacement.
+  const file = path.join(dir, 'swapped.txt');
+  fs.fsyncSync = () => {
+    fs.renameSync(file, file + '.moved');
+    fs.writeFileSync(file, 'REPLACED');
+    throw Object.assign(new Error('simulated fsync failure'),
+      { code: 'EIO' });
+  };
+  try {
+    assert.throws(() => writeExclusiveDurable(file, 'PLAIN', 0o600),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'REPLACED',
+    'replacement file not deleted by cleanup');
+  // Same for durable tmp: tmp name replaced by another file.
+  const ring = path.join(dir, 'swapped-ring.json');
+  fs.fsyncSync = () => {
+    const tmp = fs.readdirSync(dir)
+      .find((n) => n.startsWith('swapped-ring.json.tmp-'));
+    fs.unlinkSync(path.join(dir, tmp));
+    fs.writeFileSync(path.join(dir, tmp), 'REPLACED');
+    throw Object.assign(new Error('simulated fsync failure'),
+      { code: 'EIO' });
+  };
+  try {
+    assert.throws(() => writeTmpExclusiveDurable(ring, 'KEY', 0o600),
+      /simulated fsync failure/);
+  } finally { fs.fsyncSync = realFsync; }
+  const left = fs.readdirSync(dir)
+    .filter((n) => n.startsWith('swapped-ring.json.tmp-'));
+  assert.strictEqual(left.length, 1);
+  assert.strictEqual(fs.readFileSync(path.join(dir, left[0]), 'utf8'),
+    'REPLACED', 'replacement tmp not deleted by cleanup');
+  // Plain write failure in writeTmpExclusive removes its own tmp.
+  const realWrite = fs.writeFileSync;
+  fs.writeFileSync = (fd, ...a) => {
+    if (typeof fd === 'number')
+      throw Object.assign(new Error('simulated write failure'),
+        { code: 'EIO' });
+    return realWrite(fd, ...a);
+  };
+  try {
+    assert.throws(() => writeTmpExclusive(
+      path.join(dir, 'write-fail.json'), 'X', 0o600),
+      /simulated write failure/);
+  } finally { fs.writeFileSync = realWrite; }
+  assert.deepStrictEqual(fs.readdirSync(dir)
+    .filter((n) => n.startsWith('write-fail.json.tmp-')), [],
+    'own partial tmp removed');
 });
 
 fs.rmSync(dir, { recursive: true, force: true });

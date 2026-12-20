@@ -138,6 +138,11 @@ check('peer==self warns instead of faking green on own public key', () => {
     x.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
   fs.writeFileSync(path.join(f.keys, 'miumiu-ed25519-private.pem'),
     ed.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  // G46 pairing check: own public file must match these privates.
+  fs.writeFileSync(path.join(f.keys, 'miumiu-public-keys.json'),
+    JSON.stringify({ from: 'miumiu',
+      x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+      ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }) }));
   const r = run({ ...base(f), MB_SELF: '', MB_PEER: '' });
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /推断为 miumiu/);
@@ -327,6 +332,134 @@ check('placeholder MB_* values warn by name only, never FAIL or echo', () => {
   assert.ok(!r.out.includes('<your-unit>'), r.out);
   const clean = run(base(f));
   assert.ok(!clean.out.includes('仍是模板占位符'), clean.out);
+});
+
+
+check('G46 ring extra member FAILs (still decrypts), configured extra warns', () => {
+  const f = fixture();
+  const { GroupKeyRing } = require('./group');
+  const ring = new GroupKeyRing('muc-3');
+  ring.install(5, Buffer.alloc(32, 7), ['newmuse', 'miumiu', 'removed']);
+  ring.save(path.join(f.keys, 'muc-3-group.json'));
+  const r = run({ ...base(f), MB_ROOM: 'muc-3',
+    MB_MEMBERS: 'newmuse,miumiu' });
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL ring 成员都在 MB_MEMBERS 内/);
+  assert.match(r.out, /ring 多出 removed/);
+  assert.match(r.out, /仍可解密/);
+  assert.match(r.out, /只报不自动轮换/);
+  const pub = JSON.parse(fs.readFileSync(
+    path.join(f.keys, 'miumiu-public-keys.json'), 'utf8'));
+  fs.writeFileSync(path.join(f.keys, 'newcomer-public-keys.json'),
+    JSON.stringify({ ...pub, from: 'newcomer' }));
+  const ring2 = new GroupKeyRing('muc-3');
+  ring2.install(5, Buffer.alloc(32, 7), ['newmuse', 'miumiu']);
+  ring2.save(path.join(f.keys, 'muc-3-group.json'));
+  const r2 = run({ ...base(f), MB_ROOM: 'muc-3',
+    MB_MEMBERS: 'newmuse,miumiu,newcomer' });
+  assert.match(r2.out, /warn MB_MEMBERS 与 ring 成员不一致/);
+  assert.match(r2.out, /MB_MEMBERS 多出 newcomer/);
+  assert.ok(!r2.out.includes('FAIL ring 成员'), r2.out);
+});
+
+check('G46 own private keys parse/type/pairing verified, no material echoed', () => {
+  const f = fixture();
+  let r = run(base(f));
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /自己私钥可解析 \(x25519\)/);
+  assert.match(r.out, /自己私钥与 public-keys\.json 配对 \(ed25519\)/);
+  // mismatched public file (valid PEMs, someone else's x25519)
+  const selfPub = JSON.parse(fs.readFileSync(
+    path.join(f.keys, 'newmuse-public-keys.json'), 'utf8'));
+  const peerPub = JSON.parse(fs.readFileSync(
+    path.join(f.keys, 'miumiu-public-keys.json'), 'utf8'));
+  fs.writeFileSync(path.join(f.keys, 'newmuse-public-keys.json'),
+    JSON.stringify({ ...selfPub, x25519: peerPub.x25519 }));
+  r = run(base(f));
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL 自己私钥与 public-keys\.json 配对 \(x25519\)/);
+  fs.writeFileSync(path.join(f.keys, 'newmuse-public-keys.json'),
+    JSON.stringify(selfPub));
+  // garbage private key
+  fs.writeFileSync(path.join(f.keys, 'newmuse-x25519-private.pem'),
+    'garbage SECRETKEY', { mode: 0o600 });
+  r = run(base(f));
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL 自己私钥可解析 \(x25519\)/);
+  assert.ok(!r.out.includes('SECRETKEY'), r.out);
+});
+
+check('G46 queue/dedup/visibility read-only: corrupt FAILs, files untouched', () => {
+  const f = fixture();
+  const qfile = path.join(f.dir, 'queue.json');
+  const dfile = path.join(f.dir, 'dedup.json');
+  const vfile = path.join(f.dir, 'visibility.json');
+  fs.writeFileSync(qfile, '{broken QUEUESECRET');
+  fs.writeFileSync(dfile, '{broken DEDUPSECRET');
+  fs.writeFileSync(vfile, JSON.stringify({ peers: ['miumiu'] }));
+  let r = run(base(f));
+  assert.strictEqual(r.status, 1, r.out);
+  assert.match(r.out, /FAIL offline queue opens/);
+  assert.match(r.out, /FAIL dedup persistence opens/);
+  assert.match(r.out, /FAIL visibility 状态文件可解析/);
+  assert.ok(!r.out.includes('QUEUESECRET') && !r.out.includes('DEDUPSECRET'), r.out);
+  // read-only: no quarantine rename, no lock files, contents intact
+  assert.strictEqual(fs.readFileSync(qfile, 'utf8'), '{broken QUEUESECRET');
+  assert.strictEqual(fs.readFileSync(dfile, 'utf8'), '{broken DEDUPSECRET');
+  assert.deepStrictEqual(fs.readdirSync(f.dir)
+    .filter((x) => x.includes('.corrupt.') || x.endsWith('.lock')), []);
+  // visibility peers values must be strict booleans
+  fs.writeFileSync(vfile, JSON.stringify({ peers: { miumiu: 'false' } }));
+  r = run(base(f));
+  assert.match(r.out, /FAIL visibility 状态文件可解析/);
+  fs.writeFileSync(vfile, JSON.stringify({ peers: { miumiu: false } }));
+  fs.writeFileSync(qfile, JSON.stringify({ version: 1, items: [], dead: [] }));
+  fs.writeFileSync(dfile, JSON.stringify([['id-1', Date.now()]]));
+  fs.chmodSync(qfile, 0o600); fs.chmodSync(dfile, 0o600);
+  r = run(base(f));
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /offline queue opens \(0 queued, 0 dead\)/);
+  assert.match(r.out, /dedup persistence opens \(1 ids remembered\)/);
+});
+
+check('G46 echo injection: forged ok lines and shell hints neutralised', () => {
+  const f = fixture();
+  const r = run({ ...base(f), MB_ROOM: 'muc-3\nok forged-line',
+    MB_MEMBERS: 'newmuse,miumiu',
+    MB_INBOX: path.join(f.dir, 'no dir;echo pwned') });
+  assert.ok(!r.out.split('\n').some((l) => l.startsWith('ok forged')),
+    r.out);
+  assert.match(r.out, /mkdir -p '/);
+  assert.ok(r.out.includes("'"+path.join(f.dir, 'no dir;echo pwned')+"'"),
+    r.out);
+  // malformed daemon snapshot: 状态异常, never 在跑/未跑, no echo
+  const { spawn } = require('child_process');
+  for (const reply of [
+      JSON.stringify({ ok: true, connected: 'yes\nok forged-daemon',
+        queueRemaining: 0, group: null, health: null,
+        supervisor: null, presence: null }),
+      'not-json SECRETREPLY']) {
+    const sock = path.join(f.dir, 'fake.sock');
+    const srv = path.join(f.dir, 'fake-daemon.js');
+    fs.writeFileSync(srv, "const net=require('net');" +
+      'net.createServer((c)=>{c.on("data",()=>c.end(' +
+      'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+    const child = spawn(process.execPath, [srv],
+      { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+        stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(sock) && Date.now() < deadline)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      const r2 = run({ ...base(f), MB_DAEMON_SOCKET: sock });
+      assert.match(r2.out, /warn daemon 状态异常/, r2.out);
+      assert.ok(!r2.out.includes('daemon 在跑'), r2.out);
+      assert.ok(!r2.out.includes('daemon 未跑'), r2.out);
+      assert.ok(!r2.out.split('\n')
+        .some((l) => l.startsWith('ok forged')), r2.out);
+      assert.ok(!r2.out.includes('SECRETREPLY'), r2.out);
+    } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+  }
 });
 
 console.log(`doctor-test: ${n} passed`);

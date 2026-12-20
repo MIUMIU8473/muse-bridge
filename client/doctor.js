@@ -8,6 +8,17 @@ const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+h
 // warn = does not block self-service onboarding (guardian unset,
 // daemon not started yet); FAIL = hard misconfiguration, exit 1.
 const warn=(n,hint)=>{console.log('warn '+n+'  -> '+hint);warns++};
+// G46 echo-injection guard: config/file-derived strings echoed into
+// ok/warn lines must not forge extra ok lines or terminal escapes.
+// Strip C0/DEL (ESC included), cap length; non-strings fixed text.
+const safeEcho=(v,max=160)=>{
+  if(typeof v!=='string')return '<非字符串>';
+  const clean=v.replace(/[\x00-\x1f\x7f]/g,'?');
+  return clean.length>max?clean.slice(0,max)+'…':clean;
+};
+// Shell hints quote paths so spaces/metacharacters in a configured
+// path cannot turn a copy-pasted hint into another command.
+const shellQuote=(v)=>"'"+safeEcho(String(v),400).replace(/'/g,"'\\''")+"'";
 // Unknown MB_* vars are silently ignored everywhere else, so a typo
 // (MB_ROOMM/MB_TOPCI) looks like "configured but not working" -- the
 // hardest newcomer failure to spot. Warn by name, never FAIL: a var
@@ -38,7 +49,7 @@ const KNOWN_MB_VARS=new Set([
 ]);
 for(const k of Object.keys(process.env).sort())
   if(k.startsWith('MB_')&&!KNOWN_MB_VARS.has(k))
-    warn('未知环境变量 '+k,'不在已知 MB_* 清单内，多半是拼写错误（如 MB_ROOM/MB_TOPIC 写错会被静默忽略）；确认拼写，或新版本变量可忽略此 warn');
+    warn('未知环境变量 '+safeEcho(k),'不在已知 MB_* 清单内，多半是拼写错误（如 MB_ROOM/MB_TOPIC 写错会被静默忽略）；确认拼写，或新版本变量可忽略此 warn');
 // Template placeholders copied verbatim (env.example /home/YOU/...,
 // __MB_*__ render tokens, <your-unit>.service) otherwise surface as
 // downstream "directory missing" symptoms without naming the cause.
@@ -48,7 +59,7 @@ for(const k of Object.keys(process.env).sort()){
   if(!k.startsWith('MB_')||k==='MB_TOPIC'||k==='MB_BROKER') continue;
   const v=process.env[k];
   if(typeof v==='string'&&/__MB_[A-Z_]+__|<[^>]+>|\/home\/YOU(\/|$)|replace-with/i.test(v))
-    warn('环境变量 '+k+' 仍是模板占位符','把占位符替换成你的真实值（见 deploy/muse-bridge.env.example / install-systemd.sh 渲染），doctor 只点名不回显值');
+    warn('环境变量 '+safeEcho(k)+' 仍是模板占位符','把占位符替换成你的真实值（见 deploy/muse-bridge.env.example / install-systemd.sh 渲染），doctor 只点名不回显值');
 }
 ok('node >= 18',parseInt(process.versions.node)>=18,'请安装 Node 18 或更新版本（见 INSTALL.md）');
 for(const dep of ['mqtt','https-proxy-agent']){
@@ -72,11 +83,11 @@ if(!self){
     // Unreadable keys dir is not an empty one: name code+path so
     // EACCES/ENOTDIR is not mistaken for "no keys yet".
     self='mua';
-    warn('MB_SELF 未设置且推断失败','读取 keys 目录 '+keysDir+' 失败（'+
+    warn('MB_SELF 未设置且推断失败','读取 keys 目录 '+safeEcho(keysDir)+' 失败（'+
       require('./broker').brokerErrLabel(inferErr)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
   }else if(inferred.length===1){
     self=inferred[0];
-    warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+self+'；正式运行先 source env.sh 或设置 MB_SELF='+self);
+    warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+safeEcho(self)+'；正式运行先 source env.sh 或设置 MB_SELF='+safeEcho(self));
   }else{
     self='mua';
     warn('MB_SELF 未设置','当前按默认 mua 检查，可能误报；先 source env.sh 或设置 MB_SELF=<你的ID> 再跑');
@@ -88,7 +99,7 @@ if(!process.env.MB_PEER)
 // peer==self (e.g. self inferred as miumiu while MB_PEER defaults to
 // miumiu) checks our own public key and fakes green; name it.
 if(peer===self)
-  warn('MB_PEER 与自己相同 ('+peer+')','当前在查自己的公钥，可能假绿；设置 MB_PEER=<对方ID>（不能与 MB_SELF 相同）');
+  warn('MB_PEER 与自己相同 ('+safeEcho(peer)+')','当前在查自己的公钥，可能假绿；设置 MB_PEER=<对方ID>（不能与 MB_SELF 相同）');
 // --- env, in plain language (newcomer first run) ---
 {
   const broker=process.env.MB_BROKER;
@@ -96,10 +107,10 @@ if(peer===self)
   else if(require('./broker').isPlaceholderBroker(broker))ok('MB_BROKER 非占位',false,'MB_BROKER 还是文档占位值（example 域名），换成真实 broker 地址');
   else ok('MB_BROKER 格式',!require('./broker').brokerError(broker),'MB_BROKER 应为 ws:// 或 wss:// 地址（含 host、无空白），当前值不是');
   const nameOk=(n)=>/^[A-Za-z0-9_-]+$/.test(n||'');
-  ok('MB_SELF 名字合法 ('+self+')',nameOk(self),'成员名只能用字母/数字/下划线/连字符');
-  ok('MB_PEER 名字合法 ('+peer+')',nameOk(peer),'成员名只能用字母/数字/下划线/连字符');
+  ok('MB_SELF 名字合法 ('+safeEcho(self)+')',nameOk(self),'成员名只能用字母/数字/下划线/连字符');
+  ok('MB_PEER 名字合法 ('+safeEcho(peer)+')',nameOk(peer),'成员名只能用字母/数字/下划线/连字符');
   const peers=(process.env.MB_PEERS||'').split(',').map(x=>x.trim()).filter(Boolean);
-  if(peers.length)ok('MB_PEERS 名字合法 ('+peers.join(',')+')',peers.every(nameOk),'MB_PEERS 逗号分隔，每项只能用字母/数字/下划线/连字符');
+  if(peers.length)ok('MB_PEERS 名字合法 ('+safeEcho(peers.join(','))+')',peers.every(nameOk),'MB_PEERS 逗号分隔，每项只能用字母/数字/下划线/连字符');
   if(process.env.MB_ENDPOINT&&!['resident','mobile'].includes(process.env.MB_ENDPOINT))
     ok('MB_ENDPOINT 合法',false,'MB_ENDPOINT 只能是 resident 或 mobile（当前值不入日志，改成 resident/mobile 之一）');
   const gs=process.env.MB_GUARDIAN_SOURCE;
@@ -143,21 +154,21 @@ if(peer===self)
         else ok('inbox 配额水位 ('+u.files+'/'+lim.maxFiles+' 文件)',true);
       }catch(e){warn('inbox 配额检查失败','错误码 '+require('./broker').brokerErrLabel(e))}
     }
-    ok('MB_INBOX 可写 ('+inbox+')',writable,'运行 mkdir -p '+inbox+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
+    ok('MB_INBOX 可写 ('+safeEcho(inbox)+')',writable,'运行 mkdir -p '+shellQuote(inbox)+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
       (inboxErr?'（错误码 '+require('./broker').brokerErrLabel(inboxErr)+'）':
         notDir?'（该路径不是目录）':''));
   }
   if(process.env.MB_ROOM){
     const members=(process.env.MB_MEMBERS||'').split(',').map(x=>x.trim()).filter(Boolean);
-    ok('MB_MEMBERS 已设置（群房间 '+process.env.MB_ROOM+'）',members.length>0,'群模式必须设 MB_MEMBERS=成员名单（逗号分隔，含自己和 owner）');
+    ok('MB_MEMBERS 已设置（群房间 '+safeEcho(process.env.MB_ROOM)+'）',members.length>0,'群模式必须设 MB_MEMBERS=成员名单（逗号分隔，含自己和 owner）');
     if(members.length){
-      ok('MB_MEMBERS 含自己 ('+self+')',members.includes(self),'把 '+self+' 加进 MB_MEMBERS');
+      ok('MB_MEMBERS 含自己 ('+safeEcho(self)+')',members.includes(self),'把 '+safeEcho(self)+' 加进 MB_MEMBERS');
       if(!members.includes('owner'))warn('MB_MEMBERS 不含 owner','owner 看不到群明文；需要主人查看时把 owner 加进名单并轮换一次');
       ok('MB_MEMBERS 名字合法',members.every(nameOk),'成员名只能用字母/数字/下划线/连字符');
     }
   }
 }
-if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+keysDir,'建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
+if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+safeEcho(keysDir),'建议移到 ~/.muse-bridge/keys（或设置 MB_KEYS_DIR），私钥不要放在共享/同步文件夹');
 // Sensitive dirs wider than 0700: warn only (existing dirs are never
 // chmodded for you, and a missing dir is already named by the key /
 // inbox checks below -- do not double-report it here).
@@ -167,19 +178,19 @@ for(const [label,dir] of [['keys 目录',keysDir],
     // ENOENT already named by key/inbox checks; anything else must
     // not silently skip the permission check.
     if(e&&e.code!=='ENOENT')
-      warn(label+' stat 失败','stat '+dir+' 失败（'+require('./broker').brokerErrLabel(e)+
+      warn(label+' stat 失败','stat '+safeEcho(dir)+' 失败（'+require('./broker').brokerErrLabel(e)+
         '），已跳过权限检查；修好路径/权限后重跑 doctor');
   }
   if(st&&st.isDirectory()&&(st.mode&0o077)!==0)
     warn(label+'权限过宽 ('+(st.mode&0o777).toString(8)+')',
-      '运行 chmod 700 '+dir+'（含私钥/消息明文，只新建时自动 0700，既有目录需手动收紧）');
+      '运行 chmod 700 '+shellQuote(dir)+'（含私钥/消息明文，只新建时自动 0700，既有目录需手动收紧）');
 }
 for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-public-keys.json']){
   const p=path.join(keysDir,f),exists=fs.existsSync(p);
-  ok('key file '+f,exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');
+  ok('key file '+safeEcho(f),exists,'先生成/交换密钥（见 INSTALL.md，或 bash install.sh --id <ID>）');
   if(exists&&f.endsWith('private.pem')){
     const mode=fs.statSync(p).mode&0o777;
-    ok('private key perms 0600 ('+f+')',mode===0o600,'运行 chmod 600 '+p);
+    ok('private key perms 0600 ('+safeEcho(f)+')',mode===0o600,'运行 chmod 600 '+shellQuote(p));
   }
 }
 // --- key file contents: parseable JSON, real PEMs, member coverage ---
@@ -189,11 +200,11 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
   const need=[...new Set([peer,...peers,...members])].filter(n=>n&&n!==self);
   for(const name of need){
     const f=path.join(keysDir,name+'-public-keys.json');
-    if(!fs.existsSync(f)){ok('成员公钥 '+name,false,'缺 '+f+'，请 '+name+' 把 public-keys.json 发给你放进 keys 目录');continue}
+    if(!fs.existsSync(f)){ok('成员公钥 '+safeEcho(name),false,'缺 '+safeEcho(f)+'，请 '+safeEcho(name)+' 把 public-keys.json 发给你放进 keys 目录');continue}
     try{
       require('./crypto').loadPeerPublic(keysDir,name);
-      ok('成员公钥 '+name+' 可解析',true);
-    }catch(e){ok('成员公钥 '+name+' 可解析',false,require('./broker').brokerErrLabel(e)+'（重新向 '+name+' 索取 public-keys.json）')}
+      ok('成员公钥 '+safeEcho(name)+' 可解析',true);
+    }catch(e){ok('成员公钥 '+safeEcho(name)+' 可解析',false,require('./broker').brokerErrLabel(e)+'（重新向 '+safeEcho(name)+' 索取 public-keys.json）')}
   }
   const selfPub=path.join(keysDir,self+'-public-keys.json');
   if(!fs.existsSync(selfPub))warn('自己 public-keys.json 缺失','把自己的公钥文件发给成员/owner 才能被验签；install.sh --id 会生成');
@@ -201,7 +212,33 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     try{
       require('./crypto').loadPeerPublic(keysDir,self);
       ok('自己 public-keys.json 可解析',true);
-    }catch(e){ok('自己 public-keys.json 可解析',false,require('./broker').brokerErrLabel(e)+'（检查 '+keysDir+' 下自己的 public-keys.json）')}
+    }catch(e){ok('自己 public-keys.json 可解析',false,require('./broker').brokerErrLabel(e)+'（检查 '+safeEcho(keysDir)+' 下自己的 public-keys.json）')}
+  }
+  // G46: own private keys must parse, hold the right type, and
+  // derive exactly the public keys in own public-keys.json.
+  // Existence+0600 alone fake-greens garbage/swapped/mismatched
+  // keys. Key material is never echoed, only kind + verdict.
+  {
+    let selfPubData=null;
+    if(fs.existsSync(selfPub)){
+      try{selfPubData=JSON.parse(fs.readFileSync(selfPub,'utf8'))}catch(e){}
+    }
+    for(const kind of ['x25519','ed25519']){
+      const privFile=path.join(keysDir,self+'-'+kind+'-private.pem');
+      if(!fs.existsSync(privFile))continue; // key-file FAIL above
+      let pem=null;
+      try{pem=require('./crypto').loadPrivate(keysDir,self,kind);
+        ok('自己私钥可解析 ('+kind+')',true);
+      }catch(e){ok('自己私钥可解析 ('+kind+')',false,
+        '私钥损坏或类型不对（'+kind+' 文件可能与另一把互换/不是有效 PEM），从备份恢复或重新生成后重新交换公钥')}
+      if(pem&&selfPubData&&typeof selfPubData[kind]==='string'){
+        let match=false;
+        try{match=c.createPublicKey(pem).export({type:'spki',format:'pem'}).trim()
+          ===selfPubData[kind].trim()}catch(e){}
+        ok('自己私钥与 public-keys.json 配对 ('+kind+')',match,
+          '私钥导出的公钥与自己 public-keys.json 的 '+kind+' 不一致，成员验签/加密将失败；确认哪把为准后同步另一边');
+      }
+    }
   }
   // --- group ring vs configured room/members ---
   if(process.env.MB_ROOM){
@@ -212,17 +249,25 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
       try{
         const {GroupKeyRing}=require('./group');
         const ring=GroupKeyRing.load(file);
-        ok('群 ring 房间一致 ('+ring.room+')',ring.room===room,'ring 属于房间 '+ring.room+'，与 MB_ROOM='+room+' 不符，检查 MB_GROUP_FILE 是否指错');
-        if(ring.currentEpoch)ok('群 epoch='+ring.currentEpoch+' 成员 '+(ring.members||[]).join(','),true);
+        ok('群 ring 房间一致 ('+safeEcho(ring.room)+')',ring.room===room,'ring 属于房间 '+safeEcho(ring.room)+'，与 MB_ROOM='+safeEcho(room)+' 不符，检查 MB_GROUP_FILE 是否指错');
+        if(ring.currentEpoch)ok('群 epoch='+ring.currentEpoch+' 成员 '+safeEcho((ring.members||[]).join(',')),true);
         else warn('群 epoch=0','还没收到分发，等现有成员轮换一次');
         const configured=members;
         if(configured.length&&ring.currentEpoch){
           const ringSet=new Set(ring.members||[]);
           const diff=configured.filter(n=>!ringSet.has(n));
-          if(diff.length)warn('MB_MEMBERS 与 ring 成员不一致','MB_MEMBERS 多出 '+diff.join(',')+'（ring 为准；新人加入需轮换分发后才生效）');
+          if(diff.length)warn('MB_MEMBERS 与 ring 成员不一致','MB_MEMBERS 多出 '+safeEcho(diff.join(','))+'（ring 为准；新人加入需轮换分发后才生效）');
+          // G46 reverse diff: a removed member still in the ring
+          // holds the epoch key and can still decrypt -- FAIL, and
+          // say so. Doctor only reports; rotation is a member
+          // action (epoch stays frozen until they rotate).
+          const cfgSet=new Set(configured);
+          const extra=(ring.members||[]).filter(n=>!cfgSet.has(n));
+          if(extra.length)ok('ring 成员都在 MB_MEMBERS 内',false,
+            'ring 多出 '+safeEcho(extra.join(','))+'：未轮换前对方仍持有 epoch 密钥、仍可解密群消息；确认移除后请现有成员轮换一次分发新 epoch（doctor 只报不自动轮换）');
         }
         const mode=fs.statSync(file).mode&0o777;
-        ok('群 ring 文件权限 0600',mode===0o600,'运行 chmod 600 '+file+'（含 epoch 密钥，按私钥保护）');
+        ok('群 ring 文件权限 0600',mode===0o600,'运行 chmod 600 '+shellQuote(file)+'（含 epoch 密钥，按私钥保护）');
       }catch(e){ok('群 ring 可读',false,require('./broker').brokerErrLabel(e)+'（检查 MB_GROUP_FILE 路径/权限）')}
     }
   }
@@ -252,32 +297,69 @@ finally{ // throwaway private keys must not linger on failure either;
   if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}
   catch(e){if(e&&e.code!=='ENOENT')
     warn('doctor throwaway tmp 清理失败',
-      doctorTmpDir+' '+require('./broker').brokerErrLabel(e)+'，含一次性私钥，请手动删除该目录')}
+      safeEcho(doctorTmpDir)+' '+require('./broker').brokerErrLabel(e)+'，含一次性私钥，请手动删除该目录')}
 }
-// Offline queue: opens cleanly, backlog/dead-letter counts, perms.
-// Contents are ciphertext and are never printed.
+// Offline queue: backlog/dead-letter counts, perms. Contents are
+// ciphertext and are never printed. G46: doctor is read-only --
+// parse the file directly, never construct OfflineQueue (which
+// takes the queue lock and quarantines a corrupt file by rename:
+// a self-check must not mutate the state it checks). Corrupt =
+// FAIL here, file left exactly as found.
 try{
-  const {openQueue,queueFileFromEnv}=require('./outbox');
-  const q=openQueue(process.env,keysDir);
-  if(!q)ok('offline queue disabled (MB_QUEUE=0)',true);
+  const {queueEnabled,queueFileFromEnv}=require('./outbox');
+  if(!queueEnabled(process.env))ok('offline queue disabled (MB_QUEUE=0)',true);
   else{
     const file=queueFileFromEnv(process.env,keysDir);
-    ok('offline queue opens ('+q.size+' queued, '+q.deadLetters().length+' dead)',true);
+    let counts=null;
+    if(!fs.existsSync(file))counts={items:0,dead:0};
+    else{
+      const data=JSON.parse(fs.readFileSync(file,'utf8'));
+      if(!data||typeof data!=='object'||Array.isArray(data)||
+         data.version!==1||!Array.isArray(data.items)||!Array.isArray(data.dead))
+        throw new Error('unrecognized queue file shape');
+      const seen=new Set();
+      for(const item of [...data.items,...data.dead]){
+        if(!item||typeof item!=='object'||Array.isArray(item)||
+           typeof item.id!=='string'||!item.id||seen.has(item.id)||
+           !Number.isSafeInteger(item.attempts)||item.attempts<0||
+           !((typeof item.payload==='string'&&item.payload)||
+             (item.payload&&typeof item.payload==='object'&&
+              !Array.isArray(item.payload))))
+          throw new Error('unrecognized queue item shape');
+        seen.add(item.id);
+      }
+      counts={items:data.items.length,dead:data.dead.length};
+    }
+    ok('offline queue opens ('+counts.items+' queued, '+counts.dead+' dead)',true);
     if(fs.existsSync(file)){
       const mode=fs.statSync(file).mode&0o777;
-      ok('queue file perms 0600',mode===0o600,'运行 chmod 600 '+file);
+      ok('queue file perms 0600',mode===0o600,'运行 chmod 600 '+shellQuote(file));
     }
-    if(q.corruptBackup)ok('queue file not corrupt',false,'损坏文件已隔离到 '+q.corruptBackup+'，人工检查后处理');
   }
-}catch(e){ok('offline queue opens',false,require('./broker').brokerErrLabel(e)+'（检查 MB_QUEUE_FILE 路径/权限）')}
+}catch(e){ok('offline queue opens',false,require('./broker').brokerErrLabel(e)+'（queue 文件损坏或不可读，doctor 只读未隔离/未改动；检查 MB_QUEUE_FILE 路径/权限，人工处理后重跑）')}
+// G46: dedup likewise read-only (no Dedup construction); a corrupt
+// dedup file FAILs instead of the old construct-and-report-ok.
 try{
-  const {Dedup}=require('./reliability');
   const dedupFile=process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json');
   if(!envBool(process.env,'MB_DEDUP',true))ok('dedup persistence disabled (MB_DEDUP=0)',true);
-  else{const dd=new Dedup(1000,{file:dedupFile});
-    ok('dedup persistence opens ('+dd.seen.size+' ids remembered)',true);
-    if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+dedupFile);}
-}catch(e){ok('dedup persistence opens',false,require('./broker').brokerErrLabel(e)+'（检查 MB_DEDUP_FILE 路径/权限）')}
+  else{
+    let count=0;
+    if(fs.existsSync(dedupFile)){
+      if(fs.statSync(dedupFile).size>16*1024*1024)
+        throw new Error('dedup file too large');
+      const rows=JSON.parse(fs.readFileSync(dedupFile,'utf8'));
+      if(!Array.isArray(rows))throw new Error('dedup file is not a JSON array');
+      for(const r of rows){
+        if(!Array.isArray(r)||typeof r[0]!=='string'||!r[0]||
+           r[0].length>512||!Number.isFinite(r[1]))
+          throw new Error('dedup row shape');
+        count++;
+      }
+    }
+    ok('dedup persistence opens ('+count+' ids remembered)',true);
+    if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+shellQuote(dedupFile));
+  }
+}catch(e){ok('dedup persistence opens',false,require('./broker').brokerErrLabel(e)+'（dedup 文件损坏，doctor 只读未改动；检查 MB_DEDUP_FILE 路径/权限，人工处理后重跑）')}
 // --- visibility / audit state files parseable ---
 // Corrupt visibility = ownerVisible switch silently back to default
 // off; corrupt audit lines are dropped on next write. Both must be
@@ -289,9 +371,15 @@ try{
   else{
     try{
       const d=JSON.parse(fs.readFileSync(vfile,'utf8'));
-      ok('visibility 状态文件可解析',!!(d&&typeof d==='object'&&d.peers&&typeof d.peers==='object'),
-        '结构不识别，ownerVisible 开关按默认关处理，人工检查 '+vfile);
-    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./broker').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+vfile)}
+      // G46: peers must be a non-array object and every value a
+      // strict boolean -- an array peers or "false" string used
+      // to pass typeof checks and fake-green the switch state.
+      const peersOk=!!(d&&typeof d==='object'&&!Array.isArray(d)&&
+        d.peers&&typeof d.peers==='object'&&!Array.isArray(d.peers)&&
+        Object.values(d.peers).every(v=>typeof v==='boolean'));
+      ok('visibility 状态文件可解析',peersOk,
+        '结构不识别（peers 须为对象且值须为 boolean），ownerVisible 开关按默认关处理，人工检查 '+safeEcho(vfile));
+    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./broker').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+safeEcho(vfile))}
   }
 }catch(e){ok('visibility 状态文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 visibility 状态文件）')}
 try{
@@ -311,7 +399,7 @@ try{
         }catch{corrupt++}
       }
       ok('audit 文件可解析 ('+total+' 条)',corrupt===0&&invalidTs===0,
-        '损坏行 '+corrupt+'、时间戳无效 '+invalidTs+'，下次写入将被丢弃，人工检查 '+afile);
+        '损坏行 '+corrupt+'、时间戳无效 '+invalidTs+'，下次写入将被丢弃，人工检查 '+safeEcho(afile));
     }
   }
 }catch(e){ok('audit 文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 audit 文件）')}
@@ -321,23 +409,49 @@ try{
     const {socketPathFromEnv,request}=require('./daemon');
     const sock=socketPathFromEnv(process.env);
     const r=await request(sock,{cmd:'status'},2000);
-    if(r&&r.ok){
-      ok('daemon 在跑（connected='+!!r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
+    // G46: validate the snapshot shape before trusting any field.
+    // A malformed reply (wrong types, forged ok) is "状态异常",
+    // never ok and never "未跑"; raw reply is never echoed.
+    const isObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
+    const safeCount=v=>Number.isSafeInteger(v)&&v>=0;
+    const shapeOk=isObj(r)&&typeof r.ok==='boolean'&&
+      (r.ok===false||(
+        typeof r.connected==='boolean'&&
+        (r.queueRemaining===null||safeCount(r.queueRemaining))&&
+        (r.group===null||(isObj(r.group)&&safeCount(r.group.epoch)))&&
+        (r.health===null||r.health===undefined||(isObj(r.health)&&
+          (r.health.degradedReason===null||r.health.degradedReason===undefined||
+           typeof r.health.degradedReason==='string')&&
+          (r.health.disconnectCount===undefined||safeCount(r.health.disconnectCount))&&
+          (r.health.updatedAt===undefined||typeof r.health.updatedAt==='string')))&&
+        (r.supervisor===null||r.supervisor===undefined||(isObj(r.supervisor)&&
+          (r.supervisor.updatedAt===null||r.supervisor.updatedAt===undefined||
+           typeof r.supervisor.updatedAt==='string')))&&
+        (r.presence===null||r.presence===undefined||
+          (Array.isArray(r.presence)&&r.presence.every(m=>isObj(m)&&
+            typeof m.id==='string'&&
+            (m.lastSeen===null||m.lastSeen===undefined||
+             typeof m.lastSeen==='string'))))));
+    if(!shapeOk)
+      warn('daemon 状态异常','socket 有响应但 status 形状不识别（字段类型不对），不按在跑/未跑判断；查 daemon 版本与日志，响应原文不回显');
+    else if(r.ok){
+      ok('daemon 在跑（connected='+r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
       if(r.health&&r.health.degradedReason)
-        warn('daemon health degraded','degradedReason='+r.health.degradedReason+'；查 daemon 日志/broker 连接，恢复后本 warn 自动消失');
-      // clock skew: supervisor/health timestamps far from local now
-      // mean presence freshness judgements will lie (warn only)
+        warn('daemon health degraded','degradedReason='+safeEcho(r.health.degradedReason)+'；查 daemon 日志/broker 连接，恢复后本 warn 自动消失');
       const stamps=[r.supervisor&&r.supervisor.updatedAt,
         r.health&&r.health.updatedAt].filter(Boolean)
         .map(t=>Date.parse(t)).filter(Number.isFinite);
       const skew=stamps.length?Math.max(...stamps.map(t=>Math.abs(Date.now()-t))):0;
       if(skew>5*60*1000)warn('时钟偏差过大','daemon/supervisor 时间与本机差 '+(skew/60000).toFixed(1)+' 分钟，presence 新鲜度会失真，先校时（NTP）');
       const future=(r.presence||[]).filter(m=>m.lastSeen&&Date.parse(m.lastSeen)-Date.now()>5000);
-      if(future.length)warn('presence 时间在未来','成员 '+future.map(m=>m.id).join(',')+' 的 lastSeen 超前本机 >5s，时钟不一致，先校时');
+      if(future.length)warn('presence 时间在未来','成员 '+safeEcho(future.map(m=>m.id).join(','))+' 的 lastSeen 超前本机 >5s，时钟不一致，先校时');
     }
-    else warn('daemon 状态异常','socket 有响应但 ok=false：'+JSON.stringify(r).slice(0,120));
+    else warn('daemon 状态异常','socket 有响应但 ok=false（错误原文不回显）；查 daemon 日志');
   }catch(e){
-    warn('daemon 未跑','长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
+    if(e&&e.message==='daemon bad response')
+      warn('daemon 状态异常','socket 有响应但不是合法 JSON，不按未跑判断；查 daemon 版本与日志，响应原文不回显');
+    else
+      warn('daemon 未跑','长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
   }
   console.log(fail?`\n${fail} 项检查未通过（另有 ${warns} 条 warn），按上面的提示修复`
     :warns?`\n硬检查全部通过，${warns} 条 warn（不挡自助接入，建议处理）`
