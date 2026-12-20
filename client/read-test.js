@@ -316,11 +316,12 @@ test('G12: envelope/read/checkBinding direct-call guards', () => {
   assert.equal(parseReadInner(
     { type: 'read', from: 'b', read_id: rid, ts: old },
     { from: 'b', maxAgeMs: NaN }), null);
+  // G43 tightening: present non-object opts -> null, not {}.
   assert.equal(parseReadInner(
     { type: 'read', from: 'b', read_id: rid,
-      ts: new Date(now).toISOString() }, 'nope'), rid);
-  // ReadTracker normalization.
-  assert.deepEqual(new ReadTracker('abc').required, []);
+      ts: new Date(now).toISOString() }, 'nope'), null);
+  // ReadTracker normalization (G43: present non-array throws).
+  assert.throws(() => new ReadTracker('abc'), TypeError);
   assert.deepEqual(new ReadTracker(['a', 'b', 'b', 42, '', null],
     { self: 'a' }).required, ['b']);
   assert.equal(new ReadTracker(
@@ -330,7 +331,8 @@ test('G12: envelope/read/checkBinding direct-call guards', () => {
   assert.deepEqual(new ReadTracker(['a', 'owner'],
     { self: 'a', ownerRead: true }).required, ['owner']);
   const t = new ReadTracker(['a', 'b'], { self: 'a' });
-  t.setMembers('abc'); assert.deepEqual(t.required, []);
+  assert.throws(() => t.setMembers('abc'), TypeError);
+  assert.deepEqual(t.required, ['b']); // zero mutation (G43)
   t.setMembers(['a', 'b']); assert.deepEqual(t.required, ['b']);
   t.record('b', 'not-a-uuid'); assert.equal(t.byId.size, 0);
   t.record('b', rid); assert.equal(t.count(rid), 1);
@@ -353,7 +355,8 @@ test('G31 guards: pairwiseReadText/readFor TypeError, env/tracker/envelope defau
   assert.throws(() => readFor('y', ''), TypeError);
   assert.equal(readReceiptsEnabled(null), true);
   assert.equal(readReceiptsEnabled(42), true);
-  const t = new ReadTracker(null, null);
+  assert.throws(() => new ReadTracker(null, null), TypeError);
+  const t = new ReadTracker(undefined, undefined);
   assert.equal(t.status('x').total, 0);
   assert.equal(t.record('b', 'not-a-uuid').readCount, 0);
   const { ackTsFresh, validateEnvelope } = require('./envelope');
@@ -361,6 +364,216 @@ test('G31 guards: pairwiseReadText/readFor TypeError, env/tracker/envelope defau
   assert.equal(ackTsFresh(new Date().toISOString(), null), true);
   assert.ok(validateEnvelope(null, null));
   assert.ok(validateEnvelope({ from: 'a' }, 42));
+});
+
+
+test('G43 parseReadInner snapshot: unreadable null, from/opts present strict', () => {
+  const rid = c.randomUUID(), now = new Date().toISOString();
+  const good = { type: 'read', from: 'b', read_id: rid, ts: now };
+  assert.equal(parseReadInner(good, { from: 'b' }), rid);
+  assert.equal(parseReadInner(good, undefined), rid);
+  assert.equal(parseReadInner(good, {}), rid); // from absent: unbound
+  assert.equal(parseReadInner({ ...good, from: 'd' }, {}), rid);
+  // Present from must be a non-empty string.
+  for (const bad of ['', null, 42, {}, []])
+    assert.equal(parseReadInner(good, { from: bad }), null);
+  // Present non-object/array opts never degrades to {}.
+  for (const bad of [null, 'nope', 42, [], true])
+    assert.equal(parseReadInner(good, bad), null);
+  for (const bad of [null, 'x', 42, [], { ...good, type: 'ack' }])
+    assert.equal(parseReadInner(bad, { from: 'b' }), null);
+  const revokedI = Proxy.revocable({ ...good }, {}); revokedI.revoke();
+  const revokedO = Proxy.revocable({ from: 'b' }, {}); revokedO.revoke();
+  assert.equal(parseReadInner(revokedI.proxy, { from: 'b' }), null);
+  assert.equal(parseReadInner(good, revokedO.proxy), null);
+  // Throwing getters return null, original error never escapes.
+  for (const f of ['type', 'from', 'read_id', 'ts']) {
+    const inner = { ...good };
+    Object.defineProperty(inner, f, {
+      get() { throw new Error('pasted-secret'); },
+    });
+    assert.equal(parseReadInner(inner, { from: 'b' }), null, f);
+  }
+  for (const f of ['from', 'now', 'maxAgeMs']) {
+    const opts = { from: 'b' };
+    Object.defineProperty(opts, f, {
+      get() { throw new Error('pasted-secret'); },
+    });
+    assert.equal(parseReadInner(good, opts), null, f);
+  }
+  // Single snapshot: each inner/opts field read exactly once,
+  // the first (flipping) read_id is the one judged/returned.
+  const reads = {};
+  const counted = (obj, vals) => {
+    for (const [f, v] of Object.entries(vals))
+      Object.defineProperty(obj, f, {
+        get() { reads[f] = (reads[f] || 0) + 1; return v; },
+      });
+    return obj;
+  };
+  const inner = counted({}, { type: 'read', from: 'b', ts: now });
+  Object.defineProperty(inner, 'read_id', {
+    get() {
+      reads.read_id = (reads.read_id || 0) + 1;
+      return reads.read_id === 1 ? rid : c.randomUUID();
+    },
+  });
+  const opts = counted({}, { from: 'b', now: Date.now(),
+    maxAgeMs: 600000 });
+  assert.equal(parseReadInner(inner, opts), rid);
+  assert.deepEqual(reads, { type: 1, from: 2, ts: 1, read_id: 1,
+    now: 1, maxAgeMs: 1 });
+});
+
+test('G43 readLogLine approved Set copy, from string, count pair strict', () => {
+  const id = c.randomUUID();
+  const hijack = ['b'];
+  hijack.includes = () => true;
+  hijack[Symbol.iterator] = function* () { yield 'mallory'; };
+  assert.equal(readLogLine('mallory', id, { approved: hijack }),
+    '[已读] unknown 已读 ' + id);
+  hijack.includes = () => false;
+  assert.equal(readLogLine('b', id, { approved: hijack }),
+    '[已读] b 已读 ' + id);
+  // Unreadable approved fails closed to unknown; from must be
+  // a non-empty string (non-string members never print).
+  const revoked = Proxy.revocable(['b'], {}); revoked.revoke();
+  const throwing = ['b'];
+  Object.defineProperty(throwing, '0', {
+    get() { throw new Error('pasted-secret'); },
+  });
+  for (const bad of [revoked.proxy, throwing, 'b', null, 42])
+    assert.equal(readLogLine('b', id, { approved: bad }),
+      '[已读] unknown 已读 ' + id);
+  assert.equal(readLogLine(42, id, { approved: [42, 'b'] }),
+    '[已读] unknown 已读 ' + id);
+  assert.equal(readLogLine('', id, { approved: ['', 'b'] }),
+    '[已读] unknown 已读 ' + id);
+  const secret = { toString() { return 'pasted-secret'; } };
+  const line = readLogLine(secret, id, { approved: ['b'] });
+  assert.equal(line, '[已读] unknown 已读 ' + id);
+  // Present count must be exactly [non-neg int, non-neg int]
+  // or the suffix is omitted; absent count omits too.
+  assert.equal(readLogLine('b', id, { approved: ['b'], count: [0, 0] }),
+    '[已读] b 已读 ' + id + '，群已读人数 0/0');
+  const revokedC = Proxy.revocable([1, 2], {}); revokedC.revoke();
+  const throwingC = [1, 2];
+  Object.defineProperty(throwingC, '0', {
+    get() { throw new Error('pasted-secret'); },
+  });
+  for (const bad of ['1/2', [1], [1, 2, 3], [-1, 2], [1.5, 2],
+      ['1', 2], [null, 2], [1, NaN], 42, null, revokedC.proxy,
+      throwingC])
+    assert.equal(readLogLine('b', id, { approved: ['b'], count: bad }),
+      '[已读] b 已读 ' + id);
+  // Present non-object opts -> null; unreadable fields fail
+  // closed per-field (unknown / omitted), never bare-throw.
+  for (const bad of [null, [], 'x', 42])
+    assert.equal(readLogLine('b', id, bad), null);
+  assert.equal(readLogLine('b', id, undefined),
+    '[已读] unknown 已读 ' + id);
+  const boomA = { get approved() { throw new Error('pasted-secret'); } };
+  assert.equal(readLogLine('b', id, boomA),
+    '[已读] unknown 已读 ' + id);
+  const boomC = { approved: ['b'],
+    get count() { throw new Error('pasted-secret'); } };
+  assert.equal(readLogLine('b', id, boomC), '[已读] b 已读 ' + id);
+});
+
+test('G43 read id/ts present strict TypeError, absent defaults', () => {
+  const ts = new Date().toISOString();
+  assert.deepEqual(readFor('msg-1', 'b', ts),
+    { from: 'b', type: 'read', read_id: 'msg-1', ts });
+  assert.ok(Number.isFinite(Date.parse(readFor('msg-1', 'b').ts)));
+  assert.ok(Number.isFinite(Date.parse(readFor('msg-1', 'b', undefined).ts)));
+  const revoked = Proxy.revocable({ id: 'x' }, {}); revoked.revoke();
+  for (const bad of ['', null, 42, {}, [], { id: '' }, { id: null },
+      { id: 42 }, revoked.proxy,
+      { get id() { throw new Error('pasted-secret'); } }])
+    assert.throws(() => readFor(bad, 'b', ts),
+      e => e instanceof TypeError &&
+        !e.message.includes('pasted-secret'));
+  for (const bad of ['', null, 0, 42, 'junk', {}, new Date()])
+    assert.throws(() => readFor('msg-1', 'b', bad),
+      e => e instanceof TypeError && /valid ts/.test(e.message));
+  // pairwiseReadText: present id/ts strict, absent defaults,
+  // opts snapshot unreadable is a fixed TypeError.
+  const keysB = loadKeys(keysDirs.b, 'b', 'a');
+  const base = { keys: keysB, self: 'b', peer: 'a',
+    readId: c.randomUUID() };
+  assert.equal(typeof pairwiseReadText(base), 'string');
+  assert.equal(typeof pairwiseReadText(
+    { ...base, id: c.randomUUID(), ts }), 'string');
+  for (const bad of ['', null, 42, {}])
+    assert.throws(() => pairwiseReadText({ ...base, id: bad }),
+      TypeError);
+  for (const bad of ['', null, 42, 'junk'])
+    assert.throws(() => pairwiseReadText({ ...base, ts: bad }),
+      e => e instanceof TypeError && /valid ts/.test(e.message));
+  for (const bad of ['', null, 42])
+    assert.throws(() => pairwiseReadText({ ...base, readId: bad }),
+      TypeError);
+  const revokedO = Proxy.revocable({ ...base }, {}); revokedO.revoke();
+  assert.throws(() => pairwiseReadText(revokedO.proxy), TypeError);
+  const boom = { ...base,
+    get ts() { throw new Error('pasted-secret'); } };
+  assert.throws(() => pairwiseReadText(boom),
+    e => e instanceof TypeError &&
+      !e.message.includes('pasted-secret'));
+});
+
+test('G43 ReadTracker self/owner/members present strict, setMembers zero-mutation', () => {
+  for (const bad of [null, 'abc', 42, {}, new Set(['b']), true])
+    assert.throws(() => new ReadTracker(bad, { self: 'a' }),
+      e => e instanceof TypeError && /members/.test(e.message));
+  const revoked = Proxy.revocable(['a', 'b'], {}); revoked.revoke();
+  assert.throws(() => new ReadTracker(revoked.proxy), TypeError);
+  const throwing = ['a', 'b'];
+  Object.defineProperty(throwing, '1', {
+    get() { throw new Error('pasted-secret'); },
+  });
+  assert.throws(() => new ReadTracker(throwing),
+    e => e instanceof TypeError &&
+      !e.message.includes('pasted-secret'));
+  for (const bad of [null, [], 'x', 42])
+    assert.throws(() => new ReadTracker(['a', 'b'], bad), TypeError);
+  for (const bad of ['', null, 42, {}]) {
+    assert.throws(() => new ReadTracker(['a', 'b'], { self: bad }),
+      e => e instanceof TypeError && /self/.test(e.message));
+    assert.throws(() => new ReadTracker(['a', 'b'],
+      { self: 'a', owner: bad }),
+      e => e instanceof TypeError && /owner/.test(e.message));
+  }
+  // Absent members/opts/self/owner keep documented defaults;
+  // an empty required from a legit empty roster is complete.
+  assert.deepEqual(new ReadTracker().required, []);
+  assert.equal(new ReadTracker().status('x').complete, true);
+  assert.deepEqual(new ReadTracker(['b', 'owner']).required, ['b']);
+  assert.deepEqual(new ReadTracker(['a', 'b'],
+    { self: undefined, owner: undefined }).required, ['a', 'b']);
+  // Members snapshot copy: element read once, later alias
+  // mutation cannot change required.
+  let reads = 0;
+  const members = ['a', null];
+  Object.defineProperty(members, '1', {
+    get() { reads++; return 'b'; },
+  });
+  const t = new ReadTracker(members, { self: 'a' });
+  members[0] = 'mallory';
+  assert.equal(reads, 1);
+  assert.deepEqual(t.required, ['b']);
+  // setMembers illegal present value: TypeError, required and
+  // byId untouched; absent defaults to the empty roster.
+  const rid = c.randomUUID();
+  t.record('b', rid);
+  for (const bad of [null, 'abc', 42, revoked.proxy, throwing]) {
+    assert.throws(() => t.setMembers(bad), TypeError);
+    assert.deepEqual(t.required, ['b']);
+    assert.equal(t.count(rid), 1);
+  }
+  t.setMembers(undefined);
+  assert.deepEqual(t.required, []);
+  assert.equal(t.byId.size, 1);
 });
 
 (async () => {

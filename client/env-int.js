@@ -14,11 +14,16 @@ const WARNED_CAP = 1024;
 function rememberWarned(key) {
   if (warned.size < WARNED_CAP) warned.add(key);
 }
-// Direct-call opts guard (G25): non-object/array opts read as
-// defaults instead of throwing on property access; non-finite
-// min/max/clamp bounds are ignored back to defaults (max may be
-// Infinity by design for non-timer fields), and min>max is a
-// broken range that reads as defaults, never a silent trap.
+// Direct-call opts guard (G25, tightened G43): an absent
+// (undefined) opts reads as defaults, but a present
+// non-object/array/revoked opts — or any unreadable named
+// field — falls back wholesale (envInt fallback / cliInt
+// null), never degrades to default opts and parses anyway.
+// Non-finite min/max/clamp bounds are ignored back to
+// defaults (max may be Infinity by design for non-timer
+// fields), and min>max is a broken range that reads as
+// defaults, never a silent trap. allowZero counts only when
+// strictly === true (G43).
 // G32: only a plain identifier is a usable field name; anything
 // else (non-string, empty, whitespace/control) reads as the
 // fallback, and never reaches a warn line.
@@ -31,12 +36,29 @@ function warnOnce(key, line) {
   rememberWarned(key);
   console.error(line);
 }
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
 function normOpts(opts) {
-  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return {};
-  let o;
-  // G32: a throwing opts getter is not default opts — callers
-  // fall back wholesale (envInt fallback / cliInt null).
-  try { o = { ...opts }; } catch (e) { return null; }
+  if (opts === undefined) return {};
+  // G43: shape check is revoked-safe; a present non-object or
+  // array opts is not default opts.
+  let plain = false;
+  try {
+    plain = !!opts && typeof opts === 'object' && !Array.isArray(opts);
+  } catch { plain = false; }
+  if (!plain) return null;
+  // G32/G43: snapshot the named fields exactly once; a
+  // throwing getter is not default opts — callers fall back
+  // wholesale (envInt fallback / cliInt null).
+  const o = {};
+  for (const f of ['min', 'max', 'clampMin', 'clampMax', 'allowZero']) {
+    const r = safeRead(opts, f);
+    if (!r.ok) return null;
+    o[f] = r.value;
+  }
+  o.allowZero = o.allowZero === true;
   const fin = (v) => typeof v === 'number' && Number.isFinite(v);
   if (o.min !== undefined && !fin(o.min)) delete o.min;
   if (o.max !== undefined && o.max !== Infinity && !fin(o.max))
@@ -49,12 +71,16 @@ function normOpts(opts) {
   return o;
 }
 function envInt(env, name, fallback, opts = {}) {
-  // G32: malformed name / hostile env getter / throwing
-  // toString all read as the fallback; warn names the field
-  // only, never the raw value.
+  // G43: fallback is caller code, not config — it must be a
+  // finite number, else a fixed TypeError (the value itself
+  // is never spliced into a log line or returned as config).
+  if (typeof fallback !== 'number' || !Number.isFinite(fallback))
+    throw new TypeError('envInt fallback must be a finite number');
+  // G32: malformed name / hostile env getter all read as the
+  // fallback; warn names the field only, never the raw value.
   if (!validName(name)) return fallback;
   opts = normOpts(opts);
-  if (opts === null) return fallback; // opts getter threw (G32)
+  if (opts === null) return fallback; // present opts unreadable (G43)
   const min = opts.min ?? 0;
   // Timer fields must stay within setTimeout's 32-bit range or Node
   // overflows them to 1ms; non-timer fields pass max: Infinity.
@@ -65,12 +91,14 @@ function envInt(env, name, fallback, opts = {}) {
   try { raw = env ? env[name] : undefined; }
   catch (e) { warn(); return fallback; }
   if (raw === undefined || raw === '') return fallback; // unset
-  let rawStr;
-  try { rawStr = String(raw); } catch (e) { warn(); return fallback; }
+  // G43: a present raw must be a string; a number/boolean/
+  // object is never String()-coerced into a legal literal
+  // (its toString is not called at all).
+  if (typeof raw !== 'string') { warn(); return fallback; }
   // "00"/"007" are not the literal "0": disabling a safety window
   // requires the exact string, anything else fails closed.
-  if (!/^(0|[1-9][0-9]*)$/.test(rawStr)) { warn(); return fallback; }
-  const n = Number(rawStr);
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) { warn(); return fallback; }
+  const n = Number(raw);
   // Clamp bounds (clampMin/clampMax): a legal positive integer
   // outside the bound is pulled to it, not rejected — config
   // typos must not crash the daemon or overflow a timer. Zero
@@ -106,9 +134,9 @@ function envInt(env, name, fallback, opts = {}) {
 function cliInt(raw, opts = {}) {
   if (typeof raw !== 'string') return null;
   opts = normOpts(opts);
-  if (opts === null) return null; // opts getter threw (G32)
+  if (opts === null) return null; // present opts unreadable (G43)
   const min = opts.min ?? 0, max = opts.max ?? 2147483647;
-  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) return null;
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return null;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
 }
@@ -119,8 +147,8 @@ function envBool(env, name, defaultValue) {
   // Only ===true counts as default-on (G25): a truthy non-boolean
   // default must not leak out as the return value.
   defaultValue = defaultValue === true;
-  // G32: malformed name / hostile env getter / throwing
-  // toString read as the default, same口径 as envInt.
+  // G32: malformed name / hostile env getter read as the
+  // default, same口径 as envInt.
   if (!validName(name)) return defaultValue;
   const warn = () => warnOnce('bool:' + name,
     `[env] ${name} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
@@ -130,9 +158,9 @@ function envBool(env, name, defaultValue) {
   if (raw === undefined || raw === '') return defaultValue;
   if (raw === '1') return true;
   if (raw === '0') return false;
-  // A throwing toString is just an illegal value: warn naming
-  // the field only, never splice the raw value (G32).
-  try { String(raw); } catch (e) { warn(); return defaultValue; }
+  // G43: a present non-string raw (or any other string) warns
+  // naming the field only; it is never String()-coerced and
+  // its toString is not called (G32 raw never spliced).
   warn();
   return defaultValue;
 }
