@@ -478,6 +478,201 @@ test('outbox direct-call guards (G14)', async () => {
   assert.deepEqual(logged, ['poll: Error']);
 });
 
+
+test('G42 flush head snapshot: flipping getters read once, snapshot id/from/text used', async () => {
+  const id = c.randomUUID(), evilId = c.randomUUID();
+  const counts = {};
+  const flip = (obj, field, first, rest) => {
+    counts[field] = 0;
+    Object.defineProperty(obj, field, { enumerable: true,
+      get() { counts[field]++; return counts[field] === 1 ? first : rest; } });
+  };
+  const payload = {};
+  flip(payload, 'from', 'a', 'evil');
+  flip(payload, 'to', 'b', 'evil');
+  flip(payload, 'text', 'payload={"n":1}', 'payload={"n":99}');
+  const head = { payload };
+  flip(head, 'id', id, evilId);
+  flip(head, 'nextRetryAt', null,
+    new Date(Date.now() + 3600000).toISOString());
+  let items = [head];
+  const acked = [], droppedIds = [], failures = [];
+  const queue = {
+    get size() { return items.length; },
+    peek: () => items[0] || null,
+    ack: (x) => { acked.push(x); items = items.filter((i) => i !== head); },
+    drop: (x) => { droppedIds.push(x); },
+    recordFailure: (x) => { failures.push(x); return { dropped: false }; },
+  };
+  const published = [];
+  let retriesItem = null;
+  const res = await flushQueue(queue, {
+    publish: async (obj) => { published.push(obj); },
+    waitAck: async () => true,
+    retriesForItem: (item) => { retriesItem = item; return 0; },
+  });
+  assert.deepEqual(counts, { from: 1, to: 1, text: 1, id: 1, nextRetryAt: 1 },
+    'each head field read exactly once');
+  assert.deepEqual(res.sent, [id]);
+  assert.deepEqual(acked, [id], 'ack uses snapshot id');
+  assert.deepEqual(droppedIds, []); assert.deepEqual(failures, []);
+  assert.equal(published.length, 1);
+  assert.equal(published[0].id, id);
+  assert.equal(published[0].from, 'a');
+  assert.equal(published[0].text, 'payload={"n":1}');
+  assert.equal(retriesItem.id, id);
+  assert.deepEqual(retriesItem.payload,
+    { from: 'a', to: 'b', text: 'payload={"n":1}' });
+});
+
+test('G42 flush poison: unreadable payload field dead-letters by snapshot id, unreadable id fails closed', async () => {
+  const poisonId = c.randomUUID(), goodId = c.randomUUID();
+  const poison = { id: poisonId, nextRetryAt: null,
+    payload: { from: 'a', to: 'b',
+      get text() { throw new Error('pasted-secret'); } } };
+  const good = { id: goodId, nextRetryAt: null, payload: msg(2) };
+  let items = [poison, good];
+  const droppedIds = [], acked = [];
+  const queue = {
+    get size() { return items.length; },
+    peek: () => items[0] || null,
+    ack: (x) => { acked.push(x); items = items.slice(1); },
+    drop: (x) => { droppedIds.push(x); items = items.slice(1); },
+    recordFailure: () => ({ dropped: false }),
+  };
+  const r = recorder('all');
+  const res = await flushQueue(queue, r);
+  assert.deepEqual(res.dropped, [poisonId],
+    'unreadable text is poison, dead-lettered without publishing');
+  assert.deepEqual(res.sent, [goodId]);
+  assert.deepEqual(droppedIds, [poisonId]); assert.deepEqual(acked, [goodId]);
+  assert.equal(r.published.length, 1);
+  // Unreadable id: cannot dead-letter safely, whole round fails
+  // closed with fixed wording, original error never echoed.
+  const badHead = { nextRetryAt: null, payload: msg(1),
+    get id() { throw new Error('pasted-secret'); } };
+  const queue2 = { size: 1, peek: () => badHead,
+    ack: () => { throw new Error('must not ack'); },
+    drop: () => { throw new Error('must not drop'); },
+    recordFailure: () => { throw new Error('must not record'); } };
+  await assert.rejects(flushQueue(queue2, recorder('all')),
+    (e) => e instanceof TypeError &&
+      e.message === 'flushQueue: queue head unreadable' &&
+      !e.message.includes('pasted-secret'));
+});
+
+test('G42 AckTracker ctl/d snapshot: flipping ctl and envelope read once', async () => {
+  const ackId = c.randomUUID(), evilId = c.randomUUID();
+  const ctlCounts = {}, dCounts = {};
+  const ctl = {};
+  for (const [field, first, rest] of [
+      ['kind', 'ack', 'read'], ['id', ackId, evilId], ['from', 'b', 'evil']]) {
+    ctlCounts[field] = 0;
+    Object.defineProperty(ctl, field, { enumerable: true,
+      get() { ctlCounts[field]++;
+        return ctlCounts[field] === 1 ? first : rest; } });
+  }
+  let ctlEnv = null, ctlCalls = 0;
+  const tracker = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    extraControl: (env) => { ctlCalls++; ctlEnv = env; return ctl; } });
+  // extraControl reference itself flips to a throwing getter after
+  // the first read; handle must use the one snapshot reference.
+  let refReads = 0;
+  const realControl = tracker.extraControl;
+  Object.defineProperty(tracker, 'extraControl', { configurable: true,
+    get() { refReads++;
+      if (refReads > 1) throw new Error('pasted-secret');
+      return realControl; } });
+  const d = {};
+  for (const [field, first, rest] of [
+      ['from', 'b', 'evil'], ['text', 'payload={}', 'payload=evil'],
+      ['id', c.randomUUID(), evilId],
+      ['ts', new Date().toISOString(), 'not-a-date'],
+      ['attempt', 0, 99]]) {
+    dCounts[field] = 0;
+    Object.defineProperty(d, field, { enumerable: true,
+      get() { dCounts[field]++;
+        return dCounts[field] === 1 ? first : rest; } });
+  }
+  const waiting = tracker.waitAck(ackId, 1000);
+  assert.equal(tracker.handle(d), true, 'snapshot ack consumed');
+  assert.equal(await waiting, true, 'waiter resolved by snapshot id');
+  assert.equal(refReads, 1, 'extraControl reference read once');
+  assert.equal(ctlCalls, 1);
+  assert.deepEqual(ctlCounts, { kind: 1, id: 1, from: 1 });
+  assert.deepEqual(dCounts, { from: 1, text: 1, id: 1, ts: 1, attempt: 1 });
+  assert.equal(ctlEnv.from, 'b', 'extraControl sees the plain snapshot');
+  assert.equal(ctlEnv.text, 'payload={}');
+  // Unreadable ctl field: malformed control, falls through, no echo.
+  const bad = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    extraControl: () => ({ kind: 'ack',
+      get id() { throw new Error('pasted-secret'); }, from: 'b' }) });
+  assert.equal(bad.handle({ from: 'b', id: c.randomUUID(),
+    ts: new Date().toISOString(), text: 'payload={}' }), false);
+  assert.equal(bad.early.size, 0);
+});
+
+test('G42 env/enqueue snapshot: present-but-invalid never downgrades, zero disk on reject', () => {
+  for (const badEnv of [null, 42, 'x', []])
+    assert.throws(() => queueFileFromEnv(badEnv, '/x/keys'),
+      (e) => e instanceof TypeError && /env must be an object/.test(e.message));
+  assert.throws(() => openQueue(null, keysDir), TypeError);
+  for (const badFile of ['', null, 42, {}, []])
+    assert.throws(
+      () => queueFileFromEnv({ MB_QUEUE_FILE: badFile }, '/x/keys'),
+      (e) => e instanceof TypeError &&
+        /MB_QUEUE_FILE must be a non-empty string/.test(e.message),
+      String(badFile));
+  assert.throws(() => openQueue({ MB_QUEUE_FILE: '' }, keysDir), TypeError);
+  // MB_QUEUE_FILE getter: read once, first value wins; throwing
+  // getter is a fixed TypeError, original error never echoed.
+  let reads = 0;
+  const flipEnv = { get MB_QUEUE_FILE() {
+    reads++; return reads === 1 ? '/y/first.json' : '/y/evil.json'; } };
+  assert.equal(queueFileFromEnv(flipEnv, '/x/keys'), '/y/first.json');
+  assert.equal(reads, 1);
+  assert.throws(() => queueFileFromEnv(
+    { get MB_QUEUE_FILE() { throw new Error('pasted-secret'); } },
+    '/x/keys'),
+    (e) => e instanceof TypeError &&
+      /MB_QUEUE_FILE unreadable/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+  // enqueueMessage: snapshot pre-validated, flipping getters read
+  // once and the snapshot is what lands on disk.
+  const q = makeQueue();
+  const id = c.randomUUID();
+  const counts = {};
+  const flipMsg = {};
+  for (const [field, first, rest] of [
+      ['id', id, c.randomUUID()], ['from', 'a', 'evil'],
+      ['to', 'b', 'evil'], ['text', 'payload={"n":1}', 'plaintext']]) {
+    counts[field] = 0;
+    Object.defineProperty(flipMsg, field, { enumerable: true,
+      get() { counts[field]++;
+        return counts[field] === 1 ? first : rest; } });
+  }
+  enqueueMessage(q, flipMsg);
+  assert.deepEqual(counts, { id: 1, from: 1, to: 1, text: 1 });
+  assert.equal(q.peek().id, id);
+  assert.deepEqual(q.peek().payload,
+    { from: 'a', to: 'b', text: 'payload={"n":1}' });
+  // Invalid/unreadable messages: fixed TypeError, zero disk write.
+  const q2 = makeQueue();
+  for (const badMsg of [
+      { id: c.randomUUID(), from: 'a', to: 'b', text: 'plaintext' },
+      { id: c.randomUUID(), from: '', to: 'b', text: 'payload={}' },
+      { id: c.randomUUID(), from: 'a', text: 'payload={}' },
+      { id: 42, from: 'a', to: 'b', text: 'payload={}' },
+      { id: '', from: 'a', to: 'b', text: 'payload={}' }])
+    assert.throws(() => enqueueMessage(q2, badMsg), TypeError);
+  assert.throws(() => enqueueMessage(q2, { id: c.randomUUID(),
+      from: 'a', to: 'b',
+      get text() { throw new Error('pasted-secret'); } }),
+    (e) => e instanceof TypeError && !e.message.includes('pasted-secret'));
+  assert.equal(q2.size, 0);
+  assert.ok(!fs.existsSync(q2.file), 'rejected enqueue writes nothing');
+});
+
 (async () => {
   let failed = 0;
   try {
