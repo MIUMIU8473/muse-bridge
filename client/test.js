@@ -1252,6 +1252,57 @@ test('G40 expect/opts validation: present must be legal, no skipping', () => {
 
 (async () => {
   let failed = 0;
+
+test('G47 dedup lock, ackFor bounds, sendWithRetry deadline/strict ack', async () => {
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-rel-g47-'));
+  try {
+    const file = path.join(dir2, 'dedup.json');
+    const d1 = new Dedup(100, { file });
+    assert.equal(d1.check('m1'), true);
+    assert.equal(fs.existsSync(file + '.lock'), false, 'lock released');
+    const d2 = new Dedup(100, { file });
+    assert.equal(d2.check('m1'), false, 'cross-instance recorded');
+    // Held lock: timeout records in memory, never blocks, lock kept.
+    fs.writeFileSync(file + '.lock', 'other-token');
+    const lines = [];
+    const d3 = new Dedup(100, { file, lockTimeoutMs: 30,
+      log: (m) => lines.push(m) });
+    assert.equal(d3.check('m2'), true, 'delivery not blocked');
+    assert.equal(d3.seen.has('m2'), true, 'memory recorded');
+    assert.equal(fs.readFileSync(file + '.lock', 'utf8'), 'other-token',
+      'foreign lock not deleted');
+    assert.ok(lines.some((l) => l.includes('跨进程锁超时')), lines);
+    assert.equal(d3.has('m1'), true, 'has read-only under held lock');
+    fs.unlinkSync(file + '.lock');
+    // ackFor bounds + getter snapshot + self name
+    assert.throws(() => ackFor({ id: 'x'.repeat(513) }, 'b'), TypeError);
+    assert.throws(() => ackFor({ id: 'a\nb' }, 'b'), TypeError);
+    assert.throws(() => ackFor({ id: 'm1' }, 'bad/name'), TypeError);
+    let idReads = 0;
+    const msg = {};
+    Object.defineProperty(msg, 'id', {
+      get() { return ++idReads === 1 ? 'm1' : 'evil'; } });
+    assert.equal(ackFor(msg, 'b').ack_id, 'm1');
+    assert.equal(idReads, 1);
+    // truthy non-true ack never counts; deadline enforced here
+    const base = { from: 'a', text: 'x', retries: 0, timeoutMs: 20,
+      backoffMs: 0, publish: async () => {} };
+    assert.equal((await sendWithRetry({ ...base,
+      waitAck: async () => 'yes' })).acked, false);
+    const t0 = Date.now();
+    const r = await sendWithRetry({ ...base,
+      waitAck: () => new Promise((res) => setTimeout(() => res(true), 500)) });
+    assert.equal(r.acked, false, 'late ack past deadline not counted');
+    assert.ok(Date.now() - t0 < 400, 'deadline enforced, not waitAck-trusted');
+    // late reject absorbed (no unhandled rejection crash)
+    const r2 = await sendWithRetry({ ...base,
+      waitAck: () => new Promise((_, rej) =>
+        setTimeout(() => rej(new Error('late')), 30)) });
+    assert.equal(r2.acked, false);
+    await new Promise((res) => setTimeout(res, 60));
+  } finally { fs.rmSync(dir2, { recursive: true, force: true }); }
+});
+
   try {
     for (const [name, fn] of tests) {
       try {

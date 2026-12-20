@@ -729,8 +729,12 @@ check('G22 direct-call guards: types, guard, deep-copy returns', () => {
     /fingerprintCheck must be an object/);
   assert.throws(() => s.submit({ ...base, application: 'x' }),
     /invalid application linkage/);
+  // G47 snapshot: unknown fields are never read or stored, so a
+  // circular extra field is dropped, not a serializability error;
+  // a circular known field still fails its type check.
   const circ = { ...base }; circ.self = circ;
-  assert.throws(() => s.submit(circ), /JSON-serializable/);
+  assert.throws(() => s.submit({ ...base, note: circ }),
+    /invalid note|JSON-serializable/);
   assert.throws(() => s.submit({ ...base, note: 1n }),
     /invalid note|JSON-serializable/);
   // publicKeys + disagreeing fingerprint refused, not overridden.
@@ -780,6 +784,76 @@ check('G22 direct-call guards: types, guard, deep-copy returns', () => {
       !e.message.includes('PRIVATE KEY-----'));
   assert.throws(() => fingerprintOf([]), /needs ed25519/);
   assert.throws(() => fingerprintOf('x'), /needs ed25519/);
+});
+
+
+check('G47 stored records strictly validated at load, legacy optional ok', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-join-g47-'));
+  const file = path.join(dir, 'records.json');
+  const good = { id: 'join-abc123', candidateId: 'newmuse', room: 'muc-3',
+    fingerprint: 'a'.repeat(64), status: 'pending', tracks: ['apply'] };
+  // legacy minimal record (optional fields absent) loads
+  fs.writeFileSync(file, JSON.stringify({ records: [good] }));
+  assert.strictEqual(createJoinStore({ file }).pendingCount(), 1);
+  const bads = [
+    { ...good, status: 'approved\nok forged' },
+    { ...good, fingerprint: 'A'.repeat(64) },
+    { ...good, tracks: ['apply', 'apply'] },
+    { ...good, trackExpiresAt: { invite: null } },
+    { ...good, fingerprintCheck: { result: 'maybe' } },
+    { ...good, idempotencyKeys: 'x' },
+    { ...good, attempt: 0 },
+    { ...good, transitions: [{ from: null, to: 'bogus' }] },
+  ];
+  for (const bad of bads) {
+    fs.writeFileSync(file, JSON.stringify({ records: [bad] }));
+    assert.throws(() => createJoinStore({ file }),
+      (e) => /valid records/.test(e.message) &&
+        !e.message.includes('forged') && !e.message.includes('bogus'),
+      JSON.stringify(bad));
+    assert.strictEqual(fs.readFileSync(file, 'utf8'),
+      JSON.stringify({ records: [bad] }), 'file untouched');
+  }
+  // duplicate ids refused
+  fs.writeFileSync(file, JSON.stringify({ records: [good, good] }));
+  assert.throws(() => createJoinStore({ file }), /valid records/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G47 guard snapshot + getter snapshot, PEM cap', () => {
+  const s = createJoinStore();
+  const fp = 'b'.repeat(64);
+  const base = { track: 'invite', candidateId: 'g47', room: 'muc-3',
+    expiresAt: null, fingerprint: fp };
+  const { record } = s.submit(base);
+  // guard mutating its snapshot cannot touch live records
+  s.submit({ ...base, candidateId: 'g47b' }, new Date(), {
+    guard: (records) => {
+      records[0].status = 'approved';
+      records.length = 0;
+    } });
+  assert.strictEqual(s.get(record.id).status, 'pending');
+  assert.strictEqual(s.list().length, 2);
+  // throwing getter: fixed wording, no echo, nothing landed
+  const evil = { ...base, candidateId: 'g47c' };
+  Object.defineProperty(evil, 'room', {
+    get() { throw new Error('SECRETGETTER'); } });
+  assert.throws(() => s.submit(evil),
+    (e) => /unreadable/.test(e.message) &&
+      !e.message.includes('SECRETGETTER'));
+  assert.strictEqual(s.list().length, 2);
+  // flipping getter: first read wins
+  let reads = 0;
+  const flip = { ...base };
+  Object.defineProperty(flip, 'candidateId', {
+    get() { return ++reads === 1 ? 'g47d' : 'g47evil'; } });
+  const r = s.submit(flip);
+  assert.strictEqual(r.record.candidateId, 'g47d');
+  assert.strictEqual(reads, 1);
+  // oversized PEM refused
+  assert.throws(() => fingerprintOf(
+    { ...keys, ed25519: keys.ed25519 + 'x'.repeat(5000) }),
+    /needs ed25519/);
 });
 
 console.log(`join-test: ${passed} passed`);

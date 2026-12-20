@@ -39,6 +39,10 @@ const MAX_TRANSITIONS = 100;
 // Invite/apply deadline window cap, aligned with register's
 // application window (single source; register imports this).
 const MAX_EXPIRES_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+// G47: persisted-record file cap + status enum for load validation.
+const MAX_JOIN_FILE_BYTES = 16 * 1024 * 1024;
+const STATUSES = ['pending', 'approved', 'rejected', 'joined'];
+const MAX_PEM_LEN = 4096; // SPKI PEMs are ~120 chars; generous cap
 
 // A lock that cannot be unlinked wedges the store; ENOENT means it is
 // already gone, anything else warns with path + error code only.
@@ -52,11 +56,26 @@ const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
 // Direct-call guards (G22): malformed types fail loud, never coerce
 // or silently fall back (a string opts becoming an in-memory store,
 // a non-function guard being ignored, numeric ids passing NAME_RE).
-function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
-function checkOpts(v, label) {
-  if (v !== undefined && v !== null && !isObj(v))
-    throw new Error(label + ' opts must be an object');
-  return v || {};
+function isObj(v) {
+  try { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  catch { return false; } // revoked proxy
+}
+// G47: every input field is safe-read exactly once into a plain
+// snapshot; a throwing getter is a fixed error naming the surface
+// only, and the validated snapshot is the value used (a flipping
+// getter cannot redirect candidate/room/fingerprint/guard).
+function snapshot(obj, fields, label) {
+  if (!isObj(obj)) throw new Error(label + ' must be an object');
+  const out = {};
+  for (const f of fields) {
+    try { out[f] = obj[f]; }
+    catch { throw new Error(label + ' unreadable'); }
+  }
+  return out;
+}
+function checkOpts(v, label, fields) {
+  if (v === undefined || v === null) return {};
+  return snapshot(v, fields || [], label + ' opts');
 }
 function checkNow(v, label) {
   if (v !== undefined && v !== null &&
@@ -73,18 +92,21 @@ function cloneResult(r) { return { ...r, record: cloneRecord(r.record) }; }
 // (cli/mb.js) derives it through this same function so the value an
 // owner compares out of band can never differ from the record's.
 function fingerprintOf(publicKeys) {
-  if (!isObj(publicKeys) || typeof publicKeys.ed25519 !== 'string' ||
-      typeof publicKeys.x25519 !== 'string')
+  if (!isObj(publicKeys))
+    throw new Error('join fingerprint needs ed25519 + x25519 public keys');
+  const pk = snapshot(publicKeys, ['ed25519', 'x25519'],
+    'join fingerprint publicKeys');
+  if (typeof pk.ed25519 !== 'string' || typeof pk.x25519 !== 'string' ||
+      pk.ed25519.length > MAX_PEM_LEN || pk.x25519.length > MAX_PEM_LEN)
     throw new Error('join fingerprint needs ed25519 + x25519 public keys');
   // A private PEM would derive its public half via createPublicKey;
   // refuse private material outright, never echo it.
-  if (/PRIVATE KEY/.test(publicKeys.ed25519) ||
-      /PRIVATE KEY/.test(publicKeys.x25519))
+  if (/PRIVATE KEY/.test(pk.ed25519) || /PRIVATE KEY/.test(pk.x25519))
     throw new Error('join fingerprint needs public keys, not private keys');
   const hash = crypto.createHash('sha256');
   hash.update(FINGERPRINT_DOMAIN + '\0');
-  for (const [type, pem] of [['ed25519', publicKeys.ed25519],
-                             ['x25519', publicKeys.x25519]]) {
+  for (const [type, pem] of [['ed25519', pk.ed25519],
+                             ['x25519', pk.x25519]]) {
     let key;
     try { key = crypto.createPublicKey(pem); }
     catch (e) { throw new Error('invalid ' + type + ' public key'); }
@@ -99,12 +121,17 @@ function fingerprintOf(publicKeys) {
 }
 
 function normalizeFingerprintCheck(input, fingerprint, nowIso) {
-  if (!isObj(input)) throw new Error('fingerprint check input must be an object');
-  if (input.fingerprintCheck !== undefined &&
-      input.fingerprintCheck !== null && !isObj(input.fingerprintCheck))
+  const inp = snapshot(input, ['fingerprintCheck', 'expectedFingerprint'],
+    'fingerprint check input');
+  if (inp.fingerprintCheck !== undefined &&
+      inp.fingerprintCheck !== null && !isObj(inp.fingerprintCheck))
     throw new Error('fingerprintCheck must be an object');
-  const c = input.fingerprintCheck || {};
-  let expected = c.expectedFingerprint || input.expectedFingerprint || null;
+  const c = inp.fingerprintCheck
+    ? snapshot(inp.fingerprintCheck,
+        ['expectedFingerprint', 'result', 'checkedBy', 'checkedAt'],
+        'fingerprintCheck')
+    : {};
+  let expected = c.expectedFingerprint || inp.expectedFingerprint || null;
   if (expected !== null && typeof expected !== 'string')
     throw new Error('invalid expectedFingerprint');
   if (expected) {
@@ -141,8 +168,24 @@ function normalizeFingerprintCheck(input, fingerprint, nowIso) {
 }
 
 function validateSubmit(input, nowIso) {
-  if (!isObj(input)) throw new Error('join submit input must be an object');
-  const o = input;
+  const o = snapshot(input,
+    ['track', 'candidateId', 'room', 'invitedBy', 'note', 'expiresAt',
+     'fingerprint', 'publicKeys', 'fingerprintCheck',
+     'expectedFingerprint', 'idempotencyKey', 'application'],
+    'join submit input');
+  if (o.publicKeys !== undefined && o.publicKeys !== null)
+    o.publicKeys = snapshot(o.publicKeys, ['ed25519', 'x25519'],
+      'join submit publicKeys');
+  if (o.fingerprintCheck !== undefined && o.fingerprintCheck !== null &&
+      isObj(o.fingerprintCheck))
+    o.fingerprintCheck = snapshot(o.fingerprintCheck,
+      ['expectedFingerprint', 'result', 'checkedBy', 'checkedAt'],
+      'fingerprintCheck');
+  if (o.application !== undefined && o.application !== null &&
+      isObj(o.application))
+    o.application = snapshot(o.application,
+      ['carrier', 'packageHash', 'nonce', 'issueRef'],
+      'join submit application');
   const track = o.track === 'self' ? 'apply' : o.track;
   if (!TRACKS.includes(track))
     throw new Error('join track must be invite|apply');
@@ -244,11 +287,116 @@ function validateSubmit(input, nowIso) {
            expiresAt };
 }
 
+// G47 persisted-record validation: a hand-edited/corrupt record
+// file must fail loud at load with fixed wording (status and other
+// field values never echoed, file left untouched), not fake-green
+// into decide()/submit() where a forged status or duplicate id
+// could flip an owner decision. Legacy records may omit optional
+// fields; present-but-wrong-typed optional fields are refused.
+function validStoredRecord(r) {
+  if (!isObj(r)) return false;
+  const name = (v) => typeof v === 'string' && NAME_RE.test(v);
+  const iso = (v) => typeof v === 'string' &&
+    Number.isFinite(Date.parse(v));
+  const optIso = (v) => v === undefined || v === null || iso(v);
+  const optStr = (v, max) => v === undefined || v === null ||
+    (typeof v === 'string' && v.length <= max);
+  if (!(typeof r.id === 'string' &&
+        /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(r.id))) return false;
+  if (!name(r.candidateId) || !name(r.room)) return false;
+  if (!(typeof r.fingerprint === 'string' &&
+        /^[0-9a-f]{64}$/.test(r.fingerprint))) return false;
+  if (!STATUSES.includes(r.status)) return false;
+  if (!Array.isArray(r.tracks) || r.tracks.length < 1 ||
+      r.tracks.length > TRACKS.length ||
+      new Set(r.tracks).size !== r.tracks.length ||
+      !r.tracks.every((t) => TRACKS.includes(t))) return false;
+  if (!(r.invitedBy === undefined || r.invitedBy === null ||
+        name(r.invitedBy))) return false;
+  if (!optStr(r.note, 1000) || !optStr(r.decidedBy, 64) ||
+      !optStr(r.decisionNote, 1000)) return false;
+  if (!optIso(r.createdAt) || !optIso(r.updatedAt) ||
+      !optIso(r.expiresAt) || !optIso(r.decidedAt)) return false;
+  if (r.trackExpiresAt !== undefined && r.trackExpiresAt !== null) {
+    if (!isObj(r.trackExpiresAt)) return false;
+    for (const [k, v] of Object.entries(r.trackExpiresAt))
+      if (!r.tracks.includes(k) || !(v === null || iso(v))) return false;
+  }
+  if (r.fingerprintCheck !== undefined && r.fingerprintCheck !== null) {
+    const c = r.fingerprintCheck;
+    if (!isObj(c) || !CHECK_RESULTS.includes(c.result)) return false;
+    if (!(c.expectedFingerprint === undefined ||
+          c.expectedFingerprint === null ||
+          (typeof c.expectedFingerprint === 'string' &&
+           /^[0-9a-f]{64}$/.test(c.expectedFingerprint)))) return false;
+    if (!optStr(c.checkedBy, 64) || !optIso(c.checkedAt)) return false;
+  }
+  if (!(r.fingerprintCheckAtDecision === undefined ||
+        r.fingerprintCheckAtDecision === null ||
+        CHECK_RESULTS.includes(r.fingerprintCheckAtDecision)))
+    return false;
+  if (r.fingerprintCheckOverride !== undefined &&
+      r.fingerprintCheckOverride !== null) {
+    const ov = r.fingerprintCheckOverride;
+    if (!isObj(ov) || !optStr(ov.by, 64) || !optIso(ov.at) ||
+        !optStr(ov.reason, 1000)) return false;
+  }
+  const keyArr = (v, max, itemOk) => v === undefined ||
+    (Array.isArray(v) && v.length <= max && v.every(itemOk));
+  if (!keyArr(r.idempotencyKeys, MAX_IDEMPOTENCY_KEYS,
+        (k) => typeof k === 'string' && !!k && k.length <= 128))
+    return false;
+  if (!optStr(r.idempotencyKey, 128)) return false;
+  if (!keyArr(r.transitions, MAX_TRANSITIONS + 100, (t) => isObj(t) &&
+        (t.from === null || t.from === undefined ||
+         STATUSES.includes(t.from)) &&
+        STATUSES.includes(t.to) && optIso(t.at) &&
+        optStr(t.by, 64) && optStr(t.reason, 1000))) return false;
+  if (!(r.attempt === undefined ||
+        (Number.isSafeInteger(r.attempt) && r.attempt >= 1)))
+    return false;
+  if (!(r.previousRecordId === undefined ||
+        r.previousRecordId === null ||
+        (typeof r.previousRecordId === 'string' &&
+         /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(r.previousRecordId))))
+    return false;
+  if (!(r.decisionReasonCode === undefined ||
+        r.decisionReasonCode === null ||
+        (typeof r.decisionReasonCode === 'string' &&
+         /^[a-z][a-z0-9_]{0,63}$/.test(r.decisionReasonCode))))
+    return false;
+  if (!(r.decisionContext === undefined ||
+        ['production', 'rehearsal'].includes(r.decisionContext)))
+    return false;
+  if (r.application !== undefined && r.application !== null) {
+    const a = r.application;
+    if (!isObj(a) ||
+        !(typeof a.carrier === 'string' &&
+          /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(a.carrier)) ||
+        !(typeof a.packageHash === 'string' &&
+          /^[0-9a-f]{64}$/.test(a.packageHash)) ||
+        !(a.issueRef === undefined || a.issueRef === null ||
+          (typeof a.issueRef === 'string' && a.issueRef.length <= 200 &&
+           !/[\u0000-\u001f\u007f]/.test(a.issueRef)))) return false;
+    if (!keyArr(a.nonces, MAX_NONCES,
+          (n) => typeof n === 'string' &&
+            /^[A-Za-z0-9_-]{16,64}$/.test(n))) return false;
+    if (!keyArr(a.history, 50, (h) => isObj(h) &&
+          optStr(h.carrier, 32) &&
+          (h.packageHash === undefined ||
+           (typeof h.packageHash === 'string' &&
+            /^[0-9a-f]{64}$/.test(h.packageHash))) &&
+          optStr(h.issueRef, 200) && optIso(h.replacedAt))) return false;
+  }
+  return true;
+}
+
 // In-memory core; pass {file} to persist (0600, atomic rename) so the
 // desktop owner client, phone web shell export and chat-side tooling
 // all read/write the same single record file.
 function createJoinStore(opts) {
-  const o = checkOpts(opts, 'createJoinStore');
+  const o = opts === undefined || opts === null ? {}
+    : snapshot(opts, ['file'], 'createJoinStore opts');
   if (o.file !== undefined && o.file !== null &&
       (typeof o.file !== 'string' || !o.file))
     throw new Error('join store file must be a non-empty string');
@@ -257,12 +405,21 @@ function createJoinStore(opts) {
   function load() {
     if (!file) return; // in-memory store: records are the state
     if (!fs.existsSync(file)) { records = []; return; }
+    if (fs.statSync(file).size > MAX_JOIN_FILE_BYTES)
+      throw new Error('join records ' + file +
+        ' too large (file left untouched)');
     let parsed;
     try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (e) { throw new Error('cannot parse join records ' + file + ' (invalid JSON)'); }
-    if (!parsed || !Array.isArray(parsed.records) ||
-        parsed.records.some(r => !r || typeof r !== 'object' || Array.isArray(r)))
-      throw new Error('join records ' + file + ' must be {records:[...]} (file left untouched)');
+    catch (e) {
+      throw new Error('cannot parse join records ' + file + ' (invalid JSON)');
+    }
+    if (!isObj(parsed) || !Array.isArray(parsed.records) ||
+        parsed.records.length > MAX_RECORDS ||
+        !parsed.records.every(validStoredRecord) ||
+        new Set(parsed.records.map((r) => r.id)).size !==
+          parsed.records.length)
+      throw new Error('join records ' + file +
+        ' must be {records:[...]} with valid records (file left untouched)');
     records = parsed.records;
   }
   load();
@@ -417,7 +574,7 @@ function createJoinStore(opts) {
     }
   }
   function submit(input, now, opts) {
-    const so = checkOpts(opts, 'submit');
+    const so = checkOpts(opts, 'submit', ['guard']);
     if (so.guard !== undefined && so.guard !== null &&
         typeof so.guard !== 'function')
       throw new Error('submit guard must be a function');
@@ -427,7 +584,10 @@ function createJoinStore(opts) {
     // nonce replay there), closing the validate-then-submit TOCTOU
     // window where a same-id different-key record could land between
     // the caller's snapshot check and this submit.
-    if (typeof so.guard === 'function') so.guard(records);
+    // G47: guard sees a deep-copy snapshot, never live records --
+    // a guard must not mutate store state or bypass decide().
+    if (typeof so.guard === 'function')
+      so.guard(records.map(cloneRecord));
     const ts = now.toISOString();
     const v = validateSubmit(input, ts);
     // Idempotent replay: the same key returns the original record in
@@ -622,11 +782,14 @@ function createJoinStore(opts) {
   // decision is idempotent; flipping a final decision is refused so
   // two surfaces can never silently overwrite each other.
   function decide(id, decision, opts2) {
-    const d = checkOpts(opts2, 'decide');
+    const d = checkOpts(opts2, 'decide',
+      ['note', 'override', 'decidedBy', 'context', 'now', 'reasonCode']);
     if (d.note !== undefined && d.note !== null && typeof d.note !== 'string')
       throw new Error('decision note must be a string');
     if (d.override !== undefined && d.override !== null && !isObj(d.override))
       throw new Error('fingerprint override must be an object');
+    if (d.override) d.override = snapshot(d.override, ['by', 'reason'],
+      'fingerprint override');
     if (!['approved', 'rejected'].includes(decision))
       throw new Error('decision must be approved|rejected');
     if ((d.decidedBy || 'owner') !== 'owner')
@@ -708,7 +871,7 @@ function createJoinStore(opts) {
   // updated / rotation done by the caller). Idempotent; pending or
   // rejected records can never jump straight to joined.
   function markJoined(id, opts2) {
-    const d = checkOpts(opts2, 'markJoined');
+    const d = checkOpts(opts2, 'markJoined', ['by', 'note', 'now']);
     if (d.by !== undefined && d.by !== null && typeof d.by !== 'string')
       throw new Error('markJoined by must be a string');
     if (d.note !== undefined && d.note !== null && typeof d.note !== 'string')
@@ -727,7 +890,7 @@ function createJoinStore(opts) {
   // Post-hoc fingerprint check (e.g. after an unchecked approval):
   // appends to transitions, never rewrites the at-decision snapshot.
   function recordFingerprintCheck(id, input, opts2) {
-    const d = checkOpts(opts2, 'recordFingerprintCheck');
+    const d = checkOpts(opts2, 'recordFingerprintCheck', ['now']);
     const record = records.find((r) => r.id === id);
     if (!record) throw new Error('unknown join request id');
     const ts = checkNow(d.now, 'recordFingerprintCheck').toISOString();
@@ -744,12 +907,12 @@ function createJoinStore(opts) {
     // Returned records are deep copies: mutating one must never
     // rewrite store state or bypass terminal-decision irreversibility.
     submit: (input, now, opts) => {
-      const so = checkOpts(opts, 'submit');
+      const so = checkOpts(opts, 'submit', ['guard']);
       if (so.guard !== undefined && so.guard !== null &&
           typeof so.guard !== 'function')
         throw new Error('submit guard must be a function');
       checkNow(now, 'submit');
-      return cloneResult(withLock(() => submit(input, now, opts)));
+      return cloneResult(withLock(() => submit(input, now, so)));
     },
     decide: (id, decision, o2) =>
       cloneResult(withLock(() => decide(id, decision, o2))),

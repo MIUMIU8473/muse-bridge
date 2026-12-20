@@ -66,6 +66,15 @@ class Dedup{
     // name is random per save, so keying on the message would never
     // throttle, and logging only this.file leaves the tmp unfindable.
     this._log=log;this._unlinkWarnedCode=null;
+    // G47 cross-process check lock bounds (fall back, never throw).
+    const rawLockTimeout=opt(opts,'lockTimeoutMs');
+    this.lockTimeoutMs=Number.isFinite(rawLockTimeout)&&rawLockTimeout>=0
+      ?Math.min(rawLockTimeout,10000):2000;
+    const rawLockStale=opt(opts,'lockStaleMs');
+    this.lockStaleMs=Number.isFinite(rawLockStale)&&rawLockStale>0
+      ?Math.min(rawLockStale,300000):10000;
+    this._lockWarnLog=makeSameErrorLogger(
+      '警告：Dedup 跨进程锁超时，本次只记内存不落盘 ('+this.file+')：',log);
     this.seen=new Map();this._load();
   }
   _prune(){
@@ -123,24 +132,88 @@ class Dedup{
             this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}
       this._saveErrorLog(e);/* best-effort; delivery must not block */}
   }
+  // G47: check-and-record is atomic across processes: load, test,
+  // record and save all run inside a lockfile, so two listeners
+  // cannot both judge the same id new. The lock carries a random
+  // token and release only unlinks a lock still holding our token
+  // (a stolen/replaced lock is never deleted). Lock timeout or
+  // lock errors never block delivery: record in memory only and
+  // warn fixed wording. has() stays read-only and lock-free.
+  _acquireLock(){
+    const lock=this.file+'.lock';
+    const token=crypto.randomBytes(12).toString('hex');
+    try{fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});}
+    catch(e){return null;}
+    const deadline=Date.now()+this.lockTimeoutMs;
+    for(;;){
+      try{
+        const fd=fs.openSync(lock,'wx',0o600);
+        try{fs.writeSync(fd,token);}
+        catch(e){try{fs.closeSync(fd);}catch{}
+          try{fs.unlinkSync(lock);}catch{} return null;}
+        try{fs.closeSync(fd);}catch{}
+        return {lock,token};
+      }catch(e){
+        if(errCode(e)!=='EEXIST')return null;
+        let stale=false;
+        try{stale=Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs;}
+        catch(e2){if(errCode(e2)==='ENOENT')continue;return null;}
+        if(stale){
+          try{fs.unlinkSync(lock);continue;}catch{/* wait below */}
+        }
+        if(Date.now()>=deadline)return null;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5);
+      }
+    }
+  }
+  _releaseLock(held){
+    if(!held)return;
+    try{
+      if(fs.readFileSync(held.lock,'utf8')===held.token)
+        fs.unlinkSync(held.lock);
+    }catch(e){/* already gone or replaced: never force */}
+  }
   // G24: illegal id (non-string/empty/>512) is never recorded;
   // has=false, check=true (deliver, do not suppress), never throw.
   has(id){ if(!validDedupId(id)) return false;
     this._load(); return this.seen.has(id); }
   check(id){ if(!validDedupId(id)) return true;
-    this._load(); if(this.seen.has(id)) return false;
-    this.seen.set(id,this.now()); this._prune(); this._save();
-    return true; }
+    if(!this.file){
+      if(this.seen.has(id))return false;
+      this.seen.set(id,this.now());this._prune();return true;
+    }
+    const held=this._acquireLock();
+    if(!held){
+      this._load();
+      if(this.seen.has(id))return false;
+      this.seen.set(id,this.now());this._prune();
+      this._lockWarnLog(new Error('dedup lock timeout'));
+      return true;
+    }
+    try{
+      this._load(); if(this.seen.has(id)) return false;
+      this.seen.set(id,this.now()); this._prune(); this._save();
+      this._lockWarnLog.reset();
+      return true;
+    }finally{this._releaseLock(held);} }
 }
 function ackFor(msg,self){
   // G24: align with readFor strictness; malformed msg/id/self
   // throws explicitly, never echoes the offending value.
-  if(!msg||typeof msg!=='object'||Array.isArray(msg)||
-     typeof msg.id!=='string'||!msg.id)
+  // G47: msg.id read exactly once via safe-read (throwing/flipping
+  // getter = fixed TypeError), id bounded like dedup ids (<=512,
+  // no control chars), self must be a valid member name.
+  let isMsg=false;
+  try{isMsg=!!msg&&typeof msg==='object'&&!Array.isArray(msg);}catch{}
+  if(!isMsg)throw new TypeError('ack needs the original message id');
+  let id;
+  try{id=msg.id;}catch{throw new TypeError('ack message id unreadable');}
+  if(typeof id!=='string'||!id||id.length>512||
+     /[\u0000-\u001f\u007f]/.test(id))
     throw new TypeError('ack needs the original message id');
-  if(typeof self!=='string'||!self)
-    throw new TypeError('ack needs a self name');
-  return {from:self,type:'ack',ack_id:msg.id,ts:new Date().toISOString()}}
+  try{require('./crypto').checkName(self);}
+  catch{throw new TypeError('ack needs a self name');}
+  return {from:self,type:'ack',ack_id:id,ts:new Date().toISOString()}}
 const {readFor}=require('./read'); // §5.1 read receipt, next to ackFor
 // publish(payloadObj) -> Promise; waitAck(id,timeoutMs) -> Promise<boolean>
 // id: reuse a caller-supplied message id (offline-queue flush rounds
@@ -185,9 +258,19 @@ async function sendWithRetry(opts){
     // G24: waitAck reject/throw counts as not-acked and retries
     // with the same id, like a publish failure; exhausting
     // retries returns acked:false instead of throwing.
-    let acked=false;
-    try{ acked=await waitAck(id,timeoutMs); }catch{ acked=false; }
-    if(acked) return {id,attempts:attempt+1,acked:true};
+    // G47: deadline is enforced here, not trusted to waitAck: race
+    // it against timeoutMs, clear the timer, absorb a late reject
+    // (no unhandled rejection), and only ===true counts as acked
+    // (a truthy string/object must not fake delivery).
+    let acked=false,timer=null;
+    try{
+      const waitP=Promise.resolve().then(()=>waitAck(id,timeoutMs));
+      waitP.catch(()=>{});
+      acked=await Promise.race([waitP,
+        new Promise(r=>{timer=setTimeout(()=>r(false),timeoutMs);})]);
+    }catch{ acked=false; }
+    finally{ if(timer)clearTimeout(timer); }
+    if(acked===true) return {id,attempts:attempt+1,acked:true};
     if(attempt<retries) await new Promise(r=>setTimeout(r,Math.min(backoffMs*2**attempt,4000)));
   }
   return {id,attempts:retries+1,acked:false};
