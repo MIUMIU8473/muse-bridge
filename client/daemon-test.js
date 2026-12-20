@@ -14,7 +14,7 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   VISIBILITY_GATE_BYTES, createHealthPollGuard, publishWithTimeout,
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
-  armFirstLineTimeout,
+  armFirstLineTimeout, createIpcDecoder,
   releaseSupervisorLock } = require('./daemon');
 
 function genKeys(dir, name) {
@@ -223,6 +223,90 @@ const run = (args, env, input) => new Promise((resolve) => {
     passed++; console.log('ok - G50 IPC maxConnections + first-line timeout');
   }
 
+  // G55 IPC decoder + request settlement (async; counted like check()).
+  {
+    // Decoder: multi-byte sequences split at every byte boundary
+    // decode whole; a residual incomplete sequence is reported,
+    // a clean end is not.
+    const text = '中文跨chunk喇叭花';
+    const bytes = Buffer.from(text, 'utf8');
+    const dec = createIpcDecoder();
+    let joined = '';
+    for (const b of bytes) joined += dec.write(Buffer.from([b]));
+    assert.strictEqual(joined, text);
+    assert.strictEqual(dec.residual(), '');
+    const dec2 = createIpcDecoder();
+    assert.strictEqual(dec2.write(bytes.subarray(0, 2)), '');
+    assert.notStrictEqual(dec2.residual(), '',
+      'incomplete sequence is a residual, not silently dropped');
+    assert.strictEqual(dec2.residual(), '', 'residual reads once');
+    // Both ends use the shared decoder; no raw chunk concat left.
+    const daemonSrc = fs.readFileSync(
+      path.join(__dirname, 'daemon.js'), 'utf8');
+    assert.ok((daemonSrc.match(/createIpcDecoder\(\)/g) || [])
+      .length >= 3, 'decoder defined + client end + server end');
+    assert.ok(!/buf \+= chunk;/.test(daemonSrc),
+      'no buf += chunk at either IPC end');
+    passed++; console.log('ok - G55 IPC StringDecoder both ends');
+
+    // request(): split multi-byte response resolves exact; half
+    // line / residual utf-8 / immediate close reject at once
+    // with fixed wording, never hanging to the request timeout.
+    const net = require('net');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-g55-ipc-'));
+    const sockPath = path.join(dir, 'fake.sock');
+    let mode = 'split';
+    const server = net.createServer((sock) => {
+      sock.on('error', () => {});
+      sock.on('data', async () => {
+        if (mode === 'split') {
+          const line = Buffer.from(
+            JSON.stringify({ ok: true, text }) + '\n', 'utf8');
+          const cut = line.indexOf(0xe4) + 1; // inside 中
+          sock.write(line.subarray(0, cut));
+          await new Promise(r => setTimeout(r, 50));
+          sock.end(line.subarray(cut));
+        } else if (mode === 'half') {
+          sock.end('{"ok":tr');
+        } else if (mode === 'residual') {
+          sock.end(Buffer.concat([
+            Buffer.from('{"ok":true,"text":"'),
+            bytes.subarray(0, 2)]));
+        } else if (mode === 'close') {
+          sock.destroy();
+        } else if (mode === 'extra') {
+          sock.end(JSON.stringify({ ok: true }) + '\n{"garbage"');
+        }
+      });
+    });
+    await new Promise(r => server.listen(sockPath, r));
+    try {
+      const split = await request(sockPath, { cmd: 'ping' }, 30000);
+      assert.strictEqual(split.ok, true);
+      assert.strictEqual(split.text, text,
+        'split multi-byte response decodes exact');
+      for (const [m, message] of [
+          ['half', 'daemon closed before response'],
+          ['residual', 'daemon response incomplete utf-8'],
+          ['close', 'daemon closed before response']]) {
+        mode = m;
+        const t0 = Date.now();
+        await assert.rejects(request(sockPath, { cmd: 'ping' }, 30000),
+          (e) => e.message === message);
+        assert.ok(Date.now() - t0 < 5000,
+          m + ' rejects at close, not at timeout');
+      }
+      mode = 'extra';
+      assert.strictEqual(
+        (await request(sockPath, { cmd: 'ping' }, 30000)).ok, true,
+        'complete line settles once, trailing bytes ignored');
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    passed++; console.log('ok - G55 request close/end settles once, no hang');
+  }
+
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
       { autostart: false, group: false, rotate: null });
@@ -302,6 +386,58 @@ const run = (args, env, input) => new Promise((resolve) => {
       } finally { fs.writeSync = realWrite; }
       assert.ok(!fs.existsSync(lock), 'no pid-less lock left');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  check('G55 supervisor lock pid write: short writes loop, failure cleans', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-short-'));
+    const lock = path.join(dir, 'daemon-supervisor.lock');
+    const realWrite = fs.writeSync;
+    try {
+      // Short write then the rest: loop completes the whole pid.
+      let calls = 0;
+      fs.writeSync = (fd, buf, offset, length) => {
+        calls++;
+        return realWrite(fd, buf, offset, Math.min(1, length));
+      };
+      try { assert.strictEqual(acquireSupervisorLock(lock), true); }
+      finally { fs.writeSync = realWrite; }
+      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
+        String(process.pid), 'no truncated pid after short writes');
+      assert.ok(calls >= Math.min(2, String(process.pid).length),
+        'write looped: ' + calls);
+      releaseSupervisorLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      // Zero write: fixed failure, no truncated pid left behind.
+      fs.writeSync = () => 0;
+      try {
+        assert.throws(() => acquireSupervisorLock(lock),
+          /supervisor lock pid write incomplete/);
+      } finally { fs.writeSync = realWrite; }
+      assert.ok(!fs.existsSync(lock), 'zero write leaves no lock');
+      // Over-long return is not trusted either.
+      fs.writeSync = (fd, buf, offset, length) => length + 1;
+      try {
+        assert.throws(() => acquireSupervisorLock(lock),
+          /supervisor lock pid write incomplete/);
+      } finally { fs.writeSync = realWrite; }
+      assert.ok(!fs.existsSync(lock), 'over-long write leaves no lock');
+      // Short write then a real error: original error, lock cleaned
+      // whole (the partial pid must not survive as a holder).
+      let first = true;
+      fs.writeSync = (fd, buf, offset, length) => {
+        if (first) { first = false; return realWrite(fd, buf, offset, 1); }
+        throw Object.assign(new Error('simulated write failure'),
+          { code: 'EIO' });
+      };
+      try {
+        assert.throws(() => acquireSupervisorLock(lock),
+          /simulated write failure/);
+      } finally { fs.writeSync = realWrite; }
+      assert.ok(!fs.existsSync(lock), 'partial pid cleaned on failure');
+    } finally {
+      fs.writeSync = realWrite;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   check('supervisor lock unlink failure warns path+code, ENOENT silent', () => {
@@ -593,6 +729,39 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.strictEqual(catchAll.error, 'internal error (Error)');
       assert.ok(!JSON.stringify(catchAll).includes('pasted-secret'));
     });
+    // G55 server end: a send line whose multi-byte body is split
+    // across chunks queues whole; a half-close with a residual
+    // incomplete sequence (or a half line) gets a fixed error
+    // reply at once instead of silence until the first-line
+    // deadline, and the daemon stays up.
+    const sendLine = Buffer.from(JSON.stringify(
+      { cmd: 'send', body: '中文跨chunk' }) + '\n', 'utf8');
+    const cut = sendLine.indexOf(0xe4) + 1; // inside 中
+    const splitReply = await rawExchange(
+      [sendLine.subarray(0, cut), sendLine.subarray(cut)]);
+    const rawHalfClose = (data) => new Promise((resolve) => {
+      const c = net.connect(env.MB_DAEMON_SOCKET);
+      let out = '';
+      c.on('data', d => { out += d; });
+      c.on('error', () => resolve(out));
+      c.on('close', () => resolve(out));
+      c.on('connect', () => c.end(data));
+      setTimeout(() => { c.destroy(); resolve(out); }, 3000);
+    });
+    const residualReply = await rawHalfClose(Buffer.concat([
+      Buffer.from('{"cmd":"ping","x":"'),
+      Buffer.from('中', 'utf8').subarray(0, 2)]));
+    const halfReply = await rawHalfClose('{"cmd":"pin');
+    const pingAfterG55 = await request(
+      env.MB_DAEMON_SOCKET, { cmd: 'ping' }, 5000);
+    check('G55 IPC server decoder: split body queues, residual fixed error', () => {
+      assert.ok(splitReply.includes('"queued":true'), splitReply);
+      assert.ok(residualReply.includes('"error":"incomplete utf-8"'),
+        residualReply);
+      assert.ok(halfReply.includes('"error":"incomplete request"'),
+        halfReply);
+      assert.strictEqual(pingAfterG55.ok, true);
+    });
     const vis = await request(env.MB_DAEMON_SOCKET,
       { cmd: 'visibility', peer: 'miumiu', ownerVisible: true }, 15000);
     for (let i = 0; i < 30 &&
@@ -645,8 +814,9 @@ const run = (args, env, input) => new Promise((resolve) => {
         await new Promise(r => setTimeout(r, 100));
       const status3 = await request(env.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
       check('queue persists across daemon restart', () => {
-        // hello + IPC once-only send + queued visibility-change event
-        assert.strictEqual(status3.queueRemaining, 3);
+        // hello + IPC once-only send + G55 split-chunk send +
+        // queued visibility-change event
+        assert.strictEqual(status3.queueRemaining, 4);
         const q = fs.readFileSync(path.join(root, 'outbox-queue.json'), 'utf8');
         assert.ok(q.includes('payload=') && !q.includes('hello daemon'));
       });
@@ -982,15 +1152,44 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(badExited.code, 0, badErr);
     assert.ok(!fs.existsSync(badEnv.MB_SUPERVISOR_LOCK));
   });
-  // Watchdog: broker unreachable AND recovery attempts frozen
-  // (reconnect unit stretched so no attempt ever fires) — the
-  // supervisor must restart the alive-but-stuck daemon, record it
-  // as a watchdog restart, and NOT count it toward crash-loop.
+  // Watchdog: recovery attempts truly frozen — a silent fake
+  // mqtt client never emits connect/close/offline/error, so no
+  // reconnect is ever scheduled and no attempt ever stamps,
+  // while IPC health keeps answering. (G55: the old injection
+  // stretched the reconnect unit to 60000 so no attempt fired —
+  // that decoupled the stale bound from the ladder the daemon
+  // rides, and is exactly the legal long-outage shape the
+  // derived bound now protects; unit stays 50 here, so the
+  // effective bound is max(1000, 30*50*1.2+10000)=11800 and the
+  // kill must wait for it, past watchdogMs=2500.) The
+  // supervisor must restart the alive-but-stuck daemon, record
+  // it as a watchdog restart, and NOT count it toward crash-loop.
+  const wdFakeMqtt = path.join(root2, 'wd-fake-mqtt.js');
+  fs.writeFileSync(wdFakeMqtt, `
+    const Module = require('module');
+    const { EventEmitter } = require('events');
+    const orig = Module._load;
+    class Silent extends EventEmitter {
+      constructor(opts) { super(); this.options = opts; }
+      subscribe(t, o, cb) { if (typeof o === 'function') cb = o;
+        cb && cb(null, [{ topic: t, qos: 1 }]); }
+      unsubscribe(t, cb) { cb && cb(null); }
+      publish(t, p, o, cb) { if (typeof o === 'function') cb = o;
+        cb && cb(null); }
+      end() {} reconnect() {}
+    }
+    Module._load = function (req, ...a) {
+      if (req === 'mqtt') return { connect: (url, opts) =>
+        new Silent(opts) };
+      return orig.call(this, req, ...a);
+    };
+  `);
   const wdEnv = { ...senv,
+    NODE_OPTIONS: '--require ' + wdFakeMqtt,
     MB_DAEMON_SOCKET: path.join(root2, 'wd.sock'),
     MB_QUEUE_FILE: path.join(root2, 'wd-queue.json'),
     MB_DEDUP_FILE: path.join(root2, 'wd-dedup.json'),
-    MB_BROKER_RECONNECT_UNIT_MS: '60000',
+    MB_BROKER_RECONNECT_UNIT_MS: '50',
     MB_SUPERVISOR_WATCHDOG_MS: '2500',
     MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '1000',
     MB_SUPERVISOR_HEALTH_POLL_MS: '100',
@@ -1006,12 +1205,22 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(await waitFor(() => daemonRunning(wdEnv.MB_DAEMON_SOCKET)),
       'watchdog-test daemon up: ' + wdErr);
     const wdFirstPid = wdState().childPid;
+    // Past watchdogMs (2500) but inside the derived attempt-stale
+    // bound (11800): the first child must NOT be killed yet.
+    await new Promise(r => setTimeout(r, 4000));
+    check('G55 watchdog waits for derived attempt-stale bound', () => {
+      const st = wdState();
+      assert.strictEqual(st.childPid, wdFirstPid, wdErr);
+      assert.strictEqual(st.watchdogRestarts, 0);
+      assert.strictEqual(st.config.brokerReconnectUnitMs, 50);
+      assert.strictEqual(st.config.watchdogAttemptStaleMs, 11800);
+    });
     assert.ok(await waitFor(() => {
       try { const st = wdState();
         return st.watchdogRestarts >= 1 && st.childPid &&
           st.childPid !== wdFirstPid; }
       catch (e) { return false; }
-    }, 12000), 'watchdog restarts stuck daemon: ' + wdErr);
+    }, 20000), 'watchdog restarts stuck daemon: ' + wdErr);
     check('watchdog restart recorded, not crash-loop', () => {
       const st = wdState();
       assert.ok(st.watchdogRestarts >= 1);

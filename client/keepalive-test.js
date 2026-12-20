@@ -4,6 +4,7 @@
 const assert = require('assert');
 const { supervisorConfigFromEnv, restartDelayMs, isDegraded,
   degradedReasonFor, brokerReconnectDelayMs, brokerConfigFromEnv,
+  attemptStaleBoundMs,
   HealthTracker, StableHealthGate, watchdogDecision,
   ipcWatchdogDecision } = require('./keepalive');
 
@@ -358,6 +359,158 @@ check('judgment guards: degraded/watchdog/config malformed (G30)', () => {
   assert.strictEqual(new StableHealthGate(0,
     () => { throw new Error('x'); })
     .observe({ brokerConnected: true, subscribed: true }), true);
+});
+
+check('G55 attempt-stale bound: max(explicit/default, ladder+margin)', () => {
+  // Ladder cap 30 units at +20% jitter + 10 s margin (8 s connect
+  // timeout inside the attempt gap + slack).
+  assert.strictEqual(attemptStaleBoundMs(1000), 46000);
+  assert.strictEqual(attemptStaleBoundMs(50), 11800);
+  assert.strictEqual(attemptStaleBoundMs(60000), 2170000);
+  for (const bad of [NaN, Infinity, 0, -1, 'x', null, undefined])
+    assert.strictEqual(attemptStaleBoundMs(bad), 46000, String(bad));
+  assert.strictEqual(attemptStaleBoundMs(1e9), 2170000); // unit capped
+  // Config wiring: a stretched unit raises the effective bound
+  // over a small explicit stale; an explicit larger bound is
+  // kept, never overwritten smaller by the ladder bound.
+  const stretched = supervisorConfigFromEnv({
+    MB_BROKER_RECONNECT_UNIT_MS: '60000',
+    MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '1000' });
+  assert.strictEqual(stretched.brokerReconnectUnitMs, 60000);
+  assert.strictEqual(stretched.watchdogAttemptStaleMs, 2170000);
+  const explicitLarge = supervisorConfigFromEnv({
+    MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '3000000' });
+  assert.strictEqual(explicitLarge.watchdogAttemptStaleMs, 3000000);
+  assert.strictEqual(supervisorConfigFromEnv({})
+    .watchdogAttemptStaleMs, 60000); // default still dominates
+  assert.strictEqual(supervisorConfigFromEnv({})
+    .brokerReconnectUnitMs, 1000);
+  const t0 = 1000000;
+  const iso = (t) => new Date(t).toISOString();
+  const down = (attemptAt) => ({ brokerConnected: false,
+    subscribed: false, disconnectedSince: iso(t0),
+    lastReconnectAttemptAt: attemptAt === null ? null : iso(attemptAt),
+    lastSubscribeRetryAt: null });
+  // Legal long outage on a stretched unit: last attempt 100 s ago
+  // is inside the ladder gap — no kill, even with stale=1000.
+  const legalCfg = { watchdogMs: 90000,
+    watchdogAttemptStaleMs: 1000, brokerReconnectUnitMs: 60000 };
+  assert.strictEqual(watchdogDecision(
+    down(t0 + 100000), t0 + 200000, legalCfg).fire, false);
+  // Truly frozen past the derived bound: still kills.
+  assert.strictEqual(watchdogDecision(
+    down(t0), t0 + 2200000, legalCfg).fire, true);
+  // Explicit larger bound governs both ways.
+  const largeCfg = { watchdogMs: 90000,
+    watchdogAttemptStaleMs: 300000, brokerReconnectUnitMs: 1000 };
+  assert.strictEqual(watchdogDecision(
+    down(t0 + 100000), t0 + 200000, largeCfg).fire, false);
+  assert.strictEqual(watchdogDecision(
+    down(t0), t0 + 400000, largeCfg).fire, true);
+  // No attempt yet: pending inside the bound (first attempt on a
+  // stretched unit has legitimately not fired), frozen past it.
+  const pending = watchdogDecision(down(null), t0 + 100000, legalCfg);
+  assert.strictEqual(pending.fire, false);
+  assert.strictEqual(pending.reason, 'recovery-attempt-pending');
+  assert.strictEqual(watchdogDecision(
+    down(null), t0 + 2200000, legalCfg).fire, true);
+  const smallUnit = { watchdogMs: 2500,
+    watchdogAttemptStaleMs: 1000, brokerReconnectUnitMs: 50 };
+  assert.strictEqual(watchdogDecision(
+    down(null), t0 + 10000, smallUnit).fire, false);
+  assert.strictEqual(watchdogDecision(
+    down(null), t0 + 11800, smallUnit).fire, true);
+});
+
+check('G55 supervisor env illegal literals: default, fixed log, no echo', () => {
+  const lines = [], realErr = console.error;
+  console.error = (m) => lines.push(String(m));
+  let cfg;
+  try {
+    cfg = supervisorConfigFromEnv({
+      MB_SUPERVISOR_MAX_RESTARTS: 'pasted-secret',
+      MB_SUPERVISOR_BACKOFF_MS: 'pasted-secret',
+      MB_SUPERVISOR_WATCHDOG_MS: 'pasted-secret',
+      MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: 'pasted-secret' });
+  } finally { console.error = realErr; }
+  assert.strictEqual(cfg.maxRestarts, 5);
+  assert.strictEqual(cfg.degradedThreshold, 5); // derived fallback
+  assert.strictEqual(cfg.backoffMs, 1000);
+  assert.strictEqual(cfg.watchdogMs, 90000);
+  assert.strictEqual(cfg.watchdogAttemptStaleMs, 60000);
+  // >=3, not 4: warn-once per field per process, and the G30
+  // hostile-getter check above already spent WATCHDOG_MS's line.
+  assert.ok(lines.length >= 3, lines.join('\n'));
+  assert.ok(lines.every(l => !l.includes('pasted-secret')), lines);
+  assert.ok(lines.some(l => l.includes('MB_SUPERVISOR_BACKOFF_MS')),
+    lines);
+});
+
+check('G55 supervisor env clamp bounds + zero semantics', () => {
+  const lines = [], realErr = console.error;
+  console.error = (m) => lines.push(String(m));
+  let cfg;
+  try {
+    cfg = supervisorConfigFromEnv({
+      MB_SUPERVISOR_MAX_RESTARTS: '999999',
+      MB_SUPERVISOR_DEGRADED_THRESHOLD: '999999',
+      MB_SUPERVISOR_BACKOFF_MS: '999999',
+      MB_SUPERVISOR_MAX_BACKOFF_MS: '9999999',
+      MB_SUPERVISOR_DEGRADED_BACKOFF_MS: '9999999',
+      MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS: '99999999',
+      MB_SUPERVISOR_STABLE_MS: '99999999',
+      MB_SUPERVISOR_HEARTBEAT_MS: '999999',
+      MB_SUPERVISOR_WATCHDOG_MS: '99999999',
+      MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '99999999' });
+  } finally { console.error = realErr; }
+  assert.strictEqual(cfg.maxRestarts, 1000);
+  assert.strictEqual(cfg.degradedThreshold, 1000);
+  assert.strictEqual(cfg.backoffMs, 60000);
+  assert.strictEqual(cfg.maxBackoffMs, 600000);
+  assert.strictEqual(cfg.degradedBackoffMs, 600000);
+  assert.strictEqual(cfg.degradedMaxBackoffMs, 3600000);
+  assert.strictEqual(cfg.stableMs, 3600000);
+  assert.strictEqual(cfg.heartbeatMs, 60000);
+  assert.strictEqual(cfg.watchdogMs, 3600000);
+  assert.strictEqual(cfg.watchdogAttemptStaleMs, 3600000);
+  // Clamp log names field + clamped value only, never the raw.
+  assert.ok(lines.length >= 1, 'clamp warns');
+  assert.ok(lines.every(l => !l.includes('999999')), lines);
+  // Explicit-zero semantics survive; backoff/heartbeat 0 falls back.
+  const zero = supervisorConfigFromEnv({
+    MB_SUPERVISOR_WATCHDOG_MS: '0',
+    MB_SUPERVISOR_STABLE_MS: '0',
+    MB_SUPERVISOR_MAX_RESTARTS: '0',
+    MB_SUPERVISOR_BACKOFF_MS: '0',
+    MB_SUPERVISOR_HEARTBEAT_MS: '0' });
+  assert.strictEqual(zero.watchdogMs, 0); // watchdog disabled
+  assert.strictEqual(zero.stableMs, 0);
+  assert.strictEqual(zero.maxRestarts, 0);
+  assert.strictEqual(zero.degradedThreshold, 0);
+  assert.strictEqual(zero.backoffMs, 1000);
+  assert.strictEqual(zero.heartbeatMs, 15000);
+  // Small legal tuning values are preserved (daemon-test shapes).
+  const small = supervisorConfigFromEnv({
+    MB_SUPERVISOR_BACKOFF_MS: '10',
+    MB_SUPERVISOR_DEGRADED_BACKOFF_MS: '30',
+    MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS: '50',
+    MB_SUPERVISOR_WATCHDOG_MS: '2500',
+    MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS: '1000',
+    MB_BROKER_RECONNECT_UNIT_MS: '50' });
+  assert.strictEqual(small.backoffMs, 10);
+  assert.strictEqual(small.degradedBackoffMs, 30);
+  assert.strictEqual(small.degradedMaxBackoffMs, 50);
+  assert.strictEqual(small.watchdogMs, 2500);
+  assert.strictEqual(small.watchdogAttemptStaleMs, 11800); // ladder floor
+  // restartDelayMs result clamps to the 32-bit timer range even
+  // for a direct cfg with absurd caps.
+  assert.strictEqual(restartDelayMs(1, { backoffMs: 2147483647,
+    maxBackoffMs: 9999999999, degradedThreshold: 5 }), 2147483647);
+  assert.strictEqual(restartDelayMs(9, { degradedThreshold: 5,
+    degradedBackoffMs: 9999999999,
+    degradedMaxBackoffMs: 9999999999 }), 2147483647);
+  assert.strictEqual(restartDelayMs(1000000,
+    supervisorConfigFromEnv({})), 300000);
 });
 
 console.log(`keepalive-test: ${n} passed`);
