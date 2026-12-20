@@ -600,4 +600,47 @@ check('suspect relation: whole group falls back, legal custom kept', () => {
   assert.strictEqual(capped.offlineMs, 900000);
 });
 
+check('tracker direct construction: whole-group guard (G1)', () => {
+  const pair = (opts) => {
+    const tr = new PresenceTracker(opts);
+    return [tr.suspectMs, tr.offlineMs];
+  };
+  const dflt = [90000, 180000];
+  // Undefined fields take defaults; legal custom pair kept as-is,
+  // and a single legal custom field pairs with the other default.
+  assert.deepStrictEqual(pair({}), dflt);
+  assert.deepStrictEqual(pair({ suspectMs: 20000, offlineMs: 40000 }),
+    [20000, 40000]);
+  assert.deepStrictEqual(pair({ suspectMs: 20000 }), [20000, 180000]);
+  assert.deepStrictEqual(pair({ offlineMs: 400000 }), [90000, 400000]);
+  // Clamp-then-guard: finite over-cap values clamp to 450s/900s
+  // first and are kept; exactly-at-cap kept too.
+  assert.deepStrictEqual(pair({ suspectMs: 9999999, offlineMs: 99999999 }),
+    [450000, 900000]);
+  assert.deepStrictEqual(pair({ suspectMs: 450000, offlineMs: 900000 }),
+    [450000, 900000]);
+  // Non-finite, non-numeric or <= 0 in either field: whole group
+  // falls back, even when the other field is a legal custom value
+  // (no half-legal pair survives).
+  for (const bad of [NaN, Infinity, -Infinity, '20000', null, true,
+      0, -1, -90000]) {
+    assert.deepStrictEqual(pair({ suspectMs: bad, offlineMs: 400000 }),
+      dflt, `suspectMs=${String(bad)}`);
+    assert.deepStrictEqual(pair({ suspectMs: 20000, offlineMs: bad }),
+      dflt, `offlineMs=${String(bad)}`);
+  }
+  // Relation broken as given, and relation broken only after
+  // clamping (suspect clamps to 450s, offline 400s): whole group.
+  assert.deepStrictEqual(pair({ suspectMs: 180000, offlineMs: 180000 }),
+    dflt);
+  assert.deepStrictEqual(pair({ suspectMs: 200000, offlineMs: 100000 }),
+    dflt);
+  assert.deepStrictEqual(pair({ suspectMs: 9999999, offlineMs: 400000 }),
+    dflt);
+  // Single custom field that breaks the relation against the
+  // other field's default also falls back as a whole group.
+  assert.deepStrictEqual(pair({ suspectMs: 200000 }), dflt);
+  assert.deepStrictEqual(pair({ offlineMs: 60000 }), dflt);
+});
+
 console.log(`presence-test: ${n} passed`);

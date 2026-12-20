@@ -377,11 +377,35 @@ function parsePresence(text, senderEdPem, opts = {}) {
 // heartbeats are fresh.
 class PresenceTracker {
   constructor(opts = {}) {
-    // Same F2 caps for direct construction, not just env config.
-    this.suspectMs = Math.min(opts.suspectMs || DEFAULTS.suspectMs,
-      SUSPECT_CAP_MS);
-    this.offlineMs = Math.min(opts.offlineMs || DEFAULTS.offlineMs,
-      OFFLINE_CAP_MS);
+    // Direct construction gets the same guard as configFromEnv
+    // (batch G1, defense in depth: the daemon path is already
+    // guarded, but a direct caller must not bypass it). Undefined
+    // fields take defaults; a present value that is non-numeric,
+    // non-finite or <= 0, or a pair that breaks suspect<offline
+    // after clamping, falls back as a whole group to 90s/180s —
+    // never a half-legal pair. Finite over-cap values clamp to
+    // the F2 caps first (clamp-then-guard), so a legal over-cap
+    // pair is kept at 450s/900s instead of falling back.
+    const o = opts && typeof opts === 'object' ? opts : {};
+    let suspectMs = o.suspectMs === undefined
+      ? DEFAULTS.suspectMs : o.suspectMs;
+    let offlineMs = o.offlineMs === undefined
+      ? DEFAULTS.offlineMs : o.offlineMs;
+    const valid = (v) => typeof v === 'number' &&
+      Number.isFinite(v) && v > 0;
+    if (!valid(suspectMs) || !valid(offlineMs)) {
+      suspectMs = DEFAULTS.suspectMs;
+      offlineMs = DEFAULTS.offlineMs;
+    } else {
+      suspectMs = Math.min(suspectMs, SUSPECT_CAP_MS);
+      offlineMs = Math.min(offlineMs, OFFLINE_CAP_MS);
+      if (!(suspectMs < offlineMs)) {
+        suspectMs = DEFAULTS.suspectMs;
+        offlineMs = DEFAULTS.offlineMs;
+      }
+    }
+    this.suspectMs = suspectMs;
+    this.offlineMs = offlineMs;
     this.records = new Map(); // member -> record
   }
   // Returns true if accepted (fresher than what we had).
