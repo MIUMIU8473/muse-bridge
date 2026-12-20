@@ -216,4 +216,20 @@ t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
   assert.strictEqual(envBool({}, 'X', true), true);
 });
 
+t('G32 guards: env/name/toString/opts getter fallback', () => {
+  const boom = (k) => ({ get [k]() { throw new Error('pasted-secret'); } });
+  assert.strictEqual(envInt(boom('X'), 'X', 7), 7);
+  assert.strictEqual(envInt(
+    { X: { toString() { throw new Error('x'); } } }, 'X', 7), 7);
+  for (const badName of [42, null, undefined, '', {}])
+    assert.strictEqual(envInt({ X: '5' }, badName, 7), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, boom('min')), 5);
+  assert.strictEqual(cliInt('42', boom('min')), 42);
+  assert.strictEqual(envBool(boom('X'), 'X', true), true);
+  assert.strictEqual(envBool(
+    { X: { toString() { throw new Error('x'); } } }, 'X', false), false);
+  for (const badName of [42, null, undefined, '', {}])
+    assert.strictEqual(envBool({ X: '1' }, badName, false), false);
+});
+
 console.log(`env-int-test: ${pass} passed`);

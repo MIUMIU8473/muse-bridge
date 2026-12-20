@@ -20,7 +20,9 @@ function rememberWarned(key) {
 // broken range that reads as defaults, never a silent trap.
 function normOpts(opts) {
   if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return {};
-  const o = { ...opts };
+  let o;
+  // G32: a hostile opts getter reads as default opts.
+  try { o = { ...opts }; } catch (e) { return {}; }
   const fin = (v) => typeof v === 'number' && Number.isFinite(v);
   if (o.min !== undefined && !fin(o.min)) delete o.min;
   if (o.max !== undefined && o.max !== Infinity && !fin(o.max))
@@ -33,15 +35,23 @@ function normOpts(opts) {
   return o;
 }
 function envInt(env, name, fallback, opts = {}) {
+  // G32: malformed name / hostile env getter / throwing
+  // toString all read as the fallback; warn names the field
+  // only, never the raw value.
+  if (typeof name !== 'string' || !name) return fallback;
   opts = normOpts(opts);
   const min = opts.min ?? 0;
   // Timer fields must stay within setTimeout's 32-bit range or Node
   // overflows them to 1ms; non-timer fields pass max: Infinity.
   const max = opts.max ?? 2147483647;
-  const raw = env ? env[name] : undefined;
+  let raw;
+  try { raw = env ? env[name] : undefined; }
+  catch (e) { return fallback; }
   if (raw === undefined || raw === '') return fallback; // unset
+  let rawStr;
+  try { rawStr = String(raw); } catch (e) { return fallback; }
   const warn = () => {
-    const key = name + '=' + String(raw);
+    const key = name + '=' + rawStr;
     if (warned.has(key)) return;
     rememberWarned(key);
     // Name the variable only, same口径 as envBool: the raw value
@@ -51,8 +61,8 @@ function envInt(env, name, fallback, opts = {}) {
   };
   // "00"/"007" are not the literal "0": disabling a safety window
   // requires the exact string, anything else fails closed.
-  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) { warn(); return fallback; }
-  const n = Number(raw);
+  if (!/^(0|[1-9][0-9]*)$/.test(rawStr)) { warn(); return fallback; }
+  const n = Number(rawStr);
   // Clamp bounds (clampMin/clampMax): a legal positive integer
   // outside the bound is pulled to it, not rejected — config
   // typos must not crash the daemon or overflow a timer. Zero
@@ -100,11 +110,18 @@ function envBool(env, name, defaultValue) {
   // Only ===true counts as default-on (G25): a truthy non-boolean
   // default must not leak out as the return value.
   defaultValue = defaultValue === true;
-  const raw = env ? env[name] : undefined;
+  // G32: malformed name / hostile env getter / throwing
+  // toString read as the default, same口径 as envInt.
+  if (typeof name !== 'string' || !name) return defaultValue;
+  let raw;
+  try { raw = env ? env[name] : undefined; }
+  catch (e) { return defaultValue; }
   if (raw === undefined || raw === '') return defaultValue;
   if (raw === '1') return true;
   if (raw === '0') return false;
-  const key = name + '=' + String(raw);
+  let rawStr;
+  try { rawStr = String(raw); } catch (e) { return defaultValue; }
+  const key = name + '=' + rawStr;
   if (!warned.has(key)) {
     rememberWarned(key);
     // Name the variable only: the raw value never enters logs
