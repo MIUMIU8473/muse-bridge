@@ -5,6 +5,12 @@ const {OfflineQueue}=require('./queue');
 let passed=0;
 function ok(name){ passed+=1; console.log('ok - '+name); }
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'muse-bridge-queue-test-'));
+// G51: entry ids are UUIDs; U() maps a readable fixture name to a
+// deterministic UUID so assertions stay readable.
+const _uids=new Map();
+const U=n=>{if(!_uids.has(n))_uids.set(n,
+  '00000000-0000-4000-8000-'+String(_uids.size+1).padStart(12,'0'));
+  return _uids.get(n);};
 try{
   const file=path.join(dir,'queue.json');
 
@@ -13,39 +19,39 @@ try{
   assert.strictEqual(q.size,0);
   assert.strictEqual(q.peek(),null);
   assert.strictEqual(q.dequeue(),null);
-  const a=q.enqueue({text:'cipher-a'},{id:'m1'});
-  q.enqueue({text:'cipher-b'},{id:'m2'});
+  const a=q.enqueue({text:'cipher-a'},{id:U('m1')});
+  q.enqueue({text:'cipher-b'},{id:U('m2')});
   assert.strictEqual(a.attempts,0);
-  assert.strictEqual(q.enqueue({text:'cipher-a-again'},{id:'m1'}).payload.text,'cipher-a');
+  assert.strictEqual(q.enqueue({text:'cipher-a'},{id:U('m1')}).payload.text,'cipher-a');
   assert.strictEqual(q.size,2);
-  assert.strictEqual(q.peek().id,'m1');
-  assert.deepStrictEqual(q.list().map(i=>i.id),['m1','m2']);
+  assert.strictEqual(q.peek().id,U('m1'));
+  assert.deepStrictEqual(q.list().map(i=>i.id),[U('m1'),U('m2')]);
   ok('enqueue/peek FIFO, duplicate id is a no-op');
 
   // Returned/stored payloads are copies, not live references.
   const payload={text:'cipher-c'};
-  q.enqueue(payload,{id:'m3'});
+  q.enqueue(payload,{id:U('m3')});
   payload.text='mutated';
   q.peek().payload.text='mutated';
   assert.strictEqual(q.list()[2].payload.text,'cipher-c');
   assert.strictEqual(q.peek().payload.text,'cipher-a');
-  q.dequeue('m3');
+  q.dequeue(U('m3'));
   ok('payload copy isolation');
 
   // Retry counter persists across a simulated process restart.
-  let r=q.recordFailure('m1');
+  let r=q.recordFailure(U('m1'));
   assert.strictEqual(r.dropped,false);
   assert.strictEqual(r.item.attempts,1);
   assert.ok(r.item.nextRetryAt>r.item.lastAttemptAt);
   q=new OfflineQueue(file);
   assert.strictEqual(q.size,2);
-  assert.strictEqual(q.peek().id,'m1');
+  assert.strictEqual(q.peek().id,U('m1'));
   assert.strictEqual(q.peek().attempts,1);
   ok('restart recovery: items, order and retry count restored');
 
   // Dequeue head, ack by id, unknown id is null.
-  assert.strictEqual(q.dequeue().id,'m1');
-  assert.strictEqual(q.ack('m2').id,'m2');
+  assert.strictEqual(q.dequeue().id,U('m1'));
+  assert.strictEqual(q.ack(U('m2')).id,U('m2'));
   assert.strictEqual(q.ack('missing'),null);
   assert.strictEqual(q.size,0);
   q=new OfflineQueue(file);
@@ -67,17 +73,17 @@ try{
   {
     const bf=path.join(dir,'bytes.json');
     const probe=new OfflineQueue(path.join(dir,'probe.json'));
-    const one=probe.enqueue('桃'.repeat(100),{id:'b1'});
+    const one=probe.enqueue('桃'.repeat(100),{id:U('b1')});
     const oneBytes=Buffer.byteLength(JSON.stringify(one));
     const bq=new OfflineQueue(bf,{maxBytes:oneBytes*2});
-    bq.enqueue('桃'.repeat(100),{id:'b1'});
-    bq.enqueue('桃'.repeat(100),{id:'b2'});
-    assert.throws(()=>bq.enqueue('x',{id:'b3'}),e=>e.code==='QUEUE_FULL');
+    bq.enqueue('桃'.repeat(100),{id:U('b1')});
+    bq.enqueue('桃'.repeat(100),{id:U('b2')});
+    assert.throws(()=>bq.enqueue('x',{id:U('b3')}),e=>e.code==='QUEUE_FULL');
     assert.strictEqual(bq.size,2);
     // Duplicate id at byte-full still returns the existing item.
-    assert.strictEqual(bq.enqueue('桃'.repeat(100),{id:'b1'}).id,'b1');
+    assert.strictEqual(bq.enqueue('桃'.repeat(100),{id:U('b1')}).id,U('b1'));
     bq.dequeue();
-    bq.enqueue('x',{id:'b3'});
+    bq.enqueue('x',{id:U('b3')});
     assert.strictEqual(bq.size,2);
     // A single item larger than maxBytes is refused even when empty.
     const tiny=new OfflineQueue(path.join(dir,'tiny.json'),{maxBytes:10});
@@ -86,11 +92,11 @@ try{
     // Dead letters trim by bytes too, keeping the newest.
     const dq=new OfflineQueue(path.join(dir,'deadbytes.json'),
       {maxBytes:oneBytes,maxRetries:1});
-    dq.enqueue('桃'.repeat(100),{id:'d1'});
-    dq.recordFailure('d1');
-    dq.enqueue('桃'.repeat(100),{id:'d2'});
-    dq.recordFailure('d2');
-    assert.deepEqual(dq.deadLetters().map(i=>i.id),['d2']);
+    dq.enqueue('桃'.repeat(100),{id:U('d1')});
+    dq.recordFailure(U('d1'));
+    dq.enqueue('桃'.repeat(100),{id:U('d2')});
+    dq.recordFailure(U('d2'));
+    assert.deepEqual(dq.deadLetters().map(i=>i.id),[U('d2')]);
   }
   ok('queue byte cap QUEUE_FULL zero-mutation, dead trim by bytes');
 
@@ -98,16 +104,16 @@ try{
   // re-enqueueing the same id revives it with a fresh counter.
   const retryFile=path.join(dir,'retry.json');
   let rq=new OfflineQueue(retryFile,{maxRetries:2});
-  rq.enqueue({text:'cipher-d'},{id:'d1'});
-  assert.strictEqual(rq.recordFailure('d1').dropped,false);
-  r=rq.recordFailure('d1');
+  rq.enqueue({text:'cipher-d'},{id:U('d1')});
+  assert.strictEqual(rq.recordFailure(U('d1')).dropped,false);
+  r=rq.recordFailure(U('d1'));
   assert.strictEqual(r.dropped,true);
   assert.strictEqual(r.item.attempts,2);
   assert.strictEqual(rq.size,0);
-  assert.strictEqual(rq.recordFailure('d1'),null);
+  assert.strictEqual(rq.recordFailure(U('d1')),null);
   rq=new OfflineQueue(retryFile,{maxRetries:2});
-  assert.deepStrictEqual(rq.deadLetters().map(i=>i.id),['d1']);
-  assert.strictEqual(rq.enqueue({text:'cipher-d'},{id:'d1'}).attempts,0);
+  assert.deepStrictEqual(rq.deadLetters().map(i=>i.id),[U('d1')]);
+  assert.strictEqual(rq.enqueue({text:'cipher-d'},{id:U('d1')}).attempts,0);
   assert.strictEqual(rq.deadLetters().length,0);
   assert.strictEqual(rq.size,1);
   ok('retry limit moves item to dead letters; re-enqueue revives');
@@ -128,8 +134,8 @@ try{
   assert.ok(corruptLogs[0].includes(corruptFile));
   assert.ok(corruptLogs[0].includes(cq.corruptBackup));
   assert.ok(!corruptLogs[0].includes('not json'));
-  cq.enqueue({text:'cipher-e'},{id:'e1'});
-  assert.strictEqual(new OfflineQueue(corruptFile).peek().id,'e1');
+  cq.enqueue({text:'cipher-e'},{id:U('e1')});
+  assert.strictEqual(new OfflineQueue(corruptFile).peek().id,U('e1'));
   assert.strictEqual(corruptLogs.length,1);
   ok('corrupt file quarantined, logged once with paths, queue recovers');
 
@@ -141,25 +147,25 @@ try{
   // drop() dead-letters immediately without burning retries.
   const dropFile=path.join(dir,'drop.json');
   const dq=new OfflineQueue(dropFile);
-  dq.enqueue({text:'cipher-f'},{id:'f1'});
-  dq.enqueue({text:'cipher-g'},{id:'g1'});
-  assert.strictEqual(dq.drop('f1').id,'f1');
+  dq.enqueue({text:'cipher-f'},{id:U('f1')});
+  dq.enqueue({text:'cipher-g'},{id:U('g1')});
+  assert.strictEqual(dq.drop(U('f1')).id,U('f1'));
   assert.strictEqual(dq.drop('missing'),null);
-  assert.deepStrictEqual(dq.list().map(i=>i.id),['g1']);
-  assert.deepStrictEqual(new OfflineQueue(dropFile).deadLetters().map(i=>i.id),['f1']);
+  assert.deepStrictEqual(dq.list().map(i=>i.id),[U('g1')]);
+  assert.deepStrictEqual(new OfflineQueue(dropFile).deadLetters().map(i=>i.id),[U('f1')]);
   ok('drop moves item to dead letters immediately');
 
   // Two instances (send + listen processes) sharing one file see each
   // other's updates and never resurrect acked items by overwriting.
   const sharedFile=path.join(dir,'shared.json');
   const q1=new OfflineQueue(sharedFile), q2=new OfflineQueue(sharedFile);
-  q1.enqueue({text:'cipher-h'},{id:'h1'});
-  assert.strictEqual(q2.peek().id,'h1');
-  assert.strictEqual(q2.ack('h1').id,'h1');
+  q1.enqueue({text:'cipher-h'},{id:U('h1')});
+  assert.strictEqual(q2.peek().id,U('h1'));
+  assert.strictEqual(q2.ack(U('h1')).id,U('h1'));
   assert.strictEqual(q1.size,0);
-  q1.enqueue({text:'cipher-i'},{id:'i1'});
-  assert.deepStrictEqual(q2.list().map(i=>i.id),['i1']);
-  q2.recordFailure('i1');
+  q1.enqueue({text:'cipher-i'},{id:U('i1')});
+  assert.deepStrictEqual(q2.list().map(i=>i.id),[U('i1')]);
+  q2.recordFailure(U('i1'));
   assert.strictEqual(q1.peek().attempts,1);
   ok('shared file: instances see updates, no resurrection');
 
@@ -169,7 +175,7 @@ try{
   const old=new Date(Date.now()-60000);
   fs.utimesSync(lockFile+'.lock',old,old);
   const lq=new OfflineQueue(lockFile);
-  lq.enqueue({text:'cipher-j'},{id:'j1'});
+  lq.enqueue({text:'cipher-j'},{id:U('j1')});
   assert.strictEqual(lq.size,1);
   fs.writeFileSync(lockFile+'.lock','999999');
   assert.throws(()=>new OfflineQueue(lockFile,{lockTimeoutMs:100}),
@@ -186,7 +192,7 @@ try{
   const realChmod=fs.chmodSync;
   fs.chmodSync=()=>{throw Object.assign(
     new Error('operation not permitted'),{code:'EPERM'});};
-  try{ chmodQ.enqueue({text:'cipher-k'},{id:'k1'}); }
+  try{ chmodQ.enqueue({text:'cipher-k'},{id:U('k1')}); }
   finally{ fs.chmodSync=realChmod; }
   assert.strictEqual(lines.length,1);
   assert.match(lines[0],/离线队列文件 chmod 0600 失败/);
@@ -198,19 +204,19 @@ try{
   // New queue directory is created 0700 (existing dirs untouched).
   const nestedFile=path.join(dir,'nested','queue.json');
   const nestedQ=new OfflineQueue(nestedFile);
-  nestedQ.enqueue({text:'cipher-nested'},{id:'mn'});
+  nestedQ.enqueue({text:'cipher-nested'},{id:U('mn')});
   assert.strictEqual(fs.statSync(path.dirname(nestedFile)).mode&0o777,0o700);
   ok('new queue directory created 0700');
 
   // Rename failure: tmp removed, old queue file untouched, throws.
   const renameFile=path.join(dir,'queue-rename.json');
   const renameQ=new OfflineQueue(renameFile);
-  renameQ.enqueue({text:'cipher-r1'},{id:'r1'});
+  renameQ.enqueue({text:'cipher-r1'},{id:U('r1')});
   const before=fs.readFileSync(renameFile,'utf8');
   const realRename=fs.renameSync;
   fs.renameSync=()=>{throw Object.assign(
     new Error('simulated rename failure'),{code:'EIO'});};
-  try{ assert.throws(()=>renameQ.enqueue({text:'cipher-r2'},{id:'r2'}),
+  try{ assert.throws(()=>renameQ.enqueue({text:'cipher-r2'},{id:U('r2')}),
     /simulated rename failure/); }
   finally{ fs.renameSync=realRename; }
   assert.strictEqual(fs.readFileSync(renameFile,'utf8'),before);
@@ -239,7 +245,7 @@ try{
   try{
     fs.unlinkSync=()=>{throw Object.assign(
       new Error('operation not permitted'),{code:'EPERM'});};
-    uq.enqueue({text:'cipher-u1'},{id:'u1'}); // finally unlink fails
+    uq.enqueue({text:'cipher-u1'},{id:U('u1')}); // finally unlink fails
     assert.strictEqual(uq.size,1);
     assert.strictEqual(ulines.length,1);
     assert.ok(ulines[0].includes(unlinkFile+'.lock')&&
@@ -248,7 +254,7 @@ try{
     realUnlink(unlinkFile+'.lock');
     fs.unlinkSync=()=>{throw Object.assign(
       new Error('no such file'),{code:'ENOENT'});};
-    uq.enqueue({text:'cipher-u2'},{id:'u2'});
+    uq.enqueue({text:'cipher-u2'},{id:U('u2')});
     assert.strictEqual(ulines.length,1); // ENOENT silent
     realUnlink(unlinkFile+'.lock');
     // Stale reclaim unlink EPERM: warn once, still throws (no spin).
@@ -257,7 +263,7 @@ try{
     fs.utimesSync(unlinkFile+'.lock',uold,uold);
     fs.unlinkSync=()=>{throw Object.assign(
       new Error('operation not permitted'),{code:'EPERM'});};
-    assert.throws(()=>uq.enqueue({text:'cipher-u3'},{id:'u3'}),
+    assert.throws(()=>uq.enqueue({text:'cipher-u3'},{id:U('u3')}),
       e=>e.code==='EPERM');
     assert.strictEqual(ulines.length,2);
     realUnlink(unlinkFile+'.lock');
@@ -265,7 +271,7 @@ try{
     const realWrite2=fs.writeSync;
     fs.writeSync=()=>{throw Object.assign(
       new Error('simulated lock write failure'),{code:'EIO'});};
-    try{ assert.throws(()=>uq.enqueue({text:'cipher-u4'},{id:'u4'}),
+    try{ assert.throws(()=>uq.enqueue({text:'cipher-u4'},{id:U('u4')}),
       /simulated lock write failure/); }
     finally{ fs.writeSync=realWrite2; }
     assert.strictEqual(ulines.length,3);
@@ -279,14 +285,14 @@ try{
   const ruFile=path.join(dir,'queue-rename-unlink.json');
   const rulines=[];
   const ruq=new OfflineQueue(ruFile,{log:(s)=>rulines.push(String(s))});
-  ruq.enqueue({text:'cipher-ru1'},{id:'ru1'});
+  ruq.enqueue({text:'cipher-ru1'},{id:U('ru1')});
   const rubefore=fs.readFileSync(ruFile,'utf8');
   const realRename2=fs.renameSync, realUnlink2=fs.unlinkSync;
   fs.renameSync=()=>{throw Object.assign(
     new Error('simulated rename failure'),{code:'EIO'});};
   fs.unlinkSync=()=>{throw Object.assign(
     new Error('operation not permitted'),{code:'EPERM'});};
-  try{ assert.throws(()=>ruq.enqueue({text:'cipher-ru2'},{id:'ru2'}),
+  try{ assert.throws(()=>ruq.enqueue({text:'cipher-ru2'},{id:U('ru2')}),
     /simulated rename failure/); }
   finally{ fs.renameSync=realRename2; fs.unlinkSync=realUnlink2; }
   assert.strictEqual(fs.readFileSync(ruFile,'utf8'),rubefore);
@@ -331,21 +337,21 @@ try{
     ok('queue lock field direct construction guards (G5)');
   }
 
-  // G11: enqueue id contract + _load attempts>=0 quarantine.
+  // G11/G51: enqueue UUID id contract + _load attempts>=0 quarantine.
   {
     const f2=path.join(dir,'g11.json');
     const q2=new OfflineQueue(f2);
     const gen=q2.enqueue({text:'x'});
-    assert.ok(typeof gen.id==='string'&&gen.id.length>0);
-    q2.enqueue({text:'y'},{id:'custom-1'});
+    assert.match(gen.id,/^[0-9a-f-]{36}$/i);
+    q2.enqueue({text:'y'},{id:U('custom-1')});
     const before=fs.readFileSync(f2);
-    for(const bad of [123,{},null,'',0,true,[]])
+    for(const bad of [123,{},null,'',0,true,[],'custom-1','not-a-uuid'])
       assert.throws(()=>q2.enqueue({text:'z'},{id:bad}),TypeError,String(bad));
     // Poison id throws before _mutate: file bytes unchanged.
     assert.ok(fs.readFileSync(f2).equals(before));
     // Custom id survives restart.
     const q3=new OfflineQueue(f2);
-    assert.ok(q3.list().some(i=>i.id==='custom-1'));
+    assert.ok(q3.list().some(i=>i.id===U('custom-1')));
     // attempts=-100 in file: whole file quarantined, start empty.
     const f3=path.join(dir,'g11-neg.json');
     fs.writeFileSync(f3,JSON.stringify({version:1,dead:[],items:[
@@ -353,13 +359,13 @@ try{
     const q4=new OfflineQueue(f3,{log:()=>{}});
     assert.strictEqual(q4.size,0);
     assert.ok(q4.corruptBackup&&fs.existsSync(q4.corruptBackup));
-    ok('queue enqueue id contract + attempts quarantine (G11)');
+    ok('queue enqueue UUID id contract + attempts quarantine (G11/G51)');
   }
   // G31: malformed payload/opts rejected before any disk write;
   // ack/drop/recordFailure malformed id returns null, head intact.
   {
     const f=path.join(dir,'g31.json'); const q=new OfflineQueue(f);
-    q.enqueue({text:'cipher-g31'},{id:'g31-1'});
+    q.enqueue({text:'cipher-g31'},{id:U('g31-1')});
     const before=fs.readFileSync(f,'utf8');
     for(const bad of [null,42,true,[],''])
       assert.throws(()=>q.enqueue(bad),TypeError,String(bad));
@@ -372,7 +378,7 @@ try{
       assert.strictEqual(q.drop(bad),null);
       assert.strictEqual(q.recordFailure(bad),null);
     }
-    assert.strictEqual(q.peek().id,'g31-1');
+    assert.strictEqual(q.peek().id,U('g31-1'));
     ok('G31 enqueue payload/opts guards, ack/drop/recordFailure null');
   }
   // G34: throwing log swallowed; corrupt quarantine still lands.
@@ -382,7 +388,7 @@ try{
     const q=new OfflineQueue(f,{log:()=>{throw new Error('log boom');}});
     assert.strictEqual(q.size,0);
     assert.ok(q.corruptBackup&&fs.existsSync(q.corruptBackup));
-    q.enqueue({text:'cipher-g34'},{id:'g34-1'});
+    q.enqueue({text:'cipher-g34'},{id:U('g34-1')});
     assert.strictEqual(q.size,1);
     ok('G34 throwing log swallowed, quarantine lands');
   }
@@ -404,12 +410,12 @@ try{
   {
     const f=path.join(dir,'g45.json');
     const q=new OfflineQueue(f);
-    q.enqueue({text:'x'},{id:'keep'});
+    q.enqueue({text:'x'},{id:U('keep')});
     fs.writeFileSync(f,'corrupt{');
-    assert.strictEqual(q.peek().id,'keep'); // old copy, no rename
+    assert.strictEqual(q.peek().id,U('keep')); // old copy, no rename
     assert.ok(fs.existsSync(f));
     assert.strictEqual(q.size,1);
-    q.enqueue({text:'y'},{id:'new'}); // mutate quarantines under lock
+    q.enqueue({text:'y'},{id:U('new')}); // mutate quarantines under lock
     assert.ok(q.corruptBackup&&fs.existsSync(q.corruptBackup));
     assert.throws(()=>q.enqueue({toJSON:()=>42}),TypeError);
     assert.throws(()=>q.enqueue({toJSON:()=>[1]}),TypeError);
@@ -439,23 +445,219 @@ try{
   // G49 enqueueMany atomic: all-or-none under cap/validation.
   {
     const q=new OfflineQueue(path.join(dir,'g49.json'),{max:2});
-    const items=q.enqueueMany([{payload:{x:1},id:'a'},{payload:{x:2},id:'b'}]);
+    const items=q.enqueueMany([{payload:{x:1},id:U('a')},{payload:{x:2},id:U('b')}]);
     assert.strictEqual(items.length,2); assert.strictEqual(q.size,2);
-    assert.throws(()=>q.enqueueMany([{payload:{x:3},id:'c'}]),
+    assert.throws(()=>q.enqueueMany([{payload:{x:3},id:U('c')}]),
       e=>e.code==='QUEUE_FULL');
     assert.strictEqual(q.size,2);
     const q2=new OfflineQueue(path.join(dir,'g49b.json'),{max:10});
     assert.throws(()=>q2.enqueueMany(
-      [{payload:{x:1},id:'a'},{payload:42,id:'b'}]),TypeError);
+      [{payload:{x:1},id:U('a')},{payload:42,id:U('b')}]),TypeError);
     assert.strictEqual(q2.size,0,'invalid batch lands zero');
     assert.throws(()=>q2.enqueueMany(
-      [{payload:{x:1},id:'a'},{payload:{x:2},id:'a'}]),TypeError);
+      [{payload:{x:1},id:U('a')},{payload:{x:2},id:U('a')}]),
+      e=>e.code==='QUEUE_ID_CONFLICT');
     assert.strictEqual(q2.size,0);
     // idempotent existing id in batch: no duplicate, fresh lands.
-    q2.enqueue({x:0},{id:'a'});
-    q2.enqueueMany([{payload:{x:9},id:'a'},{payload:{x:2},id:'b'}]);
+    q2.enqueue({x:0},{id:U('a')});
+    q2.enqueueMany([{payload:{x:0},id:U('a')},{payload:{x:2},id:U('b')}]);
     assert.strictEqual(q2.size,2);
     ok('G49 enqueueMany atomic all-or-none');
+  }
+
+  // G51① lock pid:token: live pid never stolen even when stale,
+  // dead pid reclaimed, release only unlinks our own token.
+  // Queue and reliability Dedup share the shape.
+  {
+    const {spawn,spawnSync}=require('child_process');
+    const {Dedup}=require('./reliability');
+    const sleeper=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],
+      {stdio:'ignore'});
+    const deadPid=spawnSync(process.execPath,['-e','']).pid;
+    const old=new Date(Date.now()-60000);
+    try{
+      const f=path.join(dir,'g51-lock.json');
+      // Live pid + stale mtime: not stolen, times out, untouched.
+      fs.writeFileSync(f+'.lock',sleeper.pid+':aabbccddeeff');
+      fs.utimesSync(f+'.lock',old,old);
+      assert.throws(()=>new OfflineQueue(f,{lockTimeoutMs:100}),
+        e=>e.code==='QUEUE_LOCK_TIMEOUT');
+      assert.strictEqual(fs.readFileSync(f+'.lock','utf8'),
+        sleeper.pid+':aabbccddeeff');
+      // Dead pid + stale mtime: reclaimed, op lands, lock released.
+      fs.writeFileSync(f+'.lock',deadPid+':aabbccddeeff');
+      fs.utimesSync(f+'.lock',old,old);
+      const q=new OfflineQueue(f);
+      q.enqueue({text:'cipher-g51'},{id:U('g51-lock')});
+      assert.strictEqual(q.size,1);
+      assert.strictEqual(fs.existsSync(f+'.lock'),false);
+      // Token-verified release: lock replaced mid-op (rename hook)
+      // is not deleted by our release.
+      const realRename=fs.renameSync;
+      fs.renameSync=(a,b)=>{const r=realRename(a,b);
+        fs.writeFileSync(f+'.lock',sleeper.pid+':001122334455');return r;};
+      try{ q.enqueue({text:'cipher-g51b'},{id:U('g51-lock2')}); }
+      finally{ fs.renameSync=realRename; }
+      assert.strictEqual(fs.readFileSync(f+'.lock','utf8'),
+        sleeper.pid+':001122334455');
+      fs.unlinkSync(f+'.lock');
+      assert.strictEqual(q.size,2);
+      // Dedup same shape: live stale lock not stolen (memory-only
+      // check, lock untouched), dead stale lock reclaimed.
+      const df=path.join(dir,'g51-dedup.json');
+      const dedup=new Dedup(10,{file:df,lockTimeoutMs:50,log:()=>{}});
+      fs.writeFileSync(df+'.lock',sleeper.pid+':aabbccddeeff');
+      fs.utimesSync(df+'.lock',old,old);
+      assert.strictEqual(dedup.check(U('g51-d1')),true);
+      assert.strictEqual(fs.readFileSync(df+'.lock','utf8'),
+        sleeper.pid+':aabbccddeeff');
+      assert.strictEqual(fs.existsSync(df),false,'memory-only, no save');
+      fs.writeFileSync(df+'.lock',deadPid+':aabbccddeeff');
+      fs.utimesSync(df+'.lock',old,old);
+      assert.strictEqual(dedup.check(U('g51-d2')),true);
+      assert.strictEqual(fs.existsSync(df+'.lock'),false);
+      assert.ok(JSON.parse(fs.readFileSync(df,'utf8'))
+        .some(r=>r[0]===U('g51-d2')),'saved under reclaimed lock');
+      // Dedup token release: replaced lock survives release.
+      const realRename2=fs.renameSync;
+      fs.renameSync=(a,b)=>{const r=realRename2(a,b);
+        fs.writeFileSync(df+'.lock',sleeper.pid+':001122334455');return r;};
+      try{ assert.strictEqual(dedup.check(U('g51-d3')),true); }
+      finally{ fs.renameSync=realRename2; }
+      assert.strictEqual(fs.readFileSync(df+'.lock','utf8'),
+        sleeper.pid+':001122334455');
+      fs.unlinkSync(df+'.lock');
+    }finally{ sleeper.kill(); }
+    ok('G51 lock pid:token live-not-stolen, dead reclaimed, token release');
+  }
+  // G51② nextRetryAt clamp: far future cannot defer unbounded.
+  {
+    const f=path.join(dir,'g51-retry.json');
+    const now=Date.now();
+    const item=(id,extra)=>({id,payload:{x:1},attempts:1,
+      enqueuedAt:new Date(now-120000).toISOString(),
+      lastAttemptAt:new Date(now-1000).toISOString(),...extra});
+    fs.writeFileSync(f,JSON.stringify({version:1,dead:[],items:[
+      item(U('g51-far'),{nextRetryAt:
+        new Date(now+365*24*3600000).toISOString()}),
+      item(U('g51-bad'),{nextRetryAt:'not-a-date'}),
+      {id:U('g51-noanchor'),payload:{x:1},attempts:0,
+        nextRetryAt:new Date(now+365*24*3600000).toISOString()},
+      item(U('g51-legit'),{nextRetryAt:
+        new Date(now+30000).toISOString()}),
+      // Within now+60s but beyond anchor+60s: clamps to anchor+60s.
+      {id:U('g51-anchor'),payload:{x:1},attempts:1,
+        enqueuedAt:new Date(now-180000).toISOString(),
+        lastAttemptAt:new Date(now-120000).toISOString(),
+        nextRetryAt:new Date(now+30000).toISOString()},
+    ]}));
+    const q=new OfflineQueue(f);
+    const byId=Object.fromEntries(q.list().map(i=>[i.id,i]));
+    // Far future beyond now+60s is poison: due, not deferred.
+    assert.strictEqual(byId[U('g51-far')].nextRetryAt,null);
+    assert.strictEqual(byId[U('g51-bad')].nextRetryAt,null);
+    assert.strictEqual(byId[U('g51-noanchor')].nextRetryAt,null);
+    // Legitimate within-cap backoff preserved.
+    assert.strictEqual(Date.parse(byId[U('g51-legit')].nextRetryAt),
+      now+30000);
+    assert.strictEqual(Date.parse(byId[U('g51-anchor')].nextRetryAt),
+      now-120000+60000);
+    assert.strictEqual(q.corruptBackup,null,'clamp, not quarantine');
+    ok('G51 nextRetryAt far-future clamped, invalid due, legit kept');
+  }
+  // G51③ same id different payload: QUEUE_ID_CONFLICT, zero
+  // change, no echo; same payload idempotent/revive unchanged.
+  {
+    const f=path.join(dir,'g51-conflict.json');
+    const q=new OfflineQueue(f);
+    q.enqueue({x:1,y:2},{id:U('g51-c1')});
+    // Same payload, different key order: idempotent.
+    assert.strictEqual(q.enqueue({y:2,x:1},{id:U('g51-c1')}).attempts,0);
+    assert.strictEqual(q.size,1);
+    const before=fs.readFileSync(f,'utf8');
+    assert.throws(()=>q.enqueue({x:'SECRET-PAYLOAD'},{id:U('g51-c1')}),
+      e=>e.code==='QUEUE_ID_CONFLICT'&&
+        !e.message.includes('SECRET-PAYLOAD')&&
+        !e.message.includes(U('g51-c1')));
+    assert.strictEqual(fs.readFileSync(f,'utf8'),before,'zero change');
+    assert.deepStrictEqual(q.peek().payload,{x:1,y:2});
+    // Dead counts as conflict too; same payload still revives.
+    q.drop(U('g51-c1'));
+    const beforeDead=fs.readFileSync(f,'utf8');
+    assert.throws(()=>q.enqueue({x:9},{id:U('g51-c1')}),
+      e=>e.code==='QUEUE_ID_CONFLICT');
+    assert.strictEqual(fs.readFileSync(f,'utf8'),beforeDead);
+    assert.deepStrictEqual(q.deadLetters().map(i=>i.id),[U('g51-c1')]);
+    assert.strictEqual(q.enqueue({x:1,y:2},{id:U('g51-c1')}).attempts,0);
+    assert.strictEqual(q.deadLetters().length,0);
+    // enqueueMany: one conflict lands zero of the batch.
+    const beforeBatch=fs.readFileSync(f,'utf8');
+    assert.throws(()=>q.enqueueMany([
+      {payload:{x:3},id:U('g51-c2')},
+      {payload:{x:9},id:U('g51-c1')}]),
+      e=>e.code==='QUEUE_ID_CONFLICT');
+    assert.strictEqual(fs.readFileSync(f,'utf8'),beforeBatch);
+    assert.strictEqual(q.size,1,'fresh batch entry did not land');
+    ok('G51 QUEUE_ID_CONFLICT zero-change no-echo, same-payload ok');
+  }
+  // G51④ unified UUID entry contract: enqueue + enqueueMany.
+  {
+    const f=path.join(dir,'g51-uuid.json');
+    const q=new OfflineQueue(f);
+    q.enqueue({x:1},{id:U('g51-u1')});
+    const before=fs.readFileSync(f,'utf8');
+    for(const bad of ['m1','not-a-uuid','',42,null,{}]){
+      assert.throws(()=>q.enqueue({x:2},{id:bad}),TypeError,String(bad));
+      assert.throws(()=>q.enqueueMany([{payload:{x:2},id:bad}]),
+        TypeError,String(bad));
+    }
+    assert.strictEqual(fs.readFileSync(f,'utf8'),before,'zero change');
+    // Uppercase UUID accepted (wire UUID_RE is case-insensitive);
+    // undefined still generates.
+    q.enqueue({x:2},{id:U('g51-u2').toUpperCase()});
+    assert.match(q.enqueue({x:3}).id,/^[0-9a-f-]{36}$/i);
+    assert.strictEqual(q.size,3);
+    ok('G51 UUID entry contract enqueue/enqueueMany');
+  }
+  // G51⑤ _load stat hard cap: over cap isolated unread, original
+  // preserved; within cap over maxBytes loads and drains.
+  {
+    const f=path.join(dir,'g51-huge.json');
+    const logs=[];
+    // Sparse file over the hard cap (default maxBytes): stat
+    // alone must trigger isolation, no whole-file read.
+    fs.writeFileSync(f,'');
+    fs.truncateSync(f,200*1024*1024);
+    const q=new OfflineQueue(f,{log:m=>logs.push(m)});
+    assert.strictEqual(q.size,0);
+    assert.ok(q.corruptBackup&&fs.existsSync(q.corruptBackup));
+    assert.strictEqual(fs.statSync(q.corruptBackup).size,200*1024*1024,
+      'original preserved, not deleted');
+    assert.strictEqual(fs.existsSync(f),false,'renamed aside');
+    assert.strictEqual(logs.length,1);
+    assert.ok(logs[0].includes('硬顶')&&logs[0].includes(q.corruptBackup));
+    q.enqueue({x:1},{id:U('g51-h1')});
+    assert.strictEqual(q.size,1,'queue recovers after isolation');
+    // Read-only load never renames: reader keeps in-memory copy.
+    fs.writeFileSync(f,''); fs.truncateSync(f,200*1024*1024);
+    assert.strictEqual(q.peek().id,U('g51-h1'));
+    assert.strictEqual(fs.statSync(f).size,200*1024*1024,
+      'reader did not rename the huge file');
+    // Within hard cap but over maxBytes: load + drain priority.
+    const f2=path.join(dir,'g51-drain.json');
+    const big='桃'.repeat(100);
+    fs.writeFileSync(f2,JSON.stringify({version:1,dead:[],items:[
+      {id:U('g51-big1'),payload:big,attempts:0},
+      {id:U('g51-big2'),payload:big,attempts:0}]}));
+    const dq=new OfflineQueue(f2,{maxBytes:300});
+    assert.strictEqual(dq.size,2,'over maxBytes loads, no quarantine');
+    assert.strictEqual(dq.corruptBackup,null);
+    assert.throws(()=>dq.enqueue({x:1}),e=>e.code==='QUEUE_FULL');
+    assert.strictEqual(dq.ack(U('g51-big1')).id,U('g51-big1'));
+    assert.strictEqual(dq.ack(U('g51-big2')).id,U('g51-big2'));
+    dq.enqueue({x:1},{id:U('g51-small')});
+    assert.strictEqual(dq.size,1,'drained, enqueue works again');
+    ok('G51 _load hard-cap isolation preserved, over-maxBytes drains');
   }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{

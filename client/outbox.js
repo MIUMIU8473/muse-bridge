@@ -170,9 +170,10 @@ function enqueueMessage(queue, msg) {
   if (!isQueuedMessage(snap))
     throw new TypeError(
       'enqueueMessage: message must be a ciphertext envelope {from,to,text}');
+  // G51: unified UUID entry contract, same as queue.enqueue.
   if (snap.id !== undefined &&
-      (typeof snap.id !== 'string' || !snap.id))
-    throw new TypeError('enqueueMessage: id must be a non-empty string');
+      (typeof snap.id !== 'string' || !UUID_RE.test(snap.id)))
+    throw new TypeError('enqueueMessage: id must be a UUID');
   if (!queue || (typeof queue !== 'object' && typeof queue !== 'function'))
     throw new TypeError('enqueueMessage: queue required');
   const enqueue = readStrict(queue, 'enqueue', 'enqueueMessage queue');
@@ -197,8 +198,8 @@ function enqueueMessages(queue, msgs) {
       throw new TypeError(
         'enqueueMessages: message must be a ciphertext envelope {from,to,text}');
     if (snap.id !== undefined &&
-        (typeof snap.id !== 'string' || !snap.id))
-      throw new TypeError('enqueueMessages: id must be a non-empty string');
+        (typeof snap.id !== 'string' || !UUID_RE.test(snap.id)))
+      throw new TypeError('enqueueMessages: id must be a UUID');
     return { payload: { from: snap.from, to: snap.to, text: snap.text },
       id: snap.id };
   });
@@ -439,6 +440,10 @@ function nextFlushDelayMs(queue, now = Date.now()) {
   const due = Date.parse(retryR.value);
   if (!Number.isFinite(due)) return 0;
   const at = Number.isFinite(now) ? now : Date.now();
+  // G51: legitimate backoff caps at 60s; a nextRetryAt further
+  // out is poison/clock damage and reads as due now, matching
+  // flushQueue -- never an unbounded defer or poll delay.
+  if (due - at > 60000) return 0;
   return Math.max(0, due - at);
 }
 
@@ -564,8 +569,14 @@ async function flushQueue(queue, opts) {
       result.dropped.push(snap.id);
       continue;
     }
-    if (!force && snap.nextRetryAt &&
-        Date.parse(snap.nextRetryAt) > now()) {
+    // G51: defer only within the legitimate 60s backoff bound;
+    // a far-future nextRetryAt (poison/clock damage, queue._load
+    // also clamps it) is due now, never an unbounded FIFO defer.
+    const retryDue = snap.nextRetryAt
+      ? Date.parse(snap.nextRetryAt) : NaN;
+    const nowMs = !force && Number.isFinite(retryDue) ? now() : 0;
+    if (!force && Number.isFinite(retryDue) &&
+        retryDue > nowMs && retryDue <= nowMs + 60000) {
       result.deferred = snap.id;
       break;
     }

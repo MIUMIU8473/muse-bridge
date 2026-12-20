@@ -27,6 +27,15 @@ const errCode=e=>{try{return e&&e.code;}catch{return undefined;}}; // G34
 const opt=(o,n)=>{try{return o[n];}catch{return undefined;}}; // G35
 const dflt=(v,d)=>v===undefined?d:v;
 const validDedupId=id=>typeof id==='string'&&id.length>0&&id.length<=MAX_DEDUP_ID_LEN;
+// G51 pid:token lock helpers, same shape/semantics as queue.js.
+const pidAlive=pid=>{if(!Number.isSafeInteger(pid)||pid<=0)return false;
+  try{process.kill(pid,0);return true;}
+  catch(e){return errCode(e)==='EPERM';}};
+const lockPid=content=>{const m=/^(\d+)(?::[0-9a-f]+)?$/i.exec(
+  typeof content==='string'?content.trim():'');
+  return m?Number(m[1]):null;};
+const readLock=lock=>fs.statSync(lock).size>1024
+  ?'\0oversize-lock':fs.readFileSync(lock,'utf8');
 class Dedup{
   constructor(max=1000,opts={}){
     // Direct-construction guards (批G4): a negative max made
@@ -134,14 +143,16 @@ class Dedup{
   }
   // G47: check-and-record is atomic across processes: load, test,
   // record and save all run inside a lockfile, so two listeners
-  // cannot both judge the same id new. The lock carries a random
-  // token and release only unlinks a lock still holding our token
-  // (a stolen/replaced lock is never deleted). Lock timeout or
-  // lock errors never block delivery: record in memory only and
-  // warn fixed wording. has() stays read-only and lock-free.
+  // cannot both judge the same id new. G51: lock form pid:token,
+  // same shape as queue.js -- a stale-looking lock whose pid is
+  // still alive is never stolen, and release only unlinks a lock
+  // still holding our pid:token (a replaced lock is never
+  // deleted). Lock timeout or lock errors never block delivery:
+  // record in memory only and warn fixed wording. has() stays
+  // read-only and lock-free.
   _acquireLock(){
     const lock=this.file+'.lock';
-    const token=crypto.randomBytes(12).toString('hex');
+    const token=process.pid+':'+crypto.randomBytes(12).toString('hex');
     try{fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});}
     catch(e){return null;}
     const deadline=Date.now()+this.lockTimeoutMs;
@@ -155,10 +166,18 @@ class Dedup{
         return {lock,token};
       }catch(e){
         if(errCode(e)!=='EEXIST')return null;
-        let stale=false;
-        try{stale=Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs;}
+        let content,mtimeMs;
+        try{content=readLock(lock);
+          mtimeMs=fs.statSync(lock).mtimeMs;}
         catch(e2){if(errCode(e2)==='ENOENT')continue;return null;}
+        const stale=Date.now()-mtimeMs>this.lockStaleMs&&
+          !pidAlive(lockPid(content));
         if(stale){
+          // Reclaim only the exact lock judged stale.
+          let again;
+          try{again=readLock(lock);}
+          catch(e2){if(errCode(e2)==='ENOENT')continue;return null;}
+          if(again!==content)continue;
           try{fs.unlinkSync(lock);continue;}catch{/* wait below */}
         }
         if(Date.now()>=deadline)return null;
@@ -169,7 +188,7 @@ class Dedup{
   _releaseLock(held){
     if(!held)return;
     try{
-      if(fs.readFileSync(held.lock,'utf8')===held.token)
+      if(readLock(held.lock)===held.token)
         fs.unlinkSync(held.lock);
     }catch(e){/* already gone or replaced: never force */}
   }

@@ -29,6 +29,45 @@ const warnLockUnlink=(log,lock,err)=>{ if(err&&errCode(err)!=='ENOENT')
 
 const DEFAULT_MAX_BYTES=64*1024*1024;
 const itemBytes=item=>Buffer.byteLength(JSON.stringify(item));
+// G51: entry ids are UUIDs at every entry point (enqueue /
+// enqueueMany / outbox enqueueMessage(s)), matching the wire
+// envelope contract; production callers all pass randomUUID().
+// Stored legacy non-UUID ids still load and drain (see _load):
+// the contract gates entry, it does not quarantine old mail.
+const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// G51: legitimate backoff never exceeds 60s (recordFailure cap),
+// so a nextRetryAt further out is poison/clock damage, not a
+// schedule to honour (see _load clamp + outbox defer bound).
+const MAX_NEXT_RETRY_MS=60000;
+// Canonical JSON for payload identity: key order must not turn a
+// same-payload re-enqueue into a false conflict.
+const canon=v=>Array.isArray(v)?'['+v.map(canon).join(',')+']'
+  :v&&typeof v==='object'
+    ?'{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}'
+    :JSON.stringify(v);
+const payloadEq=(a,b)=>{try{return canon(a)===canon(b);}catch{return false;}};
+// G51: same id, different payload is a conflict, never a silent
+// no-op that loses the new message. Fixed wording: neither the
+// id nor either payload is echoed.
+const conflictError=()=>{const e=new Error('offline queue id conflict');
+  e.code='QUEUE_ID_CONFLICT';return e;};
+// G51 lock form pid:token (queue + reliability Dedup, same shape):
+// a stale-looking lock whose pid is still alive is never stolen
+// (mtime alone cannot tell a slow holder from a dead one), and
+// release unlinks only a lock still holding our own token, so a
+// replaced lock is never deleted. pid reuse fails safe: the
+// waiter times out instead of breaking mutual exclusion.
+const pidAlive=pid=>{if(!Number.isSafeInteger(pid)||pid<=0)return false;
+  try{process.kill(pid,0);return true;}
+  catch(e){return errCode(e)==='EPERM';}};
+const lockPid=content=>{const m=/^(\d+)(?::[0-9a-f]+)?$/i.exec(
+  typeof content==='string'?content.trim():'');
+  return m?Number(m[1]):null;};
+// Bounded lock read: a poison oversize lock file is never slurped
+// whole; it reads as a marker that matches no held token and
+// carries no pid (stale-reclaimable, never released by us).
+const readLock=lock=>fs.statSync(lock).size>1024
+  ?'\0oversize-lock':fs.readFileSync(lock,'utf8');
 class OfflineQueue{
   // file: path of the queue file. max: cap on queued items (and on
   // dead letters). maxRetries: failed attempts allowed before an item
@@ -79,10 +118,52 @@ class OfflineQueue{
   // (renamed) only under the lock (construction/_mutate), so an
   // unlocked reader can never rename away a queue another process
   // just recovered; readers keep their in-memory copy until then.
+  // G51: stat hard cap before any read: a poison/huge queue file
+  // must not be slurped whole into memory. The cap leaves room
+  // for a legitimate full queue (items + dead, each up to
+  // maxBytes, plus JSON overhead) and for legacy files over a
+  // since-lowered maxBytes, which load and drain (enqueue
+  // QUEUE_FULL is the backstop) instead of being quarantined.
+  _hardCapBytes(){
+    return Math.max(128*1024*1024,this.maxBytes*2+1024*1024);
+  }
+  // Quarantine: rename aside, never delete -- the original bytes
+  // stay recoverable at corruptBackup for manual audit/recovery.
+  _quarantine(oversizeBytes){
+    // Random suffix: two quarantines in one millisecond must
+    // not overwrite the earlier preserved original.
+    this.corruptBackup=this.file+'.corrupt.'+Date.now()+'.'+
+      crypto.randomBytes(4).toString('hex');
+    try{ fs.renameSync(this.file,this.corruptBackup); }
+    catch(e2){ if(errCode(e2)!=='ENOENT') throw e2; this.corruptBackup=null; }
+    if(this.corruptBackup)
+      this.log(oversizeBytes
+        ?'警告：离线队列文件超过硬顶（'+oversizeBytes+' 字节），已隔离到 '+
+          this.corruptBackup+'（原文件 '+this.file+'），从空队列继续'
+        :'警告：离线队列文件损坏，已隔离到 '+this.corruptBackup+
+          '（原文件 '+this.file+'），从空队列继续');
+    this.items=[]; this.dead=[];
+  }
   _load(initial=false,quarantine=false){
+    let st;
+    try{ st=fs.statSync(this.file); }
+    catch(e){ if(errCode(e)==='ENOENT'){ if(initial){this.items=[];this.dead=[];} return; } throw e; }
+    // G51: over the hard cap the file is isolated unread (under
+    // the lock only, like corrupt quarantine; readers keep their
+    // in-memory copy). Within the cap, over max/maxBytes still
+    // loads: draining old mail beats quarantining it.
+    if(st.size>this._hardCapBytes()){
+      if(quarantine) this._quarantine(st.size);
+      return;
+    }
     let raw;
     try{ raw=fs.readFileSync(this.file,'utf8'); }
     catch(e){ if(errCode(e)==='ENOENT'){ if(initial){this.items=[];this.dead=[];} return; } throw e; }
+    // Grew past the cap between stat and read: same isolation.
+    if(Buffer.byteLength(raw,'utf8')>this._hardCapBytes()){
+      if(quarantine) this._quarantine(Buffer.byteLength(raw,'utf8'));
+      return;
+    }
     try{
       const data=JSON.parse(raw);
       if(data.version!==1||!Array.isArray(data.items)||!Array.isArray(data.dead))
@@ -93,7 +174,8 @@ class OfflineQueue{
       // Any bad item quarantines the whole file (original kept as
       // corruptBackup for audit); over max/maxBytes does NOT
       // quarantine, an old queue drains and enqueue QUEUE_FULL
-      // is the backstop.
+      // is the backstop. G51: stored ids are not re-gated on
+      // UUID (entry contract only) so legacy mail still drains.
       const seen=new Set();
       for(const item of [...data.items,...data.dead]){
         if(!item||typeof item!=='object'||Array.isArray(item)||
@@ -105,6 +187,29 @@ class OfflineQueue{
           throw new Error('unrecognized queue item shape');
         seen.add(item.id);
       }
+      // G51: nextRetryAt validation/clamp, never quarantine (G11):
+      // legitimate backoff caps at 60s from its anchor
+      // (lastAttemptAt, else enqueuedAt), so a value beyond
+      // now+60s cannot be a legitimate schedule -- it is poison/
+      // clock damage and reads as due (null), matching outbox
+      // flush/delay. Within now+60s, a value beyond anchor+60s
+      // clamps to anchor+60s. Unparseable also reads as due. A
+      // far-future value can therefore never defer the FIFO
+      // without bound; sending early is safe (peer dedup).
+      const nowMs=Date.now();
+      for(const item of [...data.items,...data.dead]){
+        if(item.nextRetryAt===undefined||item.nextRetryAt===null) continue;
+        const due=typeof item.nextRetryAt==='string'
+          ?Date.parse(item.nextRetryAt):NaN;
+        if(!Number.isFinite(due)||due>nowMs+MAX_NEXT_RETRY_MS){
+          item.nextRetryAt=null; continue;
+        }
+        const anchor=[item.lastAttemptAt,item.enqueuedAt]
+          .map(v=>typeof v==='string'?Date.parse(v):NaN)
+          .find(Number.isFinite);
+        if(anchor!==undefined&&due>anchor+MAX_NEXT_RETRY_MS)
+          item.nextRetryAt=new Date(anchor+MAX_NEXT_RETRY_MS).toISOString();
+      }
       this.items=data.items; this.dead=data.dead;
     }catch(e){
       if(!quarantine) return; // G45 read-only: keep in-memory copy
@@ -114,13 +219,7 @@ class OfflineQueue{
       // path, never payload): callers like daemon openQueue have no
       // corruptBackup check of their own, so relying on send/listen
       // to warn afterwards left the main path blind.
-      this.corruptBackup=this.file+'.corrupt.'+Date.now();
-      try{ fs.renameSync(this.file,this.corruptBackup); }
-      catch(e2){ if(errCode(e2)!=='ENOENT') throw e2; this.corruptBackup=null; }
-      if(this.corruptBackup)
-        this.log('警告：离线队列文件损坏，已隔离到 '+this.corruptBackup+
-          '（原文件 '+this.file+'），从空队列继续');
-      this.items=[]; this.dead=[];
+      this._quarantine();
     }
   }
   _persist(){
@@ -139,10 +238,12 @@ class OfflineQueue{
   _withLock(fn){
     fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
     const lock=this.file+'.lock', deadline=Date.now()+this.lockTimeoutMs;
+    // G51: pid:token, same shape as reliability Dedup.
+    const held=process.pid+':'+crypto.randomBytes(12).toString('hex');
     let fd=null;
     while(fd===null){
       try{ fd=fs.openSync(lock,'wx',0o600);
-        try{ fs.writeSync(fd,String(process.pid)); }
+        try{ fs.writeSync(fd,held); }
         catch(e){ // no pid-less lock left to wait out the stale window
           try{fs.closeSync(fd);}catch(e2){}
           try{fs.unlinkSync(lock);}catch(e2){warnLockUnlink(this.log,lock,e2);}
@@ -150,11 +251,21 @@ class OfflineQueue{
         } }
       catch(e){
         if(errCode(e)!=='EEXIST') throw e;
-        // A lock left by a killed process must not block forever.
-        let stale=false;
-        try{ stale=Date.now()-fs.statSync(lock).mtimeMs>this.lockStaleMs; }
+        // A lock left by a killed process must not block forever,
+        // but a stale-looking lock with a live pid is never stolen.
+        let content,mtimeMs;
+        try{ content=readLock(lock);
+          mtimeMs=fs.statSync(lock).mtimeMs; }
         catch(e2){ if(errCode(e2)==='ENOENT') continue; throw e2; }
+        const stale=Date.now()-mtimeMs>this.lockStaleMs&&
+          !pidAlive(lockPid(content));
         if(stale){
+          // Reclaim only the exact lock judged stale: if the
+          // content changed, a new holder owns it now.
+          let again;
+          try{ again=readLock(lock); }
+          catch(e2){ if(errCode(e2)==='ENOENT') continue; throw e2; }
+          if(again!==content) continue;
           try{ fs.unlinkSync(lock); }
           catch(e2){ if(errCode(e2)==='ENOENT') continue;
             // Stale reclaim failed: warn, then keep throwing (retrying
@@ -171,14 +282,19 @@ class OfflineQueue{
     }
     try{ return fn(); }
     finally{ try{fs.closeSync(fd);}catch(e){}
-      try{fs.unlinkSync(lock);}catch(e){warnLockUnlink(this.log,lock,e);} }
+      // G51 token-verified release: unlink only our own lock; a
+      // lock replaced meanwhile belongs to its new holder.
+      try{ if(readLock(lock)===held) fs.unlinkSync(lock); }
+      catch(e){ warnLockUnlink(this.log,lock,e); } }
   }
   // Reload + mutate + persist atomically w.r.t. other queue processes.
   _mutate(fn){ return this._withLock(()=>{ this._load(false,true); return fn(); }); }
   // Enqueue a payload; returns the stored item {id,payload,attempts,
   // enqueuedAt,lastAttemptAt,nextRetryAt}. Re-enqueueing an id that is
-  // already queued is a no-op returning the existing item (idempotent,
-  // matching reliability.js dedup); an id in dead letters is revived.
+  // already queued with the same payload is a no-op returning the
+  // existing item (idempotent, matching reliability.js dedup); the
+  // same id with a different payload throws QUEUE_ID_CONFLICT (G51,
+  // dead letters included); a same-payload dead id is revived.
   // Throws an error with code QUEUE_FULL when the cap is reached.
   enqueue(payload,opts={}){
     // Direct-call guards (batch G31): payload must be a non-empty
@@ -210,22 +326,32 @@ class OfflineQueue{
     if(!((typeof reparsed==='string'&&reparsed)||
          (reparsed&&typeof reparsed==='object'&&!Array.isArray(reparsed))))
       throw new TypeError('queue payload must be a non-empty string or an object');
-    // id contract (batch G11): undefined generates a UUID, a
-    // non-empty string is accepted as-is, anything else (123,
-    // object, null, '', 0) is a TypeError thrown BEFORE _mutate
-    // so a poison id never reaches disk — a non-string id in
-    // the file would quarantine the whole queue on next load.
-    if(id!==undefined&&(typeof id!=='string'||!id))
-      throw new TypeError('queue id must be a non-empty string');
+    // id contract (G11, tightened G51): undefined generates a
+    // UUID, a UUID string is accepted as-is, anything else
+    // (123, object, null, '', 0, non-UUID string) is a TypeError
+    // thrown BEFORE _mutate so a poison id never reaches disk.
+    if(id!==undefined&&(typeof id!=='string'||!UUID_RE.test(id)))
+      throw new TypeError('queue id must be a UUID');
     const itemId=id===undefined?crypto.randomUUID():id;
+    const payloadValue=JSON.parse(serialized);
     return this._mutate(()=>{
+      // G51: same id + same payload idempotent; same id +
+      // different payload (queued or dead) QUEUE_ID_CONFLICT
+      // with zero mutation, checked before the caps.
       const existing=this.items.find(i=>i.id===itemId);
-      if(existing) return clone(existing);
+      if(existing){
+        if(payloadEq(existing.payload,payloadValue))
+          return clone(existing);
+        throw conflictError();
+      }
+      const deadItem=this.dead.find(i=>i.id===itemId);
+      if(deadItem&&!payloadEq(deadItem.payload,payloadValue))
+        throw conflictError();
       if(this.items.length>=this.max){
         const err=new Error('offline queue full (max '+this.max+')');
         err.code='QUEUE_FULL'; throw err;
       }
-      const item={id:itemId,payload:JSON.parse(serialized),attempts:0,
+      const item={id:itemId,payload:payloadValue,attempts:0,
         enqueuedAt:new Date().toISOString(),lastAttemptAt:null,nextRetryAt:null};
       // Byte cap mirrors the count cap: refuse the new item whole
       // (QUEUE_FULL, zero mutation) rather than evicting queued mail.
@@ -264,17 +390,31 @@ class OfflineQueue{
       if(!((typeof reparsed==='string'&&reparsed)||
            (reparsed&&typeof reparsed==='object'&&!Array.isArray(reparsed))))
         throw new TypeError('queue payload must be a non-empty string or an object');
-      if(id!==undefined&&(typeof id!=='string'||!id))
-        throw new TypeError('queue id must be a non-empty string');
+      if(id!==undefined&&(typeof id!=='string'||!UUID_RE.test(id)))
+        throw new TypeError('queue id must be a UUID');
       return {id:id===undefined?crypto.randomUUID():id,
         payload:JSON.parse(serialized)};
     });
-    const seen=new Set();
+    const seen=new Map();
     for(const e of prepared){
-      if(seen.has(e.id)) throw new TypeError('queue enqueueMany duplicate id');
-      seen.add(e.id);
+      if(seen.has(e.id)){
+        // G51: duplicate id in one batch -- different payload is
+        // QUEUE_ID_CONFLICT, same payload keeps the G49 duplicate
+        // TypeError; either way zero items land.
+        if(!payloadEq(seen.get(e.id),e.payload)) throw conflictError();
+        throw new TypeError('queue enqueueMany duplicate id');
+      }
+      seen.set(e.id,e.payload);
     }
     return this._mutate(()=>{
+      // G51: conflict against queued/dead checked for the whole
+      // batch before caps or any mutation (atomic, zero change).
+      for(const e of prepared){
+        const cur=this.items.find(i=>i.id===e.id)||
+          this.dead.find(i=>i.id===e.id);
+        if(cur&&!payloadEq(cur.payload,e.payload))
+          throw conflictError();
+      }
       const fresh=prepared.filter(e=>!this.items.some(i=>i.id===e.id));
       if(this.items.length+fresh.length>this.max){
         const err=new Error('offline queue full (max '+this.max+')');
