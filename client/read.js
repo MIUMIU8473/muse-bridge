@@ -38,13 +38,18 @@ function readFor(msg, self, ts) {
 // Validate a decrypted inner object as a read receipt from `from`.
 // Returns read_id, or null when it is not a countable receipt
 // (wrong type/from, missing read_id, stale/missing/future ts).
-function parseReadInner(inner, { from, now, maxAgeMs } = {}) {
+function parseReadInner(inner, opts = {}) {
+  // opts non-object -> {} (batch G12); maxAgeMs omitted walks
+  // env, an explicit value goes to ackTsFresh's window guard
+  // (illegal -> default, never silently disabled).
+  const { from, now, maxAgeMs } =
+    opts && typeof opts === 'object' ? opts : {};
   if (!inner || inner.type !== 'read') return null;
   if (from && inner.from !== from) return null;
   if (typeof inner.read_id !== 'string' || !UUID_RE.test(inner.read_id))
     return null;
   if (!ackTsFresh(inner.ts, {
-    now: now === undefined ? Date.now() : now,
+    now,
     maxAgeMs: maxAgeMs === undefined ? maxAgeFromEnv() : maxAgeMs,
   })) return null;
   return inner.read_id;
@@ -78,23 +83,38 @@ function pairwiseReadText({ keys, self, peer, readId, id, ts }) {
 // record() ignores self, non-required senders, and duplicates, so a
 // re-sent receipt never double-counts.
 class ReadTracker {
-  constructor(members = [], { self, owner = 'owner', includeOwner, ownerRead } = {}) {
-    const inc = includeOwner !== undefined ? includeOwner : ownerRead === true;
-    this.self = self; this.owner = owner; this.includeOwner = !!inc;
-    this.required = [...new Set(members || [])]
-      .filter(m => m !== self && (inc || m !== owner));
+  constructor(members = [], opts = {}) {
+    // Direct-construction guards (batch G12): members non-array
+    // -> [], entries filtered to non-empty strings and deduped,
+    // required clamped to 256; includeOwner/ownerRead count
+    // only when strictly === true.
+    const { self, owner = 'owner', includeOwner, ownerRead } =
+      opts && typeof opts === 'object' ? opts : {};
+    const inc = includeOwner === true || ownerRead === true;
+    this.self = self; this.owner = owner; this.includeOwner = inc;
+    this.required = ReadTracker._required(members, self, owner, inc);
     this.byId = new Map(); // read_id -> Set<member>
+  }
+  static _required(members, self, owner, inc) {
+    if (!Array.isArray(members)) return [];
+    return [...new Set(members)]
+      .filter(m => typeof m === 'string' && m &&
+        m !== self && (inc || m !== owner))
+      .slice(0, 256);
   }
   // Roster change at runtime: recompute required from the new
   // member list, preserving byId — already-read receipts must not
   // flip back to unread when membership changes.
   setMembers(members = []) {
-    this.required = [...new Set(members || [])]
-      .filter(m => m !== this.self &&
-        (this.includeOwner || m !== this.owner));
+    // Same normalization as the constructor; never throws.
+    this.required = ReadTracker._required(members, this.self,
+      this.owner, this.includeOwner);
   }
   record(from, readId) {
-    if (readId && this.required.includes(from)) {
+    // Only UUID read ids are recorded (batch G12): a forged
+    // non-UUID id must not occupy the bounded byId map.
+    if (typeof readId === 'string' && UUID_RE.test(readId) &&
+        this.required.includes(from)) {
       if (!this.byId.has(readId)) {
         // Bounded: forged valid-UUID receipts must not grow this
         // without limit; evict oldest past 1024 (its status then

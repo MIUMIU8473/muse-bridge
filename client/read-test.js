@@ -291,6 +291,59 @@ test('ReadTracker setMembers: required follows roster, byId preserved', () => {
   assert.equal(t.status(id).complete, true);
 });
 
+test('G12: envelope/read/checkBinding direct-call guards', () => {
+  const { validateEnvelope, ackTsFresh } = require('./envelope');
+  const { checkBinding } = require('./crypto');
+  const now = Date.now();
+  const old = new Date(now - 3600000).toISOString();
+  const env = { from: 'alice', id: c.randomUUID(), text: 'x', ts: old };
+  // Old envelope/ACK still rejected under NaN params.
+  assert.match(validateEnvelope(env, { now: NaN, maxAgeMs: NaN }), /重放/);
+  assert.match(validateEnvelope(env, { maxAgeMs: Infinity }), /重放/);
+  assert.equal(ackTsFresh(old, { now: NaN, maxAgeMs: NaN }), false);
+  // maxAgeMs=0 still disables; fresh passes; opts null safe.
+  assert.equal(validateEnvelope(env, { maxAgeMs: 0 }), null);
+  assert.equal(ackTsFresh(old, { maxAgeMs: 0 }), true);
+  assert.match(validateEnvelope(env, null), /重放/);
+  // peers non-array truthy fails closed with error string;
+  // undefined/[] unrestricted.
+  const fresh = { ...env, ts: new Date(now).toISOString() };
+  assert.match(validateEnvelope(fresh, { peers: 'alice' }), /peers/);
+  assert.equal(validateEnvelope(fresh, { peers: [] }), null);
+  assert.equal(validateEnvelope(fresh, {}), null);
+  // parseReadInner: opts non-object, stale under NaN maxAgeMs.
+  const rid = c.randomUUID();
+  assert.equal(parseReadInner(
+    { type: 'read', from: 'b', read_id: rid, ts: old },
+    { from: 'b', maxAgeMs: NaN }), null);
+  assert.equal(parseReadInner(
+    { type: 'read', from: 'b', read_id: rid,
+      ts: new Date(now).toISOString() }, 'nope'), rid);
+  // ReadTracker normalization.
+  assert.deepEqual(new ReadTracker('abc').required, []);
+  assert.deepEqual(new ReadTracker(['a', 'b', 'b', 42, '', null],
+    { self: 'a' }).required, ['b']);
+  assert.equal(new ReadTracker(
+    Array.from({ length: 300 }, (_, i) => 'm' + i)).required.length, 256);
+  assert.deepEqual(new ReadTracker(['a', 'owner'],
+    { self: 'a', includeOwner: 'yes' }).required, []);
+  assert.deepEqual(new ReadTracker(['a', 'owner'],
+    { self: 'a', ownerRead: true }).required, ['owner']);
+  const t = new ReadTracker(['a', 'b'], { self: 'a' });
+  t.setMembers('abc'); assert.deepEqual(t.required, []);
+  t.setMembers(['a', 'b']); assert.deepEqual(t.required, ['b']);
+  t.record('b', 'not-a-uuid'); assert.equal(t.byId.size, 0);
+  t.record('b', rid); assert.equal(t.count(rid), 1);
+  // checkBinding throwing contract.
+  const payload = { mid: 'x', mts: old };
+  assert.throws(() => checkBinding(payload, { maxAgeMs: NaN }), /invalid/);
+  assert.throws(() => checkBinding(payload, { maxAgeMs: -1 }), /invalid/);
+  assert.doesNotThrow(() => checkBinding(payload, { maxAgeMs: 0 }));
+  assert.doesNotThrow(() => checkBinding(payload, {}));
+  assert.throws(() => checkBinding(payload,
+    { maxAgeMs: 60000, now: NaN }), /replay window/);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {

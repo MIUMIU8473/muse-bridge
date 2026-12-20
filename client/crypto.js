@@ -93,11 +93,19 @@ function keysForPeer(keys,peer){
 // a replay under a new envelope id fails, a same-id replay hits dedup.
 function binding(meta){const o={};if(meta&&meta.id)o.mid=meta.id;if(meta&&meta.ts)o.mts=meta.ts;return o}
 function checkBinding(payload,opts={}){
+  // Throwing contract kept (batch G12): illegal maxAgeMs throws
+  // invalid (0 disables, undefined = no age check, finite
+  // positive passes); now non-finite falls back to Date.now()
+  // so a NaN now cannot wave a stale/future mts through.
+  if(!opts||typeof opts!=='object')opts={};
+  if(opts.maxAgeMs!==undefined&&opts.maxAgeMs!==0&&
+     !(Number.isFinite(opts.maxAgeMs)&&opts.maxAgeMs>0))
+    throw new Error('payload inner maxAgeMs invalid');
   if(opts.requireBinding&&(!payload.mid||!payload.mts))throw new Error('payload missing inner id/ts binding');
   if(payload.mid!==undefined&&opts.expectId&&payload.mid!==opts.expectId)throw new Error('payload inner id mismatch');
   if(payload.mts!==undefined){
     const ts=Date.parse(payload.mts);if(!Number.isFinite(ts))throw new Error('payload inner ts invalid');
-    const now=opts.now||Date.now(),maxAge=opts.maxAgeMs;
+    const now=Number.isFinite(opts.now)?opts.now:Date.now(),maxAge=opts.maxAgeMs;
     if(ts-now>2*60*1000)throw new Error('payload inner ts in future');
     if(maxAge>0&&now-ts>maxAge)throw new Error('payload inner ts outside replay window');
   }
