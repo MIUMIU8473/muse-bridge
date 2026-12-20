@@ -23,18 +23,55 @@ const DAY_MS = 86400000;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AUDIT_SCOPES = ['group', 'project-private', 'personal-private'];
-function sanitizeEntry(e, ts) {
+const TYPE_RE = /^[a-z][a-z-]{0,63}$/;
+// G39 getter/snapshot guards: every judgment surface reads each
+// input field exactly once into a local and validates/stores
+// that same value (never a spread, which would invoke every
+// enumerable getter). Multi-read changing getters used to smuggle
+// SECRET/nested-body values past the whitelist into the audit
+// file, point file at a second-read path, and turn maxEntries
+// into NaN past the cap. Extra fields are never read. A throwing
+// getter / revoked Proxy never echoes its original error (it may
+// carry secret material): strict fields surface a fixed TypeError
+// naming the field only, fallback fields read as not provided,
+// record's optional fields are dropped, and an unreadable/illegal
+// record type is the fixed 'audit event needs type'.
+const UNREADABLE = Symbol('audit-unreadable');
+function tryRead(obj, field) {
+  try { return obj[field]; } catch (e) { return UNREADABLE; }
+}
+function readStrict(obj, field, label) {
+  const v = tryRead(obj, field);
+  if (v === UNREADABLE)
+    throw new TypeError(label + '.' + field + ' unreadable');
+  return v;
+}
+// Validate a whitelist snapshot (plain local values only): the
+// value judged is the value stored.
+function sanitizeSnapshot(snap, ts) {
   const out = { ts };
-  if (!e || typeof e !== 'object') return out;
-  if (typeof e.type === 'string' && /^[a-z][a-z-]{0,63}$/.test(e.type))
-    out.type = e.type;
+  if (typeof snap.type === 'string' && TYPE_RE.test(snap.type))
+    out.type = snap.type;
   for (const f of ['actor', 'room', 'from', 'peer'])
-    if (typeof e[f] === 'string' && ID_RE.test(e[f])) out[f] = e[f];
-  if (AUDIT_SCOPES.includes(e.scope)) out.scope = e.scope;
-  if (typeof e.mid === 'string' && UUID_RE.test(e.mid)) out.mid = e.mid;
-  if (typeof e.ownerVisible === 'boolean')
-    out.ownerVisible = e.ownerVisible;
+    if (typeof snap[f] === 'string' && ID_RE.test(snap[f]))
+      out[f] = snap[f];
+  if (AUDIT_SCOPES.includes(snap.scope)) out.scope = snap.scope;
+  if (typeof snap.mid === 'string' && UUID_RE.test(snap.mid))
+    out.mid = snap.mid;
+  if (typeof snap.ownerVisible === 'boolean')
+    out.ownerVisible = snap.ownerVisible;
   return out;
+}
+const EVENT_FIELDS = ['type', 'actor', 'room', 'from', 'peer',
+                      'scope', 'mid', 'ownerVisible'];
+function sanitizeEntry(e, ts) {
+  if (!e || typeof e !== 'object') return { ts };
+  const snap = {};
+  for (const f of EVENT_FIELDS) {
+    const v = tryRead(e, f);
+    if (v !== UNREADABLE) snap[f] = v;
+  }
+  return sanitizeSnapshot(snap, ts);
 }
 
 function parseRetentionDays(value) {
@@ -68,10 +105,15 @@ function visibilityLabel(scope, ownerVisible) {
 function defaultAuditFile(env = process.env) {
   // Direct-call guard (batch G31): env non-object used to bare-throw
   // reading MB_AUDIT_FILE; a non-string/empty override falls back to
-  // the default path instead of landing in fs calls.
-  const e = env && typeof env === 'object' && !Array.isArray(env)
-    ? env : {};
-  return (typeof e.MB_AUDIT_FILE === 'string' && e.MB_AUDIT_FILE) ||
+  // the default path instead of landing in fs calls. G39: the key
+  // is read once; a throwing getter / revoked Proxy is a fixed
+  // TypeError naming the field only, never the original error.
+  let isArr = false;
+  try { isArr = Array.isArray(env); } catch (e) { isArr = false; }
+  if (!env || typeof env !== 'object' || isArr)
+    return path.join(os.homedir(), '.muse-bridge', 'audit.jsonl');
+  const override = readStrict(env, 'MB_AUDIT_FILE', 'audit env');
+  return (typeof override === 'string' && override) ||
     path.join(os.homedir(), '.muse-bridge', 'audit.jsonl');
 }
 
@@ -84,19 +126,35 @@ function createAuditLog(opts = {}) {
   // damaged history is never silently dropped (existing
   // contract, audit-test).
   if (!opts || typeof opts !== 'object') opts = {};
-  const env = (opts.env && typeof opts.env === 'object')
-    ? opts.env : process.env;
-  const enabled = opts.enabled !== undefined ? !!opts.enabled
-    : envBool(env, 'MB_AUDIT', true);
+  // G39: each opts field (env/enabled/retentionDays/file/log/
+  // maxEntries) and each env key actually needed (MB_AUDIT /
+  // MB_AUDIT_RETENTION_DAYS / MB_AUDIT_FILE) is read exactly
+  // once into a local; validation and storage use that value.
+  // enabled/log/maxEntries unreadable reads as not provided and
+  // falls back; env/file/retentionDays and the MB_AUDIT_FILE /
+  // MB_AUDIT_RETENTION_DAYS keys unreadable are a fixed
+  // TypeError naming the field only. MB_AUDIT keeps envBool's
+  // existing口径 (unreadable -> warn once + default). Keys whose
+  // opts counterpart is provided are not read at all.
+  const envRaw = readStrict(opts, 'env', 'audit opts');
+  const env = (envRaw && typeof envRaw === 'object')
+    ? envRaw : process.env;
+  const enabledRaw = tryRead(opts, 'enabled');
+  const enabled = enabledRaw !== UNREADABLE &&
+    enabledRaw !== undefined
+    ? !!enabledRaw : envBool(env, 'MB_AUDIT', true);
+  const retentionRaw = readStrict(opts, 'retentionDays', 'audit opts');
   const retentionDays = parseRetentionDays(
-    opts.retentionDays !== undefined ? opts.retentionDays
-      : env.MB_AUDIT_RETENTION_DAYS);
-  const file = (typeof opts.file === 'string' && opts.file)
-    ? opts.file : defaultAuditFile(env);
-  const log = typeof opts.log === 'function' ? opts.log : console.error;
-  const maxEntries = Number.isSafeInteger(opts.maxEntries) &&
-    opts.maxEntries > 0
-    ? Math.min(opts.maxEntries, MAX_ENTRIES) : MAX_ENTRIES;
+    retentionRaw !== undefined ? retentionRaw
+      : readStrict(env, 'MB_AUDIT_RETENTION_DAYS', 'audit env'));
+  const fileRaw = readStrict(opts, 'file', 'audit opts');
+  const file = (typeof fileRaw === 'string' && fileRaw)
+    ? fileRaw : defaultAuditFile(env);
+  const logRaw = tryRead(opts, 'log');
+  const log = typeof logRaw === 'function' ? logRaw : console.error;
+  const maxRaw = tryRead(opts, 'maxEntries');
+  const maxEntries = Number.isSafeInteger(maxRaw) && maxRaw > 0
+    ? Math.min(maxRaw, MAX_ENTRIES) : MAX_ENTRIES;
 
   // Corrupt lines / invalid-ts entries are dropped by the next
   // writeAll, so they must be logged (file + count, never content)
@@ -129,20 +187,27 @@ function createAuditLog(opts = {}) {
     const cutoff = now - retentionDays * DAY_MS;
     // Double insurance: a non-finite cutoff never deletes.
     if (!Number.isFinite(cutoff))
-      return entries.map((e) => sanitizeEntry(e, e && e.ts));
+      return entries.map((e) => {
+        const tsRaw = e && typeof e === 'object' ? tryRead(e, 'ts')
+          : undefined;
+        return sanitizeEntry(e, tsRaw === UNREADABLE ? undefined : tsRaw);
+      });
     let invalidTs = 0;
-    const kept = entries.filter((e) => {
-      const ts = Date.parse(e && e.ts);
-      if (!Number.isFinite(ts)) { invalidTs++; return false; }
-      return ts >= cutoff;
-    });
+    // Re-sanitize stored entries too: pre-whitelist history with
+    // extra/nested fields must not be rewritten forever. Entry
+    // count is bounded, newest kept. ts is read once per entry;
+    // the value judged is the value rewritten.
+    const clean = [];
+    for (const e of entries) {
+      const tsRaw = e && typeof e === 'object' ? tryRead(e, 'ts')
+        : undefined;
+      const ts = tsRaw === UNREADABLE ? NaN : Date.parse(tsRaw);
+      if (!Number.isFinite(ts)) { invalidTs++; continue; }
+      if (ts >= cutoff) clean.push(sanitizeEntry(e, tsRaw));
+    }
     if (invalidTs)
       log('警告：audit 文件有 ' + invalidTs + ' 条记录时间戳无效 (' +
         file + ')，将在下次写入时被丢弃，请人工检查');
-    // Re-sanitize stored entries too: pre-whitelist history with
-    // extra/nested fields must not be rewritten forever. Entry
-    // count is bounded, newest kept.
-    const clean = kept.map((e) => sanitizeEntry(e, e.ts));
     return clean.length > maxEntries
       ? clean.slice(clean.length - maxEntries) : clean;
   }
@@ -172,10 +237,25 @@ function createAuditLog(opts = {}) {
   // (a caller-supplied ts could dodge retention pruning).
   function record(event, now = Date.now()) {
     now = normNow(now);
+    // Disabled: zero event reads, whatever the event carries.
     if (!enabled) return null;
-    if (!event || typeof event.type !== 'string' || !event.type)
+    // G39: type is read once and judged from that snapshot; an
+    // unreadable or illegal type is the fixed needs-type error
+    // and nothing is written (optional fields not read either).
+    // Each optional whitelist field is then read once; an
+    // unreadable one is dropped, the rest still land. Extra
+    // fields are never read.
+    if (!event || typeof event !== 'object')
       throw new Error('audit event needs type');
-    const entry = sanitizeEntry(event, new Date(now).toISOString());
+    const type = tryRead(event, 'type');
+    if (typeof type !== 'string' || !TYPE_RE.test(type))
+      throw new Error('audit event needs type');
+    const snap = { type };
+    for (const f of EVENT_FIELDS.slice(1)) {
+      const v = tryRead(event, f);
+      if (v !== UNREADABLE) snap[f] = v;
+    }
+    const entry = sanitizeSnapshot(snap, new Date(now).toISOString());
     const entries = prune(readAll(), now);
     entries.push(entry);
     writeAll(entries.length > maxEntries
