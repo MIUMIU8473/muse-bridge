@@ -6,8 +6,8 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning,
-  supervisorConfigFromEnv, restartDelayMs,
-  readSupervisorStatus, readSupervisorStateFile,
+  supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
+  readSupervisorStatus, readSupervisorStateFile, rotateLogFile,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES, createSendGate,
   createPresenceLedger,
   releaseSupervisorLock } = require('./daemon');
@@ -86,7 +86,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'periodic']),
       { autostart: false, group: true, rotate: 'periodic' });
     assert.throws(() => parseSendArgs(['--bogus=pasted-secret']),
-      (e) => /未知参数：--bogus/.test(e.message) &&
+      (e) => e instanceof TypeError &&
+        !e.message.includes('bogus') &&
         !e.message.includes('pasted-secret'));
     assert.throws(() => parseSendArgs(['--rotate']), /--rotate/);
     assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
@@ -1367,6 +1368,71 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.deepStrictEqual(l4.removals(['t']), []);
     assert.ok(l4.subscribed.has('t'));
     assert.deepStrictEqual(l4.toSubscribe(null), []);
+  });
+  check('daemon direct-call guards (G28)', () => {
+    const noEcho = (fn, needle) => assert.throws(fn,
+      (e) => e instanceof TypeError && !e.message.includes(needle));
+    // 1 socketPathFromEnv
+    for (const bad of [null, 42, 'x', []])
+      assert.throws(() => socketPathFromEnv(bad), TypeError);
+    for (const bad of ['', 42, null, {}])
+      noEcho(() => socketPathFromEnv({ MB_DAEMON_SOCKET: bad }), '42');
+    assert.strictEqual(
+      socketPathFromEnv({ MB_DAEMON_SOCKET: '/tmp/x.sock' }),
+      '/tmp/x.sock');
+    // 2 parseSendArgs (G26口径, throws, never exits/echoes)
+    for (const bad of [null, undefined, '--group', 42, [42],
+                       ['--group', 42], Array(257).fill('--group')])
+      assert.throws(() => parseSendArgs(bad), TypeError);
+    assert.throws(() => parseSendArgs(['--group', '--group']),
+      TypeError);
+    assert.throws(() => parseSendArgs(
+      ['--rotate', 'init', '--rotate', 'join']), TypeError);
+    noEcho(() => parseSendArgs(['--pasted-secret']), 'pasted-secret');
+    noEcho(() => parseSendArgs(['plain-secret']), 'plain-secret');
+    assert.deepStrictEqual(parseSendArgs(['--rotate', 'init']),
+      { autostart: false, group: true, rotate: 'init' });
+    // 3 supervisorPaths throws / readSupervisorStatus default shape
+    for (const bad of ['', 42, null, undefined])
+      assert.throws(() => supervisorPaths(bad, {}), TypeError);
+    assert.throws(() => supervisorPaths('/tmp/d.sock', null),
+      TypeError);
+    noEcho(() => supervisorPaths('/tmp/d.sock',
+      { MB_SUPERVISOR_STATE: 42 }), '42');
+    assert.deepStrictEqual(supervisorPaths('/tmp/d.sock', {}), {
+      state: '/tmp/daemon-supervisor.json',
+      lock: '/tmp/daemon-supervisor.lock' });
+    for (const [sock, env] of [[42, {}], ['', {}], [null, {}],
+        ['/tmp/d.sock', null], ['/tmp/d.sock', 42],
+        ['/tmp/d.sock', { MB_SUPERVISED: '1',
+          MB_SUPERVISOR_STATE: 42 }]]) {
+      const st = readSupervisorStatus(sock, env);
+      assert.strictEqual(st.supervised, false);
+      assert.strictEqual(st.consecutiveRestarts, null);
+      assert.strictEqual(st.updatedAt, null);
+    }
+    // 4 lock paths
+    for (const bad of ['', 42, null, undefined, {}]) {
+      assert.throws(() => acquireSupervisorLock(bad), TypeError);
+      assert.throws(() => releaseSupervisorLock(bad), TypeError);
+    }
+    // 5 rotateLogFile
+    for (const bad of ['', 42, null, undefined])
+      assert.throws(() => rotateLogFile(bad, {}), TypeError);
+    assert.throws(() => rotateLogFile('/tmp/x.log', null), TypeError);
+    // 6 restartDelayMs malformed n/cfg -> defaults; gate/ledger
+    // existing fallbacks unchanged (G8/G10 checks above).
+    const cfg = supervisorConfigFromEnv({});
+    assert.strictEqual(restartDelayMs(1, cfg), 1000);
+    for (const bad of [NaN, 0, -1, 1.5, '2', null, undefined])
+      assert.strictEqual(restartDelayMs(bad, cfg), 1000, String(bad));
+    for (const bad of [null, undefined, 42, 'x', []])
+      assert.strictEqual(restartDelayMs(1, bad), 1000);
+    assert.strictEqual(restartDelayMs(6, {}), 60000);
+    assert.strictEqual(restartDelayMs(6,
+      { degradedThreshold: 'x', degradedBackoffMs: NaN }), 60000);
+    assert.strictEqual(restartDelayMs(2,
+      { ...cfg, backoffMs: 0 }), 0); // documented zero kept
   });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

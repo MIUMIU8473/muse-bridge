@@ -74,8 +74,20 @@ const { envBool } = require('./env-int');
 const { writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
   require('./atomic');
 
+// Direct-call guards (batch G28): exported helpers validate shape
+// at entry with fixed wording — malformed paths/values are never
+// echoed (they may be pasted secrets) and never coerced.
+const isEnvObj = (env) => !!env && typeof env === 'object' &&
+  !Array.isArray(env);
+const isNonEmptyStr = (v) => typeof v === 'string' && v.length > 0;
+
 function socketPathFromEnv(env = process.env) {
-  if (env.MB_DAEMON_SOCKET) return env.MB_DAEMON_SOCKET;
+  if (!isEnvObj(env)) throw new TypeError('env must be an object');
+  if (env.MB_DAEMON_SOCKET !== undefined) {
+    if (!isNonEmptyStr(env.MB_DAEMON_SOCKET))
+      throw new TypeError('MB_DAEMON_SOCKET must be a non-empty string');
+    return env.MB_DAEMON_SOCKET;
+  }
   const { keysDirFromEnv } = require('./paths');
   return path.join(path.dirname(keysDirFromEnv(env)), 'daemon.sock');
 }
@@ -275,6 +287,13 @@ const supervisorConfigFromEnv = keepalive.supervisorConfigFromEnv;
 const restartDelayMs = keepalive.restartDelayMs;
 
 function supervisorPaths(socketPath, env = process.env) {
+  if (!isNonEmptyStr(socketPath))
+    throw new TypeError('socketPath must be a non-empty string');
+  if (!isEnvObj(env)) throw new TypeError('env must be an object');
+  for (const name of ['MB_SUPERVISOR_STATE', 'MB_SUPERVISOR_LOCK']) {
+    if (env[name] !== undefined && !isNonEmptyStr(env[name]))
+      throw new TypeError(name + ' must be a non-empty string');
+  }
   const dir = path.dirname(socketPath);
   return {
     state: env.MB_SUPERVISOR_STATE ||
@@ -368,6 +387,8 @@ function warnLockUnlink(lockPath, err) {
 // supervisor is respected so two --autostart races cannot spawn two
 // daemons fighting over the socket.
 function acquireSupervisorLock(lockPath) {
+  if (!isNonEmptyStr(lockPath))
+    throw new TypeError('lockPath must be a non-empty string');
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
@@ -430,6 +451,8 @@ function acquireSupervisorLock(lockPath) {
 }
 
 function releaseSupervisorLock(lockPath) {
+  if (!isNonEmptyStr(lockPath))
+    throw new TypeError('lockPath must be a non-empty string');
   let holder;
   try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
   catch (e) { // ENOENT already gone; anything else leaves a lock behind
@@ -691,6 +714,11 @@ function readSupervisorStatus(socketPath, env = process.env) {
     stopReason: null, heartbeatMs: null, lastExit: null,
     watchdogRestarts: null, lastWatchdog: null,
     updatedAt: null };
+  // G28: malformed direct call returns the default shape instead
+  // of throwing into the presence heartbeat.
+  if (!isNonEmptyStr(socketPath) || !isEnvObj(env)) return base;
+  if (env.MB_SUPERVISOR_STATE !== undefined &&
+      !isNonEmptyStr(env.MB_SUPERVISOR_STATE)) return base;
   if (!envBool(env, 'MB_SUPERVISED', false)) return base;
   const st = readSupervisorStateFile(
     supervisorPaths(socketPath, env).state, 'supervisor status');
@@ -735,6 +763,9 @@ function readSupervisorStatus(socketPath, env = process.env) {
 const DAEMON_LOG_MAX_BYTES_DEFAULT = 10 * 1024 * 1024;
 const DAEMON_LOG_KEEP_DEFAULT = 3;
 function rotateLogFile(logPath, env = process.env) {
+  if (!isNonEmptyStr(logPath))
+    throw new TypeError('logPath must be a non-empty string');
+  if (!isEnvObj(env)) throw new TypeError('env must be an object');
   const { envInt } = require('./env-int');
   const maxBytes = envInt(env, 'MB_DAEMON_LOG_MAX_BYTES',
     DAEMON_LOG_MAX_BYTES_DEFAULT, { min: 1024, max: 1024 * 1024 * 1024 });
@@ -1729,19 +1760,30 @@ function serve() {
 // send to MB_PEER (usage advertised --group before it was parsed).
 const ROTATE_REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 function parseSendArgs(args) {
+  // G28 (G26口径): non-array/oversized/non-string/duplicate input
+  // throws TypeError with fixed wording — never process.exit and
+  // never echo the unknown token (it may be a pasted secret).
+  if (!Array.isArray(args) || args.length > 256)
+    throw new TypeError('args must be an array of at most 256 strings');
   const out = { autostart: false, group: false, rotate: null };
+  const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (typeof a !== 'string')
+      throw new TypeError('args items must be strings');
+    if (a !== '--autostart' && a !== '--group' && a !== '--rotate')
+      throw new TypeError('未知参数');
+    if (seen.has(a)) throw new TypeError('重复参数：' + a);
+    seen.add(a);
     if (a === '--autostart') out.autostart = true;
     else if (a === '--group') out.group = true;
-    else if (a === '--rotate') {
+    else {
       const v = args[++i];
-      if (!ROTATE_REASONS.includes(v))
-        throw new Error('--rotate 需要 ' + ROTATE_REASONS.join('|'));
+      if (typeof v !== 'string' || !ROTATE_REASONS.includes(v))
+        throw new TypeError('--rotate 需要 ' + ROTATE_REASONS.join('|'));
       out.rotate = v;
       out.group = true;
-    } else throw new Error('未知参数：' +
-      (a.startsWith('--') ? a.split('=')[0] : '(非 flag 参数)'));
+    }
   }
   return out;
 }

@@ -64,6 +64,24 @@ function supervisorConfigFromEnv(env = process.env) {
 // restarts reach the degraded threshold, slow-retry takes over:
 // degradedBackoffMs × 1, ×2, ×5, then capped (60/120/300 s default).
 function restartDelayMs(n, cfg) {
+  // Direct-call guard (batch G28): malformed n/cfg fall back to
+  // the supervisor defaults instead of NaN/throwing into the
+  // restart loop; a well-formed cfg is used unchanged.
+  if (!Number.isInteger(n) || n < 1) n = 1;
+  const dflt = supervisorConfigFromEnv({});
+  const c = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+    ? cfg : {};
+  const posInt = (v, d) => (Number.isInteger(v) && v >= 0 ? v : d);
+  cfg = {
+    degradedThreshold: posInt(c.degradedThreshold,
+      dflt.degradedThreshold),
+    degradedMaxBackoffMs: posInt(c.degradedMaxBackoffMs,
+      dflt.degradedMaxBackoffMs),
+    degradedBackoffMs: posInt(c.degradedBackoffMs,
+      dflt.degradedBackoffMs),
+    backoffMs: posInt(c.backoffMs, dflt.backoffMs),
+    maxBackoffMs: posInt(c.maxBackoffMs, dflt.maxBackoffMs),
+  };
   if (n > cfg.degradedThreshold) {
     const k = Math.min(n - cfg.degradedThreshold - 1, DEGRADED_STEPS.length - 1);
     return Math.min(cfg.degradedMaxBackoffMs,
