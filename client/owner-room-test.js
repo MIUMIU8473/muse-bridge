@@ -93,4 +93,43 @@ console.log('ownerAck=true ACK OK');
   assert.equal(isOwnerInstruction({ kind: 'msg', from: 'a' }, null), false);
   console.log('ok - owner-room direct-call guards (G16)');
 }
+
+// G48 owner-room guards
+{
+  const fresh = path.join(dir, 'g48-keys');
+  const base = { MB_ROOM: 'r1', MB_MEMBERS: 'a,b,owner' };
+  // ① present-invalid members: fixed TypeError, no env fallback,
+  // and no orphan owner key left behind (joinOwner runs last).
+  for (const bad of [[], ['a,b', 'owner'], [' a', 'owner'], ['a ', 'owner'],
+      ['a', 42, 'owner'], 'a,,owner', 'a, owner', '', 42, null])
+    assert.throws(() => openOwnerRoom(base, { keysDir: fresh, members: bad }),
+      TypeError, 'bad members ' + JSON.stringify(bad));
+  assert.throws(() => openOwnerRoom({ MB_ROOM: 'r1', MB_MEMBERS: 'a, owner' },
+    { keysDir: fresh }), TypeError);
+  assert.throws(() => openOwnerRoom({ MB_ROOM: 'r1', MB_MEMBERS: 'a,b' },
+    { keysDir: fresh }), TypeError, 'members must include self');
+  assert.throws(() => openOwnerRoom({ MB_MEMBERS: 'a,owner' },
+    { keysDir: fresh }), /MB_ROOM required/);
+  assert.equal(fs.existsSync(fresh), false, 'no orphan key on bad config');
+  // ② env not spread: unrelated throwing getter never fires.
+  const envG = { ...base };
+  Object.defineProperty(envG, 'MB_UNRELATED', { enumerable: true,
+    get() { throw new Error('must not fire'); } });
+  const roomG = openOwnerRoom(envG, { keysDir: keysDirs.owner });
+  assert.equal(roomG.name, 'owner');
+  const envBad = { ...base };
+  Object.defineProperty(envBad, 'MB_ROOM', { enumerable: true,
+    get() { throw new Error('secret-original'); } });
+  assert.throws(() => openOwnerRoom(envBad, { keysDir: keysDirs.owner }),
+    (e) => e instanceof TypeError && !/secret-original/.test(e.message));
+  console.log('ok - G48 members strict + whitelist snapshot + joinOwner last');
+  // ④ ownerWatch: 'false' strings never ACK/read; id snapshot frozen.
+  const p4 = prepareGroupSend(a, 'g48 watch');
+  const watchRoom = openOwnerRoom(base, { keysDir: keysDirs.owner });
+  watchRoom.ownerAck = 'false'; watchRoom.ownerRead = 'false';
+  let rw = ownerWatch(watchRoom, env('a', p4.text, p4.id));
+  assert.equal(rw.kind, 'msg');
+  assert.equal(rw.ackText, null); assert.equal(rw.readText, null);
+  console.log('ok - G48 ownerWatch ===true only');
+}
 console.log('all owner-room tests passed');

@@ -21,26 +21,51 @@ function envOrThrow(env, fn) {
 // G33: e.code getter throwing reads as non-ENOENT, never bare-throws.
 function errCode(e) { try { return e && e.code; } catch { return undefined; } }
 function homeOrDefault(home) {
-  return (typeof home === 'string' && home) ? home : os.homedir();
+  // G48③: an empty homedir fails loud instead of yielding a
+  // relative path that drops private keys in the cwd.
+  const h = (typeof home === 'string' && home) ? home : os.homedir();
+  if (typeof h !== 'string' || !h)
+    throw new Error('paths: homedir unavailable');
+  return path.resolve(h);
+}
+const warnedSymlink = new Set();
+function checkDir(dir) {
+  // G48③: lstat fresh/legacy; a non-directory fails loud, a
+  // symlink warns once but stays compatible with existing installs
+  // (legacy migration must not be killed), non-ENOENT never swallowed.
+  let st;
+  try { st = fs.lstatSync(dir); }
+  catch (e) { if (errCode(e) === 'ENOENT') return false; throw e; }
+  if (st.isSymbolicLink()) {
+    if (!warnedSymlink.has(dir)) {
+      warnedSymlink.add(dir);
+      console.error('警告：目录是符号链接 (' + dir + ')，兼容存量继续使用');
+    }
+    const followed = fs.statSync(dir); // broken link throws, not swallowed
+    if (!followed.isDirectory())
+      throw new Error('paths: not a directory: ' + dir);
+    return true;
+  }
+  if (!st.isDirectory()) throw new Error('paths: not a directory: ' + dir);
+  return true;
 }
 function pick(envVal, home, name) {
-  if (typeof envVal === 'string' && envVal) return envVal;
+  // G48③: pin env paths absolute (resolve keeps a relative value
+  // pointing where it pointed, just no longer cwd-dependent later).
+  if (typeof envVal === 'string' && envVal) return path.resolve(envVal);
   home = homeOrDefault(home);
   const fresh = path.join(home, '.muse-bridge', name);
   const legacy = path.join(home, 'workspace', 'muse-bridge-shared', name);
   // An empty fresh dir (e.g. created by install/doctor) must not
   // shadow a legacy dir that actually holds keys/messages.
+  // G48⑤: opendir + read a single entry, never a full readdir.
   let freshHas = false;
-  try { freshHas = fs.readdirSync(fresh).length > 0; warnedPick.delete(fresh); }
-  catch (e) { // ENOENT = fresh not created yet, normal; anything else
-    // (EACCES) may hide real keys behind a silent legacy fallback.
-    if (errCode(e) !== 'ENOENT' && !warnedPick.has(fresh)) {
-      warnedPick.add(fresh);
-      console.error('警告：读取目录失败 (' + fresh + ')：' +
-        require('./broker').brokerErrLabel(e) + '，按空目录回退判定');
-    }
+  if (checkDir(fresh)) {
+    const dh = fs.opendirSync(fresh);
+    try { freshHas = dh.readSync() !== null; }
+    finally { dh.closeSync(); }
   }
-  if (!freshHas && fs.existsSync(legacy)) return legacy;
+  if (!freshHas && checkDir(legacy)) return legacy;
   return fresh;
 }
 function envVal(env, fn, name) {
@@ -58,8 +83,10 @@ function inboxFromEnv(env = process.env, home = os.homedir()) {
 }
 function isLegacyDir(dir, home = os.homedir()) {
   home = homeOrDefault(home);
-  return dir === path.join(home, 'workspace', 'muse-bridge-shared', 'keys') ||
-    dir === path.join(home, 'workspace', 'muse-bridge-shared', 'inbox');
+  if (typeof dir !== 'string' || !dir) return false;
+  const resolved = path.resolve(dir);
+  return resolved === path.join(home, 'workspace', 'muse-bridge-shared', 'keys') ||
+    resolved === path.join(home, 'workspace', 'muse-bridge-shared', 'inbox');
 }
 // Inbox quota (batch 4a): one file per message, never auto-deleted
 // (unread mail is not ours to drop), so the bound is refuse-new:
@@ -76,16 +103,40 @@ function inboxLimits(env = process.env) {
       INBOX_MAX_BYTES_DEFAULT, { min: 1, max: 16 * 1024 * 1024 * 1024 }),
   };
 }
-function inboxUsage(dir) {
-  let files = 0, bytes = 0;
-  let names;
-  try { names = fs.readdirSync(dir); }
-  catch (e) { if (errCode(e) === 'ENOENT') return { files, bytes }; throw e; }
-  for (const name of names) {
+function inboxUsage(dir, limits) {
+  // G48⑤: lstat (symlinks counted as themselves, never followed),
+  // subdirectories recursed into the quota, and a hard scan cap
+  // with early stop: overflow is reported saturated, never as an
+  // underestimated count that waves writes past the quota.
+  const lim = limits && Number.isFinite(limits.maxFiles) &&
+      Number.isFinite(limits.maxBytes) ? limits : inboxLimits();
+  let files = 0, bytes = 0, scanned = 0;
+  const stack = [dir];
+  let root = true;
+  while (stack.length) {
+    const cur = stack.pop();
+    let dh;
+    try { dh = fs.opendirSync(cur); }
+    catch (e) {
+      if (errCode(e) === 'ENOENT') { if (root) return { files, bytes }; continue; }
+      throw e;
+    }
+    root = false;
     try {
-      const st = fs.statSync(path.join(dir, name));
-      if (st.isFile()) { files++; bytes += st.size; }
-    } catch (e) { if (errCode(e) !== 'ENOENT') throw e; }
+      let ent;
+      while ((ent = dh.readSync()) !== null) {
+        if (++scanned > lim.maxFiles)
+          return { files, bytes, overflow: true };
+        const full = path.join(cur, ent.name);
+        let st;
+        try { st = fs.lstatSync(full); }
+        catch (e) { if (errCode(e) === 'ENOENT') continue; throw e; }
+        if (st.isDirectory()) { stack.push(full); continue; }
+        files++; bytes += st.size;
+        if (files > lim.maxFiles || bytes > lim.maxBytes)
+          return { files, bytes, overflow: true };
+      }
+    } finally { dh.closeSync(); }
   }
   return { files, bytes };
 }
@@ -98,16 +149,18 @@ function usageSnapshot(u) {
     const files = u.files, bytes = u.bytes;
     if (!Number.isFinite(files) || files < 0 ||
         !Number.isFinite(bytes) || bytes < 0) return null;
-    return { files, bytes };
+    const snap = { files, bytes };
+    if (u.overflow === true) snap.overflow = true;
+    return snap;
   } catch { return null; }
 }
 function assertInboxQuota(dir, incomingBytes, env, usage) {
   const limits = inboxLimits(env);
-  const u = usageSnapshot(usage === undefined ? inboxUsage(dir) : usage);
+  const u = usageSnapshot(usage === undefined ? inboxUsage(dir, limits) : usage);
   // Fail closed (batch G15): a non-finite/negative incoming size or
   // a malformed usage shape must refuse, never compare NaN and
   // wave the write through past the quota.
-  if (!u ||
+  if (!u || u.overflow === true ||
       !Number.isFinite(incomingBytes) || incomingBytes < 0 ||
       u.files + 1 > limits.maxFiles ||
       u.bytes + incomingBytes > limits.maxBytes) {
