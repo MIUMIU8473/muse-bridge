@@ -53,10 +53,102 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // Direct-call guards (G18): judgment surfaces fail closed without
 // throwing; action surfaces throw a clear TypeError instead of a
 // deep property error. A ctx is only usable with its ring object.
+// G41 getter/snapshot guards: every entry snapshots the ctx/d/opts
+// fields it actually uses exactly once, before any rotate /
+// persist / apply side effect. Judgment surfaces
+// (approvedMembers/isApproved/groupControl) read via safeRead and
+// fail closed (null/false) on a throwing getter, never echoing
+// the original error; action surfaces throw a fixed TypeError
+// naming the field only, before the side effect. The snapshot is
+// what is judged and used — file/ring/self/room never re-read
+// from the caller's ctx — while ring/_ringStamp write-backs still
+// land on the caller's ctx so daemon state stays live.
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const hasCtx = (ctx) => isObj(ctx) && isObj(ctx.ring);
-function requireCtx(ctx, fn) {
-  if (!hasCtx(ctx)) throw new TypeError(fn + ' ctx 必须是带 ring 的群上下文对象');
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
+// true/false, null = revoked proxy (shape itself unreadable).
+const shapeOf = (v) => {
+  try { return isObj(v); } catch { return null; }
+};
+const safeIsObj = (v) => shapeOf(v) === true;
+function readStrict(obj, field, label) {
+  const r = safeRead(obj, field);
+  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
+  return r.value;
+}
+function snapshotFields(obj, fields, label) {
+  const out = {};
+  for (const f of fields) out[f] = readStrict(obj, f, label);
+  return out;
+}
+function copyArrayStrict(v, label) {
+  if (!Array.isArray(v)) return v;
+  try { return [...v]; }
+  catch { throw new TypeError(label + ' unreadable'); }
+}
+// Action-surface ctx snapshot. configuredMembers is copied so a
+// flipping/throwing array cannot change the judged member set.
+function snapshotCtx(ctx, fields, fn) {
+  if (!safeIsObj(ctx))
+    throw new TypeError(fn + ' ctx 必须是带 ring 的群上下文对象');
+  const snap = snapshotFields(ctx, fields, fn + ' ctx');
+  if (fields.includes('ring') && !safeIsObj(snap.ring))
+    throw new TypeError(fn + ' ctx 必须是带 ring 的群上下文对象');
+  if (fields.includes('configuredMembers'))
+    snap.configuredMembers = copyArrayStrict(snap.configuredMembers,
+      fn + ' ctx.configuredMembers');
+  return snap;
+}
+// Judgment-surface ctx/d snapshot: any unreadable field = null.
+function snapshotOrNull(obj, fields, copyConfigured) {
+  if (!safeIsObj(obj)) return null;
+  const snap = {};
+  for (const f of fields) {
+    const r = safeRead(obj, f);
+    if (!r.ok) return null;
+    snap[f] = r.value;
+  }
+  if (fields.includes('ring') && !safeIsObj(snap.ring)) return null;
+  if (copyConfigured && Array.isArray(snap.configuredMembers)) {
+    try { snap.configuredMembers = [...snap.configuredMembers]; }
+    catch { return null; }
+  }
+  return snap;
+}
+// Write a state field to both the snapshot (what this call keeps
+// using) and the caller's ctx (what the daemon keeps using).
+const UNWRITABLE = Symbol('ctx-unwritable');
+function setSnap(ctx, snap, field, value) {
+  snap[field] = value;
+  if (ctx && ctx !== snap) {
+    try { ctx[field] = value; }
+    catch {
+      const err = new TypeError('ctx.' + field + ' unwritable');
+      err[UNWRITABLE] = true;
+      throw err;
+    }
+  }
+}
+const isUnwritable = (e) => {
+  try { return !!(e && e[UNWRITABLE]); } catch { return false; }
+};
+// One ring field, read once; a throwing ring getter is a fixed
+// TypeError on action surfaces (judgment callers use safeRead).
+function ringField(ring, field, fn) {
+  return readStrict(ring, field, fn + ' ctx.ring');
+}
+function ringEpoch(snap, fn) {
+  return ringField(snap.ring, 'currentEpoch', fn);
+}
+// ring.save read before any persist/rotate side effect, so a
+// throwing getter cannot surface after the ring already advanced.
+function ringSaveFn(snap, fn) {
+  const saveFn = ringField(snap.ring, 'save', fn);
+  if (typeof saveFn !== 'function')
+    throw new TypeError(fn + ' ctx.ring.save 必须是函数');
+  return saveFn;
 }
 function requireKeysDir(keysDir, fn) {
   if (typeof keysDir !== 'string' || !keysDir)
@@ -95,38 +187,52 @@ function loadSelfKeys(keysDir, self) {
 // Member public keys from <name>-public-keys.json. Self may omit the
 // file: derive from the private keys instead (and cross-check the
 // file when present, so a swapped self file cannot redirect wraps).
-function loadPublicKeys(ctx, name) {
-  requireCtx(ctx, 'loadPublicKeys');
-  requireKeysDir(ctx.keysDir, 'loadPublicKeys');
+function loadPublicKeysSnap(snap, name) {
+  requireKeysDir(snap.keysDir, 'loadPublicKeys');
   checkName(name);
-  const file = path.join(ctx.keysDir, name + '-public-keys.json');
+  const file = path.join(snap.keysDir, name + '-public-keys.json');
   let pub = null;
   try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-    if (name !== ctx.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + require('./broker').brokerErrLabel(e) + '）');
+    if (name !== snap.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + require('./broker').brokerErrLabel(e) + '）');
   }
-  if (name === ctx.self) {
+  // Parsed JSON is plain, but judge/use one snapshot of its fields.
+  const pubSnap = safeIsObj(pub)
+    ? { from: pub.from, x25519: pub.x25519, ed25519: pub.ed25519 }
+    : null;
+  if (name === snap.self) {
     const derived = {
       from: name,
-      x25519: c.createPublicKey(c.createPrivateKey(ctx.selfX)).export({ type: 'spki', format: 'pem' }),
-      ed25519: c.createPublicKey(c.createPrivateKey(ctx.selfEd)).export({ type: 'spki', format: 'pem' }),
+      x25519: c.createPublicKey(c.createPrivateKey(snap.selfX)).export({ type: 'spki', format: 'pem' }),
+      ed25519: c.createPublicKey(c.createPrivateKey(snap.selfEd)).export({ type: 'spki', format: 'pem' }),
     };
-    if (pub && (pub.x25519 !== derived.x25519 || pub.ed25519 !== derived.ed25519))
+    if (pubSnap && (pubSnap.x25519 !== derived.x25519 || pubSnap.ed25519 !== derived.ed25519))
       throw new Error(file + ' 与自己的私钥不匹配，拒绝使用');
     return derived;
   }
-  if (!pub || typeof pub.x25519 !== 'string' || typeof pub.ed25519 !== 'string')
+  if (!pubSnap || typeof pubSnap.x25519 !== 'string' || typeof pubSnap.ed25519 !== 'string')
     throw new Error(file + ' 缺少 x25519/ed25519 公钥');
-  if (pub.from !== undefined && pub.from !== name)
-    throw new Error(file + ' 属于 ' + pub.from + '，不是 ' + name);
+  if (pubSnap.from !== undefined && pubSnap.from !== name)
+    throw new Error(file + ' 属于 ' + pubSnap.from + '，不是 ' + name);
   for (const kind of ['x25519', 'ed25519']) {
     let key;
-    try { key = c.createPublicKey(pub[kind]); } catch (e) {
+    try { key = c.createPublicKey(pubSnap[kind]); } catch (e) {
       throw new Error(file + ' ' + kind + ' 不是合法公钥 PEM');
     }
     if (key.asymmetricKeyType !== kind)
       throw new Error(file + ' ' + kind + ' 装的是 ' + key.asymmetricKeyType + ' 钥匙');
   }
-  return pub;
+  return pubSnap;
+}
+function loadPublicKeys(ctx, name) {
+  const snap = snapshotCtx(ctx, ['ring', 'keysDir', 'self'],
+    'loadPublicKeys');
+  // selfX/selfEd are only used for self; read them only then,
+  // still before any file/key use.
+  if (name === snap.self) {
+    snap.selfX = readStrict(ctx, 'selfX', 'loadPublicKeys ctx');
+    snap.selfEd = readStrict(ctx, 'selfEd', 'loadPublicKeys ctx');
+  }
+  return loadPublicKeysSnap(snap, name);
 }
 
 function groupFileFromEnv(env, keysDir, room) {
@@ -181,10 +287,20 @@ function openGroup(env, opts) {
 // key (a leaver drops out immediately), else the configured list
 // (who may init/rotate us into the room). Null = nobody approved yet.
 function approvedMembers(ctx) {
-  if (!hasCtx(ctx)) return null;
-  if (ctx.ring.currentEpoch)
-    return Array.isArray(ctx.ring.members) ? ctx.ring.members : null;
-  return Array.isArray(ctx.configuredMembers) ? ctx.configuredMembers : null;
+  // G41 judgment surface: each field read once via safeRead, a
+  // throwing getter fails closed (null), and the result is a
+  // copy — mutating it cannot rewrite the ring/configured set.
+  // Only the branch actually judged is read.
+  if (!safeIsObj(ctx)) return null;
+  const ringR = safeRead(ctx, 'ring');
+  if (!ringR.ok || !safeIsObj(ringR.value)) return null;
+  const epochR = safeRead(ringR.value, 'currentEpoch');
+  if (!epochR.ok) return null;
+  const listR = epochR.value
+    ? safeRead(ringR.value, 'members')
+    : safeRead(ctx, 'configuredMembers');
+  if (!listR.ok || !Array.isArray(listR.value)) return null;
+  try { return [...listR.value]; } catch { return null; }
 }
 
 function isApproved(ctx, name) {
@@ -197,15 +313,22 @@ function isApproved(ctx, name) {
 // (mtime/size) logs again. Path + error class only, never ring
 // content/key material (parse errors can echo input fragments).
 const _ringCorruptLogged = new Map();
-function logRingCorrupt(ctx, where, e) {
+function logRingCorrupt(file, where, e) {
   let stamp = '';
-  try { const s = fs.statSync(ctx.file); stamp = s.mtimeMs + ':' + s.size; }
+  try { const s = fs.statSync(file); stamp = s.mtimeMs + ':' + s.size; }
   catch {}
-  const sig = where + '|' + (e.code || e.name || 'corrupt') + '|' + stamp;
-  if (_ringCorruptLogged.get(ctx.file) === sig) return;
-  _ringCorruptLogged.set(ctx.file, sig);
+  const codeR = e && typeof e === 'object' ? safeRead(e, 'code')
+    : { ok: false };
+  const nameR = e && typeof e === 'object' ? safeRead(e, 'name')
+    : { ok: false };
+  const tag = (codeR.ok && codeR.value) || (nameR.ok && nameR.value) ||
+    'corrupt';
+  const sig = where + '|' +
+    (typeof tag === 'string' ? tag : 'corrupt') + '|' + stamp;
+  if (_ringCorruptLogged.get(file) === sig) return;
+  _ringCorruptLogged.set(file, sig);
   console.error('警告：group ring 文件损坏/不可读（' + where + '，' +
-    require('./broker').brokerErrLabel(e) + '）(' + ctx.file +
+    require('./broker').brokerErrLabel(e) + '）(' + file +
     ')，请人工检查；日志不含密钥材料');
 }
 
@@ -215,67 +338,89 @@ function logRingCorrupt(ctx, where, e) {
 // failed otherwise (caller treats as changed and lets load report).
 function ringStamp(file) {
   try { const s = fs.statSync(file); return s.mtimeMs + ':' + s.size; }
-  catch (e) { return e && e.code === 'ENOENT' ? null : undefined; }
+  catch (e) {
+    const codeR = e && typeof e === 'object' ? safeRead(e, 'code')
+      : { ok: false };
+    return codeR.ok && codeR.value === 'ENOENT' ? null : undefined;
+  }
 }
 
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
-function refresh(ctx) {
-  requireCtx(ctx, 'refresh');
-  if (typeof ctx.file !== 'string' || !ctx.file)
+// G41: snap carries the entry snapshot; file/room/_ringStamp are
+// only ever the snapshot values, ring/_ringStamp write back.
+function refreshSnap(ctx, snap) {
+  if (typeof snap.file !== 'string' || !snap.file)
     throw new TypeError('refresh ctx.file 必须是非空字符串');
-  const stamp = ringStamp(ctx.file);
+  const stamp = ringStamp(snap.file);
   if (stamp === null) return false;
-  if (stamp !== undefined && stamp === ctx._ringStamp) return false;
+  if (stamp !== undefined && stamp === snap._ringStamp) return false;
+  const epoch = ringEpoch(snap, 'refresh');
   try {
-    const disk = GroupKeyRing.load(ctx.file);
+    const disk = GroupKeyRing.load(snap.file);
     // Cache only a successfully loaded stamp (taken before the load,
     // so a write during it differs next time and reloads). A corrupt
     // ring must not cache its stamp: the throttled log and the retry
     // on the next envelope are the operator's signal.
-    ctx._ringStamp = stamp;
-    _ringCorruptLogged.delete(ctx.file);
-    if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
-      ctx.ring = disk;
+    setSnap(ctx, snap, '_ringStamp', stamp);
+    _ringCorruptLogged.delete(snap.file);
+    if (disk.room === snap.room && disk.currentEpoch > epoch) {
+      setSnap(ctx, snap, 'ring', disk);
       return true;
     }
   } catch (e) {
+    // A fixed write-back TypeError is not ring corruption.
+    if (isUnwritable(e)) throw e;
     // Keep in-memory state, but never silently: a corrupt ring on
     // disk means rotations/distributions may not persist.
-    logRingCorrupt(ctx, 'refresh 保留内存态', e);
+    logRingCorrupt(snap.file, 'refresh 保留内存态', e);
   }
   return false;
+}
+function refresh(ctx) {
+  const snap = snapshotCtx(ctx, ['ring', 'file', 'room', '_ringStamp'],
+    'refresh');
+  return refreshSnap(ctx, snap);
 }
 
 // Persist the ring, unless a concurrent process already advanced it
 // past us (then adopt theirs instead of rolling the file back).
-function save(ctx) {
-  requireCtx(ctx, 'save');
-  if (typeof ctx.file !== 'string' || !ctx.file)
+// saveFn may be pre-read by the caller before a rotate/encrypt
+// side effect; otherwise it is read here, before any disk IO.
+function saveSnap(ctx, snap, saveFn) {
+  if (typeof snap.file !== 'string' || !snap.file)
     throw new TypeError('save ctx.file 必须是非空字符串');
+  const fn = saveFn || ringSaveFn(snap, 'save');
+  const epoch = ringEpoch(snap, 'save');
   try {
-    if (fs.existsSync(ctx.file)) {
-      const stamp = ringStamp(ctx.file);
-      const disk = GroupKeyRing.load(ctx.file);
-      if (disk.room === ctx.room && disk.currentEpoch > ctx.ring.currentEpoch) {
-        ctx.ring = disk;
-        ctx._ringStamp = stamp;
+    if (fs.existsSync(snap.file)) {
+      const stamp = ringStamp(snap.file);
+      const disk = GroupKeyRing.load(snap.file);
+      if (disk.room === snap.room && disk.currentEpoch > epoch) {
+        setSnap(ctx, snap, 'ring', disk);
+        setSnap(ctx, snap, '_ringStamp', stamp);
         return false;
       }
     }
   } catch (e) {
+    if (isUnwritable(e)) throw e;
     // Rewriting over a corrupt ring destroys the evidence (and any
     // recoverable keys) — log first, throttled, then rewrite.
-    logRingCorrupt(ctx, 'save 覆盖损坏文件前', e);
+    logRingCorrupt(snap.file, 'save 覆盖损坏文件前', e);
   }
-  ctx.ring.save(ctx.file);
-  ctx._ringStamp = ringStamp(ctx.file);
+  fn.call(snap.ring, snap.file);
+  setSnap(ctx, snap, '_ringStamp', ringStamp(snap.file));
   return true;
 }
+function save(ctx) {
+  const snap = snapshotCtx(ctx, ['ring', 'file', 'room', '_ringStamp'],
+    'save');
+  return saveSnap(ctx, snap);
+}
 
-function memberXKeys(ctx, names) {
+function memberXKeysSnap(snap, names) {
   const out = {};
-  for (const name of names) out[name] = loadPublicKeys(ctx, name).x25519;
+  for (const name of names) out[name] = loadPublicKeysSnap(snap, name).x25519;
   return out;
 }
 
@@ -283,15 +428,15 @@ function memberXKeys(ctx, names) {
 // payload to publish. Caller persists (save) once the distribution is
 // safely queued/published, so a crash cannot advance the local ring
 // while losing the only copy of the distribution.
-function rotate(ctx, reason, names, id) {
+function rotateSnap(snap, reason, names, id) {
   const members = parseMembers(names);
   if (!members || !members.length)
     throw new Error('轮换需要成员名单：设置 MB_MEMBERS=自己,成员1,成员2（新成员集）');
-  if (!members.includes(ctx.self))
-    throw new Error('轮换成员名单必须包含自己（' + ctx.self + '）');
-  return rotateGroupKey(ctx.ring, {
-    from: ctx.self, selfEd: ctx.selfEd,
-    members: memberXKeys(ctx, members), reason, id,
+  if (!members.includes(snap.self))
+    throw new Error('轮换成员名单必须包含自己（' + snap.self + '）');
+  return rotateGroupKey(snap.ring, {
+    from: snap.self, selfEd: snap.selfEd,
+    members: memberXKeysSnap(snap, members), reason, id,
   });
 }
 
@@ -302,48 +447,78 @@ function rotate(ctx, reason, names, id) {
 // opts: {rotate, members, autoRotate, now, save} — save defaults true;
 // send.js passes save:false and saves after write-ahead enqueue.
 function prepareGroupSend(ctx, input, opts = {}) {
-  requireCtx(ctx, 'prepareGroupSend');
-  if (!isObj(opts)) throw new TypeError('prepareGroupSend opts 必须是对象');
-  refresh(ctx);
+  // G41: opts + ctx all fields snapshotted before refresh/rotate/
+  // persist; a throwing getter is a fixed TypeError with the ring
+  // and file untouched. file/ring below are snapshot values only
+  // (ring may be replaced by refreshSnap, via the snapshot).
+  const snap = snapshotCtx(ctx,
+    ['ring', 'self', 'room', 'file', 'keysDir', 'selfX', 'selfEd',
+     'configuredMembers', 'rotate', 'autoRotate', '_ringStamp'],
+    'prepareGroupSend');
+  if (!safeIsObj(opts))
+    throw new TypeError('prepareGroupSend opts 必须是对象');
+  const optsSnap = snapshotFields(opts,
+    ['rotate', 'members', 'autoRotate', 'now', 'save'],
+    'prepareGroupSend opts');
+  optsSnap.members = copyArrayStrict(optsSnap.members,
+    'prepareGroupSend opts.members');
+  refreshSnap(ctx, snap);
+  // ring.save pre-read before rotate/encrypt when persisting, so
+  // its getter cannot throw after the ring already advanced.
+  const saveFn = optsSnap.save !== false
+    ? ringSaveFn(snap, 'prepareGroupSend') : null;
   const distributions = [], distributionIds = [];
-  const reason = opts.rotate !== undefined ? opts.rotate : ctx.rotate;
+  const reason = optsSnap.rotate !== undefined ? optsSnap.rotate
+    : snap.rotate;
   if (reason && !REASONS.includes(reason))
     throw new Error('轮换原因不合法：' + reason);
+  const epoch = ringEpoch(snap, 'prepareGroupSend');
   // Input must be a string, except rotate-only: undefined/null/''
   // with a rotation (explicit, or periodic due) sends no message.
   // Without a rotation '' still sends an empty message, while
   // undefined/null and any other non-string throw before rotating.
-  const autoDue = !reason && !!ctx.ring.currentEpoch &&
-    (opts.autoRotate !== undefined ? opts.autoRotate : ctx.autoRotate) &&
-    typeof ctx.ring.needsRotation === 'function' &&
-    ctx.ring.needsRotation({ now: opts.now });
+  let autoDue = false;
+  if (!reason && epoch &&
+      (optsSnap.autoRotate !== undefined ? optsSnap.autoRotate
+        : snap.autoRotate)) {
+    const needs = ringField(snap.ring, 'needsRotation',
+      'prepareGroupSend');
+    autoDue = typeof needs === 'function' &&
+      needs.call(snap.ring, { now: optsSnap.now });
+  }
   if (typeof input !== 'string' &&
       !((input === undefined || input === null) && (reason || autoDue)))
     throw new TypeError('prepareGroupSend input 必须是字符串');
-  const members = opts.members !== undefined ? parseMembers(opts.members)
-    : (ctx.configuredMembers || (ctx.ring.currentEpoch ? ctx.ring.members : null));
+  const ringMembers = () => copyArrayStrict(
+    ringField(snap.ring, 'members', 'prepareGroupSend'),
+    'prepareGroupSend ctx.ring.members');
+  const members = optsSnap.members !== undefined
+    ? parseMembers(optsSnap.members)
+    : (snap.configuredMembers || (epoch ? ringMembers() : null));
   if (reason) {
     const did = c.randomUUID(); distributionIds.push(did);
-    distributions.push(rotate(ctx, reason, members, did));
-  } else if (!ctx.ring.currentEpoch) {
-    throw new Error('房间 ' + ctx.room + ' 还没有群密钥：先 listen 接收分发，' +
+    distributions.push(rotateSnap(snap, reason, members, did));
+  } else if (!epoch) {
+    throw new Error('房间 ' + snap.room + ' 还没有群密钥：先 listen 接收分发，' +
       '或用 MB_GROUP_ROTATE=init MB_MEMBERS=自己,成员... 创建房间');
   } else if (autoDue) {
     // Periodic policy due: rotate for the ring's current member set.
     // Membership changes go through an explicit MB_GROUP_ROTATE with
     // MB_MEMBERS, so a stale configured list cannot revert them here.
     const did = c.randomUUID(); distributionIds.push(did);
-    distributions.push(rotate(ctx, 'periodic', ctx.ring.members, did));
+    distributions.push(rotateSnap(snap, 'periodic', ringMembers(), did));
   }
   let text = null, id = null;
   if (input || !distributions.length) {
     // Empty message, no rotation: send it like pairwise mode does.
     id = c.randomUUID();
-    text = encryptGroupMessage(ctx.ring, input,
-      { from: ctx.self, selfEd: ctx.selfEd, id, ts: new Date().toISOString() });
+    text = encryptGroupMessage(snap.ring, input,
+      { from: snap.self, selfEd: snap.selfEd, id,
+        ts: new Date().toISOString() });
   }
-  if (opts.save !== false) save(ctx);
-  return { text, id, distributions, distributionIds, epoch: ctx.ring.currentEpoch };
+  if (optsSnap.save !== false) saveSnap(ctx, snap, saveFn);
+  return { text, id, distributions, distributionIds,
+    epoch: ringEpoch(snap, 'prepareGroupSend') };
 }
 
 // Peek at the signed payload kind/from without decrypting. The fields
@@ -362,18 +537,27 @@ function peekGroupPayload(text) {
 // Group control payload (ACK §5 / read receipt §5.1) for envelope d,
 // encrypted under the current epoch. kind: 'ack' | 'read'.
 function groupControlText(ctx, kind, d, envId) {
-  requireCtx(ctx, 'groupControlText');
   if (kind !== 'ack' && kind !== 'read')
     throw new TypeError('groupControlText kind 必须是 ack 或 read');
-  if (!isObj(d) || typeof d.id !== 'string' || !d.id)
+  // G41: ctx/d snapshot + ring.save pre-read before encrypting, so
+  // a throwing getter cannot surface after the counter advanced.
+  const snap = snapshotCtx(ctx,
+    ['ring', 'self', 'selfEd', 'file', 'room', '_ringStamp'],
+    'groupControlText');
+  if (!safeIsObj(d))
     throw new TypeError('groupControlText d 必须是带 id 的信封对象');
+  const id = readStrict(d, 'id', 'groupControlText d');
+  if (typeof id !== 'string' || !id)
+    throw new TypeError('groupControlText d 必须是带 id 的信封对象');
+  const saveFn = ringSaveFn(snap, 'groupControlText');
   const ts = new Date().toISOString();
   const inner = JSON.stringify(kind === 'read'
-    ? { from: ctx.self, type: 'read', read_id: d.id, ts }
-    : { from: ctx.self, type: 'ack', ack_id: d.id, ts });
-  const text = encryptGroupMessage(ctx.ring, inner,
-    { from: ctx.self, selfEd: ctx.selfEd, id: envId || c.randomUUID(), ts });
-  save(ctx); // persist the rotation message counter
+    ? { from: snap.self, type: 'read', read_id: id, ts }
+    : { from: snap.self, type: 'ack', ack_id: id, ts });
+  const text = encryptGroupMessage(snap.ring, inner,
+    { from: snap.self, selfEd: snap.selfEd,
+      id: envId || c.randomUUID(), ts });
+  saveSnap(ctx, snap, saveFn); // persist the rotation message counter
   return text;
 }
 function groupAckText(ctx, d, ackEnvId) {
@@ -394,45 +578,60 @@ function groupReadText(ctx, d, readEnvId) {
 // trigger refresh at most once per 60s: stamp stat only when the
 // ring is unchanged, a load only when it actually changed. The
 // amplification bound stays (<=1 stat/min from unapproved traffic).
-function throttledUnapprovedRefresh(ctx) {
+function throttledUnapprovedRefresh(ctx, snap) {
   const now = Date.now();
-  const windowMs = ctx._unapprovedRefreshMs === undefined
-    ? 60000 : ctx._unapprovedRefreshMs;
-  if (now - (ctx._lastUnapprovedRefreshAt || 0) < windowMs) return;
-  ctx._lastUnapprovedRefreshAt = now;
-  refresh(ctx);
+  const windowMs = snap._unapprovedRefreshMs === undefined
+    ? 60000 : snap._unapprovedRefreshMs;
+  if (now - (snap._lastUnapprovedRefreshAt || 0) < windowMs) return;
+  setSnap(ctx, snap, '_lastUnapprovedRefreshAt', now);
+  refreshSnap(ctx, snap);
 }
 
+// Inbound ctx fields actually used by groupControl/handle:
+// ring/self/room/file + keysDir (public-key load) +
+// configuredMembers/_ringStamp/throttle stamps (refresh).
+// handle additionally uses selfX (group-key apply); groupControl
+// never does, so it is not read there.
+const INBOUND_CTX_FIELDS = ['ring', 'self', 'room', 'file', 'keysDir',
+  'configuredMembers', '_ringStamp', '_unapprovedRefreshMs',
+  '_lastUnapprovedRefreshAt'];
+
 function groupControl(ctx, d) {
-  if (!hasCtx(ctx) || !isObj(d)) return null;
+  // G41 judgment surface: ctx/d snapshot first; any unreadable
+  // field fails closed (null) before refresh or decrypt, and the
+  // original getter error never escapes.
+  const snap = snapshotOrNull(ctx, INBOUND_CTX_FIELDS, true);
+  const env = snapshotOrNull(d, ['from', 'text', 'id'], false);
+  if (!snap || !env) return null;
   try {
     // Approved check before refresh (batch 4d): peek fields are
     // unauthenticated, so unapproved traffic must not amplify into
     // ring disk IO. Recheck after refresh so a leaver adopted from
     // disk drops out immediately.
-    if (!d || d.from === ctx.self) return null;
-    if (!isApproved(ctx, d.from)) {
-      throttledUnapprovedRefresh(ctx);
-      if (!isApproved(ctx, d.from)) return null;
+    if (env.from === snap.self) return null;
+    if (!isApproved(snap, env.from)) {
+      throttledUnapprovedRefresh(ctx, snap);
+      if (!isApproved(snap, env.from)) return null;
     }
-    refresh(ctx);
-    if (!isApproved(ctx, d.from)) return null;
-    const peek = peekGroupPayload(d.text);
-    if (!peek || peek.kind !== 'group-msg' || peek.room !== ctx.room || peek.from !== d.from)
+    refreshSnap(ctx, snap);
+    if (!isApproved(snap, env.from)) return null;
+    const peek = peekGroupPayload(env.text);
+    if (!peek || peek.kind !== 'group-msg' || peek.room !== snap.room || peek.from !== env.from)
       return null;
-    const plain = decryptGroupMessage(ctx.ring, d.text, {
-      senderEd: loadPublicKeys(ctx, d.from).ed25519, expectFrom: d.from,
-      expectId: d.id, requireBinding: requireBindingFromEnv(),
+    const plain = decryptGroupMessage(snap.ring, env.text, {
+      senderEd: loadPublicKeysSnap(snap, env.from).ed25519,
+      expectFrom: env.from, expectId: env.id,
+      requireBinding: requireBindingFromEnv(),
       maxAgeMs: innerMaxAgeFromEnv(),
     });
     const inner = JSON.parse(plain);
-    if (inner && inner.type === 'ack' && inner.from === d.from &&
+    if (inner && inner.type === 'ack' && inner.from === env.from &&
         typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
-      return { kind: 'ack', id: inner.ack_id, from: d.from };
+      return { kind: 'ack', id: inner.ack_id, from: env.from };
     const readId = parseReadInner(inner,
-      { from: d.from, maxAgeMs: maxAgeFromEnv() });
-    if (readId) return { kind: 'read', id: readId, from: d.from };
+      { from: env.from, maxAgeMs: maxAgeFromEnv() });
+    if (readId) return { kind: 'read', id: readId, from: env.from };
   } catch (e) { /* not a verifiable group ACK/read */ }
   return null;
 }
@@ -462,82 +661,103 @@ function groupReadId(ctx, d) {
 // An applied distribution is persisted before returning, so the
 // caller can ACK only after the new key is safely on disk.
 function handleGroupEnvelope(ctx, d) {
-  requireCtx(ctx, 'handleGroupEnvelope');
-  if (!isObj(d) || typeof d.from !== 'string' || !d.from) throw new Error('信封缺少 from');
-  if (d.from === ctx.self) throw new Error('自己的消息回声');
-  const peek = peekGroupPayload(d.text);
+  // G41 action surface: ctx/d snapshot at entry, before refresh /
+  // apply / persist; a throwing getter is a fixed TypeError with
+  // zero side effects, never the original error.
+  const snap = snapshotCtx(ctx, [...INBOUND_CTX_FIELDS, 'selfX'],
+    'handleGroupEnvelope');
+  if (!safeIsObj(d)) throw new Error('信封缺少 from');
+  const env = snapshotFields(d, ['from', 'text', 'id'],
+    'handleGroupEnvelope d');
+  if (typeof env.from !== 'string' || !env.from) throw new Error('信封缺少 from');
+  if (env.from === snap.self) throw new Error('自己的消息回声');
+  const peek = peekGroupPayload(env.text);
   if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key）');
-  if (peek.room !== ctx.room) throw new Error('房间不匹配');
-  if (peek.from !== d.from) throw new Error('信封 from 与签名内层 from 不一致');
+  if (peek.room !== snap.room) throw new Error('房间不匹配');
+  if (peek.from !== env.from) throw new Error('信封 from 与签名内层 from 不一致');
   // Two-stage approval (batch 4d): in-memory list first so
   // unapproved envelopes trigger zero ring loads, refresh, then
   // recheck so a leaver in the adopted ring is refused at once.
   // A brand-new member whose join this process has not picked up
   // yet gets the throttled-refresh fallback (see
   // throttledUnapprovedRefresh) so quiet-room retries converge.
-  if (!isApproved(ctx, d.from)) {
-    throttledUnapprovedRefresh(ctx);
-    if (!isApproved(ctx, d.from))
+  if (!isApproved(snap, env.from)) {
+    throttledUnapprovedRefresh(ctx, snap);
+    if (!isApproved(snap, env.from))
       throw new Error('发送者不在批准成员名单内');
   }
-  refresh(ctx);
-  if (!isApproved(ctx, d.from))
+  refreshSnap(ctx, snap);
+  if (!isApproved(snap, env.from))
     throw new Error('发送者不在批准成员名单内');
-  const senderEd = loadPublicKeys(ctx, d.from).ed25519;
+  const senderEd = loadPublicKeysSnap(snap, env.from).ed25519;
   if (peek.kind === 'group-key') {
-    if (Number.isInteger(peek.epoch) && peek.epoch <= ctx.ring.currentEpoch &&
-        ctx.ring.has(peek.epoch)) {
+    // ring.save / ring.has pre-read before apply, so their getters
+    // cannot throw after the ring already advanced.
+    const saveFn = ringSaveFn(snap, 'handleGroupEnvelope');
+    const epoch = ringEpoch(snap, 'handleGroupEnvelope');
+    const has = ringField(snap.ring, 'has', 'handleGroupEnvelope');
+    if (typeof has !== 'function')
+      throw new TypeError('handleGroupEnvelope ctx.ring.has 必须是函数');
+    if (Number.isInteger(peek.epoch) && peek.epoch <= epoch &&
+        has.call(snap.ring, peek.epoch)) {
       // Duplicate/replayed distribution for an epoch we already hold:
       // verify the signature before letting the caller ACK it, by
       // attempting the apply on a throwaway check of the signature
       // path — applyGroupKey rejects stale before unwrapping, but
       // only after parseSigned verifies. Reuse that ordering.
       try {
-        applyGroupKey(ctx.ring, d.text, {
-          selfName: ctx.self, selfX: ctx.selfX, senderEd, expectFrom: d.from,
-          expectId: d.id, requireBinding: requireBindingFromEnv(),
+        applyGroupKey(snap.ring, env.text, {
+          selfName: snap.self, selfX: snap.selfX, senderEd,
+          expectFrom: env.from, expectId: env.id,
+          requireBinding: requireBindingFromEnv(),
           maxAgeMs: innerMaxAgeFromEnv(),
         });
       } catch (e) {
-        if (/stale group-key epoch/.test(e.message)) {
+        const msgR = e && typeof e === 'object'
+          ? safeRead(e, 'message') : { ok: false };
+        if (msgR.ok && typeof msgR.value === 'string' &&
+            /stale group-key epoch/.test(msgR.value)) {
           // Persist before the caller ACKs: if the first apply's save
           // failed, the key may exist only in memory; a stale retry
           // must land it on disk or throw (no ACK) instead of
           // confirming a key a restart would lose.
-          save(ctx);
-          return { kind: 'group-key-stale', from: d.from, epoch: peek.epoch };
+          saveSnap(ctx, snap, saveFn);
+          return { kind: 'group-key-stale', from: env.from,
+            epoch: peek.epoch };
         }
         throw e;
       }
       throw new Error('stale group-key epoch ' + peek.epoch); // unreachable
     }
-    const applied = applyGroupKey(ctx.ring, d.text, {
-      selfName: ctx.self, selfX: ctx.selfX, senderEd, expectFrom: d.from,
-          expectId: d.id, requireBinding: requireBindingFromEnv(),
-          maxAgeMs: innerMaxAgeFromEnv(),
+    const applied = applyGroupKey(snap.ring, env.text, {
+      selfName: snap.self, selfX: snap.selfX, senderEd,
+      expectFrom: env.from, expectId: env.id,
+      requireBinding: requireBindingFromEnv(),
+      maxAgeMs: innerMaxAgeFromEnv(),
     });
-    save(ctx);
-    return { kind: 'group-key', from: d.from, applied: true, ...applied };
+    saveSnap(ctx, snap, saveFn);
+    return { kind: 'group-key', from: env.from, applied: true, ...applied };
   }
-  const plain = decryptGroupMessage(ctx.ring, d.text, { senderEd, expectFrom: d.from,
-    expectId: d.id, requireBinding: requireBindingFromEnv(),
-    maxAgeMs: innerMaxAgeFromEnv() });
+  const plain = decryptGroupMessage(snap.ring, env.text,
+    { senderEd, expectFrom: env.from, expectId: env.id,
+      requireBinding: requireBindingFromEnv(),
+      maxAgeMs: innerMaxAgeFromEnv() });
   let inner = null;
   try { inner = JSON.parse(plain); } catch (e) { /* legacy/plain room message body */ }
   if (inner && (inner.type === 'ack' || inner.type === 'read')) {
     // Control plaintext: valid ones are consumed, invalid/stale ones
     // are dropped (throw -> caller does not ACK or deliver them as
     // a room message).
-    if (inner.type === 'ack' && inner.from === d.from &&
+    if (inner.type === 'ack' && inner.from === env.from &&
         typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
-      return { kind: 'ack', from: d.from, ack_id: inner.ack_id };
+      return { kind: 'ack', from: env.from, ack_id: inner.ack_id };
     const readId = parseReadInner(inner,
-      { from: d.from, maxAgeMs: maxAgeFromEnv() });
-    if (readId) return { kind: 'read', from: d.from, read_id: readId };
+      { from: env.from, maxAgeMs: maxAgeFromEnv() });
+    if (readId) return { kind: 'read', from: env.from, read_id: readId };
     throw new Error('不合法或已过期的群控制消息（type 字段），不回 ACK');
   }
-  return { kind: 'msg', from: d.from, plain };
+  return { kind: 'msg', from: env.from, plain };
 }
 
 module.exports = {
