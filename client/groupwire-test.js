@@ -9,6 +9,9 @@ const { spawnSync } = require('child_process');
 const {
   openGroup, prepareGroupSend, handleGroupEnvelope, refresh, save,
   groupAckText, groupAckId, peekGroupPayload, groupControl,
+  parseMembers, loadSelfKeys, loadPublicKeys, groupFileFromEnv,
+  approvedMembers, isApproved, groupReadText, groupReadId,
+  groupControlText,
 } = require('./groupwire');
 const { AckTracker } = require('./outbox');
 const { OfflineQueue } = require('./queue');
@@ -471,6 +474,72 @@ test('quiet room: new member retry converges via throttled refresh', () => {
     assert.equal(loads, 1);
     assert.equal(b.ring.currentEpoch, 2);
   } finally { GroupKeyRing.load = orig; }
+});
+
+test('G18 direct-call guards: judgment fail-closed, actions throw clear', () => {
+  const a = ctx('a', { MB_MEMBERS: 'a,b' });
+  // parseMembers: non-string/blank array entries dropped, not coerced.
+  assert.deepEqual(parseMembers(['a', 42, ' ', null, 'b', 'a']), ['a', 'b']);
+  assert.equal(parseMembers([42, ' ']), null);
+  assert.equal(parseMembers([]), null);
+  assert.equal(parseMembers(42), null);
+  assert.equal(parseMembers({}), null);
+  assert.deepEqual(parseMembers('a, b'), ['a', 'b']);
+  // openGroup / groupFileFromEnv malformed env, opts, room, keysDir.
+  for (const bad of [null, 42, 'x', []])
+    assert.throws(() => openGroup(bad, { keysDir: keysDirs.a, self: 'a' }), TypeError);
+  for (const bad of [null, 42, []])
+    assert.throws(() => openGroup({ MB_ROOM: 'room1' }, bad), TypeError);
+  assert.throws(() => openGroup({ MB_ROOM: 42 },
+    { keysDir: keysDirs.a, self: 'a' }), TypeError);
+  assert.throws(() => openGroup({ MB_ROOM: 'room1' },
+    { keysDir: '', self: 'a' }), TypeError);
+  assert.equal(openGroup({ MB_ROOM: 'room1', MB_GROUP_ROTATE: 42 },
+    { keysDir: keysDirs.a, self: 'a' }).rotate, null,
+    'non-string MB_GROUP_ROTATE counts as unset');
+  assert.throws(() => groupFileFromEnv(null, keysDirs.a, 'room1'), TypeError);
+  assert.throws(() => groupFileFromEnv({}, '', 'room1'), TypeError);
+  assert.throws(() => groupFileFromEnv({}, keysDirs.a, 42), TypeError);
+  assert.ok(groupFileFromEnv({ MB_GROUP_FILE: 42 }, keysDirs.a, 'room1')
+    .endsWith('room1-group.json'), 'non-string MB_GROUP_FILE unset');
+  // Judgment surface: malformed ctx/d fail closed, never throw.
+  for (const bad of [null, 42, {}, { ring: null }]) {
+    assert.equal(approvedMembers(bad), null);
+    assert.equal(isApproved(bad, 'a'), false);
+    assert.equal(groupControl(bad, { from: 'b' }), null);
+    assert.equal(groupAckId(bad, null), null);
+    assert.equal(groupReadId(a, 42), null);
+  }
+  // Action surface: malformed ctx/d/kind throw clear TypeError.
+  for (const bad of [null, 42, {}]) {
+    assert.throws(() => handleGroupEnvelope(bad, { from: 'b' }), TypeError);
+    assert.throws(() => groupAckText(bad, { id: 'x' }), TypeError);
+    assert.throws(() => groupReadText(bad, { id: 'x' }), TypeError);
+    assert.throws(() => loadPublicKeys(bad, 'b'), TypeError);
+    assert.throws(() => refresh(bad), TypeError);
+    assert.throws(() => save(bad), TypeError);
+    assert.throws(() => prepareGroupSend(bad, 'x'), TypeError);
+  }
+  assert.throws(() => groupControlText(a, 'bogus', { id: 'x' }), TypeError);
+  assert.throws(() => groupAckText(a, null), TypeError);
+  assert.throws(() => groupReadText(a, {}), TypeError);
+  assert.throws(() => loadSelfKeys('', 'a'), TypeError);
+  assert.throws(() => loadSelfKeys(42, 'a'), TypeError);
+  // prepareGroupSend opts/input guards; rotate-only exception kept.
+  for (const bad of [null, 42, []])
+    assert.throws(() => prepareGroupSend(a, 'x', bad), TypeError);
+  for (const bad of [42, {}, true])
+    assert.throws(() => prepareGroupSend(a, bad), TypeError);
+  assert.throws(() => prepareGroupSend(a, undefined), TypeError);
+  assert.throws(() => prepareGroupSend(a, null), TypeError);
+  const fresh = openGroup({ MB_ROOM: 'room-g18' },
+    { keysDir: keysDirs.a, self: 'a' });
+  const rot = prepareGroupSend(fresh, null,
+    { rotate: 'init', members: 'a,b' });
+  assert.equal(rot.text, null, 'null input + rotation = rotate-only');
+  assert.equal(rot.distributions.length, 1);
+  const empty = prepareGroupSend(fresh, '');
+  assert.ok(empty.text, "'' without rotation still sends empty message");
 });
 
 (async () => {
