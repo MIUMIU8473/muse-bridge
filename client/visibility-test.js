@@ -448,7 +448,7 @@ check('G36 visibility judgment getters fail closed, log swallowed', () => {
     { log() { throw new Error('boom-log'); } }), { peers: {} });
   assert.throws(() => v.loadVisibilityState(file,
     { strict: true, log() { throw new Error('boom-log'); } }),
-    (e) => !/boom-log/.test(e.message));
+    (e) => e.message === 'visibility state corrupt');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

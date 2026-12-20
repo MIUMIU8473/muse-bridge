@@ -135,7 +135,9 @@ function loadVisibilityState(file, opts = {}) {
     const codeR = e && typeof e === 'object' ? safeRead(e, 'code')
       : { ok: false, value: undefined };
     const code = codeR.ok ? codeR.value : undefined;
-    if (strict && code !== 'ENOENT') throw e;
+    // G36: strict throws fixed corrupt text, never raw parse error.
+    if (strict && code !== 'ENOENT')
+      throw new Error('visibility state corrupt');
     if (code === 'ENOENT') _visCorruptLogged.delete(file);
     else {
       const sig = _visDamageSignature(file, e);
