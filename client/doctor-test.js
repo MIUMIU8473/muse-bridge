@@ -33,7 +33,7 @@ function run(env) {
     { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 30000 });
   return { out: (r.stdout || '') + (r.stderr || ''), status: r.status };
 }
-const base = (f) => ({ MB_TOPIC: 'test-topic', MB_SELF: 'newmuse',
+const base = (f) => ({ MB_TOPIC: 'test-topic-123456', MB_SELF: 'newmuse',
   MB_PEER: 'miumiu', MB_KEYS_DIR: f.keys,
   MB_QUEUE_FILE: path.join(f.dir, 'queue.json'),
   MB_VISIBILITY_FILE: path.join(f.dir, 'visibility.json'),
