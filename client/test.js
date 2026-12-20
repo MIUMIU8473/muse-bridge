@@ -2,7 +2,7 @@
 // No test framework: Node built-in assert only. Exits non-zero on any failure.
 const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const { loadKeys, loadOwnerPublic, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate, checkName, loadPrivate, loadPeerPublic, peersFromEnv, loadKeysMulti, keysForPeer, wrapKey, unwrapKey, parsePayload: parseCryptoPayload } = require('./crypto');
+const { loadKeys, loadOwnerPublic, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate, checkBinding, checkName, loadPrivate, loadPeerPublic, peersFromEnv, loadKeysMulti, keysForPeer, wrapKey, unwrapKey, parsePayload: parseCryptoPayload } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
 const { validateEnvelope, ackTsFresh } = require('./envelope');
 const { keysDirFromEnv, inboxFromEnv, isLegacyDir } = require('./paths');
@@ -495,6 +495,48 @@ test('peerBinding tri-state: verified only, bound needs decrypt', () => {
   assert.equal(peerBindingUpdate(null, forgedUnbound, id, opts), null);
   assert.equal(peerBindingUpdate(true, null, id, opts), true);
   assert.equal(peerBindingUpdate(null, bound, id, {}), null, 'no sender key, no move');
+});
+
+test('G37 crypto binding getters fail closed / current unchanged', () => {
+  const boom = () => ({ get() { throw new Error('boom-secret'); } });
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  const bound = parsePayload(encryptText('bound', ka, 'a', 'b', { id, ts }));
+  const opts = { senderEd: pub.a.ed25519, maxAgeMs: 7 * 24 * 3600 * 1000 };
+  assert.throws(() => checkBinding(bound,
+    Object.defineProperty({}, 'maxAgeMs', boom())), /maxAgeMs invalid/);
+  assert.throws(() => checkBinding(
+    Object.defineProperty({ mts: ts }, 'mid', boom()),
+    { requireBinding: true }), /missing inner/);
+  assert.throws(() => checkBinding({ mid: id, mts: Symbol('s') }, {}),
+    /ts invalid/);
+  assert.throws(() => checkBinding({ mid: Symbol('s'), mts: ts },
+    { requireBinding: true }), /missing inner/);
+  assert.throws(() => checkBinding(bound,
+    Object.defineProperty({ expectId: id }, 'expectId', boom())), /mismatch/);
+  // maxAgeMs read exactly once.
+  let reads = 0;
+  const flip = { get maxAgeMs() { reads++; return reads === 1 ? 60000 : -1; } };
+  checkBinding(bound, flip); assert.equal(reads, 1);
+  // peerBindingUpdate: any getter throw -> current, never green/alarm.
+  assert.equal(peerBindingUpdate(null, bound, id,
+    Object.defineProperty({ ...opts }, 'maxAgeMs', boom())), null);
+  assert.equal(peerBindingUpdate(true,
+    Object.defineProperty({ ...bound }, 'sig_b64', boom()), id, opts), true);
+  const extraBoom = { ...bound };
+  Object.defineProperty(extraBoom, 'extra',
+    { enumerable: true, get() { throw new Error('boom-secret'); } });
+  assert.equal(peerBindingUpdate(null, extraBoom, id,
+    { ...opts, decrypted: true }), null);
+  assert.equal(peerBindingUpdate(null, bound, id,
+    Object.defineProperty({ ...opts, decrypted: true }, 'decrypted', boom())),
+    null);
+  // keysForPeer getter/spread throw -> keys unchanged.
+  const k1 = Object.defineProperty({ selfEd: 'x' }, 'peers', boom());
+  assert.equal(keysForPeer(k1, 'b'), k1);
+  const k2 = { peers: { b: { x25519: 'k' } } };
+  Object.defineProperty(k2, 'selfEd',
+    { enumerable: true, get() { throw new Error('boom-secret'); } });
+  assert.equal(keysForPeer(k2, 'b'), k2);
 });
 
 test('ackTsFresh: fresh ok, stale/missing/future rejected', () => {
