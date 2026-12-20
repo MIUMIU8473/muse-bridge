@@ -201,6 +201,10 @@ function loadMembers(keysDir) {
     const m = entry.match(/^(.+)-public-keys\.json$/);
     if (!m) continue;
     const file = path.join(keysDir, entry);
+    // G54: stat size gate before read/parse (public-key files are
+    // a few hundred bytes; a huge file is never read into memory).
+    if (fs.statSync(file).size > 64 * 1024)
+      throw new Error(`${file} exceeds 64KB limit`);
     let parsed;
     try {
       parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -211,16 +215,26 @@ function loadMembers(keysDir) {
       throw new Error(`${file} must contain "x25519" and "ed25519" PEM strings`);
     }
     if (parsed.from && parsed.from !== m[1])
-      throw new Error(`${file} from mismatch: ${parsed.from}`);
+      throw new Error(`${file} from mismatch`);
+    const normalized = {};
     for (const kind of ['x25519', 'ed25519']) {
+      // G54: a private PEM here would be silently accepted by
+      // createPublicKey (it derives the public half). Refuse with
+      // fixed wording, never echo the material, and tell the
+      // owner to rotate: the private key has been copied around.
+      if (/PRIVATE KEY/.test(parsed[kind]))
+        throw new Error(`${file} ${kind} contains private key material; ` +
+          'remove it and rotate that keypair');
       let key;
       try { key = nodeCrypto.createPublicKey(parsed[kind]); } catch (e) {
         throw new Error(`${file} ${kind} is not a valid public key PEM`);
       }
       if (key.asymmetricKeyType !== kind)
         throw new Error(`${file} ${kind} holds a ${key.asymmetricKeyType} key`);
+      // Store the canonical SPKI PEM, not the file's spelling.
+      normalized[kind] = key.export({ type: 'spki', format: 'pem' });
     }
-    members.set(m[1], { x25519: parsed.x25519, ed25519: parsed.ed25519 });
+    members.set(m[1], normalized);
   }
   return members;
 }
@@ -478,9 +492,21 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
   }
 }
 
+// G54: watch output fields that arrive unverified (from/ts/
+// recipients/room/epoch/reason/error/members) are stripped of
+// C0/C1 control characters and length-capped before printing, so
+// a forged envelope cannot inject terminal escapes or fake log
+// lines. Message bodies are verified plaintext and stay verbatim
+// (multi-line indent unchanged).
+const cleanField = (v, max = 128) => {
+  const text = (typeof v === 'string' || typeof v === 'number')
+    ? String(v) : '?';
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, max) || '?';
+};
 function formatTimestamp(ts) {
   const d = ts ? new Date(ts) : new Date();
-  if (Number.isNaN(d.getTime())) return String(ts);
+  // Invalid ts: fixed placeholder, never echo the raw value.
+  if (Number.isNaN(d.getTime())) return 'invalid-ts';
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
          `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
@@ -521,7 +547,7 @@ function formatResult(result, opts = {}) {
       typeof result.status !== 'string') throw badArg('result.from/status');
   if (!isObj(result.inner)) result = { ...result, inner: { type: 'msg', body: '' } };
   if (!Array.isArray(result.recipients)) result = { ...result, recipients: [] };
-  const head = `[${formatTimestamp(result.ts)}] ${result.from}`;
+  const head = `[${formatTimestamp(result.ts)}] ${cleanField(result.from)}`;
   const indent = ' '.repeat(head.length + 2);
   const block = (text) => String(text).replace(/\n/g, '\n' + indent);
   const dim = (line) => (opts.color ? `\x1b[2m${line}\x1b[0m` : line);
@@ -540,22 +566,23 @@ function formatResult(result, opts = {}) {
       return `${mark}${head}: ${block(result.inner.body)}`;
     }
     case 'group-key':
-      return dim(`· ${head} 群密钥已应用 epoch ${result.epoch}` +
-             `${result.reason ? ' ' + result.reason : ''}` +
-             `${result.members ? '，成员 ' + result.members.join(',') : ''}`);
+      return dim(`· ${head} 群密钥已应用 epoch ${cleanField(result.epoch)}` +
+             `${result.reason ? ' ' + cleanField(result.reason) : ''}` +
+             `${Array.isArray(result.members) ? '，成员 ' +
+               result.members.map((m) => cleanField(m, 64)).join(',') : ''}`);
     case 'group-key-stale':
-      return dim(`· ${head} 群密钥 epoch ${result.epoch} 已持有`);
+      return dim(`· ${head} 群密钥 epoch ${cleanField(result.epoch)} 已持有`);
     case 'group-unconfigured':
-      return `${head} [群 ${result.room || '?'} 消息未解密 — 设 ` +
+      return `${head} [群 ${cleanField(result.room)} 消息未解密 — 设 ` +
              'MB_ROOM/MB_MEMBERS 后可看群明文]';
     case 'plaintext':
       return `${head} [未加密、未验签]: ${block(result.inner.body)}`;
     case 'not-for-owner':
-      return dim(`· ${head} 加密给 ${result.recipients.join(', ') || '他人'}，主人不可读`);
+      return dim(`· ${head} 加密给 ${result.recipients.map((r) => cleanField(r, 64)).join(', ') || '他人'}，主人不可读`);
     case 'unknown-sender':
       return `${head} [未知发送者 — 本地无其公钥，未解密]`;
     default:
-      return `${head} [解密/验签失败: ${result.error}]`;
+      return `${head} [解密/验签失败: ${cleanField(result.error, 256)}]`;
   }
 }
 
@@ -565,6 +592,10 @@ function selectRecipients(members, ownerName, toList) {
   if (!(members instanceof Map) || typeof ownerName !== 'string' ||
       (toList != null && (!Array.isArray(toList) ||
         toList.some((n) => typeof n !== 'string' || !n)))) return {};
+  // G54: an explicit empty list is a caller error, never a
+  // broadcast. Only null/undefined (no --to) means everyone.
+  if (Array.isArray(toList) && !toList.length)
+    throw new Error('no recipients: --to list is empty');
   const names = toList && toList.length
     ? toList
     : [...members.keys()].filter((n) => n !== ownerName);
@@ -685,6 +716,12 @@ function watch(cfg) {
 }
 
 function send(cfg, body, toList, groupSend) {
+  // G54: --group + --to conflict and explicit empty --to fail
+  // before any key loading or connection.
+  if (groupSend && toList != null)
+    throw new Error('--group and --to cannot be combined');
+  if (Array.isArray(toList) && !toList.length)
+    throw new Error('no recipients: --to list is empty');
   requireBrokerAndTopic(cfg);
   if (!body) throw new Error('nothing to send: node owner/owner.js send "instruction"');
   const ownerKeys = loadOwnerKeys(cfg.keysDir, cfg.ownerName);
@@ -812,7 +849,7 @@ function parseSendArgs(args) {
   if (!Array.isArray(args) || args.length > 256 ||
       args.some((a) => typeof a !== 'string')) throw badArg('args');
   const seenFlags = new Set();
-  const toList = [];
+  let toList = null; // null = no --to (broadcast); [] never returned
   let group = false;
   const words = [];
   let literal = false;
@@ -828,7 +865,10 @@ function parseSendArgs(args) {
       seenFlags.add('--to');
       if (!args[i + 1] || args[i + 1].startsWith('--'))
         throw new Error('--to needs a comma-separated member list');
-      toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
+      toList = args[++i].split(',').map((s) => s.trim()).filter(Boolean);
+      // G54: explicit empty/all-blank --to must not become broadcast.
+      if (!toList.length)
+        throw new Error('--to list is empty');
     } else if (!literal && args[i].startsWith('--')) {
       // A mistyped flag (--grup) used to be sent as message body.
       const flagName = args[i].split('=')[0];
@@ -843,6 +883,11 @@ function parseSendArgs(args) {
       words.push(args[i]);
     }
   }
+  // G54: --group + --to conflict fails at the CLI layer, before
+  // config/key loading or connecting; the restriction is never
+  // silently ignored.
+  if (group && toList !== null)
+    throw new Error('--group and --to cannot be combined');
   let body = words.join(' ');
   if (body === '-') body = fs.readFileSync(0, 'utf8').trim(); // stdin
   return { body, toList, group };
