@@ -3,7 +3,8 @@
 const assert = require('assert');
 const c = require('crypto');
 const { presenceTopic, signPresence, parsePresence, PresenceTracker,
-  PresencePublisher, configFromEnv, normalizeHealth, normalizeSupervisor } = require('./presence');
+  PresencePublisher, configFromEnv, normalizeHealth, normalizeSupervisor,
+  normalizePeerBinding, normalizeConnId } = require('./presence');
 
 let n = 0;
 function check(name, fn) { fn(); n++; console.log('ok -', name); }
@@ -541,12 +542,19 @@ check('future ts >5min rejected (parse+apply+LWT), record not poisoned', () => {
   assert.ok(!tr.apply(JSON.parse(lwtText), T0 + 3000));
   assert.strictEqual(tr.evaluate('mua', T0 + 3000).degraded, false);
   // epoch/ttlMs bounds: negative/fractional/huge rejected at parse.
+  // Hand-signed (G29: signPresence itself now refuses these fields,
+  // so a peer payload carrying them can only be built manually).
   for (const extra of [{ epoch: -1 }, { epoch: 1.5 },
       { epoch: Number.MAX_SAFE_INTEGER + 1 }, { ttlMs: -1 },
       { ttlMs: 25 * 60 * 60 * 1000 }, { ttlMs: 'x' }]) {
-    const text = signPresence({ room: 'muc-3', epoch: 5, from: 'mua',
-      bootId: 'b2', seq: 9, state: 'ready', ts: iso(T0), ...extra }, priv);
-    assert.throws(() => parsePresence(text, pub,
+    const obj = JSON.parse(signPresence({ room: 'muc-3', epoch: 5,
+      from: 'mua', bootId: 'b2', seq: 9, state: 'ready', ts: iso(T0) },
+      priv));
+    delete obj.sig_b64;
+    Object.assign(obj, extra);
+    obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), priv)
+      .toString('base64');
+    assert.throws(() => parsePresence(JSON.stringify(obj), pub,
       { room: 'muc-3', now: T0 }), /invalid (epoch|ttlMs)/);
   }
 });
@@ -677,6 +685,91 @@ check('G9: setAgent ttlMs clamp/default, tracker poison guard', () => {
   assert.ok(tr.apply({ ...base, seq: 2, ts: iso(T0 + 1000),
     ttlMs: NaN }, T0 + 1000));
   assert.strictEqual(tr.records.get('mua').ttlMs, 0);
+});
+
+check('presence direct-call guards (G29)', () => {
+  const noEcho = (fn, needle) => assert.throws(fn,
+    (e) => e instanceof TypeError && !e.message.includes(needle));
+  // 1 presenceTopic: baseTopic non-empty string (never String()-
+  // coerced into a predictable HMAC key), room string-or-empty,
+  // epoch non-negative integer; valid empty room/epoch 0 unchanged.
+  for (const bad of [null, undefined, '', 42, {}, [], true])
+    assert.throws(() => presenceTopic(bad, 'muc-3', 5, 'mua'), TypeError);
+  for (const bad of [42, {}, [], true])
+    noEcho(() => presenceTopic('pasted-secret', bad, 5, 'mua'),
+      'pasted-secret');
+  for (const bad of [-1, 1.5, '5', null, undefined, NaN,
+      Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(() => presenceTopic('s', 'muc-3', bad, 'mua'), TypeError);
+  assert.strictEqual(presenceTopic('s', null, 0, 'mua'),
+    presenceTopic('s', '', 0, 'mua'));
+  assert.strictEqual(presenceTopic('s', undefined, 0, 'mua'),
+    presenceTopic('s', null, 0, 'mua'));
+  // 2 configFromEnv: non-object env returns defaults, never crashes.
+  const dfltCfg = configFromEnv({});
+  for (const bad of [null, 'x', 42, [], true])
+    assert.deepStrictEqual(configFromEnv(bad), dfltCfg);
+  // 3 signPresence: malformed fields/values fixed TypeError, no
+  // bare property read, no echo; omitted room/epoch keep defaults.
+  const base = { room: 'muc-3', epoch: 5, from: 'mua', bootId: 'b1',
+    seq: 1, state: 'ready', ts: iso(T0) };
+  for (const bad of [null, undefined, 'x', 42, []])
+    assert.throws(() => signPresence(bad, priv), TypeError);
+  for (const patch of [{ room: {} }, { room: 42 }, { epoch: '5' },
+      { epoch: -1 }, { epoch: 1.5 }, { bootId: '' }, { bootId: 42 },
+      { seq: -1 }, { seq: '1' }, { ts: 'not-a-date' }, { ts: 42 },
+      { ttlMs: 'x' }, { ttlMs: -1 },
+      { ttlMs: 25 * 60 * 60 * 1000 }, { lwt: 'yes' }])
+    assert.throws(() => signPresence({ ...base, ...patch }, priv),
+      TypeError, JSON.stringify(patch));
+  noEcho(() => signPresence(base, 'pasted-secret-key'),
+    'pasted-secret-key');
+  const bare = JSON.parse(signPresence(
+    { from: 'mua', bootId: 'b1', seq: 1, state: 'ready', ts: iso(T0) },
+    priv));
+  assert.strictEqual(bare.room, null);
+  assert.strictEqual(bare.epoch, 0);
+  // 4 parsePresence: malformed payload/opts fixed throw, opts null
+  // not a bare read; omitted opts still fine; bad key fixed failure.
+  const text = signPresence(base, priv);
+  for (const bad of [null, 'x', 42, []])
+    assert.throws(() => parsePresence(text, pub, bad), TypeError);
+  for (const badOpts of [{ expectFrom: 42 }, { room: {} },
+      { now: 'x' }, { now: null }, { now: NaN }])
+    assert.throws(() => parsePresence(text, pub, badOpts), TypeError);
+  for (const bad of [null, 42, {}, []])
+    assert.throws(() => parsePresence(bad, pub, { now: T0 }), TypeError);
+  assert.strictEqual(parsePresence(text, pub,
+    { room: 'muc-3', now: T0 }).state, 'ready');
+  assert.throws(() => parsePresence(text, 'pasted-secret-key',
+    { room: 'muc-3', now: T0 }),
+    (e) => /signature verify failed/.test(e.message) &&
+    !e.message.includes('pasted-secret-key'));
+  // 5 normalize* strict口径 unchanged: missing -> null (documented
+  // field-level downgrade), malformed -> fixed throw, no echo.
+  assert.strictEqual(normalizeSupervisor(null), null);
+  assert.strictEqual(normalizeHealth(undefined), null);
+  assert.strictEqual(normalizePeerBinding(null), null);
+  assert.strictEqual(normalizeConnId(undefined), null);
+  assert.throws(() => normalizeSupervisor('pasted-secret'),
+    (e) => !e.message.includes('pasted-secret'));
+  assert.throws(() => normalizePeerBinding('pasted-secret'),
+    (e) => !e.message.includes('pasted-secret'));
+  // 6 PresencePublisher opts: chosen口径 is explicit throw (docs
+  // record it); omitted optional fields keep defaults.
+  for (const bad of [null, undefined, 'x', 42, []])
+    assert.throws(() => new PresencePublisher(bad), TypeError);
+  for (const patch of [{ room: {} }, { epoch: '5' }, { epoch: -1 },
+      { queuePending: 42 }, { supervisor: 'x' }, { peerBinding: 1 },
+      { health: {} }])
+    assert.throws(() => new PresencePublisher(
+      { self: 'mua', selfEd: priv, ...patch }), TypeError,
+      JSON.stringify(patch));
+  const pubr = new PresencePublisher({ self: 'mua', selfEd: priv });
+  assert.strictEqual(pubr.room, null);
+  assert.strictEqual(pubr.epoch, 0);
+  assert.strictEqual(JSON.parse(pubr.payload(T0)).state,
+    'transport-only');
 });
 
 console.log(`presence-test: ${n} passed`);
