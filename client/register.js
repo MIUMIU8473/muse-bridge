@@ -393,12 +393,20 @@ function validateApplicationInner(pkg, opts) {
       .filter((r) => ['pending', 'approved', 'joined'].includes(r.status))
       .map((r) => ({ candidateId: r.candidateId,
                      fingerprint: r.fingerprint })));
-  const collision = known.find((m) =>
-    m.candidateId === application.candidateId &&
-    m.fingerprint.toLowerCase() !== fingerprint);
+  // G54: ID collision is case-insensitive. A case variant of a
+  // known id (Alice vs alice) or of the reserved owner name is
+  // always id_collision, even with the same keys; the existing
+  // canonical spelling is never overwritten. Detail never
+  // echoes the candidate id.
+  const lowerId = application.candidateId.toLowerCase();
+  const collision = (lowerId === 'owner' &&
+      application.candidateId !== 'owner') || known.some((m) =>
+    m.candidateId.toLowerCase() === lowerId &&
+    (m.candidateId !== application.candidateId ||
+     m.fingerprint.toLowerCase() !== fingerprint));
   if (collision)
     return fail('id_collision',
-      'candidateId "' + application.candidateId + '" is already known ' +
+      'candidateId is already known (case-insensitive) ' +
       'with different keys; pick another id or verify out of band');
   // Nonce replay: the same nonce under a different package (changed
   // purpose/expiry/room) is a replay, not a re-application. The exact
@@ -420,38 +428,63 @@ function validateApplicationInner(pkg, opts) {
 // template renders the package field as a ```json fenced block, but
 // any fenced block (or a bare JSON body) carrying the application
 // type is accepted. Returns the parsed object or null.
-function extractApplication(issueBody) {
-  // Judgement face: bounded scan, returns null, never throws.
+function extractApplications(issueBody) {
+  // Judgement face: bounded scan, returns [], never throws.
+  // G54: fence language is case-insensitive (```JSON), candidate
+  // count and total candidate length are capped so scanning
+  // cannot be amplified, and every type-matching candidate is
+  // returned in order for first-valid selection.
   if (typeof issueBody !== 'string' ||
-      issueBody.length > MAX_ISSUE_BODY_CHARS) return null;
+      issueBody.length > MAX_ISSUE_BODY_CHARS) return [];
   const candidates = [];
-  const fence = /```(?:json)?\s*\n([\s\S]*?)```/g;
-  let m, examined = 0;
+  const fence = /```(?:json)?\s*\n([\s\S]*?)```/gi;
+  let m, examined = 0, totalChars = 0;
   while (examined < MAX_FENCED_BLOCKS &&
          (m = fence.exec(issueBody)) !== null) {
     examined++;
-    if (m[1].length <= MAX_FENCED_BLOCK_CHARS) candidates.push(m[1]);
+    if (m[1].length <= MAX_FENCED_BLOCK_CHARS &&
+        totalChars + m[1].length <= MAX_ISSUE_BODY_CHARS) {
+      candidates.push(m[1]);
+      totalChars += m[1].length;
+    }
   }
-  if (issueBody.length <= MAX_FENCED_BLOCK_CHARS)
+  if (issueBody.length <= MAX_FENCED_BLOCK_CHARS &&
+      totalChars + issueBody.length <= MAX_ISSUE_BODY_CHARS)
     candidates.push(issueBody);
+  const packages = [];
   for (const text of candidates) {
     try {
       const parsed = JSON.parse(text.trim());
       if (isObj(parsed) && parsed.type === APPLICATION_TYPE)
-        return parsed;
+        packages.push(parsed);
     } catch { /* keep looking */ }
   }
-  return null;
+  return packages;
+}
+function extractApplication(issueBody) {
+  const packages = extractApplications(issueBody);
+  return packages.length ? packages[0] : null;
 }
 
 function validateIssueBody(issueBody, opts) {
   if (!optsOrNull(opts)) return fail('malformed_package',
     'validateIssueBody opts must be an object');
-  const pkg = extractApplication(issueBody);
-  if (!pkg)
+  const packages = extractApplications(issueBody);
+  if (!packages.length)
     return fail('malformed_package',
       'no ' + APPLICATION_TYPE + ' JSON package found in the issue body');
-  return validateApplication(pkg, opts);
+  // G54: try candidates in order; a broken/invalid same-type
+  // block must not shadow a later valid package. The first
+  // package passing full validation (signature included) wins;
+  // if none passes, the first failure is returned
+  // deterministically, with no candidate residue echoed.
+  let firstFailure = null;
+  for (const pkg of packages) {
+    const result = validateApplication(pkg, opts);
+    if (result.ok) return result;
+    if (!firstFailure) firstFailure = result;
+  }
+  return firstFailure;
 }
 
 const NO_GRANTS = Object.freeze({

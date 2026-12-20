@@ -65,6 +65,40 @@ check('issue body extraction: fenced package found, junk refused', () => {
   assert.strictEqual(junk.reasonCode, 'malformed_package');
 });
 
+check('G54 register guards: first-valid candidate, case collision', () => {
+  const pkg = apply(alice);
+  const broken = { ...pkg, purpose: 'tampered shadow' };
+  // Broken same-type block first, valid package second in a
+  // case-insensitive fence: the valid one wins.
+  const body = '```json\n' + JSON.stringify(broken) + '\n```\n' +
+    '```JSON\n' + JSON.stringify(pkg) + '\n```';
+  const v = register.validateIssueBody(body);
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.application.candidateId, 'alice');
+  // No valid candidate: deterministic first failure, no residue.
+  const bad = register.validateIssueBody(
+    '```json\n' + JSON.stringify(broken) + '\n```');
+  assert.strictEqual(bad.ok, false);
+  assert.strictEqual(bad.reasonCode, 'invalid_signature');
+  assert.ok(!JSON.stringify(bad).includes('tampered shadow'));
+  // Case variant of a known id collides even with the same keys;
+  // reserved-name variant collides with no known list at all.
+  const variant = register.validateApplication(
+    apply(alice, { candidateId: 'Alice' }),
+    { knownMembers: [{ candidateId: 'alice',
+                       fingerprint: fingerprintOf(alice.publicKeys) }] });
+  assert.strictEqual(variant.reasonCode, 'id_collision');
+  assert.ok(!variant.detail.includes('Alice'));
+  const reserved = register.validateApplication(
+    apply(alice, { candidateId: 'Owner' }));
+  assert.strictEqual(reserved.reasonCode, 'id_collision');
+  const impostor = register.validateApplication(
+    apply(mallory, { candidateId: 'ALICE' }),
+    { knownMembers: [{ candidateId: 'alice',
+                       fingerprint: fingerprintOf(alice.publicKeys) }] });
+  assert.strictEqual(impostor.reasonCode, 'id_collision');
+});
+
 check('tampering, fingerprint swap and private material refused', () => {
   const pkg = apply(alice);
   const tampered = { ...pkg, purpose: 'let me in, trust me' };

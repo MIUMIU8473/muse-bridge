@@ -164,10 +164,58 @@ try {
     assert.throws(() => owner.parseSendArgs(['--to', '--group', 'hi']),
       /--to needs/);
     assert.deepStrictEqual(owner.parseSendArgs(['--', '--grup', 'hi']),
-      { body: '--grup hi', toList: [], group: false });
+      { body: '--grup hi', toList: null, group: false });
     assert.deepStrictEqual(
-      owner.parseSendArgs(['--group', '--to', 'mua,miumiu', 'hi']),
-      { body: 'hi', toList: ['mua', 'miumiu'], group: true });
+      owner.parseSendArgs(['--to', 'mua,miumiu', 'hi']),
+      { body: 'hi', toList: ['mua', 'miumiu'], group: false });
+  });
+  check('G54 owner guards: empty/conflicting --to, watch clean, loadMembers', () => {
+    // Explicit empty/all-blank --to never becomes broadcast;
+    // --group+--to conflicts in either order.
+    for (const args of [['--to', '', 'hi'], ['--to', ' , ,', 'hi'],
+        ['--group', '--to', 'mua', 'hi'], ['--to', 'mua', '--group', 'hi']])
+      assert.throws(() => owner.parseSendArgs(args), /--to|combined/);
+    const members = owner.loadMembers(keysDir);
+    assert.throws(() => owner.selectRecipients(members, 'owner', []),
+      /empty/);
+    assert.ok(Object.keys(owner.selectRecipients(members, 'owner', null))
+      .includes('mua'), 'no --to still broadcasts');
+    // Unverified watch fields: controls stripped, capped, invalid
+    // ts placeholder without echo; body verbatim multi-line.
+    const evil = 'x\x1b[31m\n[fake] ' + 'y'.repeat(300);
+    const out = owner.formatResult({ from: evil, ts: evil,
+      status: 'not-for-owner', recipients: [evil] });
+    assert.ok(!out.includes('\x1b') && !out.includes('\n[fake]') &&
+      out.includes('invalid-ts') && out.length < 400, out);
+    const grp = owner.formatResult({ from: 'mua', ts: evil,
+      status: 'group-unconfigured', room: evil });
+    assert.ok(!grp.includes('\x1b') && !grp.includes('\n[fake]'), grp);
+    const err = owner.formatResult({ from: 'mua', status: 'error',
+      error: evil });
+    assert.ok(!err.includes('\x1b') && err.length < 400, err);
+    const body = owner.formatResult({ from: 'mua',
+      ts: new Date().toISOString(), status: 'ok',
+      inner: { type: 'msg', body: 'line1\nline2' } });
+    assert.ok(body.includes('line1\n') && body.includes('line2'), body);
+    // loadMembers: private PEM refused fixed/no echo, oversize
+    // refused by stat gate, SPKI normalized on store.
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-g54-'));
+    const pub = genKeys(d, 'mua');
+    const priv = fs.readFileSync(
+      path.join(d, 'mua-ed25519-private.pem'), 'utf8');
+    fs.writeFileSync(path.join(d, 'mua-public-keys.json'),
+      JSON.stringify({ from: 'mua', x25519: pub.x25519, ed25519: priv }));
+    assert.throws(() => owner.loadMembers(d), (e) =>
+      /private key material/.test(e.message) &&
+      /rotate/.test(e.message) && !e.message.includes('PRIVATE KEY'));
+    fs.writeFileSync(path.join(d, 'mua-public-keys.json'),
+      JSON.stringify({ from: 'mua', x25519: pub.x25519,
+        ed25519: pub.ed25519.replace(/\n/g, '\r\n') }));
+    assert.strictEqual(owner.loadMembers(d).get('mua').ed25519,
+      pub.ed25519, 'SPKI normalized');
+    fs.writeFileSync(path.join(d, 'mua-public-keys.json'),
+      ' '.repeat(64 * 1024 + 1));
+    assert.throws(() => owner.loadMembers(d), /exceeds 64KB/);
   });
   check('corrupt config/members JSON errors carry no excerpt', () => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-cfg-'));
