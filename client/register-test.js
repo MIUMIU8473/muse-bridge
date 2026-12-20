@@ -480,4 +480,147 @@ check('collision re-validated inside store lock (TOCTOU) + frozen', () => {
   assert.strictEqual(JSON.stringify(s2.list()), snap);
 });
 
+
+check('G23 direct-call guards: no coercion, judgement never throws', () => {
+  const pkg = apply(alice);
+  const proof = register.createStatusProof({
+    candidateId: 'alice', room: 'muc-3', challenge: 'g23',
+    publicKeys: alice.publicKeys, privateKey: alice.privateKey,
+  });
+  // Opts faces: judgement returns coded fail, action throws coded.
+  for (const bad of ['x', [], 42]) {
+    assert.strictEqual(register.validateApplication(pkg, bad).ok, false);
+    assert.strictEqual(register.validateIssueBody('x', bad).ok, false);
+    assert.strictEqual(register.verifyDecisionRecord({}, bad).ok, false);
+    assert.strictEqual(
+      register.queryStatus(createJoinStore(), proof, bad).ok, false);
+    assert.throws(() => register.createApplication(bad),
+      (e) => e.reasonCode === 'malformed_package');
+    assert.throws(() => register.createStatusProof(bad),
+      (e) => e.reasonCode === 'malformed_package');
+    assert.throws(() => register.submitApplication(
+      createJoinStore(), pkg, bad),
+      (e) => e.reasonCode === 'malformed_package');
+    assert.throws(() => register.decideApplication(
+      createJoinStore(), 'join-0123456789abcdef', 'approved', bad),
+      (e) => e.reasonCode === 'malformed_package');
+  }
+  // No type coercion on the action face.
+  for (const over of [
+    { candidateId: 123 }, { room: 123 }, { purpose: 123 },
+    { nonce: 1234567890123456 }, { ttlMs: '1000' }, { ttlMs: 0 },
+    { issuedAt: {} }, { expiresAt: true }, { privateKey: 123 },
+    { publicKeys: [] },
+    { publicKeys: { ed25519: alice.privateKey,
+                    x25519: alice.publicKeys.x25519 } },
+    { publicKeys: { ed25519: 'x'.repeat(513),
+                    x25519: alice.publicKeys.x25519 } },
+  ]) assert.throws(() => apply(alice, over), (e) => !!e.reasonCode);
+  // Validate never throws: circular / BigInt / malformed context,
+  // invalid now cannot NaN-bypass expiry, signature must be
+  // canonical base64, private material is never echoed.
+  const circular = { ...pkg }; circular.self = circular;
+  for (const badPkg of [circular, { ...pkg, extra: 10n },
+    { ...pkg, candidateId: 123 }, { ...pkg, issuedAt: 123 },
+    { ...pkg, signature: pkg.signature + '\n' },
+    { ...pkg, signature: pkg.signature.slice(0, -2) }])
+    assert.strictEqual(register.validateApplication(badPkg).ok, false);
+  const leaked = register.validateApplication({ ...pkg,
+    publicKeys: { ed25519: alice.privateKey,
+                  x25519: alice.publicKeys.x25519 } });
+  assert.strictEqual(leaked.reasonCode, 'private_key_material');
+  assert.ok(!leaked.detail.includes('BEGIN'));
+  for (const now of [new Date(NaN), 'garbage', {}, [], true, NaN])
+    assert.strictEqual(
+      register.validateApplication(pkg, { now }).reasonCode,
+      'malformed_package');
+  for (const opts of [
+    { knownMembers: 'x' }, { knownMembers: [null] },
+    { knownMembers: [{ candidateId: 'alice', fingerprint: 123 }] },
+    { existingRecords: 'x' }, { existingRecords: [null] },
+    { existingRecords: [{}] },
+    { existingRecords: [{ candidateId: 'alice', room: 'muc-3',
+        fingerprint: 123, status: 'pending' }] },
+  ]) assert.strictEqual(
+    register.validateApplication(pkg, opts).reasonCode,
+    'malformed_package');
+  // Store face: missing methods throw (action) / fail (query),
+  // malformed list or submit result never reports success.
+  assert.throws(() => register.submitApplication({}, pkg),
+    (e) => e.reasonCode === 'malformed_package');
+  assert.strictEqual(register.submitApplication(
+    { list: () => 'x', submit: () => ({}) }, pkg).reasonCode,
+    'malformed_package');
+  assert.strictEqual(register.submitApplication(
+    { list: () => [null], submit: () => ({}) }, pkg).reasonCode,
+    'malformed_package');
+  assert.throws(() => register.submitApplication(
+    { list: () => [], submit: () => ({ record: { status: 'pending' } }) },
+    pkg), (e) => e.reasonCode === 'malformed_package');
+  for (const opts of [{ carrier: 123 }, { carrier: 'bad carrier' },
+                      { issueRef: 123 }, { issueRef: 'a\nb' },
+                      { now: 'garbage' }])
+    assert.throws(() => register.submitApplication(
+      createJoinStore(), pkg, opts), (e) => !!e.reasonCode);
+  assert.strictEqual(register.queryStatus({}, proof).ok, false);
+  assert.strictEqual(register.queryStatus(
+    { list: () => 'x' }, proof).ok, false);
+  assert.strictEqual(register.queryStatus(
+    { list: () => [null] }, proof).ok, false);
+  assert.strictEqual(register.queryStatus(createJoinStore(),
+    { ...proof, candidateId: 123 }).reasonCode, 'invalid_status_proof');
+  assert.strictEqual(register.queryStatus(createJoinStore(),
+    { ...proof, challenge: 'x'.repeat(129) }).reasonCode,
+    'invalid_status_proof');
+  assert.strictEqual(register.queryStatus(createJoinStore(), proof,
+    { now: new Date(NaN) }).reasonCode, 'invalid_status_proof');
+  // Decide: malformed fields throw before any signing; a store
+  // returning a shapeless record is never signed over.
+  const s = createJoinStore();
+  const { record } = register.submitApplication(s, pkg);
+  const pin = { ownerPrivateKey: owner.privateKey,
+    expectedSignerPublicKey: owner.publicKeys.ed25519 };
+  for (const [store, id, opts] of [
+    [{}, record.id, pin], [s, 123, pin], [s, 'bogus', pin],
+    [s, record.id, { ...pin, note: 123 }],
+    [s, record.id, { ...pin, override: 'x' }],
+    [s, record.id, { ...pin, now: 'garbage' }],
+    [s, record.id, { ...pin, reasonCode: 123 }],
+    [s, record.id, { ownerPrivateKey: owner.privateKey,
+                     expectedSignerPublicKey: owner.privateKey }],
+    [{ decide: () => ({ record: { id: record.id }, changed: true }) },
+     record.id, pin],
+  ]) assert.throws(() => register.decideApplication(
+    store, id, 'approved', opts), (e) => !!e.reasonCode);
+  assert.strictEqual(s.get(record.id).status, 'pending');
+  // Verify: decision/reasonCode pairing, field formats, exact
+  // grant ceiling, canonical signature.
+  const { decisionRecord } = register.decideApplication(
+    s, record.id, 'approved', pin);
+  for (const bad of [
+    { ...decisionRecord, reasonCode: 'other' },
+    { ...decisionRecord, decision: 'rejected' },
+    { ...decisionRecord, recordId: 'bogus' },
+    { ...decisionRecord, candidateId: 123 },
+    { ...decisionRecord, fingerprint: 'xyz' },
+    { ...decisionRecord, applicationPackageHash: 123 },
+    { ...decisionRecord, decidedAt: 123 },
+    { ...decisionRecord, grants: { ...decisionRecord.grants,
+                                   extra: true } },
+    { ...decisionRecord, grants: [] },
+    { ...decisionRecord, signature: decisionRecord.signature + '\n' },
+  ]) assert.strictEqual(register.verifyDecisionRecord(bad,
+    { expectedSignerPublicKey: owner.publicKeys.ed25519 }).ok, false);
+  // Extract bounds: oversized body / block, fence count capped.
+  assert.strictEqual(register.extractApplication('x'.repeat(65537)),
+    null);
+  assert.strictEqual(register.extractApplication(
+    '```json\n' + JSON.stringify(pkg) + ' '.repeat(17000) + '\n```'),
+    null);
+  const manyFences = Array.from({ length: 33 },
+    () => '```json\n{}\n```').join('\n') +
+    '\n```json\n' + JSON.stringify(pkg) + '\n```';
+  assert.strictEqual(register.extractApplication(manyFences), null);
+});
+
 console.log(`register-test: ${passed} passed`);
