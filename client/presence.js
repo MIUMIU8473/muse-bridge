@@ -92,6 +92,28 @@ function snapshotFields(obj, fields, label) {
   for (const f of fields) out[f] = readField(obj, f, label);
   return out;
 }
+// G45: reason/signal strings are capped and stripped of C0/DEL so a
+// long or control-laden reason cannot bloat the signed heartbeat
+// past the parse cap or corrupt logs; booleans only accept real
+// true/false (null/undefined = absent false), never !! coercion
+// ("false" must not read as true and mask staleness).
+const cleanReason = (v) => {
+  if (typeof v !== 'string') return null;
+  const out = v.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
+  return out ? out : null;
+};
+const strictBool = (v, label) => {
+  if (v === null || v === undefined) return false;
+  if (v === true || v === false) return v;
+  throw new Error('invalid ' + label);
+};
+const stampMs = (v, label) => {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string') throw new Error('invalid ' + label);
+  const ms = Date.parse(v);
+  if (!Number.isFinite(ms)) throw new Error('invalid ' + label);
+  return new Date(ms).toISOString();
+};
 // room: a string, or empty (null/undefined/'') for the no-room case.
 function checkRoom(room) {
   if (room === null || room === undefined || room === '') return null;
@@ -217,16 +239,11 @@ function normalizeSupervisor(sup) {
     'updatedAt'], 'supervisor');
   const count = (v) => {
     if (v === null || v === undefined) return null;
-    if (!Number.isInteger(v) || v < 0)
+    if (!Number.isSafeInteger(v) || v < 0)
       throw new Error('invalid supervisor restart count');
     return v;
   };
-  const stamp = (v) => {
-    if (v === null || v === undefined) return null;
-    if (!Number.isFinite(Date.parse(v)))
-      throw new Error('invalid supervisor timestamp');
-    return new Date(v).toISOString();
-  };
+  const stamp = (v) => stampMs(v, 'supervisor timestamp');
   // Clamped, not rejected: 0/null = unknown cadence (null), a
   // legal positive integer is pulled into 1000..60000 so an
   // absurd claim cannot mask staleness; negative/non-integer
@@ -247,20 +264,19 @@ function normalizeSupervisor(sup) {
       'supervisor.lastExit');
     lastExit = { at: stamp(e.at),
       code: Number.isInteger(e.code) ? e.code : null,
-      signal: typeof e.signal === 'string' && e.signal ? e.signal : null };
+      signal: cleanReason(e.signal) };
   }
-  return { supervised: !!sup.supervised,
+  return { supervised: strictBool(sup.supervised, 'supervisor supervised'),
     consecutiveRestarts: count(sup.consecutiveRestarts),
     totalRestarts: count(sup.totalRestarts),
     // gaveUp is legacy (pre-guardian supervisors gave up permanently);
     // the guardian never does — degraded + reason replaces it.
-    gaveUp: !!sup.gaveUp,
-    degraded: !!sup.degraded,
-    degradedReason: typeof sup.degradedReason === 'string' && sup.degradedReason
-      ? sup.degradedReason.slice(0, 300) : null,
-    intentionalStop: !!sup.intentionalStop,
-    stopReason: typeof sup.stopReason === 'string' && sup.stopReason
-      ? sup.stopReason : null,
+    gaveUp: strictBool(sup.gaveUp, 'supervisor gaveUp'),
+    degraded: strictBool(sup.degraded, 'supervisor degraded'),
+    degradedReason: cleanReason(sup.degradedReason),
+    intentionalStop: strictBool(sup.intentionalStop,
+      'supervisor intentionalStop'),
+    stopReason: cleanReason(sup.stopReason),
     heartbeatMs: supHeartbeat(sup.heartbeatMs), lastExit,
     updatedAt: stamp(sup.updatedAt) };
 }
@@ -340,18 +356,17 @@ function normalizeHealth(h) {
     'degradedReason', 'lastDisconnectedSince', 'lastOutageMs',
     'lastReconnectAttempts', 'disconnectCount', 'totalOutageMs',
     'updatedAt', 'monotonicMs'], 'health');
-  const stamp = (v) => {
-    if (v === null || v === undefined) return null;
-    if (!Number.isFinite(Date.parse(v))) throw new Error('invalid health timestamp');
-    return new Date(v).toISOString();
-  };
+  const stamp = (v) => stampMs(v, 'health timestamp');
   const count = (v) => {
     if (v === null || v === undefined) return 0;
-    if (!Number.isInteger(v) || v < 0) throw new Error('invalid health count');
+    if (!Number.isSafeInteger(v) || v < 0)
+      throw new Error('invalid health count');
     return v;
   };
-  return { brokerConnected: !!h.brokerConnected,
-    subscribed: !!h.subscribed,
+  const ms = (v) => Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+  return { brokerConnected: strictBool(h.brokerConnected,
+      'health brokerConnected'),
+    subscribed: strictBool(h.subscribed, 'health subscribed'),
     endpoint: normalizeEndpoint(h.endpoint),
     connectedSince: stamp(h.connectedSince),
     subscribedSince: stamp(h.subscribedSince),
@@ -359,17 +374,16 @@ function normalizeHealth(h) {
     reconnectAttempts: count(h.reconnectAttempts),
     lastAckAt: stamp(h.lastAckAt),
     lastPresenceAt: stamp(h.lastPresenceAt),
-    degradedReason: typeof h.degradedReason === 'string' && h.degradedReason
-      ? h.degradedReason.slice(0, 300) : null,
+    degradedReason: cleanReason(h.degradedReason),
     lastDisconnectedSince: stamp(h.lastDisconnectedSince),
-    lastOutageMs: Number.isFinite(h.lastOutageMs) ? Math.round(h.lastOutageMs) : null,
+    lastOutageMs: ms(h.lastOutageMs),
     lastReconnectAttempts: count(h.lastReconnectAttempts),
     // Cumulative observability (#99 HealthTracker): carried through
     // presence so peers/owner can see it; old peers omit -> 0.
     disconnectCount: count(h.disconnectCount),
     totalOutageMs: count(h.totalOutageMs),
     updatedAt: stamp(h.updatedAt),
-    monotonicMs: Number.isFinite(h.monotonicMs) ? Math.round(h.monotonicMs) : null };
+    monotonicMs: ms(h.monotonicMs) };
 }
 
 // Presence publish interval carried in the payload so receivers can
@@ -386,7 +400,7 @@ function normalizePresenceHeartbeatMs(v) {
 // Anything else must be a non-negative integer.
 function normalizeQueuePending(v) {
   if (v === null || v === undefined) return null;
-  if (!Number.isInteger(v) || v < 0)
+  if (!Number.isSafeInteger(v) || v < 0)
     throw new Error('invalid queuePending');
   return v;
 }
@@ -395,9 +409,10 @@ function normalizeQueuePending(v) {
 // so a stale reason never survives unblocking.
 function normalizeBlockedReason(state, v) {
   if (state === 'blocked') {
-    if (typeof v !== 'string' || !v.trim())
+    const out = typeof v === 'string' ? cleanReason(v) : null;
+    if (!out || !out.trim())
       throw new Error('blocked presence requires blockedReason');
-    return v;
+    return out;
   }
   if (v !== null && v !== undefined && typeof v !== 'string')
     throw new Error('invalid blockedReason');
@@ -424,7 +439,7 @@ function signPresence(fields, selfEdPem) {
   const room = checkRoom(f.room);
   const epoch = f.epoch === undefined || f.epoch === null
     ? 0 : checkEpoch(f.epoch);
-  if (typeof f.bootId !== 'string' || !f.bootId)
+  if (typeof f.bootId !== 'string' || !f.bootId || f.bootId.length > 128)
     throw new TypeError('presence bootId must be a non-empty string');
   if (!Number.isSafeInteger(f.seq) || f.seq < 0)
     throw new TypeError('presence seq must be a non-negative integer');
@@ -520,7 +535,7 @@ function parsePresence(text, senderEdPem, opts = {}) {
     throw new Error('invalid presence state');
   normalizeBlockedReason(state, blockedReason);
   normalizeQueuePending(queuePending);
-  if (typeof bootId !== 'string' || !bootId)
+  if (typeof bootId !== 'string' || !bootId || bootId.length > 128)
     throw new Error('presence missing bootId');
   if (connId !== undefined) normalizeConnId(connId);
   if (!Number.isSafeInteger(seq) || seq < 0)
@@ -649,7 +664,8 @@ class PresenceTracker {
       'guardianSource', 'health', 'presenceHeartbeatMs', 'lwt'],
       'presence record');
     checkName(f.from);
-    if (typeof f.bootId !== 'string' || !f.bootId) return false;
+    if (typeof f.bootId !== 'string' || !f.bootId ||
+        f.bootId.length > 128) return false;
     if (!Number.isSafeInteger(f.seq) || f.seq < 0) return false;
     if (!PRESENCE_STATES.includes(f.state)) return false;
     if (f.lwt !== undefined && typeof f.lwt !== 'boolean')

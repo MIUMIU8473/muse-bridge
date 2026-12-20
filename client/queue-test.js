@@ -399,6 +399,43 @@ try{
     assert.throws(()=>q.enqueue({text:'x'},{id:42}),TypeError);
     ok('G35 queue opts getter guards');
   }
+
+  // G45: read APIs read-only, contract quarantine, toJSON recheck.
+  {
+    const f=path.join(dir,'g45.json');
+    const q=new OfflineQueue(f);
+    q.enqueue({text:'x'},{id:'keep'});
+    fs.writeFileSync(f,'corrupt{');
+    assert.strictEqual(q.peek().id,'keep'); // old copy, no rename
+    assert.ok(fs.existsSync(f));
+    assert.strictEqual(q.size,1);
+    q.enqueue({text:'y'},{id:'new'}); // mutate quarantines under lock
+    assert.ok(q.corruptBackup&&fs.existsSync(q.corruptBackup));
+    assert.throws(()=>q.enqueue({toJSON:()=>42}),TypeError);
+    assert.throws(()=>q.enqueue({toJSON:()=>[1]}),TypeError);
+    assert.strictEqual(new OfflineQueue(
+      path.join(dir,'g45arr.json'),[1,2]).max,1000);
+    const {proxy,revoke}=Proxy.revocable({},{}); revoke();
+    assert.throws(()=>new OfflineQueue(
+      path.join(dir,'g45rev.json'),proxy),/queue options/);
+    // Duplicate id / poison payload in file: whole-file quarantine,
+    // original kept; over-max alone does not quarantine.
+    const dup=path.join(dir,'g45dup.json');
+    fs.writeFileSync(dup,JSON.stringify({version:1,dead:[],
+      items:[{id:'a',payload:{x:1},attempts:0},
+             {id:'a',payload:{x:2},attempts:0}]}));
+    const qd=new OfflineQueue(dup);
+    assert.strictEqual(qd.size,0);
+    assert.ok(qd.corruptBackup&&fs.existsSync(qd.corruptBackup));
+    const over=path.join(dir,'g45over.json');
+    fs.writeFileSync(over,JSON.stringify({version:1,dead:[],
+      items:[{id:'a',payload:{x:1},attempts:0},
+             {id:'b',payload:{x:2},attempts:0}]}));
+    const qo=new OfflineQueue(over,{max:1});
+    assert.strictEqual(qo.size,2);
+    assert.throws(()=>qo.enqueue({x:3}),/full/);
+    ok('G45 queue read-only/contract/toJSON/opts guards');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

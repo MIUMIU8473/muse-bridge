@@ -43,7 +43,10 @@ class OfflineQueue{
     // their explicit TypeError contract and are deliberately
     // NOT clamped (batch G11): a huge value there is explicit
     // operator configuration, i.e. intent, not poison.
-    if(!opts||typeof opts!=='object')opts={};
+    // G45: array opts read as defaults (no smuggled fields); a
+    // revoked proxy is a fixed TypeError, never a bare throw.
+    try{ if(!opts||typeof opts!=='object'||Array.isArray(opts))opts={}; }
+    catch(e){ throw new TypeError('queue options must be an object'); }
     // G35: per-field safe read; throwing getter = not provided
     // (default), readable malformed values keep TypeError contract.
     const max=dflt(opt(opts,'max'),1000),
@@ -65,14 +68,18 @@ class OfflineQueue{
     this.lockStaleMs=Number.isFinite(lockStaleMs)&&lockStaleMs>0
       ?Math.min(lockStaleMs,300000):10000;
     this.items=[]; this.dead=[]; this.corruptBackup=null;
-    this._withLock(()=>this._load(true));
+    this._withLock(()=>this._load(true,true));
   }
   get size(){ this._load(); return this.items.length; }
   // Reload from disk so other processes' updates are visible. A missing
   // file only means "empty" at construction; afterwards it means the
   // file was quarantined/removed externally, and keeping the in-memory
   // copy (recreated on next persist) loses less than resetting.
-  _load(initial=false){
+  // G45: read APIs load read-only -- a corrupt file is quarantined
+  // (renamed) only under the lock (construction/_mutate), so an
+  // unlocked reader can never rename away a queue another process
+  // just recovered; readers keep their in-memory copy until then.
+  _load(initial=false,quarantine=false){
     let raw;
     try{ raw=fs.readFileSync(this.file,'utf8'); }
     catch(e){ if(errCode(e)==='ENOENT'){ if(initial){this.items=[];this.dead=[];} return; } throw e; }
@@ -80,16 +87,27 @@ class OfflineQueue{
       const data=JSON.parse(raw);
       if(data.version!==1||!Array.isArray(data.items)||!Array.isArray(data.dead))
         throw new Error('unrecognized queue file shape');
-      for(const item of [...data.items,...data.dead])
-        // attempts must be a non-negative integer (batch G11):
-        // a negative attempts would never reach maxRetries and
-        // the item would retry forever. id stays string-only
-        // and nextRetryAt is not quarantined on.
-        if(!item||typeof item.id!=='string'||
-           !Number.isInteger(item.attempts)||item.attempts<0)
+      // G45: _load enforces the same contract as enqueue -- id
+      // non-empty string, ids unique across items+dead, payload
+      // non-empty string or non-array object, attempts safe-int.
+      // Any bad item quarantines the whole file (original kept as
+      // corruptBackup for audit); over max/maxBytes does NOT
+      // quarantine, an old queue drains and enqueue QUEUE_FULL
+      // is the backstop.
+      const seen=new Set();
+      for(const item of [...data.items,...data.dead]){
+        if(!item||typeof item!=='object'||Array.isArray(item)||
+           typeof item.id!=='string'||!item.id||seen.has(item.id)||
+           !Number.isSafeInteger(item.attempts)||item.attempts<0||
+           !((typeof item.payload==='string'&&item.payload)||
+             (item.payload&&typeof item.payload==='object'&&
+              !Array.isArray(item.payload))))
           throw new Error('unrecognized queue item shape');
+        seen.add(item.id);
+      }
       this.items=data.items; this.dead=data.dead;
     }catch(e){
+      if(!quarantine) return; // G45 read-only: keep in-memory copy
       // Never silently discard a damaged queue: set it aside for manual
       // recovery and start empty so sending is not blocked forever.
       // Log here, once, at the quarantine site (original + quarantine
@@ -156,7 +174,7 @@ class OfflineQueue{
       try{fs.unlinkSync(lock);}catch(e){warnLockUnlink(this.log,lock,e);} }
   }
   // Reload + mutate + persist atomically w.r.t. other queue processes.
-  _mutate(fn){ return this._withLock(()=>{ this._load(); return fn(); }); }
+  _mutate(fn){ return this._withLock(()=>{ this._load(false,true); return fn(); }); }
   // Enqueue a payload; returns the stored item {id,payload,attempts,
   // enqueuedAt,lastAttemptAt,nextRetryAt}. Re-enqueueing an id that is
   // already queued is a no-op returning the existing item (idempotent,
@@ -169,15 +187,29 @@ class OfflineQueue{
     // to silently land on disk. opts non-object bare-threw on
     // destructuring (null) or silently passed (42). Both guards run
     // before _mutate: zero mutation, zero disk write on rejection.
-    if(!((typeof payload==='string'&&payload)||
-         (payload&&typeof payload==='object'&&!Array.isArray(payload))))
+    let payloadOk=false;
+    try{ payloadOk=(typeof payload==='string'&&!!payload)||
+      (!!payload&&typeof payload==='object'&&!Array.isArray(payload)); }
+    catch(e){ payloadOk=false; } // G45 revoked proxy: fixed wording
+    if(!payloadOk)
       throw new TypeError('queue payload must be a non-empty string or an object');
-    if(!opts||typeof opts!=='object'||Array.isArray(opts))
+    let optsOk=false;
+    try{ optsOk=!!opts&&typeof opts==='object'&&!Array.isArray(opts); }
+    catch(e){ optsOk=false; }
+    if(!optsOk)
       throw new TypeError('queue enqueue options must be an object');
     const id=opt(opts,'id'); // G35 getter throw = generate
     let serialized;
     try{ serialized=JSON.stringify(payload); }catch(e){ serialized=undefined; }
     if(serialized===undefined) throw new TypeError('payload must be JSON-serializable');
+    // G45: a toJSON that swaps the payload for a scalar/array must
+    // not land on disk -- re-check the serialized shape before
+    // _mutate, zero mutation on rejection.
+    let reparsed;
+    try{ reparsed=JSON.parse(serialized); }catch(e){ reparsed=undefined; }
+    if(!((typeof reparsed==='string'&&reparsed)||
+         (reparsed&&typeof reparsed==='object'&&!Array.isArray(reparsed))))
+      throw new TypeError('queue payload must be a non-empty string or an object');
     // id contract (batch G11): undefined generates a UUID, a
     // non-empty string is accepted as-is, anything else (123,
     // object, null, '', 0) is a TypeError thrown BEFORE _mutate
