@@ -40,6 +40,12 @@ const ENDPOINTS = ['resident', 'mobile'];
 const GUARDIAN_SOURCES = ['systemd-system', 'systemd-user', 'launchd', 'windows-service', 'manual', 'unknown'];
 const AGENT_STATES = ['ready', 'working', 'blocked'];
 const DEFAULTS = { heartbeatMs: 45000, suspectMs: 90000, offlineMs: 180000 };
+// Slow-heartbeat caps (batch F2): suspect <= 450s, offline <= 900s
+// on the client, clamped BEFORE the relation guard so an over-cap
+// legal custom value is pulled to the cap and then judged, instead
+// of dragging offline detection out or tripping whole-group
+// fallback. (Owner web tracker is fixed separately at 90s/180s.)
+const SUSPECT_CAP_MS = 450000, OFFLINE_CAP_MS = 900000;
 
 function presenceTopic(baseTopic, room, epoch, member) {
   checkName(member);
@@ -62,15 +68,16 @@ function endpointFromEnv(env) {
 }
 let relationWarned = false;
 function configFromEnv(env = process.env) {
-  const int = (name, d) => envInt(env, name, d, { min: 1 });
   // Clamped to the wire range [1000,300000]: an out-of-range env
   // value must not crash PresencePublisher construction. 0 and
   // illegal literals fall back to the default; wire sign/parse
   // validation stays strict.
   let heartbeatMs = envInt(env, 'MB_PRESENCE_HEARTBEAT_MS',
     DEFAULTS.heartbeatMs, { min: 1, clampMin: 1000, clampMax: 300000 });
-  let suspectMs = int('MB_PRESENCE_SUSPECT_MS', DEFAULTS.suspectMs);
-  let offlineMs = int('MB_PRESENCE_OFFLINE_MS', DEFAULTS.offlineMs);
+  let suspectMs = envInt(env, 'MB_PRESENCE_SUSPECT_MS',
+    DEFAULTS.suspectMs, { min: 1, clampMax: SUSPECT_CAP_MS });
+  let offlineMs = envInt(env, 'MB_PRESENCE_OFFLINE_MS',
+    DEFAULTS.offlineMs, { min: 1, clampMax: OFFLINE_CAP_MS });
   // Relation guard: heartbeat < suspect < offline must hold, else
   // suspect is unreachable (offline <= suspect) or fires inside a
   // normal heartbeat gap (suspect <= heartbeat). Whole group falls
@@ -370,8 +377,11 @@ function parsePresence(text, senderEdPem, opts = {}) {
 // heartbeats are fresh.
 class PresenceTracker {
   constructor(opts = {}) {
-    this.suspectMs = opts.suspectMs || DEFAULTS.suspectMs;
-    this.offlineMs = opts.offlineMs || DEFAULTS.offlineMs;
+    // Same F2 caps for direct construction, not just env config.
+    this.suspectMs = Math.min(opts.suspectMs || DEFAULTS.suspectMs,
+      SUSPECT_CAP_MS);
+    this.offlineMs = Math.min(opts.offlineMs || DEFAULTS.offlineMs,
+      OFFLINE_CAP_MS);
     this.records = new Map(); // member -> record
   }
   // Returns true if accepted (fresher than what we had).

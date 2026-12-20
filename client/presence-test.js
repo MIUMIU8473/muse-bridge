@@ -577,6 +577,27 @@ check('suspect relation: whole group falls back, legal custom kept', () => {
     { MB_PRESENCE_HEARTBEAT_MS: '10000', MB_PRESENCE_SUSPECT_MS: 'abc',
       MB_PRESENCE_OFFLINE_MS: '120000' })),
     { heartbeatMs: 10000, suspectMs: 90000, offlineMs: 120000 });
+  // F2 caps clamp before the relation guard: over-cap legal values
+  // pull to suspect 450s / offline 900s and are kept (no whole-
+  // group fallback), exactly-at-cap kept, legal custom under cap
+  // untouched. Clamp-then-guard: suspect clamped to 450s with
+  // offline 400s breaks suspect<offline -> whole-group fallback.
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_SUSPECT_MS: '9999999',
+      MB_PRESENCE_OFFLINE_MS: '99999999' })),
+    { heartbeatMs: 45000, suspectMs: 450000, offlineMs: 900000 });
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_SUSPECT_MS: '450000',
+      MB_PRESENCE_OFFLINE_MS: '900000' })),
+    { heartbeatMs: 45000, suspectMs: 450000, offlineMs: 900000 });
+  assert.deepStrictEqual(pick(configFromEnv(
+    { MB_PRESENCE_SUSPECT_MS: '9999999',
+      MB_PRESENCE_OFFLINE_MS: '400000' })), dflt);
+  // Direct tracker construction is capped the same way.
+  const capped = new PresenceTracker(
+    { suspectMs: 9999999, offlineMs: 99999999 });
+  assert.strictEqual(capped.suspectMs, 450000);
+  assert.strictEqual(capped.offlineMs, 900000);
 });
 
 console.log(`presence-test: ${n} passed`);

@@ -235,6 +235,14 @@ check('supervisor chip: degraded main state, legacy gaveUp, stale', () => {
   assert.match(MBView.supervisorLabel(
     { supervisor: tr2.evaluate('mua', now).supervisor,
       supervisorStale: true, supervisorClockSkew: true }), /时钟异常/);
+  // F2: web tracker suspect/offline are fixed 90s/180s — huge
+  // overrides do not stretch the owner's view.
+  const trF = MBView.createPresenceTracker(
+    { suspectMs: 9999999, offlineMs: 99999999 });
+  trF.apply({ from: 'mua', bootId: 'b9', seq: 1, state: 'ready',
+    ts: T('10'), epoch: 5, ttlMs: 3600000 }, now);
+  assert.strictEqual(trF.evaluate('mua', now + 91000).suspect, true);
+  assert.strictEqual(trF.evaluate('mua', now + 181000).presence, 'offline');
 });
 
 check('dual-track join mirrors one record; presence label one glance', () => {

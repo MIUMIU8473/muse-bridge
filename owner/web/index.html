@@ -919,8 +919,10 @@ const MBView = (() => {
   // never overwrites newer heartbeat), agent TTL fallback, 90s
   // suspect / 180s offline (resident) or degraded/unknown (mobile).
   function createPresenceTracker(opts) {
-    const o = opts || {};
-    const suspectMs = o.suspectMs || 90000, offlineMs = o.offlineMs || 180000;
+    // Fixed 90s/180s (batch F2): the owner web tracker does not
+    // take suspect/offline overrides — client-side slow-heartbeat
+    // caps (450s/900s) must not stretch the owner's view.
+    const suspectMs = 90000, offlineMs = 180000;
     const records = new Map();
     function apply(p, now) {
       now = now || Date.now();
