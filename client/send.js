@@ -25,7 +25,7 @@ const mqtt=require('mqtt'),fs=require('fs'),crypto=require('crypto');
 const {loadKeysMulti,peersFromEnv,keysForPeer,encryptText}=require('./crypto');
 const visibility=require('./visibility');
 const {sendWithRetry}=require('./reliability');
-const {AckTracker,flushQueue,enqueueMessage,openQueue,makePublish}=require('./outbox');
+const {AckTracker,flushQueue,enqueueMessages,openQueue,makePublish}=require('./outbox');
 const groupwire=require('./groupwire');
 const {ReadTracker,readLogLine}=require('./read');
 const {keysDirFromEnv}=require('./paths');
@@ -46,7 +46,16 @@ catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.messag
 let keys;
 if(group)keys={selfX:group.selfX,selfEd:group.selfEd,peer:{}};
 else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
-const input=fs.readFileSync(0,'utf8');if(input.length>512*1024){console.error('错误：消息太大（上限 512KB）');process.exit(1)}
+// G49③: chunked bounded stdin read (byte cap, never whole-input
+// first); empty stdin stays legal (group rotate-only).
+const STDIN_MAX_BYTES=512*1024;
+const input=(()=>{const chunks=[];let total=0;const buf=Buffer.alloc(65536);
+  for(;;){let n;try{n=fs.readSync(0,buf,0,buf.length,null)}catch(e){
+    if(e&&e.code==='EAGAIN')continue;throw e}
+    if(n===0)break;total+=n;
+    if(total>STDIN_MAX_BYTES){console.error('错误：消息太大（上限 512KB）');process.exit(1)}
+    chunks.push(Buffer.from(buf.subarray(0,n)))}
+  return Buffer.concat(chunks).toString('utf8')})();
 // Outbound items in publish order. Pairwise: one message. Group: an
 // optional rotation distribution first, then the room message (or
 // distribution only for a rotate-only run with empty stdin).
@@ -75,20 +84,33 @@ try{
         ownerVisible,keys,self,meta:{id:mid,ts:new Date().toISOString()}})}];
   }
 }catch(e){console.error('错误：加密/轮换失败（'+require('./broker').brokerErrLabel(e)+'，检查群密钥/轮换配置或运行 node client/doctor.js 自检）');process.exit(1)}
+// G49③: reserve encryption/base64 expansion — no envelope >=1MiB.
+for(const item of items)if(Buffer.byteLength(item.text)>=1024*1024){
+  console.error('错误：消息太大（加密信封须 <1MiB）');process.exit(1)}
 const mainId=items[items.length-1].id;
 const currentIds=new Set(items.map(i=>i.id));
 // Write-ahead enqueue. If the queue is disabled, full, or broken, fall
 // back to a direct one-shot send rather than not sending at all.
-let queue=null,queued=false;
+let queue=null,queued=false,partial=false;
 try{
   queue=openQueue(process.env,keysDir);
-  if(queue){
-    for(const item of items)enqueueMessage(queue,item);
-    queued=true;
-  }
+  if(queue){enqueueMessages(queue,items);queued=true}
 }catch(e){
-  console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），改为直接发送，失败不入队');
-  queue=null;queued=false;
+  // G49②: atomic enqueue lands all or none; but if anything of
+  // this batch is already on disk (persist-then-error race), it
+  // must NEVER be re-sent direct (duplicate) — flush only and
+  // report queued/partial truthfully.
+  let landed=[];
+  try{landed=queue?queue.list().filter(i=>currentIds.has(i.id)):[]}
+  catch{landed=[]}
+  if(landed.length){
+    queued=true;partial=!landed.some(i=>i.id===mainId);
+    console.error('警告：离线队列部分入队（'+landed.length+'/'+items.length+
+      ' 已落盘），不直发、只走队列重发（'+require('./broker').brokerErrLabel(e)+'）');
+  }else{
+    console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），改为直接发送，失败不入队');
+    queue=null;queued=false;
+  }
 }
 // Persist the (possibly rotated) ring only after the distribution is
 // queued, so a crash cannot advance the epoch while losing it. In
@@ -126,6 +148,8 @@ function finish(acked,reason,fatal){
   try{client.end(true)}catch(e){}
   if(acked){console.log('acked');process.exit(0)}
   if(queued){
+    if(partial){console.error('未收到 ACK，本批仅部分入离线队列（partial），已落盘部分将自动重发'+(reason?'（'+reason+'）':''));
+      console.log('partial');process.exit(4)}
     console.error('未收到 ACK，消息已入离线队列，将自动重发'+(reason?'（'+reason+'）':''));
     console.log('queued');process.exit(4);
   }

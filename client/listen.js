@@ -102,18 +102,23 @@ const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),o
 const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onRead:onReadReceipt,
   extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);
-let connected=false,stopping=false,flushing=null,flushAgain=false,flushTimer=null,exited=false;
+let connected=false,subscribed=false,everSubscribed=false,terminal=false,stopping=false,flushing=null,flushAgain=false,flushTimer=null,exited=false;
 function exitOnce(code){
-  if(exited)return;exited=true;stopping=true;
+  if(exited)return;exited=true;stopping=true;terminal=true;
   if(flushTimer)clearTimeout(flushTimer);
   if(pollTimer)clearInterval(pollTimer);
-  const done=()=>{try{client.end(true)}catch(e){}process.exit(code)};
-  // Let an in-flight flush round settle so its ACK removal persists.
-  if(flushing)flushing.then(done,done);else done();
+  let doneFired=false;
+  const done=()=>{if(doneFired)return;doneFired=true;
+    try{client.end(true)}catch(e){}process.exit(code)};
+  // G49①: let an in-flight flush settle, but bounded grace — a
+  // stuck flushing promise must not hang exit forever.
+  if(flushing){flushing.then(done,done);
+    setTimeout(done,ackTimeoutMs+5000).unref?.();}
+  else done();
 }
 const timer=setTimeout(()=>exitOnce(2),secs*1000);
 function scheduleFlush(){
-  if(!queue||stopping||!connected)return;
+  if(!queue||stopping||!subscribed)return;
   if(flushTimer)clearTimeout(flushTimer);
   let delay=null;
   try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败（'+require('./broker').brokerErrLabel(e)+'）')}
@@ -122,7 +127,7 @@ function scheduleFlush(){
   flushTimer.unref&&flushTimer.unref();
 }
 function runFlush(){
-  if(!queue||stopping||!connected)return Promise.resolve();
+  if(!queue||stopping||!subscribed)return Promise.resolve();
   if(flushing){flushAgain=true;return flushing}
   flushing=(async()=>{
     try{
@@ -142,18 +147,31 @@ function runFlush(){
 // Same poll error logs once only (again when the message changes).
 const pollErrorLog=makeSameErrorLogger('警告：轮询离线队列失败 (queue poll)：');
 const pollTimer=(queue&&pollMs>0)?setInterval(()=>{
-  if(stopping||!connected||flushing)return;
+  if(stopping||!subscribed||flushing)return;
   try{if(nextFlushDelayMs(queue)===0)runFlush();pollErrorLog.reset()}
   catch(e){pollErrorLog(e)}
 },pollMs):null;
 if(pollTimer)pollTimer.unref&&pollTimer.unref();
 client.on('connect',()=>{
   connected=true;
-  client.subscribe(topic,{qos:1},err=>{
-    if(err){console.error('错误：订阅失败（'+require('./broker').brokerErrLabel(err)+'）');return}
-    runFlush(); // initial connect and every reconnect: recovery point
-  });
+  // G49⑤: connected != subscribed; flush/poll only on subscribed.
+  // Subscribe failure: bounded retry, then exit 3 (never sit
+  // connected-but-unsubscribed flushing into the void).
+  let attempts=0;
+  const trySubscribe=()=>{
+    client.subscribe(topic,{qos:1},err=>{
+      if(err){
+        if(++attempts<3){setTimeout(trySubscribe,1000).unref?.();return}
+        console.error('错误：订阅失败（'+require('./broker').brokerErrLabel(err)+'）');
+        exitOnce(3);return;
+      }
+      subscribed=true;everSubscribed=true;
+      runFlush(); // initial connect and every reconnect: recovery point
+    });
+  };
+  trySubscribe();
 });
+client.on('close',()=>{connected=false;subscribed=false});
 client.on('message',(t,m)=>{
   if(m.length>1024*1024)return; // oversized: drop, no ACK
   let d; try{d=JSON.parse(m.toString())}catch(e){return}
@@ -166,6 +184,9 @@ client.on('message',(t,m)=>{
   const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
   if(bad){failLog.report('listen-envelope|'+bad,'丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
+  // G49①: terminal latch — after deliver/exit begins, only ACK/read
+  // consumption above may proceed; no further deliver/distribution.
+  if(terminal)return;
   if(group)return handleGroup(d);
   let plain; try{plain=visibility.decryptPrivateMessage(d.text,{keys,self,from:d.from,
     meta:{id:d.id,requireBinding:requireBindingFromEnv(),maxAgeMs:innerMaxAgeFromEnv()}})}
@@ -190,7 +211,13 @@ client.on('message',(t,m)=>{
       dedup.check(d.id);client.publish(topic,ackPayload(d),{qos:1});
       return;
     }
-    if(inner&&inner.type==='msg')plain=inner.body;
+    if(inner&&inner.type==='msg'){
+      // G49④: non-string body dropped, keep listening; no dedup
+      // record, no ACK (never reaches deliver as a write failure).
+      if(typeof inner.body!=='string'){
+        failLog.report('listen-body','丢弃内层 body 非字符串消息，不回 ACK');return}
+      plain=inner.body;
+    }
   }catch(e){let isVis=false;try{isVis=JSON.parse(plain).type==='visibility-change'}catch{}if(isVis){fail('listen-pairwise','visibility-change 处理失败，不落 inbox 不回 ACK',e);return}}
   if(dedup.has(d.id)){
     // Verified above (decrypt first): rate-limit the reply only.
@@ -208,6 +235,7 @@ client.on('message',(t,m)=>{
     ()=>{dedup.check(d.id);dupGate.record(d.id,d.from,d.text,{acked:true,read:readEnabled});failLog.reset('listen-pairwise|')});
 });
 function deliver(from,plain,makeAck,makeRead,onWritten){
+  terminal=true; // G49① latch (idempotent)
   stopping=true; // flush finishes its current round, starts no new item
   clearTimeout(timer);
   const ts=new Date().toISOString().replace(/[-:T]/g,'').slice(0,14);
@@ -310,6 +338,6 @@ function handleGroup(d){
     ()=>{dedup.check(d.id);dupGate.record(d.id,d.from,d.text,{acked:true,read:readEnabled});failLog.reset('listen-group|')});
 }
 client.on('error',e=>{
-  if(!connected){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
+  if(!everSubscribed){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
   console.error('警告：broker 连接错误，等待重连后继续重发队列（'+require('./broker').brokerErrLabel(e)+'）');
 });

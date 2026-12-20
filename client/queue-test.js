@@ -436,6 +436,27 @@ try{
     assert.throws(()=>qo.enqueue({x:3}),/full/);
     ok('G45 queue read-only/contract/toJSON/opts guards');
   }
+  // G49 enqueueMany atomic: all-or-none under cap/validation.
+  {
+    const q=new OfflineQueue(path.join(dir,'g49.json'),{max:2});
+    const items=q.enqueueMany([{payload:{x:1},id:'a'},{payload:{x:2},id:'b'}]);
+    assert.strictEqual(items.length,2); assert.strictEqual(q.size,2);
+    assert.throws(()=>q.enqueueMany([{payload:{x:3},id:'c'}]),
+      e=>e.code==='QUEUE_FULL');
+    assert.strictEqual(q.size,2);
+    const q2=new OfflineQueue(path.join(dir,'g49b.json'),{max:10});
+    assert.throws(()=>q2.enqueueMany(
+      [{payload:{x:1},id:'a'},{payload:42,id:'b'}]),TypeError);
+    assert.strictEqual(q2.size,0,'invalid batch lands zero');
+    assert.throws(()=>q2.enqueueMany(
+      [{payload:{x:1},id:'a'},{payload:{x:2},id:'a'}]),TypeError);
+    assert.strictEqual(q2.size,0);
+    // idempotent existing id in batch: no duplicate, fresh lands.
+    q2.enqueue({x:0},{id:'a'});
+    q2.enqueueMany([{payload:{x:9},id:'a'},{payload:{x:2},id:'b'}]);
+    assert.strictEqual(q2.size,2);
+    ok('G49 enqueueMany atomic all-or-none');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
