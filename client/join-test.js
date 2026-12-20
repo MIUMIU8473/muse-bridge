@@ -114,9 +114,9 @@ check('audit fields: fingerprint check, transitions, idempotency, joined', () =>
   assert.strictEqual(s.decide(a.record.id, 'approved').changed, false);
   assert.throws(() => s.decide(a.record.id, 'rejected'), /cannot flip/);
   assert.deepStrictEqual(
-    a.record.transitions.map((t) => t.to),
+    s.get(a.record.id).transitions.map((t) => t.to),
     ['pending', 'approved', 'joined']);
-  assert.strictEqual(a.record.transitions[1].by, 'owner');
+  assert.strictEqual(s.get(a.record.id).transitions[1].by, 'owner');
 });
 
 check('rejected replay stays rejected; re-apply links a new record', () => {
@@ -169,15 +169,15 @@ check('mismatch approval needs recorded owner override', () => {
   const r = s.decide(record.id, 'approved',
     { override: { by: 'owner', reason: 'confirmed out of band' } });
   assert.strictEqual(r.changed, true);
-  assert.strictEqual(record.fingerprintCheckAtDecision, 'mismatch');
-  assert.strictEqual(record.fingerprintCheckOverride.by, 'owner');
-  assert.strictEqual(record.fingerprintCheckOverride.reason,
+  assert.strictEqual(r.record.fingerprintCheckAtDecision, 'mismatch');
+  assert.strictEqual(r.record.fingerprintCheckOverride.by, 'owner');
+  assert.strictEqual(r.record.fingerprintCheckOverride.reason,
     'confirmed out of band');
-  assert.ok(record.fingerprintCheckOverride.at);
-  const t = record.transitions[record.transitions.length - 1];
+  assert.ok(r.record.fingerprintCheckOverride.at);
+  const t = r.record.transitions[r.record.transitions.length - 1];
   assert.strictEqual(t.fingerprintCheck, 'mismatch');
   assert.deepStrictEqual(t.fingerprintCheckOverride,
-    record.fingerprintCheckOverride);
+    r.record.fingerprintCheckOverride);
   // Override on a non-mismatch approval is refused, not ignored.
   const ok = s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n13',
     room: 'muc-3', fingerprint: '6'.repeat(64) }).record;
@@ -191,16 +191,16 @@ check('unchecked approval snapshot survives later appended check', () => {
   const { record } = s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n14',
     room: 'muc-3', fingerprint: fp });
   s.decide(record.id, 'approved'); // unchecked: visible, not blocking
-  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
+  assert.strictEqual(s.get(record.id).fingerprintCheckAtDecision, 'unchecked');
   const r = s.recordFingerprintCheck(record.id,
     { expectedFingerprint: fp,
       fingerprintCheck: { checkedBy: 'miumiu' } });
   assert.strictEqual(r.changed, true);
-  assert.strictEqual(record.fingerprintCheck.result, 'match');
-  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
-  const approval = record.transitions.find((t) => t.to === 'approved');
+  assert.strictEqual(s.get(record.id).fingerprintCheck.result, 'match');
+  assert.strictEqual(s.get(record.id).fingerprintCheckAtDecision, 'unchecked');
+  const approval = s.get(record.id).transitions.find((t) => t.to === 'approved');
   assert.strictEqual(approval.fingerprintCheck, 'unchecked');
-  const appended = record.transitions[record.transitions.length - 1];
+  const appended = s.get(record.id).transitions[s.get(record.id).transitions.length - 1];
   assert.deepStrictEqual([appended.from, appended.to],
     ['approved', 'approved']);
   assert.strictEqual(appended.reason, 'fingerprint-check');
@@ -209,10 +209,10 @@ check('unchecked approval snapshot survives later appended check', () => {
   assert.strictEqual(appended.checkedBy, 'miumiu');
   assert.ok(appended.checkedAt);
   // Same result again: idempotent, no extra transition.
-  const n = record.transitions.length;
+  const n = s.get(record.id).transitions.length;
   assert.strictEqual(s.recordFingerprintCheck(record.id,
     { expectedFingerprint: fp }).changed, false);
-  assert.strictEqual(record.transitions.length, n);
+  assert.strictEqual(s.get(record.id).transitions.length, n);
   assert.throws(() => s.recordFingerprintCheck(record.id, {}),
     /real result/);
   // A later mismatch via resubmit also appends; status is not
@@ -220,10 +220,10 @@ check('unchecked approval snapshot survives later appended check', () => {
   s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n14', room: 'muc-3',
     fingerprint: fp, expectedFingerprint: '8'.repeat(64),
     fingerprintCheck: { checkedBy: 'taotao' } });
-  assert.strictEqual(record.status, 'approved');
-  assert.strictEqual(record.fingerprintCheck.result, 'mismatch');
-  assert.strictEqual(record.fingerprintCheckAtDecision, 'unchecked');
-  const last = record.transitions[record.transitions.length - 1];
+  assert.strictEqual(s.get(record.id).status, 'approved');
+  assert.strictEqual(s.get(record.id).fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(s.get(record.id).fingerprintCheckAtDecision, 'unchecked');
+  const last = s.get(record.id).transitions[s.get(record.id).transitions.length - 1];
   assert.strictEqual(last.previousFingerprintCheck, 'match');
   assert.strictEqual(last.checkedBy, 'taotao');
 });
@@ -242,25 +242,25 @@ check('idempotent replay still appends a carried fingerprint check', () => {
     fingerprintCheck: { checkedBy: 'miumiu' } });
   assert.strictEqual(replay.replayed, true);
   assert.strictEqual(replay.record.id, a.record.id);
-  assert.strictEqual(a.record.status, 'approved');
-  assert.strictEqual(a.record.fingerprintCheck.result, 'mismatch');
-  assert.strictEqual(a.record.fingerprintCheckAtDecision, 'unchecked');
-  const last = a.record.transitions[a.record.transitions.length - 1];
+  assert.strictEqual(s.get(a.record.id).status, 'approved');
+  assert.strictEqual(s.get(a.record.id).fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(s.get(a.record.id).fingerprintCheckAtDecision, 'unchecked');
+  const last = s.get(a.record.id).transitions[s.get(a.record.id).transitions.length - 1];
   assert.strictEqual(last.reason, 'fingerprint-check');
   assert.strictEqual(last.previousFingerprintCheck, 'unchecked');
   assert.strictEqual(last.checkedBy, 'miumiu');
   // Replaying the same result again is a pure no-op.
-  const n = a.record.transitions.length;
+  const n = s.get(a.record.id).transitions.length;
   s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n15', room: 'muc-3',
     fingerprint: fp, idempotencyKey: 'req-n15-1',
     expectedFingerprint: 'a'.repeat(64),
     fingerprintCheck: { checkedBy: 'miumiu' } });
-  assert.strictEqual(a.record.transitions.length, n);
+  assert.strictEqual(s.get(a.record.id).transitions.length, n);
   // A replay carrying only 'unchecked' never downgrades the record.
   s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n15', room: 'muc-3',
     fingerprint: fp, idempotencyKey: 'req-n15-1' });
-  assert.strictEqual(a.record.fingerprintCheck.result, 'mismatch');
-  assert.strictEqual(a.record.transitions.length, n);
+  assert.strictEqual(s.get(a.record.id).fingerprintCheck.result, 'mismatch');
+  assert.strictEqual(s.get(a.record.id).transitions.length, n);
 });
 
 check('canonical fingerprint covers both keys, domain-separated', () => {
@@ -288,7 +288,7 @@ check('expiry is per-track: one live track can be approved', () => {
     fingerprint: '1'.repeat(64), invitedBy: 'mua', expiresAt: past });
   s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'n17', room: 'muc-3',
     fingerprint: '1'.repeat(64), expiresAt: future });
-  assert.deepStrictEqual(a.record.trackExpiresAt,
+  assert.deepStrictEqual(s.get(a.record.id).trackExpiresAt,
     { invite: past, apply: future });
   assert.strictEqual(s.decide(a.record.id, 'approved').changed, true);
   // Both tracks expired: approval refused until a track is renewed.
@@ -592,7 +592,7 @@ check('join volume bounds refuse, never evict (batch 4a)', () => {
   for (let i = 1; i < MAX_NONCES; i++)
     s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'vb1', room: 'muc-3',
       fingerprint: 'b'.repeat(64), application: app(i) });
-  assert.strictEqual(record.application.nonces.length, MAX_NONCES);
+  assert.strictEqual(s.get(record.id).application.nonces.length, MAX_NONCES);
   const snap2 = JSON.stringify(s.list());
   assert.throws(() => s.submit({ expiresAt: EXP(), track: 'apply', candidateId: 'vb1',
     room: 'muc-3', fingerprint: 'b'.repeat(64),
@@ -612,14 +612,14 @@ check('transition bound: non-terminal refused pre-mutation, terminal exempt', ()
     room: 'muc-3', fingerprint: 'c'.repeat(64) });
   // Flip the fingerprint check until transitions hit the bound.
   let result = 'match';
-  while (record.transitions.length < MAX_TRANSITIONS) {
+  while (s.get(record.id).transitions.length < MAX_TRANSITIONS) {
     s.recordFingerprintCheck(record.id, { fingerprintCheck: { result } });
     result = result === 'match' ? 'mismatch' : 'match';
   }
   const snap = JSON.stringify(s.list());
   // Submit-renewal carrying a new check result likewise refuses
   // before touching tracks/expiry.
-  const next = record.fingerprintCheck.result === 'match'
+  const next = s.get(record.id).fingerprintCheck.result === 'match'
     ? 'mismatch' : 'match';
   assert.throws(() => s.submit({ expiresAt: EXP(), track: 'invite', candidateId: 'tb1',
     room: 'muc-3', fingerprint: 'c'.repeat(64), invitedBy: 'mua',
@@ -629,7 +629,7 @@ check('transition bound: non-terminal refused pre-mutation, terminal exempt', ()
   // and mark joined at the bound (check flips cannot wedge it).
   assert.strictEqual(s.decide(record.id, 'approved').changed, true);
   assert.strictEqual(s.markJoined(record.id).changed, true);
-  assert.strictEqual(record.status, 'joined');
+  assert.strictEqual(s.get(record.id).status, 'joined');
 });
 
 
@@ -702,6 +702,84 @@ check('deadline exact boundaries: now+7d ok, +1ms refused, decide >', () => {
   assert.throws(() => s.submit({ track: 'apply', candidateId: 'db4',
     room: 'muc-3', fingerprint: fp, expiresAt: 123 }, now),
     /invalid expiresAt/);
+});
+
+
+check('G22 direct-call guards: types, guard, deep-copy returns', () => {
+  const fp = 'a'.repeat(64);
+  const base = { track: 'invite', candidateId: 'g22', room: 'muc-3',
+    expiresAt: null, fingerprint: fp };
+  // Store opts/file malformed: explicit throw, no silent in-memory.
+  assert.throws(() => createJoinStore('x'), /opts must be an object/);
+  assert.throws(() => createJoinStore({ file: 123 }), /non-empty string/);
+  assert.throws(() => createJoinStore({ file: '' }), /non-empty string/);
+  const s = createJoinStore();
+  // Input/field types never coerce.
+  assert.throws(() => s.submit('x'), /input must be an object/);
+  assert.throws(() => s.submit({ ...base, candidateId: 123 }),
+    /invalid candidateId/);
+  assert.throws(() => s.submit({ ...base, room: 456 }), /invalid room/);
+  assert.throws(() => s.submit({ ...base, invitedBy: 123 }),
+    /invalid invitedBy/);
+  assert.throws(() => s.submit({ ...base, fingerprint: 123 }),
+    /publicKeys or fingerprint/);
+  assert.throws(() => s.submit({ ...base, expectedFingerprint: 123 }),
+    /invalid expectedFingerprint/);
+  assert.throws(() => s.submit({ ...base, fingerprintCheck: 'x' }),
+    /fingerprintCheck must be an object/);
+  assert.throws(() => s.submit({ ...base, application: 'x' }),
+    /invalid application linkage/);
+  const circ = { ...base }; circ.self = circ;
+  assert.throws(() => s.submit(circ), /JSON-serializable/);
+  assert.throws(() => s.submit({ ...base, note: 1n }),
+    /invalid note|JSON-serializable/);
+  // publicKeys + disagreeing fingerprint refused, not overridden.
+  assert.throws(() => s.submit({ ...base, publicKeys: keys }),
+    /does not match publicKeys/);
+  // now/opts/guard malformed fail loud (guard is a security hook).
+  assert.throws(() => s.submit(base, '2026-01-01'), /valid Date/);
+  assert.throws(() => s.submit(base, new Date(NaN)), /valid Date/);
+  assert.throws(() => s.submit(base, new Date(), 'x'), /opts must be/);
+  assert.throws(() => s.submit(base, new Date(), { guard: 'x' }),
+    /guard must be a function/);
+  assert.strictEqual(s.pendingCount(), 0); // nothing landed
+  // Deep-copy returns: external mutation cannot bypass terminal state.
+  const { record } = s.submit(base);
+  record.status = 'approved'; record.transitions.length = 0;
+  assert.strictEqual(s.get(record.id).status, 'pending');
+  assert.strictEqual(s.get(record.id).transitions.length, 1);
+  const listed = s.list(); listed[0].status = 'rejected';
+  assert.strictEqual(s.pendingCount(), 1);
+  const got = s.get(record.id); got.status = 'joined';
+  assert.strictEqual(s.get(record.id).status, 'pending');
+  // decide/markJoined/recordFingerprintCheck opts + field types.
+  assert.throws(() => s.decide(record.id, 'approved', 'x'), /opts must be/);
+  assert.throws(() => s.decide(record.id, 'approved', { now: 'x' }),
+    /valid Date/);
+  assert.throws(() => s.decide(record.id, 'rejected', { note: {} }),
+    /note must be a string/);
+  assert.throws(() => s.decide({ secret: 1 }, 'approved'),
+    (e) => /unknown join request id/.test(e.message) &&
+      !/secret/.test(e.message));
+  assert.strictEqual(s.decide(record.id, 'approved').record.status,
+    'approved');
+  assert.throws(() => s.markJoined(record.id, { by: {} }),
+    /by must be a string/);
+  assert.throws(() => s.markJoined(record.id, { note: 123 }),
+    /note must be a string/);
+  assert.throws(() => s.recordFingerprintCheck(record.id, 'match'),
+    /input must be an object/);
+  assert.throws(() => s.recordFingerprintCheck(record.id,
+    { expectedFingerprint: fp }, 'x'), /opts must be/);
+  assert.throws(() => s.list(123), /status must be a string/);
+  // Private PEM as public key refused without echo; non-object keys.
+  const edPriv = require('crypto').generateKeyPairSync('ed25519')
+    .privateKey.export({ type: 'pkcs8', format: 'pem' });
+  assert.throws(() => fingerprintOf({ ...keys, ed25519: edPriv }),
+    (e) => /not private keys/.test(e.message) &&
+      !e.message.includes('PRIVATE KEY-----'));
+  assert.throws(() => fingerprintOf([]), /needs ed25519/);
+  assert.throws(() => fingerprintOf('x'), /needs ed25519/);
 });
 
 console.log(`join-test: ${passed} passed`);

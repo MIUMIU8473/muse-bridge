@@ -49,6 +49,23 @@ function warnLockUnlink(lock, err) {
 }
 
 const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
+// Direct-call guards (G22): malformed types fail loud, never coerce
+// or silently fall back (a string opts becoming an in-memory store,
+// a non-function guard being ignored, numeric ids passing NAME_RE).
+function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+function checkOpts(v, label) {
+  if (v !== undefined && v !== null && !isObj(v))
+    throw new Error(label + ' opts must be an object');
+  return v || {};
+}
+function checkNow(v, label) {
+  if (v !== undefined && v !== null &&
+      (!(v instanceof Date) || !Number.isFinite(v.getTime())))
+    throw new Error(label + ' now must be a valid Date');
+  return v || new Date();
+}
+function cloneRecord(r) { return r ? JSON.parse(JSON.stringify(r)) : r; }
+function cloneResult(r) { return { ...r, record: cloneRecord(r.record) }; }
 // Canonical join fingerprint: domain-separated SHA-256 over BOTH
 // public keys' SPKI DER, Ed25519 first then X25519, each
 // length-prefixed so no boundary ambiguity. This is the ONLY
@@ -56,9 +73,14 @@ const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
 // (cli/mb.js) derives it through this same function so the value an
 // owner compares out of band can never differ from the record's.
 function fingerprintOf(publicKeys) {
-  if (!publicKeys || typeof publicKeys.ed25519 !== 'string' ||
+  if (!isObj(publicKeys) || typeof publicKeys.ed25519 !== 'string' ||
       typeof publicKeys.x25519 !== 'string')
     throw new Error('join fingerprint needs ed25519 + x25519 public keys');
+  // A private PEM would derive its public half via createPublicKey;
+  // refuse private material outright, never echo it.
+  if (/PRIVATE KEY/.test(publicKeys.ed25519) ||
+      /PRIVATE KEY/.test(publicKeys.x25519))
+    throw new Error('join fingerprint needs public keys, not private keys');
   const hash = crypto.createHash('sha256');
   hash.update(FINGERPRINT_DOMAIN + '\0');
   for (const [type, pem] of [['ed25519', publicKeys.ed25519],
@@ -77,14 +99,22 @@ function fingerprintOf(publicKeys) {
 }
 
 function normalizeFingerprintCheck(input, fingerprint, nowIso) {
-  const c = (input && input.fingerprintCheck) || {};
+  if (!isObj(input)) throw new Error('fingerprint check input must be an object');
+  if (input.fingerprintCheck !== undefined &&
+      input.fingerprintCheck !== null && !isObj(input.fingerprintCheck))
+    throw new Error('fingerprintCheck must be an object');
+  const c = input.fingerprintCheck || {};
   let expected = c.expectedFingerprint || input.expectedFingerprint || null;
+  if (expected !== null && typeof expected !== 'string')
+    throw new Error('invalid expectedFingerprint');
   if (expected) {
     if (!FP_RE.test(expected))
       throw new Error('invalid expectedFingerprint');
     expected = expected.toLowerCase();
   }
   let result = c.result || null;
+  if (result !== null && typeof result !== 'string')
+    throw new Error('fingerprintCheck.result must be unchecked|match|mismatch');
   if (result && !CHECK_RESULTS.includes(result))
     throw new Error('fingerprintCheck.result must be unchecked|match|mismatch');
   if (expected) {
@@ -111,16 +141,17 @@ function normalizeFingerprintCheck(input, fingerprint, nowIso) {
 }
 
 function validateSubmit(input, nowIso) {
-  const o = input || {};
+  if (!isObj(input)) throw new Error('join submit input must be an object');
+  const o = input;
   const track = o.track === 'self' ? 'apply' : o.track;
   if (!TRACKS.includes(track))
     throw new Error('join track must be invite|apply');
-  if (!NAME_RE.test(o.candidateId || ''))
+  if (typeof o.candidateId !== 'string' || !NAME_RE.test(o.candidateId))
     throw new Error('invalid candidateId');
-  if (!NAME_RE.test(o.room || ''))
+  if (typeof o.room !== 'string' || !NAME_RE.test(o.room))
     throw new Error('invalid room');
   if (o.invitedBy !== undefined && o.invitedBy !== null &&
-      !NAME_RE.test(o.invitedBy))
+      (typeof o.invitedBy !== 'string' || !NAME_RE.test(o.invitedBy)))
     throw new Error('invalid invitedBy');
   if (o.note !== undefined && o.note !== null &&
       typeof o.note !== 'string')
@@ -156,13 +187,25 @@ function validateSubmit(input, nowIso) {
     expiresAt = new Date(ms).toISOString();
   }
   let fingerprint = o.fingerprint || null;
-  if (o.publicKeys) fingerprint = fingerprintOf(o.publicKeys);
+  if (fingerprint !== null && typeof fingerprint !== 'string')
+    throw new Error('join request needs publicKeys or fingerprint');
+  if (o.publicKeys !== undefined && o.publicKeys !== null) {
+    const derived = fingerprintOf(o.publicKeys);
+    // Both given and disagreeing must not silently override: the
+    // owner compares one fingerprint, the record must carry it.
+    if (fingerprint && fingerprint.toLowerCase() !== derived)
+      throw new Error('fingerprint does not match publicKeys');
+    fingerprint = derived;
+  }
   if (!fingerprint || !FP_RE.test(fingerprint))
     throw new Error('join request needs publicKeys or fingerprint');
   fingerprint = fingerprint.toLowerCase();
   // Case-insensitive: a lowercase 'private key' note is refused
   // exactly like a PEM header — no private material in any casing.
-  if (/private[\s_-]*key/i.test(JSON.stringify(o)))
+  let serialized;
+  try { serialized = JSON.stringify(o); }
+  catch (e) { throw new Error('join submit input must be JSON-serializable'); }
+  if (/private[\s_-]*key/i.test(serialized))
     throw new Error('private keys must never enter a join record');
   let idempotencyKey = o.idempotencyKey || null;
   if (idempotencyKey !== null &&
@@ -175,12 +218,15 @@ function validateSubmit(input, nowIso) {
   // record beyond fingerprint/note; grants stay empty until the
   // owner decision, and approval never implies a group key here.
   let application = null;
-  if (o.application) {
+  if (o.application !== undefined && o.application !== null) {
+    if (!isObj(o.application)) throw new Error('invalid application linkage');
     const a = o.application;
     if (typeof a.carrier !== 'string' ||
         !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(a.carrier) ||
-        !/^[0-9a-f]{64}$/.test(a.packageHash || '') ||
-        !/^[A-Za-z0-9_-]{16,64}$/.test(a.nonce || '') ||
+        typeof a.packageHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(a.packageHash) ||
+        typeof a.nonce !== 'string' ||
+        !/^[A-Za-z0-9_-]{16,64}$/.test(a.nonce) ||
         (a.issueRef !== null && a.issueRef !== undefined &&
          (typeof a.issueRef !== 'string' || a.issueRef.length > 200 ||
           /[\u0000-\u001f\u007f]/.test(a.issueRef))))
@@ -202,7 +248,10 @@ function validateSubmit(input, nowIso) {
 // desktop owner client, phone web shell export and chat-side tooling
 // all read/write the same single record file.
 function createJoinStore(opts) {
-  const o = opts || {};
+  const o = checkOpts(opts, 'createJoinStore');
+  if (o.file !== undefined && o.file !== null &&
+      (typeof o.file !== 'string' || !o.file))
+    throw new Error('join store file must be a non-empty string');
   const file = o.file || null;
   let records = [];
   function load() {
@@ -368,13 +417,18 @@ function createJoinStore(opts) {
     }
   }
   function submit(input, now, opts) {
+    const so = checkOpts(opts, 'submit');
+    if (so.guard !== undefined && so.guard !== null &&
+        typeof so.guard !== 'function')
+      throw new Error('submit guard must be a function');
+    now = checkNow(now, 'submit');
     // Optional caller guard runs INSIDE the store lock against the
     // freshly loaded records (register.js re-validates collision /
     // nonce replay there), closing the validate-then-submit TOCTOU
     // window where a same-id different-key record could land between
     // the caller's snapshot check and this submit.
-    if (opts && typeof opts.guard === 'function') opts.guard(records);
-    const ts = (now || new Date()).toISOString();
+    if (typeof so.guard === 'function') so.guard(records);
+    const ts = now.toISOString();
     const v = validateSubmit(input, ts);
     // Idempotent replay: the same key returns the original record in
     // whatever state it reached — a replay after rejection stays
@@ -568,7 +622,11 @@ function createJoinStore(opts) {
   // decision is idempotent; flipping a final decision is refused so
   // two surfaces can never silently overwrite each other.
   function decide(id, decision, opts2) {
-    const d = opts2 || {};
+    const d = checkOpts(opts2, 'decide');
+    if (d.note !== undefined && d.note !== null && typeof d.note !== 'string')
+      throw new Error('decision note must be a string');
+    if (d.override !== undefined && d.override !== null && !isObj(d.override))
+      throw new Error('fingerprint override must be an object');
     if (!['approved', 'rejected'].includes(decision))
       throw new Error('decision must be approved|rejected');
     if ((d.decidedBy || 'owner') !== 'owner')
@@ -577,7 +635,7 @@ function createJoinStore(opts) {
         !['production', 'rehearsal'].includes(d.context))
       throw new Error('context must be production|rehearsal');
     const record = records.find((r) => r.id === id);
-    if (!record) throw new Error('unknown join request: ' + id);
+    if (!record) throw new Error('unknown join request id');
     if (record.status !== 'pending') {
       // 'joined' already passed approval; repeating approve is a
       // no-op, trying to reject afterwards is a flip.
@@ -595,7 +653,7 @@ function createJoinStore(opts) {
       throw new Error('join request already ' + record.status +
         '; final decision cannot flip');
     }
-    const ts = (d.now || new Date()).toISOString();
+    const ts = checkNow(d.now, 'decide').toISOString();
     if (decision === 'approved') {
       const deadlines = Object.values(trackExpiresAt(record));
       const live = deadlines.some((v) => !v || Date.parse(v) > Date.parse(ts));
@@ -613,11 +671,12 @@ function createJoinStore(opts) {
     let override = null;
     if (decision === 'approved' && checkAtDecision === 'mismatch') {
       const ov = d.override || {};
-      if (ov.by !== 'owner' || !String(ov.reason || '').trim())
+      if (ov.by !== 'owner' || typeof ov.reason !== 'string' ||
+          !ov.reason.trim())
         throw new Error('fingerprint check mismatch; cannot approve ' +
           'without owner override {by:"owner", reason}');
       override = { by: 'owner', at: ts,
-                   reason: String(ov.reason).trim().slice(0, 200) };
+                   reason: ov.reason.trim().slice(0, 200) };
     } else if (d.override) {
       throw new Error('fingerprint override only applies to approving ' +
         'a mismatch');
@@ -626,7 +685,7 @@ function createJoinStore(opts) {
     // (register.js DECISION_REASON_CODES); approval carries none.
     let reasonCode = null;
     if (d.reasonCode !== undefined && d.reasonCode !== null) {
-      if (decision !== 'rejected' ||
+      if (decision !== 'rejected' || typeof d.reasonCode !== 'string' ||
           !/^[a-z][a-z0-9_]{0,63}$/.test(d.reasonCode))
         throw new Error('reasonCode only applies to a rejection');
       reasonCode = d.reasonCode;
@@ -634,7 +693,7 @@ function createJoinStore(opts) {
     record.decidedBy = 'owner';
     record.decidedAt = ts;
     record.decisionContext = d.context || 'production';
-    record.decisionNote = d.note ? String(d.note).slice(0, 200) : null;
+    record.decisionNote = d.note ? d.note.slice(0, 200) : null;
     record.decisionReasonCode = reasonCode;
     record.fingerprintCheckAtDecision = checkAtDecision;
     record.fingerprintCheckOverride = override;
@@ -649,14 +708,18 @@ function createJoinStore(opts) {
   // updated / rotation done by the caller). Idempotent; pending or
   // rejected records can never jump straight to joined.
   function markJoined(id, opts2) {
-    const d = opts2 || {};
+    const d = checkOpts(opts2, 'markJoined');
+    if (d.by !== undefined && d.by !== null && typeof d.by !== 'string')
+      throw new Error('markJoined by must be a string');
+    if (d.note !== undefined && d.note !== null && typeof d.note !== 'string')
+      throw new Error('markJoined note must be a string');
     const record = records.find((r) => r.id === id);
-    if (!record) throw new Error('unknown join request: ' + id);
+    if (!record) throw new Error('unknown join request id');
     if (record.status === 'joined') return { record, changed: false };
     if (record.status !== 'approved')
       throw new Error('only an approved join request can become joined (now ' +
         record.status + ')');
-    transition(record, 'joined', (d.now || new Date()).toISOString(),
+    transition(record, 'joined', checkNow(d.now, 'markJoined').toISOString(),
                d.by || 'owner', d.note || null);
     persist();
     return { record, changed: true };
@@ -664,11 +727,11 @@ function createJoinStore(opts) {
   // Post-hoc fingerprint check (e.g. after an unchecked approval):
   // appends to transitions, never rewrites the at-decision snapshot.
   function recordFingerprintCheck(id, input, opts2) {
-    const d = opts2 || {};
+    const d = checkOpts(opts2, 'recordFingerprintCheck');
     const record = records.find((r) => r.id === id);
-    if (!record) throw new Error('unknown join request: ' + id);
-    const ts = (d.now || new Date()).toISOString();
-    const check = normalizeFingerprintCheck(input || {},
+    if (!record) throw new Error('unknown join request id');
+    const ts = checkNow(d.now, 'recordFingerprintCheck').toISOString();
+    const check = normalizeFingerprintCheck(input,
       record.fingerprint, ts);
     if (check.result === 'unchecked')
       throw new Error('fingerprint check needs a real result ' +
@@ -678,14 +741,30 @@ function createJoinStore(opts) {
     return { record, changed };
   }
   return {
-    submit: (input, now, opts) => withLock(() => submit(input, now, opts)),
-    decide: (id, decision, o2) => withLock(() => decide(id, decision, o2)),
-    markJoined: (id, o2) => withLock(() => markJoined(id, o2)),
+    // Returned records are deep copies: mutating one must never
+    // rewrite store state or bypass terminal-decision irreversibility.
+    submit: (input, now, opts) => {
+      const so = checkOpts(opts, 'submit');
+      if (so.guard !== undefined && so.guard !== null &&
+          typeof so.guard !== 'function')
+        throw new Error('submit guard must be a function');
+      checkNow(now, 'submit');
+      return cloneResult(withLock(() => submit(input, now, opts)));
+    },
+    decide: (id, decision, o2) =>
+      cloneResult(withLock(() => decide(id, decision, o2))),
+    markJoined: (id, o2) =>
+      cloneResult(withLock(() => markJoined(id, o2))),
     recordFingerprintCheck: (id, input, o2) =>
-      withLock(() => recordFingerprintCheck(id, input, o2)),
-    get: (id) => { load(); return records.find((r) => r.id === id) || null; },
+      cloneResult(withLock(() => recordFingerprintCheck(id, input, o2))),
+    get: (id) => { load();
+      return cloneRecord(records.find((r) => r.id === id) || null); },
     list: (status) => { load();
-      return records.filter((r) => !status || r.status === status); },
+      if (status !== undefined && status !== null &&
+          typeof status !== 'string')
+        throw new Error('list status must be a string');
+      return records.filter((r) => !status || r.status === status)
+        .map(cloneRecord); },
     pendingCount: () => { load();
       return records.filter((r) => r.status === 'pending').length; },
   };
