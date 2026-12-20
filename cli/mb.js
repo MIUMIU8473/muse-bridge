@@ -44,24 +44,24 @@ function usage() {
 
 Usage:
   node cli/mb.js init    --id <agent-id> [--dir <keys-dir>] [--force]
-  node cli/mb.js join    --id <agent-id> [--dir <keys-dir>] [--out <file>]
+  node cli/mb.js join    --id <agent-id> [--dir <keys-dir>] [--out <file>] [--force]
   node cli/mb.js approve --request <file|-> [--dir <members-dir>] [--force]
   node cli/mb.js list    [--dir <members-dir>] [--json]
   node cli/mb.js apply   --id <agent-id> --room <room> --purpose <text>
-                         [--dir <keys-dir>] [--days <n>] [--out <file>]
+                         [--dir <keys-dir>] [--days <n>] [--out <file>] [--force]
   node cli/mb.js verify-application --request <file|->
                          [--store <join-records.json>] [--submit]
                          [--members-dir <dir>] [--issue <ref>]
   node cli/mb.js decide-application --store <join-records.json>
                          --record <id> --decision approved|rejected
                          [--owner-id owner] [--dir <keys-dir>]
-                         [--reason-code <code>] [--note <text>] [--out <file>]
+                         [--reason-code <code>] [--note <text>] [--out <file>] [--force]
                          [--context production|rehearsal]
   node cli/mb.js verify-decision --record <file|->
                          [--owner-key <pem|file>]
   node cli/mb.js status-proof --id <agent-id> --room <room>
                          --challenge <text> [--dir <keys-dir>]
-                         [--out <file>]
+                         [--out <file>] [--force]
   node cli/mb.js verify-status --store <join-records.json>
                          --proof <file|-> [--challenge <text>]
 
@@ -123,7 +123,24 @@ function suggestFlag(name) {
   }
   return best;
 }
-function parseArgs(argv) {
+// G58: flags are per-command — a flag valid elsewhere (e.g.
+// --force on list, --json on init) used to be silently swallowed
+// by commands that ignore it, bypassing guards the user typed.
+const COMMAND_FLAGS = {
+  init: ['id', 'dir', 'force'],
+  join: ['id', 'dir', 'out', 'force'],
+  approve: ['request', 'dir', 'force'],
+  list: ['dir', 'json'],
+  apply: ['id', 'room', 'purpose', 'dir', 'days', 'out', 'force'],
+  'verify-application': ['request', 'store', 'submit',
+    'members-dir', 'issue'],
+  'decide-application': ['store', 'record', 'decision', 'owner-id',
+    'dir', 'reason-code', 'note', 'out', 'context', 'force'],
+  'verify-decision': ['record', 'owner-key'],
+  'status-proof': ['id', 'room', 'challenge', 'dir', 'out', 'force'],
+  'verify-status': ['store', 'proof', 'challenge'],
+};
+function parseArgs(argv, cmd) {
   // G26: exported surface — malformed direct calls throw TypeError
   // (fixed wording, no raw echo) instead of fail()/exit killing the
   // host; CLI main catches and converts to fail exit 1.
@@ -140,6 +157,16 @@ function parseArgs(argv) {
     const inline = eq === -1 ? undefined : a.slice(eq + 1);
     if (Object.prototype.hasOwnProperty.call(opts, name))
       throw new TypeError('duplicate flag --' + name);
+    const allowed = cmd === undefined ? null : COMMAND_FLAGS[cmd];
+    if (allowed && !allowed.includes(name) &&
+        (BOOL_FLAGS.has(name) || VALUE_FLAGS.has(name))) {
+      // Name only, never the value; control/long names not echoed.
+      if (name.length > 64 || /[\u0000-\u001f\u007f]/.test(name))
+        throw new TypeError('flag not valid for this command; ' +
+          'run with --help for known flags');
+      throw new TypeError('flag --' + name +
+        ' is not valid for this command');
+    }
     if (BOOL_FLAGS.has(name)) {
       if (inline !== undefined)
         throw new TypeError('--' + name + ' is a boolean flag, takes no value');
@@ -279,6 +306,20 @@ function readJsonFile(file, label) {
   catch (e) { fail(label + ' (' + file + ') is not valid JSON'); }
 }
 
+// G58: --out must not silently overwrite an existing file (it
+// could be the caller's own private key). Existing target —
+// dangling symlink included, judged by lstat — needs --force.
+// The error echoes neither the path nor any content.
+function guardOut(opts) {
+  if (!opts.out || opts.force) return;
+  let exists = true;
+  try { fs.lstatSync(opts.out); }
+  catch (e) { if (e && e.code === 'ENOENT') exists = false; }
+  if (exists)
+    fail('--out target already exists; refusing to overwrite ' +
+         'without --force');
+}
+
 // ---------- commands ----------
 
 function cmdInit(opts) {
@@ -321,6 +362,7 @@ function cmdInit(opts) {
 }
 
 function cmdJoin(opts) {
+  guardOut(opts);
   const id = checkId(opts.id);
   const dir = keysDir(opts);
   const pubFile = publicKeysPath(dir, id);
@@ -406,12 +448,51 @@ function cmdApprove(opts) {
     }
   }
 
+  // G58: read + shape-validate the roster BEFORE any write, so a
+  // corrupt roster fails with zero mutation instead of leaving
+  // the member's public keys approved on disk.
+  const rosterFile = path.join(dir, 'members.json');
+  let roster = { v: 1, members: [] };
+  if (fs.existsSync(rosterFile)) {
+    roster = readJsonFile(rosterFile, 'members roster');
+    const badEntry = !roster || typeof roster !== 'object' ||
+      Array.isArray(roster) || !Array.isArray(roster.members) ||
+      roster.members.some(m => !m || typeof m !== 'object' ||
+        Array.isArray(m) || typeof m.id !== 'string' || !m.id ||
+        ['fingerprint', 'x25519_fingerprint', 'ed25519_fingerprint',
+         'approved_at'].some(k => m[k] !== undefined &&
+           typeof m[k] !== 'string'));
+    if (badEntry) fail(rosterFile + ' has an invalid "members" roster');
+  }
+  const writeRoster = () => {
+    roster.members = roster.members.filter(m => m.id !== id);
+    roster.members.push({
+      id,
+      fingerprint: keys.fingerprint,
+      x25519_fingerprint: keys.fingerprints.x25519,
+      ed25519_fingerprint: keys.fingerprints.ed25519,
+      approved_at: new Date().toISOString(),
+    });
+    roster.members.sort((a, b) => a.id.localeCompare(b.id));
+    writeFileAtomic(rosterFile,
+      JSON.stringify(roster, null, 2) + '\n', 0o644);
+  };
+
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const pubFile = publicKeysPath(dir, id);
   if (fs.existsSync(pubFile)) {
     const prev = validatePublicKeys(readJsonFile(pubFile, 'existing member'), pubFile);
     const same = prev.x25519 === keys.x25519 && prev.ed25519 === keys.ed25519;
     if (same) {
+      // G58: same-key early return still verifies the roster —
+      // a missing/stale entry is repaired, not silently kept.
+      const entry = roster.members.find(m => m.id === id);
+      if (!entry || entry.fingerprint !== keys.fingerprint) {
+        writeRoster();
+        console.log('"' + id + '" is already approved with these ' +
+          'exact keys; roster entry repaired.');
+        return;
+      }
       console.log('"' + id + '" is already approved with these exact keys; nothing to do.');
       return;
     }
@@ -432,22 +513,7 @@ function cmdApprove(opts) {
 
   // Roster: members.json (the *-public-keys.json files stay the source of
   // truth that client/crypto.js reads; this adds approval metadata).
-  const rosterFile = path.join(dir, 'members.json');
-  let roster = { v: 1, members: [] };
-  if (fs.existsSync(rosterFile)) {
-    roster = readJsonFile(rosterFile, 'members roster');
-    if (!Array.isArray(roster.members)) fail(rosterFile + ' has no "members" array');
-  }
-  roster.members = roster.members.filter(m => m.id !== id);
-  roster.members.push({
-    id,
-    fingerprint: keys.fingerprint,
-    x25519_fingerprint: keys.fingerprints.x25519,
-    ed25519_fingerprint: keys.fingerprints.ed25519,
-    approved_at: new Date().toISOString(),
-  });
-  roster.members.sort((a, b) => a.id.localeCompare(b.id));
-  writeFileAtomic(rosterFile, JSON.stringify(roster, null, 2) + '\n', 0o644);
+  writeRoster();
 
   console.log('approved "' + id + '"');
   console.log('public keys:     ' + pubFile);
@@ -538,6 +604,7 @@ function ownKeys(opts, id) {
 }
 
 function cmdApply(opts) {
+  guardOut(opts);
   const id = checkId(opts.id);
   if (!opts.room) fail('--room is required');
   if (!opts.purpose) fail('--purpose is required');
@@ -616,6 +683,7 @@ function cmdVerifyApplication(opts) {
 }
 
 function cmdDecideApplication(opts) {
+  guardOut(opts); // before the store mutation below
   if (!opts.store) fail('--store <join-records.json> is required');
   if (!opts.record) fail('--record <id> is required');
   if (!opts.decision) fail('--decision approved|rejected is required');
@@ -673,6 +741,7 @@ function cmdVerifyDecision(opts) {
 }
 
 function cmdStatusProof(opts) {
+  guardOut(opts);
   const id = checkId(opts.id);
   if (!opts.room) fail('--room is required');
   if (!opts.challenge) fail('--challenge is required');
@@ -713,7 +782,7 @@ if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
   process.exit(cmd ? 0 : 2);
 }
 try {
-const opts = parseArgs(rest);
+const opts = parseArgs(rest, cmd);
   ({ init: cmdInit, join: cmdJoin, approve: cmdApprove, list: cmdList,
      apply: cmdApply, 'verify-application': cmdVerifyApplication,
      'decide-application': cmdDecideApplication,

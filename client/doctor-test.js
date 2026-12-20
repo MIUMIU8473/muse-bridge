@@ -462,4 +462,43 @@ check('G46 echo injection: forged ok lines and shell hints neutralised', () => {
   }
 });
 
+check('G58 connected=false warns; rewrapped PEM still pairs', () => {
+  const f = fixture();
+  // Rewrap own public PEMs at 32 cols: same key, must still pair.
+  const pubFile = path.join(f.keys, 'newmuse-public-keys.json');
+  const pub = JSON.parse(fs.readFileSync(pubFile, 'utf8'));
+  for (const k of ['x25519', 'ed25519']) {
+    const body = pub[k].split('\n').filter(l => l && !l.includes('---'))
+      .join('');
+    pub[k] = '-----BEGIN PUBLIC KEY-----\n' +
+      body.match(/.{1,32}/g).join('\n') +
+      '\n-----END PUBLIC KEY-----\n';
+  }
+  fs.writeFileSync(pubFile, JSON.stringify(pub));
+  const { spawn } = require('child_process');
+  const sock = path.join(f.dir, 'fake.sock');
+  const srv = path.join(f.dir, 'fake-daemon.js');
+  fs.writeFileSync(srv, "const net=require('net');" +
+    'net.createServer((c)=>{c.on("data",()=>c.end(' +
+    'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+  const reply = JSON.stringify({ ok: true, connected: false,
+    queueRemaining: 0, group: null, health: null,
+    supervisor: null, presence: null });
+  const child = spawn(process.execPath, [srv],
+    { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+      stdio: 'ignore' });
+  try {
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(sock) && Date.now() < deadline)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    const r = run({ ...base(f), MB_DAEMON_SOCKET: sock });
+    assert.strictEqual(r.status, 0, r.out); // warn, never FAIL
+    assert.match(r.out, /warn daemon 未连接 broker/, r.out);
+    assert.match(r.out, /ok\s+自己私钥与 public-keys\.json 配对 \(x25519\)/,
+      r.out);
+    assert.match(r.out, /ok\s+自己私钥与 public-keys\.json 配对 \(ed25519\)/,
+      r.out);
+  } finally { child.kill(); }
+});
+
 console.log(`doctor-test: ${n} passed`);

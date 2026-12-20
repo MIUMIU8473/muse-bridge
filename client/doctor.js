@@ -233,8 +233,14 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
         '私钥损坏或类型不对（'+kind+' 文件可能与另一把互换/不是有效 PEM），从备份恢复或重新生成后重新交换公钥')}
       if(pem&&selfPubData&&typeof selfPubData[kind]==='string'){
         let match=false;
-        try{match=c.createPublicKey(pem).export({type:'spki',format:'pem'}).trim()
-          ===selfPubData[kind].trim()}catch(e){}
+        // G58: compare SPKI DER bytes, not PEM text — a legally
+        // re-wrapped PEM is the same key, not a mismatch. An
+        // unparseable stored public key reads as mismatch FAIL,
+        // never a stack; key material is never echoed.
+        try{match=c.createPublicKey(pem)
+          .export({type:'spki',format:'der'})
+          .equals(c.createPublicKey(selfPubData[kind])
+            .export({type:'spki',format:'der'}))}catch(e){}
         ok('自己私钥与 public-keys.json 配对 ('+kind+')',match,
           '私钥导出的公钥与自己 public-keys.json 的 '+kind+' 不一致，成员验签/加密将失败；确认哪把为准后同步另一边');
       }
@@ -436,6 +442,10 @@ try{
       warn('daemon 状态异常','socket 有响应但 status 形状不识别（字段类型不对），不按在跑/未跑判断；查 daemon 版本与日志，响应原文不回显');
     else if(r.ok){
       ok('daemon 在跑（connected='+r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
+      // G58: daemon up but not broker-connected is warn, not
+      // fake-green ok; exit口径 unchanged (warn never FAILs).
+      if(r.connected===false)
+        warn('daemon 未连接 broker','daemon 在跑但 connected=false，群接收/presence 不通；查 broker 地址、代理与 daemon 日志，恢复后本 warn 自动消失');
       if(r.health&&r.health.degradedReason)
         warn('daemon health degraded','degradedReason='+safeEcho(r.health.degradedReason)+'；查 daemon 日志/broker 连接，恢复后本 warn 自动消失');
       const stamps=[r.supervisor&&r.supervisor.updatedAt,
