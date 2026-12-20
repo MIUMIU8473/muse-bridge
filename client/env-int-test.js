@@ -193,4 +193,27 @@ t('envInt clamp exact bounds + zero-trap guard', () => {
   assert.strictEqual(errs.length, 1, errs.join('\n'));
 });
 
+t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, null), 5);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, []), 5);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, 'junk'), 5);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: NaN }), 5);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { max: NaN }), 5);
+  assert.strictEqual(envInt({ X: '999999' }, 'X', 7,
+    { clampMax: NaN }), 999999);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7,
+    { clampMin: 'x' }), 5);
+  // min>max broken range reads as defaults.
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: 10, max: 3 }), 5);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7,
+    { clampMin: 100, clampMax: 10 }), 5);
+  assert.strictEqual(cliInt(42), null);
+  assert.strictEqual(cliInt(null), null);
+  assert.strictEqual(cliInt('42', null), 42);
+  assert.strictEqual(cliInt('42', { min: NaN, max: NaN }), 42);
+  assert.strictEqual(envBool({}, 'X', 'yes'), false);
+  assert.strictEqual(envBool({}, 'X', 1), false);
+  assert.strictEqual(envBool({}, 'X', true), true);
+});
+
 console.log(`env-int-test: ${pass} passed`);

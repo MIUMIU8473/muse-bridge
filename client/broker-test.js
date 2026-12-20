@@ -105,4 +105,30 @@ console.log('ok - e.message sites = 25 retained + 1 internal regex');
   assert.ok(!/\bfn\b/.test(fout), fout);
 }
 console.log('ok - crash stack label only, frames kept, no echo');
-console.log('broker-test: 7 passed');
+{
+  assert.ok(brokerError(42));
+  assert.ok(brokerError('   '));
+  assert.ok(brokerError(' wss://broker.emqx.io:8084/mqtt'));
+  assert.ok(brokerError('wss://broker.emqx.io:8084/mqtt '));
+  assert.ok(brokerError('wss://' + 'a'.repeat(2048)));
+  assert.throws(() => resolveBroker({}, 42), /不是合法字符串/);
+  assert.throws(() => resolveBroker({ MB_BROKER: 42 }),
+    /不是合法字符串/);
+  assert.strictEqual(resolveBroker(null), DEFAULT_BROKER);
+  assert.strictEqual(resolveBroker('junk'), DEFAULT_BROKER);
+  assert.throws(() => resolveBroker({}, '   '), /未设置/);
+  // Over-long code/name never echo; stack frames capped.
+  assert.strictEqual(brokerErrLabel({ code: 'E' + 'A'.repeat(100) }),
+    'unknown');
+  assert.strictEqual(brokerErrLabel({ name: 'A'.repeat(100) + 'Error' }),
+    'unknown');
+  const real = require('path').join(__dirname, 'daemon.js');
+  const many = new Error('x');
+  many.stack = ['Error: x',
+    ...Array.from({ length: 100 },
+      () => '    at fn (' + real + ':1:2)')].join('\n');
+  assert.ok(stackLabel(many).split('\n').length <= 33,
+    stackLabel(many));
+}
+console.log('ok - G25 broker guards: non-string/blank/padded/length/label caps');
+console.log('broker-test: 8 passed');

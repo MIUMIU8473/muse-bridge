@@ -13,9 +13,37 @@ const crypto = require('crypto'), fs = require('fs');
 // with path + error code only, never contents. Callers keep their
 // own throw / best-effort semantics.
 function warnUnlink(file, err, label = '文件', log = console.error) {
-  if (err && err.code !== 'ENOENT')
-    log('警告：' + label + ' unlink 失败 (' + file + ')：' +
-      require('./broker').brokerErrLabel(err));
+  if (typeof log !== 'function') log = console.error;
+  if (err && err.code !== 'ENOENT') {
+    // A throwing log must not mask the original cleanup error the
+    // caller is about to rethrow (G25).
+    try {
+      log('警告：' + label + ' unlink 失败 (' + file + ')：' +
+        require('./broker').brokerErrLabel(err));
+    } catch {}
+  }
+}
+
+// Direct-call guards (G25): a malformed file/data/mode fails loudly
+// here instead of being coerced into a junk tmp name on disk, and
+// attempts can never make the retry loop run zero times and throw
+// an unassigned lastErr (undefined).
+function guardFile(file) {
+  if (typeof file !== 'string' || file === '')
+    throw new TypeError('atomic: file must be a non-empty string');
+}
+function guardData(data) {
+  if (typeof data !== 'string' && !Buffer.isBuffer(data) &&
+      !(data instanceof Uint8Array))
+    throw new TypeError('atomic: data must be string|Buffer|Uint8Array');
+}
+function guardMode(mode) {
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o777)
+    throw new TypeError('atomic: mode must be an integer in 0..0o777');
+}
+function guardAttempts(attempts) {
+  if (!Number.isInteger(attempts) || attempts < 1) return 3;
+  return Math.min(attempts, 10);
 }
 
 function tmpName(file) {
@@ -25,6 +53,8 @@ function tmpName(file) {
 
 // Write data to a fresh exclusive tmp next to file; returns tmp path.
 function writeTmpExclusive(file, data, mode = 0o600, attempts = 3) {
+  guardFile(file); guardData(data); guardMode(mode);
+  attempts = guardAttempts(attempts);
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     const tmp = tmpName(file);
@@ -41,6 +71,8 @@ function writeTmpExclusive(file, data, mode = 0o600, attempts = 3) {
 
 // Open a fresh exclusive tmp fd (caller writes/fsyncs/closes).
 function openTmpExclusive(file, mode = 0o600, attempts = 3) {
+  guardFile(file); guardMode(mode);
+  attempts = guardAttempts(attempts);
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     const tmp = tmpName(file);
@@ -63,6 +95,7 @@ function openTmpExclusive(file, mode = 0o600, attempts = 3) {
 // (Windows cannot fsync a directory handle), so durability covers
 // file contents, not the rename's directory entry.
 function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
+  guardFile(file); guardData(data); guardMode(mode);
   const { tmp, fd } = openTmpExclusive(file, mode, attempts);
   try {
     fs.writeFileSync(fd, data);
@@ -86,6 +119,7 @@ function writeTmpExclusiveDurable(file, data, mode = 0o600, attempts = 3) {
 // partial file and rethrows (no ACK, sender retries); an EEXIST
 // leaves the existing file untouched.
 function writeExclusiveDurable(file, data, mode = 0o600) {
+  guardFile(file); guardData(data); guardMode(mode);
   const fd = fs.openSync(file, 'wx', mode);
   try {
     fs.writeFileSync(fd, data);
