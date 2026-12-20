@@ -113,7 +113,22 @@ const {readFor}=require('./read'); // §5.1 read receipt, next to ackFor
 // id: reuse a caller-supplied message id (offline-queue flush rounds
 // keep the original id so peer dedup suppresses duplicate delivery);
 // a fresh UUID is generated when omitted.
-async function sendWithRetry({publish,waitAck,text,from,retries=3,timeoutMs=6000,id,backoffMs=500}){
+async function sendWithRetry(opts){
+  // Direct-construction guards (批G6): retries=Infinity with a
+  // never-acking peer retried forever, NaN/negative returned a
+  // bogus attempts count. Illegal retries fall back to 3 (0 kept:
+  // send once), huge finite is clamped; timeoutMs/backoffMs
+  // likewise. Non-function publish/waitAck is a programming
+  // error, not a transient failure: throw, do not retry-mask it.
+  if(!opts||typeof opts!=='object')
+    throw new TypeError('sendWithRetry opts required');
+  let {publish,waitAck,text,from,retries=3,timeoutMs=6000,id,backoffMs=500}=opts;
+  if(typeof publish!=='function'||typeof waitAck!=='function')
+    throw new TypeError('publish/waitAck must be functions');
+  retries=Number.isInteger(retries)&&retries>=0?Math.min(retries,10):3;
+  timeoutMs=Number.isFinite(timeoutMs)&&timeoutMs>0
+    ?Math.min(timeoutMs,60000):6000;
+  backoffMs=Number.isFinite(backoffMs)&&backoffMs>=0?backoffMs:500;
   id=id||crypto.randomUUID();
   for(let attempt=0;attempt<=retries;attempt++){
     try{ await publish({from,id,ts:new Date().toISOString(),text,attempt}); }

@@ -294,6 +294,29 @@ test('sendWithRetry: publish failure is retried, no backoff after final attempt'
   assert.ok(Date.now() - t1 < 500, 'no backoff wait after final attempt');
 });
 
+test('sendWithRetry: direct construction guards (G6)', async () => {
+  const never = { from: 'a', text: 'x', timeoutMs: 1, backoffMs: 0,
+    publish: async () => {}, waitAck: async () => false };
+  // Infinity/NaN/negative retries fall back to 3 (4 attempts), not forever.
+  for (const bad of [Infinity, NaN, -1, 1.5, 'x']) {
+    const r = await sendWithRetry({ ...never, retries: bad });
+    assert.equal(r.attempts, 4);
+    assert.equal(r.acked, false);
+  }
+  assert.equal((await sendWithRetry({ ...never, retries: 0 })).attempts, 1);
+  assert.equal((await sendWithRetry({ ...never, retries: 999 })).attempts, 11);
+  // timeoutMs/backoffMs illegal values fall back, still completes.
+  let seenTimeout = null;
+  const r = await sendWithRetry({ ...never, retries: 0,
+    timeoutMs: NaN, backoffMs: NaN,
+    waitAck: async (_id, t) => { seenTimeout = t; return true; } });
+  assert.equal(r.acked, true);
+  assert.equal(seenTimeout, 6000);
+  await assert.rejects(() => sendWithRetry(null), TypeError);
+  await assert.rejects(() => sendWithRetry({ ...never, publish: 'x' }), TypeError);
+  await assert.rejects(() => sendWithRetry({ ...never, waitAck: null }), TypeError);
+});
+
 test('decryptText cross-checks signed inner from/to', () => {
   const wire = encryptText('hi', ka, 'a', 'b');
   assert.equal(decryptText(wire, kb, { expectFrom: 'a', expectTo: 'b' }), 'hi');
