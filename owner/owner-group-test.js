@@ -196,7 +196,7 @@ try {
     const pre = src.indexOf('if (dedupKey && dedup.has(dedupKey)) return null;');
     const decrypt = src.indexOf('const result = decrypt(envelope);', pre);
     const record = src.indexOf(
-      'if (dedupKey && shouldRecordDedup(result.status))', decrypt);
+      'shouldRecordDedup(isObj(result) ? result.status : null)', decrypt);
     assert.ok(pre >= 0 && decrypt > pre && record > decrypt,
       'has pre-check -> decrypt -> verified-only record');
     assert.ok(src.includes('dedupGate.process(envelope,'),
@@ -237,6 +237,32 @@ try {
       () => ({ status: 'ok' })).status, 'ok');
     assert.strictEqual(gate.process({ id: 'x' },
       () => ({ status: 'ok' })).status, 'ok');
+  });
+  check('G27 owner direct-call guards', () => {
+    assert.deepStrictEqual(owner.classifyPayload(null), { kind: 'malformed' });
+    assert.strictEqual(owner.decodeInner(null), null);
+    assert.deepStrictEqual(owner.decodeInner('hi'), { type: 'msg', body: 'hi' });
+    assert.strictEqual(owner.isSystemResult(null), false);
+    assert.deepStrictEqual(owner.selectRecipients(null, 'owner'), {});
+    assert.strictEqual(owner.decryptForOwner(null, null).status, 'error');
+    assert.strictEqual(owner.decryptForOwner(
+      { from: 'mua', text: 'x' }, { members: new Map(), ownerName: 'owner' }
+    ).status, 'unknown-sender');
+    for (const f of [() => owner.loadConfig(null), () => owner.loadConfig({}, 42),
+        () => owner.requireBrokerAndTopic(null), () => owner.loadMembers(42),
+        () => owner.loadOwnerKeys(keysDir, 'a/b'),
+        () => owner.keygen(keysDir, ''), () => owner.createDedupGate({}),
+        () => owner.formatResult(null), () => owner.openOwnerGroup(null, new Map()),
+        () => owner.parseSendArgs(null), () => owner.parseSendArgs([42]),
+        () => owner.parseSendArgs(['--group', '--group']),
+        () => owner.parseSendArgs(Array(257).fill('x'))])
+      assert.throws(f, TypeError);
+    assert.throws(() => owner.parseSendArgs(['--' + 'x'.repeat(100)]),
+      (e) => /unknown flag/.test(e.message) && !e.message.includes('xxxx'));
+    const big = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-big-'));
+    fs.writeFileSync(path.join(big, 'owner.config.json'),
+      JSON.stringify({ broker: 'x'.repeat(1024 * 1024) }));
+    assert.throws(() => owner.loadConfig({}, big), /exceeds 1MB/);
   });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

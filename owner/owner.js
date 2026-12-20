@@ -36,13 +36,27 @@ const { brokerError, brokerErrLabel } = require('../client/broker');
 const DEFAULT_KEYS_DIR = path.join(os.homedir(), '.muse-bridge', 'keys');
 const DEFAULT_OWNER_NAME = 'owner';
 
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const badArg = (name) => new TypeError(name + ' is invalid');
+function needKeysDir(v) {
+  if (typeof v !== 'string' || !v || v.includes('\0')) throw badArg('keysDir');
+}
+function needOwnerName(v) {
+  if (typeof v !== 'string' || !v.trim() || /[\/\\\0]/.test(v))
+    throw badArg('ownerName');
+}
+const CONFIG_MAX_BYTES = 1024 * 1024;
 function readConfigFile(env, cwd) {
+  if (env.MB_CONFIG != null && typeof env.MB_CONFIG !== 'string')
+    throw badArg('MB_CONFIG');
   const explicit = env.MB_CONFIG;
   const file = explicit || path.join(cwd, 'owner.config.json');
   if (!fs.existsSync(file)) {
     if (explicit) throw new Error(`MB_CONFIG file not found: ${explicit}`);
     return {};
   }
+  if (fs.statSync(file).size > CONFIG_MAX_BYTES)
+    throw new Error(`config file ${file} exceeds 1MB limit`);
   let parsed;
   try {
     parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -58,6 +72,11 @@ function readConfigFile(env, cwd) {
 // env: MB_BROKER, MB_TOPIC, MB_OWNER_NAME (or MB_SELF), MB_KEYS_DIR, MB_CONFIG
 // file keys: broker, topic, ownerName, keysDir
 function loadConfig(env = process.env, cwd = process.cwd()) {
+  if (!isObj(env)) throw badArg('env');
+  if (typeof cwd !== 'string' || !cwd) throw badArg('cwd');
+  for (const k of ['MB_BROKER','MB_TOPIC','MB_OWNER_NAME','MB_SELF',
+      'MB_KEYS_DIR','MB_ROOM','MB_MEMBERS','MB_AUDIT_FILE'])
+    if (env[k] != null && typeof env[k] !== 'string') throw badArg(k);
   const file = readConfigFile(env, cwd);
   // Config-file values can be any JSON type; validate string fields here
   // so a numeric members/room/keysDir fails clearly (field name only,
@@ -99,6 +118,7 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
 }
 
 function requireBrokerAndTopic(cfg) {
+  if (!isObj(cfg)) throw badArg('cfg');
   const missing = [];
   // Config-file values can be any JSON type; a numeric/array broker or
   // topic used to pass here and crash obscurely inside mqtt/subscribe.
@@ -137,6 +157,7 @@ function requireBrokerAndTopic(cfg) {
 //   <name>-x25519-private.pem / <name>-ed25519-private.pem   (private, owner only)
 //   <name>-public-keys.json  {"from":name,"x25519":pem,"ed25519":pem}
 function loadOwnerKeys(keysDir, ownerName) {
+  needKeysDir(keysDir); needOwnerName(ownerName);
   const read = (suffix, label) => {
     const file = path.join(keysDir, `${ownerName}-${suffix}`);
     if (!fs.existsSync(file)) {
@@ -173,6 +194,7 @@ function loadOwnerKeys(keysDir, ownerName) {
 // name -> {x25519, ed25519}. The owner's own public file, if present, is
 // included; callers exclude it where appropriate.
 function loadMembers(keysDir) {
+  needKeysDir(keysDir);
   const members = new Map();
   if (!fs.existsSync(keysDir)) return members;
   for (const entry of fs.readdirSync(keysDir).sort()) {
@@ -204,6 +226,7 @@ function loadMembers(keysDir) {
 }
 
 function keygen(keysDir, ownerName) {
+  needKeysDir(keysDir); needOwnerName(ownerName);
   const files = {
     xPriv: path.join(keysDir, `${ownerName}-x25519-private.pem`),
     edPriv: path.join(keysDir, `${ownerName}-ed25519-private.pem`),
@@ -303,6 +326,7 @@ function parseEnvelope(raw) {
 //   plaintext -> no payload= marker (legacy / not encrypted)
 //   malformed -> payload= marker but unparseable
 function classifyPayload(text) {
+  if (typeof text !== 'string') return { kind: 'malformed' };
   const i = text.indexOf('payload=');
   if (i < 0) return { kind: 'plaintext' };
   let payload;
@@ -352,18 +376,23 @@ const shouldRecordDedup = (status) => DEDUP_RECORD_STATUSES.has(status);
 // injected function, record only on a verified outcome. Returns
 // null for a suppressed duplicate, else the decrypt result.
 function createDedupGate(dedup) {
+  if (!dedup || typeof dedup.has !== 'function' ||
+      typeof dedup.check !== 'function') throw badArg('dedup');
   return {
     process(envelope, decrypt) {
+      if (!isObj(envelope) || typeof decrypt !== 'function')
+        throw badArg('envelope/decrypt');
       const dedupKey = dedupKeyFor(envelope.id);
       if (dedupKey && dedup.has(dedupKey)) return null;
       const result = decrypt(envelope);
-      if (dedupKey && shouldRecordDedup(result.status))
+      if (dedupKey && shouldRecordDedup(isObj(result) ? result.status : null))
         dedup.check(dedupKey);
       return result;
     },
   };
 }
 function decodeInner(plain) {
+  if (typeof plain !== 'string') return null;
   try {
     const d = JSON.parse(plain);
     if (d && typeof d === 'object' && typeof d.type === 'string') {
@@ -383,7 +412,15 @@ function decodeInner(plain) {
 // inside decryptAsRecipient/decryptText against the sender's known Ed25519
 // public key; unknown senders are never trusted or decrypted.
 function decryptForOwner(envelope, ctx, cryptoImpl) {
-  const base = { from: envelope.from, id: envelope.id, ts: envelope.ts };
+  const base = { from: isObj(envelope) && typeof envelope.from === 'string'
+      ? envelope.from : null,
+    id: isObj(envelope) && typeof envelope.id === 'string' ? envelope.id : null,
+    ts: isObj(envelope) && typeof envelope.ts === 'string' ? envelope.ts : null };
+  if (!isObj(envelope) || typeof envelope.from !== 'string' ||
+      typeof envelope.text !== 'string' || !isObj(ctx) ||
+      !(ctx.members instanceof Map) ||
+      typeof ctx.ownerName !== 'string' || !ctx.ownerName)
+    return { ...base, status: 'error', error: 'malformed envelope' };
   const sender = ctx.members.get(envelope.from);
   if (!sender) return { ...base, status: 'unknown-sender' };
 
@@ -413,6 +450,8 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
       if (!cls.recipients.includes(ctx.ownerName)) {
         return { ...base, status: 'not-for-owner', recipients: cls.recipients };
       }
+      if (!cryptoImpl || typeof cryptoImpl.decryptAsRecipient !== 'function')
+        return { ...base, status: 'error', error: 'malformed envelope' };
       const plain = cryptoImpl.decryptAsRecipient(
         envelope.text, ctx.ownerKeys, ctx.ownerName, sender.ed25519
       );
@@ -423,6 +462,8 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
         return { ...base, status: 'not-for-owner', recipients: cls.to ? [cls.to] : [] };
       }
       const keys = { ...ctx.ownerKeys, peer: sender };
+      if (!cryptoImpl || typeof cryptoImpl.decryptText !== 'function')
+        return { ...base, status: 'error', error: 'malformed envelope' };
       const plain = cryptoImpl.decryptText(envelope.text, keys);
       return { ...base, status: 'ok', inner: decodeInner(plain) };
     }
@@ -458,6 +499,7 @@ function isImportant(body) {
 }
 
 function isSystemResult(result) {
+  if (!isObj(result)) return false;
   return result.status === 'group-key' || result.status === 'group-key-stale' ||
     (result.status === 'ok' && result.inner &&
      (result.inner.type === 'ack' || result.inner.type === 'read' ||
@@ -474,6 +516,9 @@ function visibilityBanner() {
 }
 
 function formatResult(result, opts = {}) {
+  if (!isObj(result) || !isObj(opts)) throw badArg('result/opts');
+  if (!isObj(result.inner)) result = { ...result, inner: { type: 'msg', body: '' } };
+  if (!Array.isArray(result.recipients)) result = { ...result, recipients: [] };
   const head = `[${formatTimestamp(result.ts)}] ${result.from}`;
   const indent = ' '.repeat(head.length + 2);
   const block = (text) => String(text).replace(/\n/g, '\n' + indent);
@@ -515,6 +560,9 @@ function formatResult(result, opts = {}) {
 // Recipients for `send`: named members, or every known member except owner.
 // Returns {name: x25519Pem} in the shape encryptForRecipients expects.
 function selectRecipients(members, ownerName, toList) {
+  if (!(members instanceof Map) || typeof ownerName !== 'string' ||
+      (toList != null && (!Array.isArray(toList) ||
+        toList.some((n) => typeof n !== 'string' || !n)))) return {};
   const names = toList && toList.length
     ? toList
     : [...members.keys()].filter((n) => n !== ownerName);
@@ -553,7 +601,12 @@ function connectMqtt(cfg) {
 // Group room context for watch/send --group (client/groupwire.js).
 // Members default to every known public-key file plus the owner.
 function openOwnerGroup(cfg, members) {
+  if (!isObj(cfg) || !(members instanceof Map)) throw badArg('cfg/members');
   if (!cfg.room) return null;
+  if (typeof cfg.room !== 'string' || typeof cfg.ownerName !== 'string' ||
+      !cfg.ownerName || typeof cfg.keysDir !== 'string' || !cfg.keysDir ||
+      (cfg.members != null && typeof cfg.members !== 'string'))
+    throw badArg('cfg');
   const groupwire = require('../client/groupwire');
   const names = cfg.members
     ? cfg.members.split(',').map((x) => x.trim()).filter(Boolean)
@@ -754,6 +807,9 @@ function suggestFlagName(name, known) {
   return best;
 }
 function parseSendArgs(args) {
+  if (!Array.isArray(args) || args.length > 256 ||
+      args.some((a) => typeof a !== 'string')) throw badArg('args');
+  const seenFlags = new Set();
   const toList = [];
   let group = false;
   const words = [];
@@ -762,16 +818,23 @@ function parseSendArgs(args) {
     if (!literal && args[i] === '--') {
       literal = true; // everything after is message body, even --xxx
     } else if (!literal && args[i] === '--group') {
+      if (seenFlags.has('--group')) throw badArg('duplicate flag');
+      seenFlags.add('--group');
       group = true;
     } else if (!literal && args[i] === '--to') {
+      if (seenFlags.has('--to')) throw badArg('duplicate flag');
+      seenFlags.add('--to');
       if (!args[i + 1] || args[i + 1].startsWith('--'))
         throw new Error('--to needs a comma-separated member list');
       toList.push(...args[++i].split(',').map((s) => s.trim()).filter(Boolean));
     } else if (!literal && args[i].startsWith('--')) {
       // A mistyped flag (--grup) used to be sent as message body.
       const flagName = args[i].split('=')[0];
-      const hint = suggestFlagName(flagName.slice(2), ['group', 'to']);
-      throw new Error('unknown flag ' + flagName +
+      const safe = flagName.length <= 64 &&
+        !/[\u0000-\u001f\u007f]/.test(flagName);
+      const hint = safe
+        ? suggestFlagName(flagName.slice(2), ['group', 'to']) : null;
+      throw new Error('unknown flag' + (safe ? ' ' + flagName : '') +
         (hint ? ' (did you mean --' + hint + '?)' : '') +
         '; use -- before a body that starts with --, or - for stdin');
     } else {
