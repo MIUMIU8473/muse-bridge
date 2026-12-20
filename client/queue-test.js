@@ -375,6 +375,17 @@ try{
     assert.strictEqual(q.peek().id,'g31-1');
     ok('G31 enqueue payload/opts guards, ack/drop/recordFailure null');
   }
+  // G34: throwing log swallowed; corrupt quarantine still lands.
+  {
+    const f=path.join(dir,'g34.json');
+    fs.writeFileSync(f,'not json');
+    const q=new OfflineQueue(f,{log:()=>{throw new Error('log boom');}});
+    assert.strictEqual(q.size,0);
+    assert.ok(q.corruptBackup&&fs.existsSync(q.corruptBackup));
+    q.enqueue({text:'cipher-g34'},{id:'g34-1'});
+    assert.strictEqual(q.size,1);
+    ok('G34 throwing log swallowed, quarantine lands');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

@@ -23,6 +23,7 @@ function makeSameErrorLogger(prefix,log){
 }
 const MAX_DEDUP_ID_LEN=512;
 const MAX_DEDUP_FILE_BYTES=16*1024*1024;
+const errCode=e=>{try{return e&&e.code;}catch{return undefined;}}; // G34
 const validDedupId=id=>typeof id==='string'&&id.length>0&&id.length<=MAX_DEDUP_ID_LEN;
 class Dedup{
   constructor(max=1000,opts={}){
@@ -85,7 +86,7 @@ class Dedup{
     }catch(e){
       // Missing file is the normal first-run state; anything else
       // (corrupt JSON, wrong shape, unreadable) must be visible.
-      if(e&&e.code==='ENOENT') this._loadErrorLog.reset();
+      if(errCode(e)==='ENOENT') this._loadErrorLog.reset();
       else this._loadErrorLog(new Error(require('./broker').brokerErrLabel(e)));
       /* keep in-memory state, do not block; code/name only, JSON
          parse errors can echo file fragments (ids) */
@@ -111,7 +112,7 @@ class Dedup{
         // Label doubles as the warn-once dedup key: codeless errors
         // collapse to 'unknown' and warn once, by design.
         catch(err){const code=require('./broker').brokerErrLabel(err);
-          if(err&&err.code!=='ENOENT'&&code!==this._unlinkWarnedCode){
+          if(err&&errCode(err)!=='ENOENT'&&code!==this._unlinkWarnedCode){
             this._unlinkWarnedCode=code;
             this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}
       this._saveErrorLog(e);/* best-effort; delivery must not block */}
