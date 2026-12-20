@@ -317,6 +317,66 @@ test('sendWithRetry: direct construction guards (G6)', async () => {
   await assert.rejects(() => sendWithRetry({ ...never, waitAck: null }), TypeError);
 });
 
+test('reliability direct-call guards (G24)', async () => {
+  // ① illegal dedup id: never recorded, has=false, check=true, no throw.
+  const d = new Dedup(10);
+  for (const bad of [undefined, null, 42, '', 'x'.repeat(513), {}, []]) {
+    assert.equal(d.has(bad), false);
+    assert.equal(d.check(bad), true);
+    assert.equal(d.check(bad), true, 'illegal id never suppresses');
+  }
+  assert.equal(d.seen.size, 0);
+  assert.equal(d.check('x'.repeat(512)), true);
+  assert.equal(d.check('x'.repeat(512)), false);
+  // ② ackFor malformed msg/id/self throws, no echo.
+  for (const bad of [null, undefined, 'id', 42, [], {}, { id: '' }, { id: 42 }])
+    assert.throws(() => ackFor(bad, 'b'), TypeError);
+  for (const badSelf of [undefined, null, 42, ''])
+    assert.throws(() => ackFor({ id: 'm1' }, badSelf), TypeError);
+  // ③ sendWithRetry malformed id/text/from throws; waitAck reject retries.
+  const base = { from: 'a', text: 'x', retries: 1, timeoutMs: 1, backoffMs: 0,
+    publish: async () => {}, waitAck: async () => true };
+  for (const bad of [{ id: '' }, { id: 42 }, { id: null }, { text: 42 },
+                     { text: undefined }, { from: 42 }, { from: 'a/b' },
+                     { from: '' }])
+    await assert.rejects(() => sendWithRetry({ ...base, ...bad }));
+  await assert.rejects(() => sendWithRetry([]), TypeError); // ⑥ array opts
+  let waits = 0; const ids = [];
+  const r = await sendWithRetry({ ...base, id: 'keep-me',
+    publish: async (m) => ids.push(m.id),
+    waitAck: async () => { if (++waits === 1) throw new Error('waiter died'); return true; } });
+  assert.deepEqual({ acked: r.acked, attempts: r.attempts }, { acked: true, attempts: 2 });
+  assert.deepEqual(ids, ['keep-me', 'keep-me'], 'same id reused after waitAck reject');
+  const r2 = await sendWithRetry({ ...base,
+    waitAck: async () => { throw new Error('always'); } });
+  assert.deepEqual({ acked: r2.acked, attempts: r2.attempts }, { acked: false, attempts: 2 });
+  // ④ now/log throwing does not penetrate check; ⑥ array opts = defaults.
+  const d2 = new Dedup(10, { now: () => { throw new Error('clock'); },
+    log: () => { throw new Error('log'); } });
+  assert.equal(d2.check('a'), true);
+  assert.equal(d2.check('a'), false);
+  const d3 = new Dedup(10, Object.assign([], { file: 42 }));
+  assert.equal(d3.file, null);
+  assert.equal(d3.check('a'), true);
+  // ⑤ future timestamp clamps to now (age-prunable); oversized file
+  // ignored+logged, delivery not blocked; illegal ids not loaded.
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-dedup-g24-'));
+  const f = path.join(dir2, 'dedup.json');
+  const now = 1700000000000;
+  fs.writeFileSync(f, JSON.stringify([['future', now + 10 ** 12],
+    ['', now], ['x'.repeat(513), now], ['ok', now]]));
+  const d4 = new Dedup(10, { file: f, now: () => now, log: () => {} });
+  assert.equal(d4.seen.get('future'), now);
+  assert.equal(d4.seen.has(''), false);
+  assert.equal(d4.seen.size, 2);
+  const lines = [];
+  fs.writeFileSync(f, '[' + ' '.repeat(16 * 1024 * 1024) + ']');
+  const d5 = new Dedup(10, { file: f, log: (m) => lines.push(m) });
+  assert.equal(d5.check('fresh'), true);
+  assert.ok(lines.length >= 1, 'oversized dedup file logged');
+  assert.ok(!lines.join(' ').includes('fresh'), 'log carries no ids');
+});
+
 test('decryptText cross-checks signed inner from/to', () => {
   const wire = encryptText('hi', ka, 'a', 'b');
   assert.equal(decryptText(wire, kb, { expectFrom: 'a', expectTo: 'b' }), 'hi');
