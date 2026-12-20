@@ -68,6 +68,7 @@
 // message. Members need not be pairwise peers (e.g. owner watch).
 const fs = require('fs'), net = require('net'), os = require('os');
 const path = require('path'), crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
 const { envBool } = require('./env-int');
@@ -359,6 +360,26 @@ function armFirstLineTimeout(sock, timeoutMs = IPC_FIRST_LINE_TIMEOUT_MS) {
   return () => clearTimeout(timer);
 }
 
+// G55: both IPC ends decode through a StringDecoder, never
+// buf += chunk — a multi-byte UTF-8 sequence split across chunks
+// must not silently corrupt into replacement characters.
+// residual() is called at close/end: a non-empty return is an
+// incomplete sequence the peer left behind, which both ends
+// surface as a fixed error instead of silently dropping it.
+// Calling residual() twice is safe (second call reads clean).
+function createIpcDecoder() {
+  const decoder = new StringDecoder('utf8');
+  let ended = false;
+  return {
+    write: (chunk) => decoder.write(chunk),
+    residual: () => {
+      if (ended) return '';
+      ended = true;
+      return decoder.end();
+    },
+  };
+}
+
 // One newline-JSON request/response round trip to the daemon.
 // Direct-call guards (batch G30): malformed socketPath/obj reject
 // with fixed wording (never echo the value — it may be a pasted
@@ -391,25 +412,48 @@ function request(socketPath, obj, timeoutMs = 90000) {
     ? Math.min(timeoutMs, IPC_REQUEST_TIMEOUT_MAX_MS) : 90000;
   return new Promise((resolve, reject) => {
     const sock = net.connect(socketPath);
-    let buf = '', bufBytes = 0;
+    const decoder = createIpcDecoder();
+    let buf = '', bufBytes = 0, settled = false;
+    // G55: settlement is exactly once across the data / error /
+    // end / close / timeout race, and every path clears the
+    // timer. A peer that closes after a partial line (or with a
+    // residual incomplete UTF-8 sequence) rejects at once with
+    // fixed wording instead of hanging until the timeout.
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
     const timer = setTimeout(() => {
-      sock.destroy(); reject(new Error('daemon request timeout'));
+      sock.destroy();
+      settle(reject, new Error('daemon request timeout'));
     }, timeout);
     sock.on('connect', () => sock.write(line + '\n'));
     sock.on('data', (chunk) => {
+      if (settled) return;
       bufBytes += chunk.length;
       if (bufBytes > IPC_MAX_BYTES) {
-        clearTimeout(timer); sock.destroy();
-        reject(new Error('daemon response too large')); return;
+        sock.destroy();
+        settle(reject, new Error('daemon response too large'));
+        return;
       }
-      buf += chunk;
+      buf += decoder.write(chunk);
       const i = buf.indexOf('\n');
       if (i < 0) return;
-      clearTimeout(timer); sock.end();
-      try { resolve(JSON.parse(buf.slice(0, i))); }
-      catch (e) { reject(new Error('daemon bad response')); }
+      sock.end();
+      try { settle(resolve, JSON.parse(buf.slice(0, i))); }
+      catch (e) { settle(reject, new Error('daemon bad response')); }
     });
-    sock.on('error', (e) => { clearTimeout(timer); reject(e); });
+    sock.on('error', (e) => settle(reject, e));
+    const onClose = () => {
+      if (settled) return;
+      settle(reject, new Error(decoder.residual()
+        ? 'daemon response incomplete utf-8'
+        : 'daemon closed before response'));
+    };
+    sock.on('end', onClose);
+    sock.on('close', onClose);
   });
 }
 
@@ -542,7 +586,26 @@ function acquireSupervisorLock(lockPath) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
-      try { fs.writeSync(fd, String(process.pid)); }
+      try {
+        // G55: loop until the whole pid is written and check
+        // every return value — a short write must never leave a
+        // truncated pid behind for another supervisor to parse
+        // as a different (dead) holder and reclaim under us.
+        // Zero/negative/over-long returns are a fixed failure;
+        // the catch below cleans the lock up whole.
+        const pidBuf = Buffer.from(String(process.pid));
+        let written = 0;
+        while (written < pidBuf.length) {
+          const n = fs.writeSync(fd, pidBuf, written,
+            pidBuf.length - written);
+          if (!Number.isInteger(n) || n <= 0 ||
+              n > pidBuf.length - written)
+            throw Object.assign(
+              new Error('supervisor lock pid write incomplete'),
+              { code: 'EIO' });
+          written += n;
+        }
+      }
       catch (e) { // no pid-less lock left behind
         try { fs.closeSync(fd); } catch {}
         try { fs.unlinkSync(lockPath); }
@@ -1802,12 +1865,35 @@ function serve() {
     // admitted connections are unaffected.
     const releaseConn = ipcLimiter.tryAcquire();
     if (!releaseConn) { try { sock.destroy(); } catch (e) {} return; }
+    // G55: StringDecoder like the client end — multi-byte
+    // sequences split across chunks decode whole, and a
+    // residual incomplete sequence at end/close is a fixed
+    // error, never silently dropped (half-close can still be
+    // answered; a full close logs fixed wording, no content).
+    const decoder = createIpcDecoder();
     let buf = '', bufBytes = 0, handled = false;
     // First line must complete within the deadline (generous
     // for a legitimate slow client); cleared on the first line
     // so a long send reply is never cut by it.
     const clearFirstLine = armFirstLineTimeout(sock);
-    sock.on('close', () => { clearFirstLine(); releaseConn(); });
+    sock.on('end', () => {
+      if (handled) return;
+      handled = true;
+      clearFirstLine();
+      const error = decoder.residual()
+        ? 'incomplete utf-8' : 'incomplete request';
+      try { sock.end(JSON.stringify({ ok: false, error }) + '\n'); }
+      catch (e) {}
+    });
+    sock.on('close', () => {
+      clearFirstLine(); releaseConn();
+      if (handled) return;
+      const residual = decoder.residual();
+      if (buf || residual)
+        console.error('[daemon] IPC 连接在请求完成前关闭（' +
+          (residual ? 'incomplete utf-8' : 'incomplete request') +
+          '），已丢弃');
+    });
     sock.on('data', async (chunk) => {
       // One request per connection: later chunks must not re-dispatch
       // the first line (a second send would duplicate the message).
@@ -1819,7 +1905,7 @@ function serve() {
         sock.end(JSON.stringify({ ok: false, error: 'request too large' }) + '\n');
         return;
       }
-      buf += chunk;
+      buf += decoder.write(chunk);
       const i = buf.indexOf('\n');
       if (i < 0) return;
       handled = true;
@@ -2158,7 +2244,7 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   createHealthPollGuard, publishWithTimeout,
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
-  armFirstLineTimeout,
+  armFirstLineTimeout, createIpcDecoder,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,

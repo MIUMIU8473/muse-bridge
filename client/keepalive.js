@@ -31,21 +31,48 @@ function supervisorConfigFromEnv(env = process.env) {
   try { return supervisorConfigFromEnvInner(env); }
   catch (e) { return supervisorConfigFromEnvInner({}); }
 }
+// G55: longest legitimate gap between recovery-attempt stamps.
+// The broker/subscribe ladder caps at 30 units, +20% jitter; the
+// margin covers the 8 s MQTT connect timeout inside the gap (an
+// attempt stamps when its timer fires, the next stamp waits for
+// that connect to fail plus the next ladder delay) and poll/clock
+// slack. An attempt-stale bound below this kills a daemon riding
+// a legal long outage, above all on a stretched reconnect unit.
+function attemptStaleBoundMs(unitMs) {
+  const unit = Number.isFinite(unitMs) && unitMs > 0
+    ? Math.min(unitMs, 60000) : 1000;
+  return Math.ceil(30 * unit * 1.2) + 10000;
+}
 function supervisorConfigFromEnvInner(env) {
-  const int = (name, d, min = 0) => envInt(env, name, d, { min });
+  const int = (name, d, opts) => envInt(env, name, d, opts);
+  // G55: every supervisor env field clamps to a bound that cannot
+  // substantively disable keep-alive — a legal-but-absurd integer
+  // pulls to the bound, an illegal literal falls back to the
+  // default (envInt's fixed log line names the field only, the
+  // raw value is never echoed). Explicit-zero semantics survive:
+  // watchdogMs 0 disables, stableMs 0 clears at once, counts 0
+  // degrade at once; backoff fields keep min 1 (0 falls back).
+  const maxRestarts = int('MB_SUPERVISOR_MAX_RESTARTS', 5,
+    { clampMax: 1000 });
+  const brokerReconnectUnitMs = brokerConfigFromEnv(env).unitMs;
   return {
     // Legacy name kept: consecutive restarts before degraded (was
     // "before giving up"; the guardian never gives up permanently).
-    maxRestarts: int('MB_SUPERVISOR_MAX_RESTARTS', 5),
+    maxRestarts,
     degradedThreshold: int('MB_SUPERVISOR_DEGRADED_THRESHOLD',
-      int('MB_SUPERVISOR_MAX_RESTARTS', 5)),
-    backoffMs: int('MB_SUPERVISOR_BACKOFF_MS', 1000, 1),
-    maxBackoffMs: int('MB_SUPERVISOR_MAX_BACKOFF_MS', 60000, 1),
-    degradedBackoffMs: int('MB_SUPERVISOR_DEGRADED_BACKOFF_MS', 60000, 1),
-    degradedMaxBackoffMs: int('MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS', 300000, 1),
+      maxRestarts, { clampMax: 1000 }),
+    backoffMs: int('MB_SUPERVISOR_BACKOFF_MS', 1000,
+      { min: 1, clampMin: 1, clampMax: 60000 }),
+    maxBackoffMs: int('MB_SUPERVISOR_MAX_BACKOFF_MS', 60000,
+      { min: 1, clampMin: 1, clampMax: 600000 }),
+    degradedBackoffMs: int('MB_SUPERVISOR_DEGRADED_BACKOFF_MS', 60000,
+      { min: 1, clampMin: 1, clampMax: 600000 }),
+    degradedMaxBackoffMs: int('MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS',
+      300000, { min: 1, clampMin: 1, clampMax: 3600000 }),
     // Sustained brokerConnected+subscribed required to clear the
     // consecutive counter (定版 120 s).
-    stableMs: int('MB_SUPERVISOR_STABLE_MS', 120000),
+    stableMs: int('MB_SUPERVISOR_STABLE_MS', 120000,
+      { allowZero: true, clampMax: 3600000 }),
     healthPollMs: envInt(env, 'MB_SUPERVISOR_HEALTH_POLL_MS', 1000,
       { min: 1, clampMin: 50, clampMax: 10000 }),
     // Periodic state-file heartbeat: updatedAt must keep moving while
@@ -53,21 +80,27 @@ function supervisorConfigFromEnvInner(env) {
     // can be judged from updatedAt alone. 15s write, 45s stale = 3
     // cycles of slack against a missed write / clock jitter.
     // Clamped, not rejected: a legal integer outside 1000..60000 is
-    // pulled to the bound (envInt alone would fall back to default
-    // or pass an absurd value through); an illegal literal still
-    // falls back to 15000 via envInt. An unclamped huge heartbeat
+    // pulled to the bound; an illegal literal still falls back to
+    // 15000 via envInt. An unclamped huge heartbeat
     // would mask supervisor staleness for as long as it claims.
-    heartbeatMs: Math.min(60000, Math.max(1000,
-      int('MB_SUPERVISOR_HEARTBEAT_MS', 15000, 1))),
+    heartbeatMs: int('MB_SUPERVISOR_HEARTBEAT_MS', 15000,
+      { min: 1, clampMin: 1000, clampMax: 60000 }),
     // Broker watchdog: restart a daemon that has been unhealthy
     // (not brokerConnected+subscribed) for watchdogMs AND whose
     // recovery attempts have stopped advancing for
     // watchdogAttemptStaleMs — the timer-frozen / alive-but-stuck
-    // case. A real broker outage keeps attempts advancing (ladder
-    // cap 30 s), so it never triggers a restart. 0 disables.
-    watchdogMs: int('MB_SUPERVISOR_WATCHDOG_MS', 90000),
-    watchdogAttemptStaleMs: int(
-      'MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS', 60000),
+    // case. A real broker outage keeps attempts advancing, so it
+    // never triggers a restart. 0 disables. G55: the stale bound
+    // is max(explicit/default, ladder-derived bound for the unit
+    // the daemon actually rides) — an explicit larger bound is
+    // kept, a smaller one never undercuts the ladder.
+    watchdogMs: int('MB_SUPERVISOR_WATCHDOG_MS', 90000,
+      { allowZero: true, clampMax: 3600000 }),
+    watchdogAttemptStaleMs: Math.max(
+      int('MB_SUPERVISOR_WATCHDOG_ATTEMPT_STALE_MS', 60000,
+        { allowZero: true, clampMax: 3600000 }),
+      attemptStaleBoundMs(brokerReconnectUnitMs)),
+    brokerReconnectUnitMs,
   };
 }
 
@@ -94,13 +127,18 @@ function restartDelayMs(n, cfg) {
     backoffMs: posInt(c.backoffMs, dflt.backoffMs),
     maxBackoffMs: posInt(c.maxBackoffMs, dflt.maxBackoffMs),
   };
+  // G55: the result itself clamps to setTimeout's 32-bit range —
+  // a direct cfg with absurd caps must not overflow the restart
+  // timer to 1 ms (busy restart loop).
+  const clampTimer = (ms) => Math.min(2147483647, ms);
   if (n > cfg.degradedThreshold) {
     const k = Math.min(n - cfg.degradedThreshold - 1, DEGRADED_STEPS.length - 1);
-    return Math.min(cfg.degradedMaxBackoffMs,
-      cfg.degradedBackoffMs * DEGRADED_STEPS[k]);
+    return clampTimer(Math.min(cfg.degradedMaxBackoffMs,
+      cfg.degradedBackoffMs * DEGRADED_STEPS[k]));
   }
   if (cfg.backoffMs === 0) return 0;
-  return Math.min(cfg.maxBackoffMs, cfg.backoffMs * 2 ** (n - 1));
+  return clampTimer(Math.min(cfg.maxBackoffMs,
+    cfg.backoffMs * 2 ** (n - 1)));
 }
 
 // Judgment-surface guards (batch G30): malformed count/cfg read
@@ -381,18 +419,24 @@ class StableHealthGate {
 // fires (NaN comparisons previously fell through to fire:true
 // with a 'NaNms' reason).
 function watchdogCfgOf(cfg) {
-  let watchdogMs, staleMs;
+  let watchdogMs, staleMs, unitMs;
   try {
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg))
       return null;
     watchdogMs = cfg.watchdogMs;
     staleMs = cfg.watchdogAttemptStaleMs;
+    unitMs = cfg.brokerReconnectUnitMs;
   } catch (e) { return null; }
   if (!Number.isFinite(watchdogMs) || watchdogMs <= 0) return null;
+  // G55: even a direct cfg cannot undercut the ladder bound —
+  // stale = max(explicit/default, derived from the reconnect
+  // unit); an explicit larger bound is kept as-is.
+  const explicit = Number.isFinite(staleMs) && staleMs >= 0
+    ? staleMs
+    : supervisorConfigFromEnv({}).watchdogAttemptStaleMs;
   return { watchdogMs,
-    watchdogAttemptStaleMs: Number.isFinite(staleMs) && staleMs >= 0
-      ? staleMs
-      : supervisorConfigFromEnv({}).watchdogAttemptStaleMs };
+    watchdogAttemptStaleMs: Math.max(explicit,
+      attemptStaleBoundMs(unitMs)) };
 }
 
 function watchdogDecision(health, nowMs, cfg) {
@@ -421,10 +465,17 @@ function watchdogDecision(health, nowMs, cfg) {
     .map((t) => Date.parse(t || ''))
     .filter(Number.isFinite);
   const lastAttempt = attempts.length ? Math.max(...attempts) : null;
+  // G55: no attempt recorded yet is not instant-frozen — on a
+  // stretched unit the first attempt legitimately has not fired
+  // for up to a ladder interval, so judge the unhealthy stretch
+  // itself against the same bound. Past the bound with still no
+  // attempt, it is truly frozen and fires.
   const attemptStaleMs = lastAttempt === null
-    ? Infinity : nowMs - lastAttempt;
+    ? unhealthyMs : nowMs - lastAttempt;
   if (attemptStaleMs < cfg.watchdogAttemptStaleMs) {
-    return no('recovery-attempts-advancing');
+    return no(lastAttempt === null
+      ? 'recovery-attempt-pending'
+      : 'recovery-attempts-advancing');
   }
   // Attempt-frozen: process may still be alive, give SIGTERM a
   // full 5 s to exit cleanly before SIGKILL (IPC-unreachable,
@@ -455,6 +506,6 @@ function ipcWatchdogDecision(nullSinceMs, nowMs, cfg) {
 
 module.exports = { BROKER_RECONNECT_STEPS_MS, supervisorConfigFromEnv,
   restartDelayMs, isDegraded, degradedReasonFor,
-  brokerReconnectDelayMs, brokerConfigFromEnv,
+  brokerReconnectDelayMs, brokerConfigFromEnv, attemptStaleBoundMs,
   HealthTracker, StableHealthGate, watchdogDecision,
   ipcWatchdogDecision };
