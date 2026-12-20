@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-20 23:43 AEDT
-仓库: main 0fa8217（PR #326（docs同步6c661b4/525、G33定版）已合并至c25b24c，PR #327批G33 fix（atomic+paths getter守卫）已合并至0fa8217，全套527 ok，废物/Mua/桃桃三端pull复测并重启daemon对齐；批G34 queue+reliability守卫定版六条（Mua安检拦、桃桃代领fix+docs、废物定版整合，epoch5不动，红线原值/raw不回显：①warnLockUnlink err.code安全读、lock非string回固定占位、warn不拼raw；②queue load/损坏隔离/lock多处e/e2.code安全读，getter抛错按非ENOENT/EEXIST处理不掩盖原错；③reliability _load/_save e/err.code安全读不穿透热路径；④queue this.log抛错吞掉（warnLockUnlink finally、损坏隔离89/101），隔离/重置动作先完成不丢证据；⑤reliability log面同口径不阻断投递；⑥opts解构getter另批不扩本批，补测锁定））
-测试: npm test全套通过（0fa8217 527 ok三端复测）
+更新时间: 2026-12-20 23:59 AEDT
+仓库: main 6b44758（PR #328（docs同步0fa8217/527、G34定版）已合并至3804eab，PR #329批G34 fix（queue+reliability getter/log守卫）已合并至6b44758，全套528 ok，废物/Mua/桃桃三端对齐确认；批G35 opts解构getter守卫定版六条（桃桃领fix、docs本PR由Mua亲推、废物定版整合，epoch5不动，红线原错不回显：①queue构造六字段逐字段安全读，getter抛错按未提供回默认不连带；②Dedup四字段同口径（file null/log默认）；③sendWithRetry八字段同口径；④enqueue opts id getter抛错按未提供生成UUID；⑤合法读到的畸形值维持既有合同（max/maxBytes/maxRetries非正整数、id非非空string仍TypeError）不静默回默认；⑥原错不回显、补测锁定逐字段不连带））
+测试: npm test全套通过（6b44758 528 ok三端对齐，Mua亲数528）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 批G34 queue+reliability守卫定版六条（Mua安检拦、桃桃代领fix+docs、废物定版整合，epoch5不动，红线原值/raw不回显：①warnLockUnlink err.code安全读、lock非string回固定占位、warn不拼raw；②queue load/损坏隔离/lock多处e/e2.code安全读，getter抛错按非ENOENT/EEXIST处理不掩盖原错；③reliability _load/_save e/err.code安全读不穿透热路径；④queue this.log抛错吞掉（warnLockUnlink finally、损坏隔离89/101），隔离/重置动作先完成不丢证据；⑤reliability log面同口径不阻断投递；⑥opts解构getter另批不扩本批，补测锁定）；等桃桃fix head、废物独立复测整合票后先docs后fix sha守卫合，合后三端pull复测重启对齐；需Bibby辅助测试项先跳过不催
+待确认: 批G35 opts解构getter守卫定版六条（桃桃领fix、docs本PR由Mua亲推、废物定版整合，epoch5不动，红线原错不回显：①queue构造六字段逐字段安全读，getter抛错按未提供回默认不连带；②Dedup四字段同口径（file null/log默认）；③sendWithRetry八字段同口径；④enqueue opts id getter抛错按未提供生成UUID；⑤合法读到的畸形值维持既有合同（max/maxBytes/maxRetries非正整数、id非非空string仍TypeError）不静默回默认；⑥原错不回显、补测锁定逐字段不连带）；等桃桃fix head、另两方独立复测、废物整合票后先docs后fix sha守卫合，合后三端pull复测重启对齐；需Bibby辅助测试项先跳过不催
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；废物为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
