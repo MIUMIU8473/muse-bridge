@@ -17,10 +17,26 @@ const { openGroup, prepareGroupSend, handleGroupEnvelope, groupAckText, groupRea
 const { joinOwner } = require('./owner');
 const { ReadTracker, readReceiptsEnabled } = require('./read');
 
+const isOpts = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const strOr = (v, dflt) => (typeof v === 'string' && v ? v : dflt);
+
 class MemberAckTracker {
-  constructor(members, { self, owner = 'owner', ownerAck = false } = {}) {
+  constructor(members, opts = {}) {
+    // Direct-construction guards (批G16): malformed members/opts are
+    // a caller bug (TypeError), dirty member entries are filtered +
+    // deduped so they cannot crash or widen the required set.
+    if (!Array.isArray(members))
+      throw new TypeError('MemberAckTracker: members array required');
+    if (!isOpts(opts))
+      throw new TypeError('MemberAckTracker: opts object required');
+    const self = strOr(opts.self, null);
+    const owner = strOr(opts.owner, 'owner');
+    // Strict === true: a truthy string like 'false' must not make
+    // the owner a required ACKer.
+    const ownerAck = opts.ownerAck === true;
     this.self = self; this.owner = owner; this.ownerAck = ownerAck;
-    this.required = members.filter(m => m !== self && (ownerAck || m !== owner));
+    const clean = [...new Set(members.filter(m => typeof m === 'string' && m))];
+    this.required = clean.filter(m => m !== self && (ownerAck || m !== owner));
     this.acked = new Set();
   }
   record(from) { if (this.required.includes(from)) this.acked.add(from); return this.status(); }
@@ -31,13 +47,24 @@ class MemberAckTracker {
 }
 
 function openOwnerRoom(env = process.env, opts = {}) {
-  const name = opts.name || env.MB_OWNER || 'owner';
-  const keysDir = opts.keysDir || env.MB_OWNER_KEYS_DIR || env.MB_KEYS_DIR;
+  // Fail loud on malformed env/opts (批G16, same path logic as G15):
+  // a wrong keys/room path is worse than a crash. Non-string option
+  // values count as unset, never stringified into a path or name.
+  if (!isOpts(env)) throw new TypeError('openOwnerRoom: env object required');
+  if (!isOpts(opts)) throw new TypeError('openOwnerRoom: opts object required');
+  const name = strOr(opts.name, null) || strOr(env.MB_OWNER, null) || 'owner';
+  const keysDir = strOr(opts.keysDir, null) ||
+    strOr(env.MB_OWNER_KEYS_DIR, null) || strOr(env.MB_KEYS_DIR, null);
   if (!keysDir) throw new Error('MB_KEYS_DIR required');
   const identity = joinOwner({ keysDir, name }); // generates only on owner machine if absent
-  const roomEnv = { ...env, MB_ROOM: opts.room || env.MB_ROOM };
+  const roomEnv = { ...env, MB_ROOM: strOr(opts.room, null) || strOr(env.MB_ROOM, null) };
   if (!roomEnv.MB_ROOM) throw new Error('MB_ROOM required for owner room');
-  if (opts.members) roomEnv.MB_MEMBERS = Array.isArray(opts.members) ? opts.members.join(',') : opts.members;
+  if (Array.isArray(opts.members)) {
+    const clean = opts.members.filter(m => typeof m === 'string' && m);
+    if (clean.length) roomEnv.MB_MEMBERS = clean.join(',');
+  } else if (typeof opts.members === 'string' && opts.members) {
+    roomEnv.MB_MEMBERS = opts.members;
+  }
   const ctx = openGroup(roomEnv, { keysDir, self: name });
   const readReceipts = readReceiptsEnabled(env);
   return {
@@ -52,7 +79,13 @@ function openOwnerRoom(env = process.env, opts = {}) {
 // if ownerAck enabled, read receipt only if ownerRead enabled (room
 // messages only). Default read-only: ackText and readText null. An
 // inbound ACK/read receipt never gets either in return.
+function requireRoom(room, fn) {
+  if (!room || typeof room !== 'object' || !room.ctx ||
+      typeof room.ctx !== 'object')
+    throw new TypeError(fn + ': room with ctx required');
+}
 function ownerWatch(room, envelope) {
+  requireRoom(room, 'ownerWatch'); // 批G16: explicit, not a deep throw
   const r = handleGroupEnvelope(room.ctx, envelope);
   let ackText = null, readText = null;
   if (room.ownerAck && (r.kind === 'msg' || r.kind === 'group-key' || r.kind === 'group-key-stale'))
@@ -65,6 +98,12 @@ function ownerWatch(room, envelope) {
 // Send group-encrypted instruction. Explicit call = owner's choice;
 // receivers accept on signature alone (no second confirmation).
 function ownerSend(room, text, opts = {}) {
+  requireRoom(room, 'ownerSend');
+  if (!isOpts(opts)) throw new TypeError('ownerSend: opts object required');
+  // Owner instructions are never empty (批G16): trim only judges
+  // emptiness, the body itself is sent verbatim.
+  if (typeof text !== 'string' || !text.trim())
+    throw new TypeError('ownerSend: non-empty text required');
   const prepared = prepareGroupSend(room.ctx, text, opts);
   const members = room.ctx.ring.members.length ? room.ctx.ring.members
     : (room.ctx.configuredMembers || []);
@@ -82,7 +121,10 @@ function ownerSend(room, text, opts = {}) {
 // already verified signature + approved membership; forwarded/quoted
 // text inside another member's message does not count.
 function isOwnerInstruction(result, owner = 'owner') {
-  return !!result && result.kind === 'msg' && result.from === owner;
+  // Predicate fails closed (批G16): malformed result/owner -> false.
+  const name = strOr(owner, 'owner');
+  return !!result && typeof result === 'object' &&
+    result.kind === 'msg' && result.from === name;
 }
 
 module.exports = { MemberAckTracker, ReadTracker, openOwnerRoom, ownerWatch, ownerSend, isOwnerInstruction };

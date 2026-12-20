@@ -56,4 +56,41 @@ const p3 = prepareGroupSend(b, 'ping');
 r = ownerWatch(ownerAckRoom, env('b', p3.text, p3.id));
 assert.ok(r.ackText);
 console.log('ownerAck=true ACK OK');
+// Direct-call guards (G16)
+{
+  assert.throws(() => new MemberAckTracker('a,b'), TypeError);
+  assert.throws(() => new MemberAckTracker(null), TypeError);
+  assert.throws(() => new MemberAckTracker(['a'], null), TypeError);
+  assert.throws(() => new MemberAckTracker(['a'], 'x'), TypeError);
+  const dirty = new MemberAckTracker(['a', 'b', 'b', '', 42, null, 'owner'],
+    { self: 'a' });
+  assert.deepEqual(dirty.required, ['b'], 'dirty members filtered + deduped');
+  const strictAck = new MemberAckTracker(['a', 'owner'],
+    { self: 'a', ownerAck: 'false' });
+  assert.deepEqual(strictAck.required, [], "ownerAck 'false' string not truthy-opened");
+  const defaults = new MemberAckTracker(['a', 'owner'],
+    { self: 42, owner: null });
+  assert.equal(defaults.self, null); assert.equal(defaults.owner, 'owner');
+  assert.deepEqual(defaults.required, ['a']);
+  assert.throws(() => openOwnerRoom(null), TypeError);
+  assert.throws(() => openOwnerRoom('x'), TypeError);
+  assert.throws(() => openOwnerRoom({}, null), TypeError);
+  assert.throws(() => openOwnerRoom({}, 'x'), TypeError);
+  // Non-string opts count as unset: falls through to env, then the
+  // documented required-errors (not a stringified path/name).
+  assert.throws(() => openOwnerRoom({}, { name: 42, keysDir: 42, room: 42 }),
+    /MB_KEYS_DIR required/);
+  assert.throws(() => ownerWatch(null, {}), TypeError);
+  assert.throws(() => ownerWatch({}, {}), TypeError);
+  assert.throws(() => ownerSend(null, 'hi'), TypeError);
+  assert.throws(() => ownerSend({}, 'hi'), TypeError);
+  for (const badText of ['', '   ', null, 42, {}])
+    assert.throws(() => ownerSend(owner, badText), TypeError);
+  assert.throws(() => ownerSend(owner, 'hi', null), TypeError);
+  assert.equal(isOwnerInstruction(null), false);
+  assert.equal(isOwnerInstruction('x'), false);
+  assert.equal(isOwnerInstruction({ kind: 'msg', from: 'owner' }, 42), true);
+  assert.equal(isOwnerInstruction({ kind: 'msg', from: 'a' }, null), false);
+  console.log('ok - owner-room direct-call guards (G16)');
+}
 console.log('all owner-room tests passed');
