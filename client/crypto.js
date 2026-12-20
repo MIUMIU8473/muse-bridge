@@ -1,7 +1,20 @@
 // muse-bridge v1 crypto: X25519 ephemeral + HKDF-SHA256 + AES-256-GCM, Ed25519 signed.
 const c=require('crypto'),fs=require('fs'),path=require('path');
 const ALG='X25519-ephemeral + HKDF-SHA256(info=muse-bridge-v1,salt=empty) + AES-256-GCM; Ed25519 signature over JSON.stringify of this object without sig_b64, keys in order v,alg,from,to,ephemeral_public_pem,nonce_b64,ciphertext_b64,tag_b64';
-function checkName(n){if(!/^[A-Za-z0-9_-]{1,64}$/.test(n||''))throw new Error('invalid member name');return n}
+const RESERVED_NAMES=new Set(['__proto__','constructor','prototype']);
+const isObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
+function checkName(n){
+  if(typeof n!=='string'||RESERVED_NAMES.has(n)||!/^[A-Za-z0-9_-]{1,64}$/.test(n))
+    throw new Error('invalid member name');
+  return n}
+function requireDir(dir){if(typeof dir!=='string'||!dir)throw new TypeError('keys dir must be a non-empty string')}
+function requireKeys(keys,fields){
+  if(!isObj(keys))throw new TypeError('keys must be an object');
+  for(const f of fields){
+    const v=f.split('.').reduce((o,k)=>isObj(o)?o[k]:undefined,keys);
+    if(typeof v!=='string'||!v)throw new TypeError('keys.'+f+' must be a non-empty string');
+  }
+}
 // Canonical base64 only: Buffer.from(s,'base64') silently ignores
 // whitespace/illegal chars, accepts missing/excess padding, urlsafe
 // alphabets and non-canonical trailing bits, so re-encoding must
@@ -15,6 +28,8 @@ function strictB64(s,field){
 // Parse keys at load: swapped/corrupt private PEMs or a malformed peer
 // public-keys file otherwise fail obscurely at first encrypt/decrypt.
 function loadPrivate(dir,self,kind){
+  requireDir(dir);checkName(self);
+  if(kind!=='x25519'&&kind!=='ed25519')throw new TypeError('key kind must be x25519 or ed25519');
   const file=path.join(dir,self+'-'+kind+'-private.pem');
   const pem=fs.readFileSync(file,'utf8');
   let key; try{key=c.createPrivateKey(pem)}catch(e){
@@ -24,13 +39,14 @@ function loadPrivate(dir,self,kind){
   return pem;
 }
 function loadPeerPublic(dir,peer){
+  requireDir(dir);checkName(peer);
   const file=path.join(dir,peer+'-public-keys.json');
   let pub; try{pub=JSON.parse(fs.readFileSync(file,'utf8'))}catch(e){
     throw new Error(file+' is not valid JSON')}
   if(!pub||typeof pub.x25519!=='string'||typeof pub.ed25519!=='string')
     throw new Error(peer+'-public-keys.json missing x25519/ed25519');
-  if(pub.from&&pub.from!==peer)
-    throw new Error(peer+'-public-keys.json from mismatch: '+pub.from);
+  if(pub.from!==undefined&&pub.from!==peer)
+    throw new Error(peer+'-public-keys.json from mismatch (from field)');
   for(const kind of ['x25519','ed25519']){
     let key; try{key=c.createPublicKey(pub[kind])}catch(e){
       throw new Error(peer+'-public-keys.json '+kind+' is not a valid public key PEM')}
@@ -44,12 +60,13 @@ function loadPeerPublic(dir,peer){
 // silently. Missing file -> null (caller fails loud when needed);
 // present-but-invalid -> throw.
 function loadOwnerPublic(dir){
+  requireDir(dir);
   const file=path.join(dir,'owner-public-keys.json');
   if(!fs.existsSync(file))return null;
   return loadPeerPublic(dir,'owner');
 }
 function loadKeys(dir,self,peer){
-  checkName(self);checkName(peer);
+  requireDir(dir);checkName(self);checkName(peer);
   return {
     selfX:loadPrivate(dir,self,'x25519'),
     selfEd:loadPrivate(dir,self,'ed25519'),
@@ -62,14 +79,19 @@ function loadKeys(dir,self,peer){
 // ACK/read receipts are encrypted back to that sender. MB_PEER stays
 // the default outbound target.
 function peersFromEnv(env=process.env){
-  const raw=env.MB_PEERS||env.MB_PEER||'miumiu';
-  const peers=[...new Set(String(raw).split(',').map(s=>s.trim()).filter(Boolean))];
+  if(!isObj(env))throw new TypeError('peersFromEnv env must be an object');
+  const pick=v=>typeof v==='string'&&v?v:null;
+  const raw=pick(env.MB_PEERS)||pick(env.MB_PEER)||'miumiu';
+  const peers=[...new Set(raw.split(',').map(s=>s.trim()).filter(Boolean))];
   if(!peers.length)throw new Error('MB_PEERS/MB_PEER is empty');
   peers.forEach(checkName);
   return peers;
 }
 function loadKeysMulti(dir,self,peers){
-  checkName(self);
+  requireDir(dir);checkName(self);
+  if(!Array.isArray(peers)||!peers.length)
+    throw new TypeError('peers must be a non-empty array');
+  peers=[...new Set(peers)];
   const map={};
   for(const peer of peers){
     checkName(peer);
@@ -84,20 +106,29 @@ function loadKeysMulti(dir,self,peers){
 }
 // Keys view bound to one peer, for encryptText/decryptText/read receipts.
 function keysForPeer(keys,peer){
-  if(keys&&keys.peers&&keys.peers[peer])return {...keys,peer:keys.peers[peer]};
+  // Malformed/reserved peer: return keys unchanged, never read the
+  // prototype chain (peer='__proto__' must not yield Object.prototype).
+  if(typeof peer!=='string'||RESERVED_NAMES.has(peer))return keys;
+  if(keys&&isObj(keys.peers)&&Object.prototype.hasOwnProperty.call(keys.peers,peer)&&keys.peers[peer])
+    return {...keys,peer:keys.peers[peer]};
   return keys;
 }
 // meta {id,ts}: signed inner binding to the outer envelope id and the
 // message creation time. Retries keep id+text (fresh envelope ts), so
 // receivers check mid===envelope id and mts freshness, not ts equality:
 // a replay under a new envelope id fails, a same-id replay hits dedup.
-function binding(meta){const o={};if(meta&&meta.id)o.mid=meta.id;if(meta&&meta.ts)o.mts=meta.ts;return o}
+function binding(meta){
+  const o={};if(!isObj(meta))return o;
+  for(const f of ['id','ts'])
+    if(meta[f]!==undefined&&typeof meta[f]!=='string')
+      throw new TypeError('meta.'+f+' must be a string');
+  if(meta.id)o.mid=meta.id;if(meta.ts)o.mts=meta.ts;return o}
 function checkBinding(payload,opts={}){
   // Throwing contract kept (batch G12): illegal maxAgeMs throws
   // invalid (0 disables, undefined = no age check, finite
   // positive passes); now non-finite falls back to Date.now()
   // so a NaN now cannot wave a stale/future mts through.
-  if(!opts||typeof opts!=='object')opts={};
+  if(!isObj(opts))opts={};
   if(opts.maxAgeMs!==undefined&&opts.maxAgeMs!==0&&
      !(Number.isFinite(opts.maxAgeMs)&&opts.maxAgeMs>0))
     throw new Error('payload inner maxAgeMs invalid');
@@ -126,7 +157,12 @@ function checkBinding(payload,opts={}){
 // after a successful decrypt; a decrypt failure simply never makes
 // the second call, leaving the state untouched.
 function peerBindingUpdate(current,payload,envelopeId,opts={}){
-  if(!payload||typeof payload.sig_b64!=='string'||!opts.senderEd) return current;
+  if(!isObj(opts))return current;
+  // Illegal maxAgeMs (checkBinding would throw): judgment surface
+  // leaves state unchanged rather than painting downgrade/ok.
+  if(opts.maxAgeMs!==undefined&&opts.maxAgeMs!==0&&
+     !(Number.isFinite(opts.maxAgeMs)&&opts.maxAgeMs>0))return current;
+  if(!isObj(payload)||typeof payload.sig_b64!=='string'||!opts.senderEd) return current;
   try{strictB64(payload.sig_b64,'sig_b64')}catch(e){return current}
   const {sig_b64,...unsigned}=payload;
   let verified=false;
@@ -136,7 +172,7 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
   const hasMid=payload.mid!==undefined,hasMts=payload.mts!==undefined;
   if(hasMid&&payload.mid!==envelopeId) return false;
   if(hasMts){
-    const ts=Date.parse(payload.mts),now=opts.now||Date.now();
+    const ts=Date.parse(payload.mts),now=Number.isFinite(opts.now)?opts.now:Date.now();
     if(!Number.isFinite(ts)||ts-now>2*60*1000) return false;
     if(opts.maxAgeMs>0&&now-ts>opts.maxAgeMs) return false;
   }
@@ -144,13 +180,16 @@ function peerBindingUpdate(current,payload,envelopeId,opts={}){
   return opts.decrypted?true:current;
 }
 function encryptText(text,keys,from,to,meta){
+  if(typeof text!=='string')throw new TypeError('text must be a string');
+  requireKeys(keys,['peer.x25519','selfEd']);checkName(from);checkName(to);
+  const bind=binding(meta);
   const eph=c.generateKeyPairSync('x25519');
   const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(keys.peer.x25519)});
   const key=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1',32));
   const nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',key,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
-  const out={v:1,alg:ALG,from,to,...binding(meta),ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
+  const out={v:1,alg:ALG,from,to,...bind,ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
@@ -160,9 +199,11 @@ function parsePayload(text){
   if(text.length>MAX_WIRE) throw new Error('payload too large');
   const i=text.indexOf('payload='); if(i<0) throw new Error('plaintext rejected: encrypted payload required');
   let payload; try{payload=JSON.parse(text.slice(i+8).trim())}catch(e){throw new Error('invalid payload JSON')}
-  if(!payload||payload.v!==1) throw new Error('unsupported payload version');
+  if(!isObj(payload)||payload.v!==1) throw new Error('unsupported payload version');
+  if(payload.wraps!==undefined&&!isObj(payload.wraps))throw new Error('payload wraps invalid');
   for(const f of ['from','nonce_b64','ciphertext_b64','tag_b64','sig_b64'])
     if(typeof payload[f]!=='string'||(f!=='ciphertext_b64'&&!payload[f])) throw new Error('payload missing '+f);
+  checkName(payload.from);
   for(const f of ['nonce_b64','ciphertext_b64','tag_b64','sig_b64'])
     strictB64(payload[f],f);
   if(Buffer.from(payload.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
@@ -171,6 +212,8 @@ function parsePayload(text){
   return payload;
 }
 function decryptText(text,keys,opts={}){
+  if(!isObj(opts))opts={}; // same fallback as checkBinding
+  requireKeys(keys,['peer.ed25519','selfX']);
   const payload=parsePayload(text);
   if(typeof payload.ephemeral_public_pem!=='string') throw new Error('payload missing ephemeral_public_pem');
   // Signed inner from/to must match the expected peer/self: the outer
@@ -192,6 +235,10 @@ module.exports={ALG,loadKeys,loadKeysMulti,loadPeerPublic,loadOwnerPublic,loadPr
 // (peer + owner) with ephemeral X25519 + HKDF-SHA256. Owner joins with own
 // keypair, decrypts read-only by default, can also sign/send as a member.
 function wrapKey(msgKey,recipientX25519Pem){
+  if(!Buffer.isBuffer(msgKey)||msgKey.length!==32)
+    throw new TypeError('msgKey must be a 32-byte Buffer');
+  if(typeof recipientX25519Pem!=='string'||!recipientX25519Pem)
+    throw new TypeError('recipient public key must be a non-empty string');
   const eph=c.generateKeyPairSync('x25519');
   const shared=c.diffieHellman({privateKey:eph.privateKey,publicKey:c.createPublicKey(recipientX25519Pem)});
   const kek=Buffer.from(c.hkdfSync('sha256',shared,Buffer.alloc(0),'muse-bridge-v1-wrap',32));
@@ -201,7 +248,9 @@ function wrapKey(msgKey,recipientX25519Pem){
   return {ephemeral_public_pem:eph.publicKey.export({type:'spki',format:'pem'}),nonce_b64:nonce.toString('base64'),wrapped_key_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64')};
 }
 function unwrapKey(w,selfX25519Pem){
-  if(!w||typeof w!=='object'||typeof w.ephemeral_public_pem!=='string')
+  if(typeof selfX25519Pem!=='string'||!selfX25519Pem)
+    throw new TypeError('self private key must be a non-empty string');
+  if(!isObj(w)||typeof w.ephemeral_public_pem!=='string')
     throw new Error('invalid key wrap');
   for(const f of ['nonce_b64','wrapped_key_b64','tag_b64']) strictB64(w[f],f);
   if(Buffer.from(w.nonce_b64,'base64').length!==12) throw new Error('invalid nonce length');
@@ -213,15 +262,29 @@ function unwrapKey(w,selfX25519Pem){
   return Buffer.concat([dec.update(Buffer.from(w.wrapped_key_b64,'base64')),dec.final()]);
 }
 function encryptForRecipients(text,keys,from,recipients,meta){ // recipients: {name:x25519Pem}
+  if(typeof text!=='string')throw new TypeError('text must be a string');
+  requireKeys(keys,['selfEd']);checkName(from);
+  if(!isObj(recipients)||!Object.keys(recipients).length)
+    throw new TypeError('recipients must be a non-empty object');
+  for(const [name,pem] of Object.entries(recipients)){
+    checkName(name);
+    if(typeof pem!=='string'||!pem)
+      throw new TypeError('recipient public key must be a non-empty string');
+  }
+  const bind=binding(meta);
   const msgKey=c.randomBytes(32),nonce=c.randomBytes(12);
   const enc=c.createCipheriv('aes-256-gcm',msgKey,nonce);
   const ct=Buffer.concat([enc.update(text),enc.final()]);
   const wraps={}; for(const [name,pem] of Object.entries(recipients)) wraps[name]=wrapKey(msgKey,pem);
-  const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,...binding(meta),nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
+  const out={v:1,alg:'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',from,...bind,nonce_b64:nonce.toString('base64'),ciphertext_b64:ct.toString('base64'),tag_b64:enc.getAuthTag().toString('base64'),wraps};
   out.sig_b64=c.sign(null,Buffer.from(JSON.stringify(out)),keys.selfEd).toString('base64');
   return 'payload='+JSON.stringify(out);
 }
 function decryptAsRecipient(text,keys,selfName,senderEd25519Pem,opts={}){
+  if(!isObj(opts))opts={};
+  requireKeys(keys,['selfX']);
+  if(typeof senderEd25519Pem!=='string'||!senderEd25519Pem)
+    throw new TypeError('sender public key must be a non-empty string');
   checkName(selfName);
   const payload=parsePayload(text);
   if(opts.expectFrom&&payload.from!==opts.expectFrom) throw new Error('payload from mismatch');

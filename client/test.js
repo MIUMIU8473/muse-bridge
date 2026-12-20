@@ -2,7 +2,7 @@
 // No test framework: Node built-in assert only. Exits non-zero on any failure.
 const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const { loadKeys, loadOwnerPublic, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate } = require('./crypto');
+const { loadKeys, loadOwnerPublic, encryptText, decryptText, encryptForRecipients, decryptAsRecipient, peerBindingUpdate, checkName, loadPrivate, loadPeerPublic, peersFromEnv, loadKeysMulti, keysForPeer, wrapKey, unwrapKey, parsePayload: parseCryptoPayload } = require('./crypto');
 const { Dedup, ackFor, sendWithRetry } = require('./reliability');
 const { validateEnvelope, ackTsFresh } = require('./envelope');
 const { keysDirFromEnv, inboxFromEnv, isLegacyDir } = require('./paths');
@@ -737,6 +737,57 @@ test('paths direct-call guards (G15)', () => {
     os.homedir = realHomedir;
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
+  for (const bad of [42, null, '__proto__', 'constructor', 'prototype', '../a'])
+    assert.throws(() => checkName(bad), /invalid member name/);
+  assert.equal(keysForPeer(ka, '__proto__'), ka);
+  assert.equal(keysForPeer(ka, 42), ka);
+  assert.throws(() => loadPrivate('', 'a', 'x25519'), TypeError);
+  assert.throws(() => loadPrivate(dir, '../a', 'x25519'), /invalid member name/);
+  assert.throws(() => loadPrivate(dir, 'a', 'rsa'), TypeError);
+  assert.throws(() => loadPeerPublic(42, 'b'), TypeError);
+  assert.throws(() => loadOwnerPublic(''), TypeError);
+  assert.throws(() => peersFromEnv(null), TypeError);
+  assert.deepEqual(peersFromEnv({ MB_PEERS: 42, MB_PEER: 'b' }), ['b']);
+  assert.throws(() => loadKeysMulti(dir, 'a', 'ab'), TypeError);
+  assert.throws(() => loadKeysMulti(dir, 'a', []), TypeError);
+  assert.deepEqual(Object.keys(loadKeysMulti(dir, 'a', ['b', 'b']).peers), ['b']);
+  assert.throws(() => encryptText(42, ka, 'a', 'b'), TypeError);
+  assert.throws(() => encryptText('x', null, 'a', 'b'), TypeError);
+  assert.throws(() => encryptText('x', { peer: {}, selfEd: ka.selfEd }, 'a', 'b'), TypeError);
+  assert.throws(() => encryptText('x', ka, '__proto__', 'b'), /invalid member name/);
+  assert.throws(() => encryptText('x', ka, 'a', 'b', { id: 42 }), TypeError);
+  assert.equal(decryptText(encryptText('x', ka, 'a', 'b', []), kb, null), 'x',
+    'meta array = no binding; decrypt opts non-object = default');
+  assert.throws(() => decryptText('payload={}', null), TypeError);
+  assert.throws(() => encryptForRecipients('x', ka, 'a', {}), TypeError);
+  assert.throws(() => encryptForRecipients('x', ka, 'a', []), TypeError);
+  assert.throws(() => encryptForRecipients('x', ka, 'a', { ['__proto__']: pub.b.x25519 }),
+    /invalid member name/);
+  assert.throws(() => encryptForRecipients('x', ka, 'a', { b: 42 }), TypeError);
+  assert.throws(() => wrapKey(Buffer.alloc(16), pub.b.x25519), TypeError);
+  assert.throws(() => wrapKey(c.randomBytes(32), 42), TypeError);
+  assert.throws(() => unwrapKey([], kb.selfX), /invalid key wrap/);
+  assert.throws(() => unwrapKey({}, 42), TypeError);
+  assert.equal(peerBindingUpdate(null, null, 'id', null), null);
+  assert.equal(peerBindingUpdate(true, {}, 'id', { senderEd: pub.a.ed25519, maxAgeMs: -1 }), true,
+    'illegal maxAgeMs leaves judgment state unchanged');
+  const wire = encryptText('x', ka, 'a', 'b');
+  const payload = parsePayload(wire);
+  assert.throws(() => parseCryptoPayload(rewire({ ...payload, from: '__proto__' })),
+    /invalid member name/);
+  assert.throws(() => parseCryptoPayload(rewire({ ...payload, wraps: [] })),
+    /wraps invalid/);
+  // pub.from mismatch reports the field, never echoes the value.
+  const pubFile = path.join(dir, 'b-public-keys.json');
+  const orig = fs.readFileSync(pubFile, 'utf8');
+  fs.writeFileSync(pubFile, JSON.stringify({ from: 'pasted-secret', ...pub.b }));
+  try {
+    assert.throws(() => loadPeerPublic(dir, 'b'),
+      (e) => /from mismatch/.test(String(e)) && !String(e).includes('pasted-secret'));
+  } finally { fs.writeFileSync(pubFile, orig); }
 });
 
 (async () => {
