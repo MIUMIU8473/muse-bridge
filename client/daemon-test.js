@@ -5,10 +5,11 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const assert = require('assert');
-const { socketPathFromEnv, request, daemonRunning,
+const { socketPathFromEnv, request, daemonRunning, autostart,
   supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, rotateLogFile,
-  parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES, createSendGate,
+  parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES,
+  IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
   createPresenceLedger,
   releaseSupervisorLock } = require('./daemon');
 
@@ -429,6 +430,23 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(big.includes('request too large'), big.slice(0, 120));
       assert.strictEqual(pingAfter.ok, true);
       assert.strictEqual(qAfter, qBefore + 1, twice.slice(0, 200));
+    });
+    // IPC shape guard + catch-all (G30): malformed req gets a fixed
+    // error; a handler throw replies fixed wording + error class,
+    // never e.message (which here would echo the peer value).
+    const malformed = [];
+    for (const line of ['null', '[]', '"ping"', '{"cmd":42}',
+        '{"cmd":""}'])
+      malformed.push(await rawExchange([line + '\n']));
+    const catchAll = await request(env.MB_DAEMON_SOCKET,
+      { cmd: 'visibility', peer: 'pasted-secret-peer',
+        ownerVisible: true }, 5000);
+    check('IPC malformed req fixed error, catch-all no echo (G30)', () => {
+      for (const out of malformed)
+        assert.ok(out.includes('"error":"bad request"'), out);
+      assert.strictEqual(catchAll.ok, false);
+      assert.strictEqual(catchAll.error, 'internal error (Error)');
+      assert.ok(!JSON.stringify(catchAll).includes('pasted-secret'));
     });
     const vis = await request(env.MB_DAEMON_SOCKET,
       { cmd: 'visibility', peer: 'miumiu', ownerVisible: true }, 15000);
@@ -1434,5 +1452,37 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(restartDelayMs(2,
       { ...cfg, backoffMs: 0 }), 0); // documented zero kept
   });
+  // request/autostart/daemonRunning guards (G30): malformed input
+  // rejects/throws fixed wording without echo; daemonRunning
+  // keeps reading every failure as false; nothing spawns.
+  {
+    const noEchoReject = async (p, secret) => {
+      await assert.rejects(p, (e) => e instanceof TypeError &&
+        !e.message.includes(secret));
+    };
+    for (const bad of ['', 42, null, undefined, {}])
+      await noEchoReject(request(bad, { cmd: 'ping' }), '42');
+    for (const badObj of [null, undefined, 42, 'ping', [], {},
+        { cmd: '' }, { cmd: 42 }, { cmd: null }])
+      await noEchoReject(request('/tmp/x.sock', badObj), 'ping');
+    const circular = { cmd: 'ping' }; circular.self = circular;
+    await noEchoReject(request('/tmp/x.sock', circular), 'ping');
+    await noEchoReject(
+      request('/tmp/x.sock', { cmd: 'ping', n: 1n }), 'ping');
+    // Malformed/huge timeoutMs: no sync throw, no timer overflow;
+    // the connect error to a missing socket settles it fast.
+    assert.strictEqual(IPC_REQUEST_TIMEOUT_MAX_MS, 120000);
+    for (const badT of [NaN, Infinity, -1, 0, 'x', null, 1e15])
+      await assert.rejects(
+        request('/tmp/mb-g30-missing.sock', { cmd: 'ping' }, badT));
+    for (const bad of ['', 42, null, undefined, {}])
+      assert.strictEqual(await daemonRunning(bad), false);
+    await noEchoReject(autostart(42, {}), '42');
+    await noEchoReject(autostart('', {}), 'pasted-secret');
+    await noEchoReject(autostart('/tmp/x.sock', null), 'pasted-secret');
+    await noEchoReject(autostart('/tmp/x.sock', []), 'pasted-secret');
+    passed++;
+    console.log('ok - request/autostart/daemonRunning guards (G30)');
+  }
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

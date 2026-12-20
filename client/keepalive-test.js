@@ -3,8 +3,8 @@
 // split health with wall+monotonic clocks.
 const assert = require('assert');
 const { supervisorConfigFromEnv, restartDelayMs, isDegraded,
-  degradedReasonFor, brokerReconnectDelayMs, HealthTracker,
-  StableHealthGate, watchdogDecision,
+  degradedReasonFor, brokerReconnectDelayMs, brokerConfigFromEnv,
+  HealthTracker, StableHealthGate, watchdogDecision,
   ipcWatchdogDecision } = require('./keepalive');
 
 let n = 0;
@@ -255,6 +255,109 @@ check('direct construction guards: HealthTracker/brokerReconnect (G3)', () => {
   assert.strictEqual(gMono.observe(healthy), true); // default mono, 0ms gate
   const gNaN = new StableHealthGate(0, () => NaN);
   assert.strictEqual(gNaN.observe(healthy), true); // NaN mono falls back
+});
+
+check('judgment guards: degraded/watchdog/config malformed (G30)', () => {
+  const cfg = supervisorConfigFromEnv({});
+  // isDegraded/degradedReasonFor: malformed count/cfg never throw,
+  // never coerce; threshold 0 (env min 0) stays meaningful.
+  for (const bad of [null, undefined, 42, 'x', []])
+    assert.strictEqual(isDegraded(9, bad), true, String(bad)); // default 5
+  assert.strictEqual(isDegraded(4, null), false);
+  for (const badN of [NaN, -1, 5.5, '9', null, undefined, Infinity])
+    assert.strictEqual(isDegraded(badN, cfg), false, String(badN));
+  assert.strictEqual(isDegraded(9, { degradedThreshold: 'x' }), true);
+  assert.strictEqual(isDegraded(0, { degradedThreshold: 0 }), true);
+  assert.strictEqual(degradedReasonFor(9, null, null).includes('undefined'),
+    false);
+  for (const badExit of [42, 'SIGKILL', [], {}, { signal: 42 },
+      { signal: { toString: () => 'pasted-secret' } },
+      { code: 'x' }, { code: 1.5 }]) {
+    const r = degradedReasonFor(9, badExit, cfg);
+    assert.ok(r && !r.includes('undefined') &&
+      !r.includes('pasted-secret'), r);
+  }
+  assert.match(degradedReasonFor(9, { code: 137 }, cfg), /code 137/);
+  assert.strictEqual(degradedReasonFor('9', null, cfg), null);
+  // watchdog/ipcWatchdog: malformed cfg/clock/health never fire.
+  const down = { brokerConnected: false, subscribed: false,
+    disconnectedSince: new Date(0).toISOString(),
+    lastReconnectAttemptAt: null, lastSubscribeRetryAt: null };
+  for (const badCfg of [null, undefined, 42, 'x', [], {},
+      { watchdogMs: '90000' }, { watchdogMs: NaN },
+      { watchdogMs: -1 }, { watchdogMs: 0 }]) {
+    assert.strictEqual(watchdogDecision(down, 1e9, badCfg).fire, false);
+    assert.strictEqual(ipcWatchdogDecision(0, 1e9, badCfg).fire, false);
+  }
+  for (const badNow of [NaN, Infinity, 'x', null, undefined]) {
+    assert.strictEqual(watchdogDecision(down, badNow, cfg).fire, false);
+    assert.strictEqual(ipcWatchdogDecision(0, badNow, cfg).fire, false);
+  }
+  for (const badHealth of [null, 42, 'x', []])
+    assert.strictEqual(watchdogDecision(badHealth, 1e9, cfg).fire, false);
+  for (const badSince of [null, undefined, NaN, 'x', {}])
+    assert.strictEqual(
+      ipcWatchdogDecision(badSince, 1e9, cfg).fire, false);
+  // Malformed stale bound falls back to the 60 s default: attempts
+  // advancing 30 s ago still suppress the fire.
+  const advancing = { ...down,
+    lastReconnectAttemptAt: new Date(100000 - 30000).toISOString() };
+  assert.strictEqual(watchdogDecision(advancing, 100000,
+    { watchdogMs: 90000, watchdogAttemptStaleMs: 'x' }).fire, false);
+  // configFromEnv/brokerReconnect malformed env/opts -> defaults.
+  for (const badEnv of [null, undefined, 42, 'x', []]) {
+    assert.strictEqual(supervisorConfigFromEnv(badEnv).watchdogMs, 90000);
+    assert.deepStrictEqual(brokerConfigFromEnv(badEnv), { unitMs: 1000 });
+  }
+  for (const badOpts of [null, 42, 'x', []]) {
+    const d = brokerReconnectDelayMs(1, badOpts);
+    assert.ok(Number.isFinite(d) && d >= 800 && d <= 1200, d);
+  }
+  // HealthTracker/StableHealthGate construction + onDisconnected
+  // malformed err -> 'unknown', never the raw value.
+  assert.strictEqual(new HealthTracker([]).snapshot().endpoint, 'resident');
+  for (const badErr of [42, 'pasted-secret', {}, [],
+      { code: 'pasted-secret', name: 'pasted-secret' }]) {
+    const h = new HealthTracker({});
+    h.onBrokerConnected(); h.onDisconnected(badErr);
+    assert.strictEqual(h.snapshot().lastError, 'unknown');
+  }
+  const gate = new StableHealthGate(0, () => 0);
+  for (const badHealth of [null, undefined, 42, 'x', {}])
+    assert.strictEqual(gate.observe(badHealth), false);
+  // Hostile getters / throwing clocks & rng: fall back, no throw.
+  const boom = { get degradedThreshold() { throw new Error('x'); } };
+  assert.strictEqual(isDegraded(9, boom), true);
+  assert.ok(degradedReasonFor(9,
+    { get signal() { throw new Error('x'); } }, cfg));
+  const boomHealth = { get brokerConnected() { throw new Error('x'); } };
+  assert.strictEqual(watchdogDecision(boomHealth, 1e9, cfg).fire, false);
+  assert.strictEqual(gate.observe(boomHealth), false);
+  const boomEnv = { get MB_SUPERVISOR_WATCHDOG_MS() {
+    throw new Error('x'); } };
+  assert.strictEqual(supervisorConfigFromEnv(boomEnv).watchdogMs, 90000);
+  const boomBrokerEnv = { get MB_BROKER_RECONNECT_UNIT_MS() {
+    throw new Error('x'); } };
+  assert.deepStrictEqual(brokerConfigFromEnv(boomBrokerEnv),
+    { unitMs: 1000 });
+  assert.strictEqual(brokerReconnectDelayMs(1,
+    { jitter: false, get unitMs() { throw new Error('x'); } }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1,
+    { rng: () => { throw new Error('x'); } }), 1000);
+  const hBoom = new HealthTracker({
+    get now() { throw new Error('x'); },
+    mono: () => { throw new Error('x'); },
+    endpoint: 42 });
+  assert.ok(hBoom.snapshot().disconnectedSince);
+  const hRange = new HealthTracker({ now: () => 1e20, mono: () => 0 });
+  assert.ok(hRange.snapshot().disconnectedSince);
+  const hErr = new HealthTracker({});
+  hErr.onBrokerConnected();
+  hErr.onDisconnected({ get code() { throw new Error('x'); } });
+  assert.strictEqual(hErr.snapshot().lastError, 'unknown');
+  assert.strictEqual(new StableHealthGate(0,
+    () => { throw new Error('x'); })
+    .observe({ brokerConnected: true, subscribed: true }), true);
 });
 
 console.log(`keepalive-test: ${n} passed`);

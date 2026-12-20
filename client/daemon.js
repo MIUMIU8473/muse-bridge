@@ -238,14 +238,42 @@ function createSendGate(maxPending, maxBytes) {
 }
 
 // One newline-JSON request/response round trip to the daemon.
+// Direct-call guards (batch G30): malformed socketPath/obj reject
+// with fixed wording (never echo the value — it may be a pasted
+// secret, and net.connect(42) would silently dial a TCP port);
+// an unserializable obj rejects instead of throwing inside the
+// connect handler; a malformed timeoutMs falls back to the 90 s
+// default and a huge one clamps (setTimeout overflow would fire
+// at 1 ms). daemonRunning keeps reading every failure as false.
+const IPC_REQUEST_TIMEOUT_MAX_MS = 120000;
 function request(socketPath, obj, timeoutMs = 90000) {
+  if (!isNonEmptyStr(socketPath))
+    return Promise.reject(
+      new TypeError('socketPath must be a non-empty string'));
+  let cmd;
+  try {
+    cmd = obj && typeof obj === 'object' && !Array.isArray(obj)
+      ? obj.cmd : undefined;
+  } catch (e) { cmd = undefined; } // hostile getter: fixed wording
+  if (!isNonEmptyStr(cmd))
+    return Promise.reject(new TypeError(
+      'request obj must be an object with a non-empty string cmd'));
+  let line;
+  try {
+    line = JSON.stringify(obj);
+  } catch (e) {
+    return Promise.reject(
+      new TypeError('request obj must be JSON-serializable'));
+  }
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(timeoutMs, IPC_REQUEST_TIMEOUT_MAX_MS) : 90000;
   return new Promise((resolve, reject) => {
     const sock = net.connect(socketPath);
     let buf = '', bufBytes = 0;
     const timer = setTimeout(() => {
       sock.destroy(); reject(new Error('daemon request timeout'));
-    }, timeoutMs);
-    sock.on('connect', () => sock.write(JSON.stringify(obj) + '\n'));
+    }, timeout);
+    sock.on('connect', () => sock.write(line + '\n'));
     sock.on('data', (chunk) => {
       bufBytes += chunk.length;
       if (bufBytes > IPC_MAX_BYTES) {
@@ -785,6 +813,13 @@ function rotateLogFile(logPath, env = process.env) {
 }
 
 async function autostart(socketPath, env = process.env) {
+  // Action-surface guard (batch G30): malformed socketPath/env
+  // throw fixed wording before any spawn — path.dirname(42) and
+  // spawn(env:null) previously leaked raw Node wording / silently
+  // inherited the parent env.
+  if (!isNonEmptyStr(socketPath))
+    throw new TypeError('socketPath must be a non-empty string');
+  if (!isEnvObj(env)) throw new TypeError('env must be an object');
   if (await daemonRunning(socketPath)) return true;
   const logPath = path.join(path.dirname(socketPath), 'daemon.log');
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
@@ -1623,6 +1658,12 @@ function serve() {
       catch (e) { sock.end(JSON.stringify({ ok: false, error: 'bad json' }) + '\n'); return; }
       const reply = (obj) => { try { sock.end(JSON.stringify(obj) + '\n'); } catch (e) {} };
       try {
+        // IPC shape guard (batch G30): a non-object req / non-string
+        // cmd gets a fixed error, never a raw property-access throw
+        // echoed back by the catch-all below.
+        if (!req || typeof req !== 'object' || Array.isArray(req) ||
+            typeof req.cmd !== 'string' || !req.cmd)
+          return reply({ ok: false, error: 'bad request' });
         if (req.cmd === 'ping') return reply({ ok: true, connected, health: health.snapshot() });
         if (req.cmd === 'status') {
           // Refresh + roster sync before assembling status so
@@ -1690,7 +1731,20 @@ function serve() {
           try { return reply(await run); } finally { release(); }
         }
         return reply({ ok: false, error: 'unknown cmd' });
-      } catch (e) { return reply({ ok: false, error: e.message }); }
+      } catch (e) {
+        // Catch-all (batch G30): fixed wording + error class only.
+        // e.message can carry paths/values from deep in a handler.
+        // Name-only whitelist: a forged e.code matching the label
+        // pattern would otherwise echo straight back, and a hostile
+        // name getter must not throw inside the catch itself.
+        let label = 'unknown';
+        try {
+          if (e && typeof e.name === 'string' && e.name.length <= 64 &&
+              /^[A-Za-z]*Error$/.test(e.name)) label = e.name;
+        } catch (err) { label = 'unknown'; }
+        return reply({ ok: false,
+          error: 'internal error (' + label + ')' });
+      }
     });
     sock.on('error', () => {});
   });
@@ -1891,7 +1945,8 @@ if (require.main === module) {
   cli().catch((e) => { console.error('错误：' + e.message); process.exit(1); });
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
-  IPC_MAX_BYTES, createSendGate, createPresenceLedger, SUBACK_TIMEOUT_MS,
+  IPC_MAX_BYTES, IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
+  createPresenceLedger, SUBACK_TIMEOUT_MS,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
