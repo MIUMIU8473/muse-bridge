@@ -643,4 +643,40 @@ check('tracker direct construction: whole-group guard (G1)', () => {
   assert.deepStrictEqual(pair({ offlineMs: 60000 }), dflt);
 });
 
+check('G9: setAgent ttlMs clamp/default, tracker poison guard', () => {
+  const CAP = 24 * 60 * 60 * 1000;
+  const pubr = new PresencePublisher({ self: 'mua', room: 'muc-3', epoch: 5,
+    selfEd: priv });
+  // Over-cap via IPC clamps to 24h so peers accept our heartbeat.
+  pubr.setAgent('working', { ttlMs: CAP * 10 }, T0);
+  assert.strictEqual(pubr.agent.ttlMs, CAP);
+  assert.strictEqual(JSON.parse(pubr.payload(T0 + 1000)).ttlMs, CAP);
+  assert.doesNotThrow(() => parsePresence(pubr.payload(T0 + 2000), pub,
+    { room: 'muc-3', now: T0 + 2000 }));
+  // Non-finite / <=0 / non-numeric ttlMs takes the 5min default.
+  for (const bad of [NaN, Infinity, -Infinity, 0, -1, '60000', null]) {
+    pubr.setAgent('ready', { ttlMs: bad }, T0);
+    assert.strictEqual(pubr.agent.ttlMs, 5 * 60 * 1000, String(bad));
+  }
+  // opts null / now non-finite do not throw or pin expiresAt.
+  pubr.setAgent('ready', null, NaN);
+  assert.ok(Number.isFinite(pubr.agent.expiresAt));
+  // Tracker direct poison: NaN ts and invalid epoch rejected,
+  // huge ttlMs clamped, legit record afterwards still accepted.
+  const tr = new PresenceTracker({});
+  const base = { from: 'mua', bootId: 'b1', seq: 1, state: 'ready',
+    ts: iso(T0), epoch: 5, ttlMs: 60000 };
+  assert.ok(!tr.apply({ ...base, ts: 'not-a-date' }, T0));
+  assert.ok(!tr.apply({ ...base, epoch: -1 }, T0));
+  assert.ok(!tr.apply({ ...base, epoch: 1.5 }, T0));
+  assert.ok(!tr.apply({ ...base, epoch: Number.MAX_SAFE_INTEGER + 1 }, T0));
+  assert.ok(!tr.apply(null, T0));
+  assert.strictEqual(tr.evaluate('mua', T0).presence, 'unknown');
+  assert.ok(tr.apply({ ...base, ttlMs: CAP * 100 }, T0));
+  assert.strictEqual(tr.records.get('mua').ttlMs, CAP);
+  assert.ok(tr.apply({ ...base, seq: 2, ts: iso(T0 + 1000),
+    ttlMs: NaN }, T0 + 1000));
+  assert.strictEqual(tr.records.get('mua').ttlMs, 0);
+});
+
 console.log(`presence-test: ${n} passed`);
