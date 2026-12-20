@@ -25,7 +25,16 @@ const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
 // Explicit placeholder fails fast; unset keeps the default fallback.
 function resolveBroker(env = process.env, explicit) {
   if (!env || typeof env !== 'object') env = {};
-  const broker = explicit || env.MB_BROKER;
+  let broker = explicit;
+  if (!broker) {
+    // G32: a hostile env getter is a config error with fixed
+    // wording — never echo the original error, never silently
+    // fall back to the default broker.
+    try { broker = env.MB_BROKER; }
+    catch (e) {
+      throw new Error('MB_BROKER 不是合法字符串，请换成真实 broker 地址');
+    }
+  }
   if (!broker) return DEFAULT_BROKER;
   // A truthy non-string explicit/env value is a config error, not
   // a broker to hand to mqtt.connect (G25); never echo it.
@@ -46,7 +55,12 @@ function resolveBrokerOrExit(env = process.env, explicit) {
 // strings, so anything off-format reports as 'unknown' (fs codes like
 // ENOENT/EACCES pass the code whitelist and stay visible).
 function brokerErrLabel(e) {
-  const code = e && e.code, name = e && e.name;
+  // Per-field fallback (batch G32): a throwing code getter still
+  // lets a valid name through and vice versa; both bad reads as
+  // 'unknown'. Judgment surface never throws into a log call.
+  const field = (name) => { try { return e && e[name]; }
+    catch (err) { return undefined; } };
+  const code = field('code'), name = field('name');
   if (typeof code === 'string' && code.length <= 64 &&
       /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
   if (typeof name === 'string' && name.length <= 64 &&
@@ -65,8 +79,10 @@ function brokerErrLabel(e) {
 const FRAME_POS =
   /(?:\((.+:\d+:\d+)\)|^\s+at\s+(?:async\s+)?(\S+:\d+:\d+))\s*$/;
 function stackLabel(e) {
-  const frames = e && typeof e.stack === 'string'
-    ? e.stack.slice(0, 65536).split('\n').slice(0, 64).map((l) => {
+  let stack;
+  try { stack = e && e.stack; } catch (err) { stack = undefined; }
+  const frames = typeof stack === 'string'
+    ? stack.slice(0, 65536).split('\n').slice(0, 64).map((l) => {
         const m = FRAME_POS.exec(l);
         const pos = m && (m[1] || m[2]);
         if (!pos) return null;

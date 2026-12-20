@@ -131,4 +131,30 @@ console.log('ok - crash stack label only, frames kept, no echo');
     stackLabel(many));
 }
 console.log('ok - G25 broker guards: non-string/blank/padded/length/label caps');
-console.log('broker-test: 8 passed');
+{
+  // G32: hostile getters fall back per-field, never throw/echo.
+  const boom = (k) => ({ get [k]() { throw new Error('pasted-secret'); } });
+  assert.strictEqual(brokerErrLabel(
+    { get code() { throw new Error('x'); }, name: 'TypeError' }),
+    'TypeError');
+  assert.strictEqual(brokerErrLabel(
+    { code: 'ENOENT', get name() { throw new Error('x'); } }), 'ENOENT');
+  assert.strictEqual(brokerErrLabel(boom('code')), 'unknown');
+  assert.strictEqual(stackLabel(boom('stack')), 'unknown');
+  assert.strictEqual(stackLabel(
+    { get code() { throw new Error('x'); }, name: 'RangeError',
+      stack: 'RangeError: pasted-secret' }), 'RangeError');
+  assert.throws(() => resolveBroker(boom('MB_BROKER')),
+    (e) => /不是合法字符串/.test(e.message) &&
+      !e.message.includes('pasted-secret'));
+  // topicError/brokerError/isPlaceholder* judgment面补测锁定。
+  const { topicError, isPlaceholderTopic } = require('./topic');
+  for (const bad of [null, undefined, 42, {}, []]) {
+    assert.ok(topicError(bad));
+    assert.ok(brokerError(bad));
+    assert.strictEqual(isPlaceholderTopic(bad), false);
+    assert.strictEqual(isPlaceholderBroker(bad), false);
+  }
+}
+console.log('ok - G32 getter guards: label/stack/resolveBroker/topic');
+console.log('broker-test: 9 passed');

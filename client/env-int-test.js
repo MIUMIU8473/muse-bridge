@@ -216,4 +216,32 @@ t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
   assert.strictEqual(envBool({}, 'X', true), true);
 });
 
+t('G32 guards: env/name/toString/opts getter fallback', () => {
+  const boom = (k) => ({ get [k]() { throw new Error('pasted-secret'); } });
+  const errs = []; const orig = console.error;
+  console.error = (...a) => errs.push(a.join(' '));
+  try {
+    assert.strictEqual(envInt(boom('MB_G32_A'), 'MB_G32_A', 7), 7);
+    assert.strictEqual(envInt(
+      { MB_G32_B: { toString() { throw new Error('pasted-secret'); } } },
+      'MB_G32_B', 7), 7);
+    assert.strictEqual(envBool(boom('MB_G32_C'), 'MB_G32_C', true), true);
+    assert.strictEqual(envBool(
+      { MB_G32_D: { toString() { throw new Error('pasted-secret'); } } },
+      'MB_G32_D', false), false);
+  } finally { console.error = orig; }
+  // Warn names the field only; the raw/original error never echoes.
+  for (const f of ['MB_G32_A', 'MB_G32_B', 'MB_G32_C', 'MB_G32_D'])
+    assert.ok(errs.some(e => e.includes(f)), errs.join('\n'));
+  assert.ok(!errs.join('\n').includes('pasted-secret'), errs.join('\n'));
+  for (const badName of [42, null, undefined, '', {}, 'bad name', 'X\nY'])
+    assert.strictEqual(envInt({ X: '5' }, badName, 7), 7);
+  // Opts getter throwing falls back wholesale: envInt default,
+  // cliInt null (not default-opts parsing).
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, boom('min')), 7);
+  assert.strictEqual(cliInt('42', boom('min')), null);
+  for (const badName of [42, null, undefined, '', {}, 'bad name'])
+    assert.strictEqual(envBool({ X: '1' }, badName, false), false);
+});
+
 console.log(`env-int-test: ${pass} passed`);

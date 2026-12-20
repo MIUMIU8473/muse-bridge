@@ -6,9 +6,10 @@
 // the field only (raw value never logged). Unset means default, no warning.
 // Literal "0" keeps its documented per-field meaning.
 const warned = new Set();
-// Bounded warn-once memory (G25): keys embed the raw value, so an
-// unbounded set is a slow leak under config churn. Past the cap,
-// stop remembering (warnings may repeat) instead of growing.
+// Bounded warn-once memory (G25): keys are per-field only (G32,
+// raw values never spliced in), still capped so config churn
+// cannot grow the set without bound. Past the cap, stop
+// remembering (warnings may repeat) instead of growing.
 const WARNED_CAP = 1024;
 function rememberWarned(key) {
   if (warned.size < WARNED_CAP) warned.add(key);
@@ -18,9 +19,24 @@ function rememberWarned(key) {
 // min/max/clamp bounds are ignored back to defaults (max may be
 // Infinity by design for non-timer fields), and min>max is a
 // broken range that reads as defaults, never a silent trap.
+// G32: only a plain identifier is a usable field name; anything
+// else (non-string, empty, whitespace/control) reads as the
+// fallback, and never reaches a warn line.
+const validName = (name) =>
+  typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+// Warn once per field, naming the field only (G32): the raw
+// value is never spliced into the log line or the warn key.
+function warnOnce(key, line) {
+  if (warned.has(key)) return;
+  rememberWarned(key);
+  console.error(line);
+}
 function normOpts(opts) {
   if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return {};
-  const o = { ...opts };
+  let o;
+  // G32: a throwing opts getter is not default opts — callers
+  // fall back wholesale (envInt fallback / cliInt null).
+  try { o = { ...opts }; } catch (e) { return null; }
   const fin = (v) => typeof v === 'number' && Number.isFinite(v);
   if (o.min !== undefined && !fin(o.min)) delete o.min;
   if (o.max !== undefined && o.max !== Infinity && !fin(o.max))
@@ -33,26 +49,28 @@ function normOpts(opts) {
   return o;
 }
 function envInt(env, name, fallback, opts = {}) {
+  // G32: malformed name / hostile env getter / throwing
+  // toString all read as the fallback; warn names the field
+  // only, never the raw value.
+  if (!validName(name)) return fallback;
   opts = normOpts(opts);
+  if (opts === null) return fallback; // opts getter threw (G32)
   const min = opts.min ?? 0;
   // Timer fields must stay within setTimeout's 32-bit range or Node
   // overflows them to 1ms; non-timer fields pass max: Infinity.
   const max = opts.max ?? 2147483647;
-  const raw = env ? env[name] : undefined;
+  const warn = () => warnOnce('int:' + name,
+    `[env] ${name} 不是合法非负整数，回退默认 ${fallback}`);
+  let raw;
+  try { raw = env ? env[name] : undefined; }
+  catch (e) { warn(); return fallback; }
   if (raw === undefined || raw === '') return fallback; // unset
-  const warn = () => {
-    const key = name + '=' + String(raw);
-    if (warned.has(key)) return;
-    rememberWarned(key);
-    // Name the variable only, same口径 as envBool: the raw value
-    // never enters logs (it may be a pasted secret).
-    console.error(
-      `[env] ${name} 不是合法非负整数，回退默认 ${fallback}`);
-  };
+  let rawStr;
+  try { rawStr = String(raw); } catch (e) { warn(); return fallback; }
   // "00"/"007" are not the literal "0": disabling a safety window
   // requires the exact string, anything else fails closed.
-  if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) { warn(); return fallback; }
-  const n = Number(raw);
+  if (!/^(0|[1-9][0-9]*)$/.test(rawStr)) { warn(); return fallback; }
+  const n = Number(rawStr);
   // Clamp bounds (clampMin/clampMax): a legal positive integer
   // outside the bound is pulled to it, not rejected — config
   // typos must not crash the daemon or overflow a timer. Zero
@@ -61,7 +79,7 @@ function envInt(env, name, fallback, opts = {}) {
   // never clamped up. Negatives are not legal literals and fall
   // back above. Clamp check precedes the safe/max rejection so
   // absurd magnitudes clamp instead of falling back. Warn once
-  // per variable+raw, naming the variable and clamped value only.
+  // per variable, naming the variable and clamped value only.
   if (n === 0) {
     if (opts.allowZero) return 0;
     // Zero is never clamped up: a positive clampMin without
@@ -88,6 +106,7 @@ function envInt(env, name, fallback, opts = {}) {
 function cliInt(raw, opts = {}) {
   if (typeof raw !== 'string') return null;
   opts = normOpts(opts);
+  if (opts === null) return null; // opts getter threw (G32)
   const min = opts.min ?? 0, max = opts.max ?? 2147483647;
   if (!/^(0|[1-9][0-9]*)$/.test(String(raw))) return null;
   const n = Number(raw);
@@ -100,17 +119,21 @@ function envBool(env, name, defaultValue) {
   // Only ===true counts as default-on (G25): a truthy non-boolean
   // default must not leak out as the return value.
   defaultValue = defaultValue === true;
-  const raw = env ? env[name] : undefined;
+  // G32: malformed name / hostile env getter / throwing
+  // toString read as the default, same口径 as envInt.
+  if (!validName(name)) return defaultValue;
+  const warn = () => warnOnce('bool:' + name,
+    `[env] ${name} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
+  let raw;
+  try { raw = env ? env[name] : undefined; }
+  catch (e) { warn(); return defaultValue; }
   if (raw === undefined || raw === '') return defaultValue;
   if (raw === '1') return true;
   if (raw === '0') return false;
-  const key = name + '=' + String(raw);
-  if (!warned.has(key)) {
-    rememberWarned(key);
-    // Name the variable only: the raw value never enters logs
-    // (it may be a pasted secret, and the name is what to fix).
-    console.error(`[env] ${name} 不是 1/0，按默认 ${defaultValue ? '1(开)' : '0(关)'} 处理`);
-  }
+  // A throwing toString is just an illegal value: warn naming
+  // the field only, never splice the raw value (G32).
+  try { String(raw); } catch (e) { warn(); return defaultValue; }
+  warn();
   return defaultValue;
 }
 module.exports = { envInt, cliInt, envBool };
