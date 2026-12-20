@@ -1001,4 +1001,32 @@ check('G38 constants frozen; tracker opts reject array, getter defaults', () => 
   assert.deepStrictEqual([tr.suspectMs, tr.offlineMs], [20000, 40000]);
 });
 
+
+check('G45 strict booleans/reason caps/bootId/stamp/count/ms', () => {
+  assert.throws(() => normalizeSupervisor({ supervised: 'false' }));
+  assert.throws(() => normalizeHealth({ brokerConnected: 'false' }));
+  assert.strictEqual(normalizeHealth({}).brokerConnected, false);
+  assert.throws(() => normalizeSupervisor({ updatedAt: 123 }));
+  assert.throws(() => normalizeSupervisor(
+    { consecutiveRestarts: 1e21 }));
+  assert.strictEqual(normalizeHealth({ lastOutageMs: -5 }).lastOutageMs,
+    null);
+  const sup = normalizeSupervisor({ stopReason: 'x'.repeat(400) +
+    '\u0007', lastExit: { signal: 'SIG\u0007TERM' } });
+  assert.strictEqual(sup.stopReason.length, 300);
+  assert.strictEqual(sup.lastExit.signal, 'SIGTERM');
+  const text = signPresence({ from: 'mua', bootId: 'b1', seq: 1,
+    state: 'blocked', ts: iso(T0),
+    blockedReason: 'y'.repeat(20000) }, priv);
+  assert.ok(text.length < 16384);
+  assert.strictEqual(JSON.parse(text).blockedReason.length, 300);
+  assert.throws(() => signPresence({ from: 'mua',
+    bootId: 'b'.repeat(129), seq: 1, state: 'ready', ts: iso(T0) },
+    priv), /bootId/);
+  const tr = new PresenceTracker({});
+  assert.strictEqual(tr.apply({ from: 'mua',
+    bootId: 'b'.repeat(129), seq: 1, state: 'ready', ts: iso(T0) }),
+    false);
+});
+
 console.log(`presence-test: ${n} passed`);
