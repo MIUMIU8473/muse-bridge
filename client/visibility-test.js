@@ -414,4 +414,42 @@ check('G19 direct-call guards: privacy fail-closed, actions throw clear', () => 
   assert.strictEqual(v.unwrapInnerBody(null), null);
 });
 
+check('G36 visibility judgment getters fail closed, log swallowed', () => {
+  const boom = { get() { throw new Error('boom-secret'); } };
+  const on = { peers: { miumiu: { ownerVisible: true } } };
+  assert.strictEqual(v.ownerVisibleFor(on, 'miumiu',
+    Object.defineProperty({}, 'MB_OWNER_VISIBLE', boom)), false);
+  assert.strictEqual(v.ownerVisibleFor(
+    Object.defineProperty({}, 'peers', boom), 'miumiu', {}), false);
+  assert.strictEqual(v.ownerVisibleFor(
+    { peers: Object.defineProperty({}, 'miumiu', boom) }, 'miumiu', {}), false);
+  assert.strictEqual(v.ownerVisibleFor(
+    { peers: { miumiu: Object.defineProperty({}, 'ownerVisible', boom) } },
+    'miumiu', {}), false);
+  assert.strictEqual(v.ownerVisibleFor(on, 'miumiu', {}), true,
+    'legal state still on');
+  // env read exactly once.
+  let reads = 0;
+  const env = { get MB_OWNER_VISIBLE() { reads++; return reads === 1 ? '0' : '1'; } };
+  assert.strictEqual(v.ownerVisibleFor(on, 'miumiu', env), false);
+  assert.strictEqual(reads, 1);
+  // visibilityFileFromEnv getter = unset.
+  assert.ok(v.visibilityFileFromEnv(
+    Object.defineProperty({}, 'MB_VISIBILITY_FILE', boom))
+    .endsWith('visibility.json'));
+  // loadVisibilityState opts getters + throwing log: default-off,
+  // strict still throws fixed corrupt (not masked by log error).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-g36-'));
+  const file = path.join(dir, 'visibility.json');
+  fs.writeFileSync(file, '{corrupt');
+  assert.deepStrictEqual(v.loadVisibilityState(file,
+    Object.defineProperty({}, 'log', boom)), { peers: {} });
+  assert.deepStrictEqual(v.loadVisibilityState(file,
+    { log() { throw new Error('boom-log'); } }), { peers: {} });
+  assert.throws(() => v.loadVisibilityState(file,
+    { strict: true, log() { throw new Error('boom-log'); } }),
+    (e) => e.message === 'visibility state corrupt');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`visibility-test: ${n} passed`);

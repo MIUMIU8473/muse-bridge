@@ -29,6 +29,13 @@ const RESERVED_PEERS = new Set(['__proto__', 'constructor', 'prototype']);
 // deep property error. Arrays are not plain objects here — a peers
 // array would otherwise pass typeof checks and corrupt the switch.
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// G36: judgment surface reads each field once via safeRead; a
+// throwing getter reads as not-provided / fail-closed, original
+// error never echoed.
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
 function requireState(state, fn) {
   if (!isObj(state) || !isObj(state.peers))
     throw new TypeError(fn + ' state 必须是带 peers 对象的状态');
@@ -68,8 +75,9 @@ function visibilityFileFromEnv(env = process.env) {
   if (!isObj(env))
     throw new TypeError('visibilityFileFromEnv env 必须是对象');
   // Non-string truthy counts as unset, never coerced to a path.
-  const file = typeof env.MB_VISIBILITY_FILE === 'string' &&
-    env.MB_VISIBILITY_FILE;
+  // G36: throwing env getter counts as unset.
+  const rawR = safeRead(env, 'MB_VISIBILITY_FILE');
+  const file = rawR.ok && typeof rawR.value === 'string' && rawR.value;
   return file ||
     path.join(os.homedir(), '.muse-bridge', 'visibility.json');
 }
@@ -86,13 +94,25 @@ function _visDamageSignature(file, e) {
   let stamp = '';
   try { const s = fs.statSync(file); stamp = s.mtimeMs + ':' + s.size; }
   catch { /* stat failed too; error code alone still throttles */ }
-  return (e.code || e.name || 'corrupt') + '|' + stamp;
+  const codeR = e && typeof e === 'object' ? safeRead(e, 'code')
+    : { ok: false };
+  const nameR = e && typeof e === 'object' ? safeRead(e, 'name')
+    : { ok: false };
+  const tag = (codeR.ok && codeR.value) || (nameR.ok && nameR.value) ||
+    'corrupt';
+  return (typeof tag === 'string' ? tag : 'corrupt') + '|' + stamp;
 }
 function loadVisibilityState(file, opts = {}) {
   requireFile(file, 'loadVisibilityState');
   if (!isObj(opts)) opts = {};
-  const log = typeof opts.log === 'function' ? opts.log : console.error;
-  const strict = opts.strict === true;
+  const logR = safeRead(opts, 'log');
+  const strictR = safeRead(opts, 'strict');
+  const rawLog = logR.ok && typeof logR.value === 'function'
+    ? logR.value : console.error;
+  // G36: a throwing log call is swallowed; non-strict always
+  // returns default-off, strict still throws fixed corrupt.
+  const log = (msg) => { try { rawLog(msg); } catch {} };
+  const strict = strictR.ok && strictR.value === true;
   try {
     const d = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (isObj(d) && isObj(d.peers)) {
@@ -112,8 +132,13 @@ function loadVisibilityState(file, opts = {}) {
         '开关按默认关处理 (' + file + ')，请人工检查后修复或删除');
     }
   } catch (e) {
-    if (strict && e.code !== 'ENOENT') throw e;
-    if (e.code === 'ENOENT') _visCorruptLogged.delete(file);
+    const codeR = e && typeof e === 'object' ? safeRead(e, 'code')
+      : { ok: false, value: undefined };
+    const code = codeR.ok ? codeR.value : undefined;
+    // G36: strict throws fixed corrupt text, never raw parse error.
+    if (strict && code !== 'ENOENT')
+      throw new Error('visibility state corrupt');
+    if (code === 'ENOENT') _visCorruptLogged.delete(file);
     else {
       const sig = _visDamageSignature(file, e);
       if (_visCorruptLogged.get(file) !== sig) {
@@ -152,15 +177,25 @@ function saveVisibilityState(file, state) {
 }
 function ownerVisibleFor(state, peer, env = process.env) {
   // Judgment surface: malformed state/env fails closed, never throws.
+  // G36: env/state fields read once via safeRead; unreadable = false.
   if (!isObj(env)) return false;
-  const raw = env.MB_OWNER_VISIBLE;
+  const rawR = safeRead(env, 'MB_OWNER_VISIBLE');
+  if (!rawR.ok) return false;
+  const raw = rawR.value;
   if (raw === '1') return true;
   if (raw === '0') return false;
-  if (raw !== undefined && raw !== '') envBool(env, 'MB_OWNER_VISIBLE', false); // warns, falls back to state
-  const rec = isObj(state) && isObj(state.peers) && state.peers[peer];
+  // Warn via envBool on a plain snapshot: original env read once.
+  if (raw !== undefined && raw !== '')
+    envBool({ MB_OWNER_VISIBLE: raw }, 'MB_OWNER_VISIBLE', false);
+  if (!isObj(state)) return false;
+  const peersR = safeRead(state, 'peers');
+  if (!peersR.ok || !isObj(peersR.value)) return false;
+  const recR = safeRead(peersR.value, peer);
+  if (!recR.ok || !isObj(recR.value)) return false;
+  const ovR = safeRead(recR.value, 'ownerVisible');
   // Strict boolean only: a hand-edited "false"/"0"/1 must never turn
   // owner visibility ON by truthiness (privacy fail-open).
-  return !!(rec && rec.ownerVisible === true);
+  return ovR.ok && ovR.value === true;
 }
 // Plain-language status for `daemon.js visibility status`: an empty
 // peers object means every peer is at the default (off), never {}.
