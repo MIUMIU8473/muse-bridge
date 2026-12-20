@@ -406,6 +406,45 @@ test('ciphertext strictB64: non-canonical encodings refused, no echo', () => {
   assert.equal(parsePayload('payload=' + JSON.stringify(payload)).from, 'a');
 });
 
+test('direct-call guards (G17)', () => {
+  for (const bad of [null, 'x', 42, []])
+    assert.throws(() => new GroupKeyRing('room1', bad), TypeError);
+  assert.equal(new GroupKeyRing('room1', { keepEpochs: 999 }).keepEpochs, 16);
+  assert.throws(() => new GroupKeyRing('room1', { keepEpochs: 1.5 }),
+    /positive integer/);
+  assert.throws(() => new GroupKeyRing('room1', { keepEpochs: NaN }),
+    /positive integer/);
+  const ring = new GroupKeyRing('room1');
+  ring.install(1, Buffer.alloc(32, 1), ['a'], NaN);
+  assert.ok(Number.isFinite(ring.lastRotatedAt), 'install now NaN -> now');
+  for (const bad of [null, 'x', []])
+    assert.throws(() => ring.needsRotation(bad), TypeError);
+  // NaN bounds fall back to defaults (age trigger still fires);
+  // 0 keeps disable meaning; non-finite now reads as now.
+  ring.lastRotatedAt = Date.now() - 8 * 24 * 3600 * 1000;
+  assert.equal(ring.needsRotation({ maxAgeMs: NaN, maxMessages: NaN }), true);
+  assert.equal(ring.needsRotation(
+    { maxAgeMs: 0, maxMessages: 0, now: NaN }), false);
+  for (const fn of [rotateGroupKey, applyGroupKey,
+      encryptGroupMessage, decryptGroupMessage]) {
+    assert.throws(() => fn(null, 'x', {}), TypeError);
+    assert.throws(() => fn({}, 'x', {}), TypeError);
+    assert.throws(() => fn(ring, 'x', null), TypeError);
+  }
+  assert.throws(() => encryptGroupMessage(ring, 42,
+    { from: 'a', selfEd: members.a.edPriv }), TypeError);
+  // rotate with non-finite now: no deep RangeError, payload ts sane.
+  const r2 = new GroupKeyRing('room1');
+  const dist = rotateGroupKey(r2, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+    reason: 'init', now: NaN });
+  assert.ok(Number.isFinite(r2.lastRotatedAt));
+  const rb = new GroupKeyRing('room1');
+  applyGroupKey(rb, dist, { selfName: 'b', selfX: members.b.xPriv,
+    senderEd: members.a.edPub, expectFrom: 'a', now: Infinity });
+  assert.ok(Number.isFinite(rb.lastRotatedAt));
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
