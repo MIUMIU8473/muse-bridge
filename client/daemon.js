@@ -180,10 +180,22 @@ function createPresenceLedger(opts = {}) {
   };
 }
 
-function createSendGate(maxPending = 100, maxBytes = 16 * 1024 * 1024) {
+function createSendGate(maxPending, maxBytes) {
+  // Direct-construction guards (批G8): NaN/Infinity bounds would make
+  // both comparisons forever false (unbounded gate), and a NaN/negative
+  // tryEnter(n) would poison or credit the byte account. Non-positive-
+  // integer bounds fall back to defaults; huge finite bounds clamp.
+  maxPending = (Number.isInteger(maxPending) && maxPending > 0)
+    ? Math.min(maxPending, 10000) : 100;
+  maxBytes = (Number.isInteger(maxBytes) && maxBytes > 0)
+    ? Math.min(maxBytes, 256 * 1024 * 1024) : 16 * 1024 * 1024;
   let pending = 0, bytes = 0;
   return {
     tryEnter(n) {
+      // n must be a non-negative integer (0 = empty body, kept);
+      // anything else is refused via the normal full channel and
+      // records nothing.
+      if (!Number.isInteger(n) || n < 0) return null;
       if (pending >= maxPending || bytes + n > maxBytes) return null;
       pending += 1; bytes += n;
       let released = false;
