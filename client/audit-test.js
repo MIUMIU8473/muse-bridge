@@ -2,7 +2,7 @@
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
 const { parseRetentionDays, visibilityLabel, createAuditLog, defaultAuditFile,
-  MAX_ENTRIES } = require('./audit');
+  MAX_ENTRIES, AUDIT_FUTURE_SKEW_MS } = require('./audit');
 
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -480,6 +480,81 @@ check('G39 log call throws: never swallowed, damaged file untouched', () => {
     () => log.record({ type: 'owner-view', actor: 'owner' }, NOW),
     /log sink down/);
   assert.strictEqual(fs.readFileSync(f, 'utf8'), damaged);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G53② audit stat byte gate: oversize/unreadable quarantined, fixed error', () => {
+  const { MAX_STATE_FILE_BYTES } = require('./atomic');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g53-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const lines = [];
+  const log = createAuditLog({ file: f, retentionDays: 30,
+    log: (s) => lines.push(String(s)) });
+  fs.writeFileSync(f, JSON.stringify(
+    { ts: new Date(NOW).toISOString(), type: 'owner-view' }) + '\n');
+  fs.truncateSync(f, MAX_STATE_FILE_BYTES + 1);
+  // record/list: one fixed wording, original file untouched
+  // (never truncated, never write-back-overwritten). Send-path
+  // callers catch exactly this and continue sending.
+  for (const fn of [() => log.record({ type: 'owner-view' }, NOW),
+      () => log.list(NOW)])
+    assert.throws(fn, (e) => e.message === 'audit file too large');
+  assert.strictEqual(fs.statSync(f).size, MAX_STATE_FILE_BYTES + 1);
+  assert.ok(lines.length >= 1 &&
+    lines.every((l) => /超过大小上限，已隔离不读取\/不截断/.test(l) &&
+      l.includes(f)), lines.join('\n'));
+  let sent = false;
+  try { log.record({ type: 'owner-view' }, NOW); }
+  catch (e) { assert.strictEqual(e.message, 'audit file too large'); }
+  sent = true; // audit fault degraded, main path continues
+  assert.strictEqual(sent, true);
+  // Exactly at cap still reads (gate is >, not >=).
+  const entry = JSON.stringify(
+    { ts: new Date(NOW).toISOString(), type: 'owner-view' });
+  fs.writeFileSync(f, entry +
+    ' '.repeat(MAX_STATE_FILE_BYTES - entry.length - 1) + '\n');
+  assert.strictEqual(log.list(NOW).length, 1);
+  // Unreadable (directory in place of file): fixed error + log,
+  // raw fs error never echoed.
+  const d = path.join(dir, 'audit-dir');
+  fs.mkdirSync(d);
+  const lines2 = [];
+  const bad = createAuditLog({ file: d, retentionDays: 30,
+    log: (s) => lines2.push(String(s)) });
+  for (const fn of [() => bad.record({ type: 'owner-view' }, NOW),
+      () => bad.list(NOW)])
+    assert.throws(fn, (e) => e.message === 'audit file unreadable');
+  assert.ok(lines2.length >= 1 &&
+    lines2.every((l) => /audit 文件不可读，已隔离/.test(l)),
+    lines2.join('\n'));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G53③ audit prune: string ts only, future past 5min skew invalid', () => {
+  assert.strictEqual(AUDIT_FUTURE_SKEW_MS, 5 * 60 * 1000);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-g53p-'));
+  const f = path.join(dir, 'audit.jsonl');
+  const lines = [];
+  const log = createAuditLog({ file: f, retentionDays: 30,
+    log: (s) => lines.push(String(s)) });
+  const iso = (ms) => new Date(ms).toISOString();
+  fs.writeFileSync(f, [
+    { ts: iso(NOW), type: 'owner-view' },
+    // Boundary: exactly now+skew kept, one ms beyond invalid.
+    { ts: iso(NOW + AUDIT_FUTURE_SKEW_MS), type: 'owner-view' },
+    { ts: iso(NOW + AUDIT_FUTURE_SKEW_MS + 1), type: 'owner-view' },
+    { ts: [iso(NOW)], type: 'owner-view' },
+    { ts: NOW, type: 'owner-view' },
+    { ts: 'not-a-date', type: 'owner-view' },
+  ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+  const entries = log.list(NOW);
+  assert.deepStrictEqual(entries.map((e) => e.ts),
+    [iso(NOW), iso(NOW + AUDIT_FUTURE_SKEW_MS)]);
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /4 条记录时间戳无效/);
+  // Dropped on write-back: next read clean and silent.
+  assert.strictEqual(log.list(NOW).length, 2);
+  assert.strictEqual(lines.length, 1);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

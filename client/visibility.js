@@ -16,7 +16,8 @@
 // carry only scope/switch/time metadata, no body) so the owner sees
 // both the opening and the closing; body traffic follows the switch.
 const fs = require('fs'), os = require('os'), path = require('path');
-const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
+const { writeTmpExclusiveDurable, warnUnlink,
+  MAX_STATE_FILE_BYTES } = require('./atomic');
 const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
@@ -75,9 +76,6 @@ function snapshotParams(params, fields, fn) {
   if (!safeIsObj(params)) throw new TypeError(fn + ' 参数必须是对象');
   return snapshotFields(params, fields, fn + ' params');
 }
-function requireParams(params, fn) {
-  if (!safeIsObj(params)) throw new TypeError(fn + ' 参数必须是对象');
-}
 // Snapshot the keys fields encrypt* actually use: peers (recipient
 // entries are read from this one reference) and selfEd (signing).
 // selfX / keys.peer are only read on the pairwise fallback path,
@@ -96,12 +94,6 @@ function snapshotMeta(meta, fn) {
   if (meta === undefined || meta === null || !safeIsObj(meta))
     return meta;
   return snapshotFields(meta, ['id', 'ts'], fn + ' meta');
-}
-function requireKeys(keys, fn) {
-  if (!safeIsObj(keys)) throw new TypeError(fn + ' keys 畸形');
-  const peers = readStrict(keys, 'peers', fn + ' keys');
-  if (peers !== undefined && !safeIsObj(peers))
-    throw new TypeError(fn + ' keys 畸形');
 }
 // Pairwise keys view from snapshots: keysForPeer (G40) snapshots
 // the peers entry itself; the keys.peer fallback (single-peer
@@ -207,6 +199,24 @@ function loadVisibilityState(file, opts = {}) {
   const log = (msg) => { try { rawLog(msg); } catch {} };
   const strict = strictR.ok && strictR.value === true;
   try {
+    // G53: stat byte gate before any read/parse (shared
+    // MAX_STATE_FILE_BYTES with audit). Over-cap is quarantined:
+    // original file untouched, never truncated or partially
+    // parsed; fixed throttled log, strict throws fixed corrupt,
+    // non-strict defaults OFF (never silently ON).
+    if (fs.statSync(file).size > MAX_STATE_FILE_BYTES) {
+      const e = new Error('visibility state file too large');
+      e.code = 'MB_STATE_TOO_LARGE';
+      const sig = _visDamageSignature(file, e);
+      if (_visCorruptLogged.get(file) !== sig) {
+        _visCorruptLogged.set(file, sig);
+        log('警告：visibility 状态文件超过大小上限，已隔离不读取/不截断，' +
+          'ownerVisible 开关按默认关处理 (' + file +
+          ')，请人工检查后修复或删除');
+      }
+      if (strict) throw new Error('visibility state corrupt');
+      return { peers: {} };
+    }
     const d = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (isObj(d) && isObj(d.peers)) {
       _visCorruptLogged.delete(file);
@@ -244,14 +254,64 @@ function loadVisibilityState(file, opts = {}) {
   }
   return { peers: {} };
 }
+// G53: whitelist snapshot for save — only
+// {peers:{<peer>:{ownerVisible,updatedAt,by,eventTs}}} may land
+// on disk. Each record/field is read exactly once into plain
+// locals before any write; extra fields are never read (a
+// throwing/secret extra getter cannot leak or block), a
+// throwing whitelist getter is a fixed TypeError naming the
+// field only, and a malformed record fails closed instead of
+// persisting a switch apply would later read as corrupt.
+// JSON.stringify only ever sees this snapshot, never the live
+// state object.
+function snapshotVisibilityState(state) {
+  const peers = requireState(state, 'saveVisibilityState');
+  let names;
+  try { names = Object.keys(peers); }
+  catch {
+    throw new TypeError('saveVisibilityState state.peers unreadable');
+  }
+  const outPeers = Object.create(null);
+  for (const name of names) {
+    // Manual safeRead: the peer name itself must not echo into
+    // the fixed error wording.
+    const recR = safeRead(peers, name);
+    if (!recR.ok)
+      throw new TypeError(
+        'saveVisibilityState state.peers record unreadable');
+    const rec = recR.value;
+    if (shapeOf(rec) === null)
+      throw new TypeError(
+        'saveVisibilityState state.peers record unreadable');
+    if (!safeIsObj(rec))
+      throw new TypeError('saveVisibilityState state.peers record 畸形');
+    const snap = snapshotFields(rec,
+      ['ownerVisible', 'updatedAt', 'by', 'eventTs'],
+      'saveVisibilityState state.peers record');
+    if (typeof snap.ownerVisible !== 'boolean' ||
+        typeof snap.updatedAt !== 'string' ||
+        !Number.isFinite(Date.parse(snap.updatedAt)) ||
+        (snap.by !== null && snap.by !== undefined &&
+         typeof snap.by !== 'string') ||
+        typeof snap.eventTs !== 'string' ||
+        !Number.isFinite(Date.parse(snap.eventTs)))
+      throw new TypeError('saveVisibilityState state.peers record 畸形');
+    const clean = { ownerVisible: snap.ownerVisible,
+      updatedAt: snap.updatedAt };
+    if (snap.by !== undefined) clean.by = snap.by;
+    clean.eventTs = snap.eventTs;
+    outPeers[name] = clean;
+  }
+  return { peers: outPeers };
+}
 function saveVisibilityState(file, state) {
   requireFile(file, 'saveVisibilityState');
-  requireState(state, 'saveVisibilityState');
+  const snapshot = snapshotVisibilityState(state);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Durable tmp (wx+fsync): crash cannot land a torn state file;
   // any failure removes the tmp and leaves the old file untouched.
   const tmp = writeTmpExclusiveDurable(file,
-    JSON.stringify(state, null, 2) + '\n', 0o600);
+    JSON.stringify(snapshot, null, 2) + '\n', 0o600);
   // chmod before rename (see audit.js): a pre-existing wide tmp must
   // not land at the final path wide; failure logs with context
   // instead of throwing — this is the ownerVisible switch path and
@@ -375,10 +435,23 @@ function applyVisibilityChange(state, peer, ev, now = Date.now()) {
   if (shapeOf(prev) === null)
     throw new TypeError(
       'applyVisibilityChange state.peers.' + peer + ' unreadable');
-  const prevEventTs = safeIsObj(prev)
-    ? readStrict(prev, 'eventTs', 'applyVisibilityChange state.peers.' + peer)
-    : undefined;
-  const prevTs = prevEventTs ? Date.parse(prevEventTs) : NaN;
+  // G53: a present prev record must carry a valid eventTs —
+  // writeOwnerVisible always writes one, so missing / non-string
+  // / unparseable is corrupt state, never a migration case.
+  // Fail closed with the fixed corrupt wording and zero flip:
+  // treating it as "no guard" would let a replayed old event
+  // flip the switch. Only an absent prev (undefined) applies
+  // without a monotonic comparison.
+  let prevTs = NaN;
+  if (prev !== undefined) {
+    if (!safeIsObj(prev)) throw new Error('visibility state corrupt');
+    const prevEventTs = readStrict(prev, 'eventTs',
+      'applyVisibilityChange state.peers.' + peer);
+    if (typeof prevEventTs !== 'string' ||
+        !Number.isFinite(Date.parse(prevEventTs)))
+      throw new Error('visibility state corrupt');
+    prevTs = Date.parse(prevEventTs);
+  }
   if (Number.isFinite(prevTs) && Date.parse(snap.ts) <= prevTs)
     return 'stale';
   writeOwnerVisible(peers, peer, snap.ownerVisible, peer, now, snap.ts,
@@ -450,7 +523,10 @@ function parseVisibilityChange(inner, opts = {}) {
   // every later legit event as "stale"). opts.now injectable.
   const optsNow = safeIsObj(opts)
     ? readStrict(opts, 'now', 'parseVisibilityChange opts') : undefined;
-  const ts = Date.parse(snap.ts);
+  // G53: typeof first — Date.parse coerces arrays (['<iso>']
+  // parses), so an array ts must be invalid here and never
+  // reach apply as a stored eventTs.
+  const ts = typeof snap.ts === 'string' ? Date.parse(snap.ts) : NaN;
   const now = Number.isFinite(optsNow) ? optsNow : Date.now();
   if (!Number.isFinite(ts) || ts - now > 5 * 60 * 1000)
     throw new Error('invalid visibility-change ts');
@@ -536,20 +612,73 @@ function encryptVisibilityChange(params) {
 function decryptPrivateMessage(text, params) {
   if (typeof text !== 'string')
     throw new TypeError('decryptPrivateMessage text 必须是字符串');
-  requireParams(params, 'decryptPrivateMessage');
-  const { keys, self, from, meta } = params;
-  requireKeys(keys, 'decryptPrivateMessage');
+  // G53: single snapshot of params / meta / keys fields actually
+  // used, before any decrypt work. A throwing getter is a fixed
+  // TypeError naming the field only (original never echoed); a
+  // flipping getter cannot redirect sender/self/binding between
+  // validation and use, and only plain snapshot values are
+  // handed to crypto (never the live keys/meta objects).
+  const snap = snapshotParams(params, ['keys', 'self', 'from', 'meta'],
+    'decryptPrivateMessage');
+  const { keys, self, from } = snap;
+  let metaSnap = {};
+  if (snap.meta !== undefined && snap.meta !== null) {
+    if (!safeIsObj(snap.meta))
+      throw new TypeError('decryptPrivateMessage meta 畸形');
+    metaSnap = snapshotFields(snap.meta,
+      ['id', 'requireBinding', 'maxAgeMs'],
+      'decryptPrivateMessage meta');
+  }
+  if (!safeIsObj(keys))
+    throw new TypeError('decryptPrivateMessage keys 畸形');
+  const peers = readStrict(keys, 'peers', 'decryptPrivateMessage keys');
+  if (peers !== undefined && !safeIsObj(peers))
+    throw new TypeError('decryptPrivateMessage keys 畸形');
+  const selfX = readStrict(keys, 'selfX', 'decryptPrivateMessage keys');
   const payload = parsePayload(text);
-  const opts = { expectFrom: from, expectId: meta && meta.id,
-    requireBinding: meta && meta.requireBinding,
-    maxAgeMs: meta && meta.maxAgeMs };
+  const opts = { expectFrom: from, expectId: metaSnap.id,
+    requireBinding: metaSnap.requireBinding,
+    maxAgeMs: metaSnap.maxAgeMs };
   if (payload.wraps) {
-    const sender = keys.peers && keys.peers[from];
-    if (!sender) throw new Error('unknown sender: ' + from);
-    return decryptAsRecipient(text, keys, self, sender.ed25519, opts);
+    // Own entry only: a reserved/prototype `from` must not yield
+    // Object.prototype as a "sender".
+    let own = false;
+    if (peers !== undefined && typeof from === 'string') {
+      try { own = Object.prototype.hasOwnProperty.call(peers, from); }
+      catch {
+        throw new TypeError('decryptPrivateMessage keys.peers unreadable');
+      }
+    }
+    if (!own) throw new Error('unknown sender: ' + from);
+    const senderR = safeRead(peers, from);
+    if (!senderR.ok)
+      throw new TypeError(
+        'decryptPrivateMessage keys.peers sender unreadable');
+    const sender = senderR.value;
+    if (shapeOf(sender) === null)
+      throw new TypeError(
+        'decryptPrivateMessage keys.peers sender unreadable');
+    if (!safeIsObj(sender)) throw new Error('unknown sender: ' + from);
+    const senderEd = readStrict(sender, 'ed25519',
+      'decryptPrivateMessage keys.peers sender');
+    return decryptAsRecipient(text, { selfX }, self, senderEd, opts);
   }
   const { keysForPeer } = require('./crypto');
-  return decryptText(text, keysForPeer(keys, from),
+  // Pairwise: keysForPeer snapshots the peers entry itself; hand
+  // it a plain view of the values read once above. The
+  // single-peer keys.peer fallback is snapshotted here, once,
+  // and only when peers is absent.
+  let peerSnap;
+  if (peers === undefined) {
+    const peerEntry = readStrict(keys, 'peer',
+      'decryptPrivateMessage keys');
+    peerSnap = safeIsObj(peerEntry)
+      ? snapshotFields(peerEntry, ['x25519', 'ed25519', 'from'],
+          'decryptPrivateMessage keys.peer')
+      : peerEntry;
+  }
+  return decryptText(text,
+    keysForPeer({ selfX, peer: peerSnap, peers }, from),
     { ...opts, expectTo: self });
 }
 
