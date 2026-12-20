@@ -73,6 +73,10 @@ function validateEnvelope(d, opts = {}) {
   const textR = safeRead(d, 'text');
   if (!textR.ok || typeof textR.value !== 'string' || !textR.value)
     return '信封缺少 text';
+  // G52: text past 1MiB (bytes) is rejected before any further
+  // judging; fixed wording, content never echoed.
+  if (Buffer.byteLength(textR.value, 'utf8') > 1024 * 1024)
+    return '信封 text 超过大小上限';
   const attemptR = safeRead(d, 'attempt');
   if (!attemptR.ok) return '信封 attempt 不合法';
   if (attemptR.value !== undefined &&

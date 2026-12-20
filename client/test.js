@@ -1159,9 +1159,11 @@ test('G40 keysForPeer/peersFromEnv/unwrapKey fail closed', () => {
     return { b: peersReads === 1 ? pub.b : pub.c }; } };
   assert.equal(keysForPeer(flipPeers, 'b').peer.x25519, pub.b.x25519);
   assert.equal(peersReads, 1);
-  // No own entry keeps the default-peer fallback.
+  // G52: no own entry for a legal name throws fixed 'unknown
+  // peer' (name not echoed), never the default-peer fallback.
   const noOwn = { peers: { c: pub.c }, peer: pub.a };
-  assert.equal(keysForPeer(noOwn, 'b'), noOwn);
+  assert.throws(() => keysForPeer(noOwn, 'b'),
+    (e) => /^Error: unknown peer$/.test(String(e)));
   // View peer is a field snapshot, not the original entry object.
   let entryXReads = 0, entryEdReads = 0;
   const flipEntry = {
@@ -1281,6 +1283,42 @@ test('G40 expect/opts validation: present must be legal, no skipping', () => {
   assert.equal(decryptText(wire, kb, undefined), 'hi');
   assert.equal(decryptAsRecipient(multi, kb, 'b', pub.a.ed25519,
     undefined), 'hi');
+});
+
+
+test('G52 crypto/envelope guards: unknown peer, wire cap, binding, text cap', () => {
+  const ts = new Date().toISOString(), id = c.randomUUID();
+  // ③ produced wire past the receiver bound: fixed throw.
+  const big = 'x'.repeat(1024 * 1024);
+  assert.throws(() => encryptText(big, ka, 'a', 'b'),
+    (e) => /^Error: message too large$/.test(String(e)));
+  assert.throws(() => encryptForRecipients(big, ka, 'a',
+    { b: pub.b.x25519 }), (e) => /^Error: message too large$/.test(String(e)));
+  // Just under plaintext cap but wire (base64+overhead) over: throw.
+  assert.throws(() => encryptText('x'.repeat(800 * 1024), ka, 'a', 'b'),
+    (e) => /^Error: message too large$/.test(String(e)));
+  // Recipient count cap = MAX_MEMBERS (256), before wraps.
+  const many = {};
+  for (let i = 0; i < 257; i++) many['r' + i] = pub.b.x25519;
+  assert.throws(() => encryptForRecipients('hi', ka, 'a', many),
+    /recipient list exceeds 256/);
+  // ④ present-but-invalid binding id/ts: fixed TypeError, no echo.
+  for (const meta of [{ id: '' }, { id: null }, { id: 42 },
+      { ts: '' }, { ts: 'junk-secret' }, { ts: 42 }, { id, ts: 'junk' }])
+    assert.throws(() => encryptText('hi', ka, 'a', 'b', meta),
+      (e) => e instanceof TypeError &&
+        !String(e).includes('junk-secret'));
+  assert.equal(parsePayload(encryptText('hi', ka, 'a', 'b',
+    { id, ts })).mid, id);
+  // ⑤ envelope text byte cap (multibyte counts bytes, not chars).
+  const env = { from: 'b', id, ts, text: 'payload=x' };
+  assert.equal(validateEnvelope(env, { peer: 'b' }), null);
+  assert.match(validateEnvelope(
+    { ...env, text: 'x'.repeat(1024 * 1024 + 1) }, { peer: 'b' }),
+    /大小上限/);
+  assert.match(validateEnvelope(
+    { ...env, text: '桥'.repeat(400 * 1024) }, { peer: 'b' }),
+    /大小上限/);
 });
 
 (async () => {

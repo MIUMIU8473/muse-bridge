@@ -22,7 +22,8 @@
 // cannot be decrypted (ask the sender to resend under the current epoch,
 // e.g. via the offline queue); decryptGroupMessage says so explicitly.
 const c = require('crypto'), fs = require('fs'), path = require('path');
-const { wrapKey, unwrapKey, checkName, checkBinding, strictB64 } = require('./crypto');
+const { wrapKey, unwrapKey, checkName, checkBinding, strictB64,
+  MAX_WIRE, MAX_MEMBERS, UUID_RE, checkWireSize } = require('./crypto');
 const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
 
 const DEFAULT_KEEP_EPOCHS = 3;
@@ -36,7 +37,7 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // MAX_EPOCH in ~19000 years; jumping straight to the newest epoch
 // stays legal (no +1 requirement).
 const MAX_EPOCH = 1000000;
-const MAX_MEMBERS = 256;
+// MAX_MEMBERS / MAX_WIRE: single source in crypto.js (G52).
 // Direct-call guards (batch G17): malformed opts/ring/params are a
 // caller bug (explicit TypeError, never a deep destructure/crypto
 // throw); a non-finite clock reads as now, and a non-finite policy
@@ -172,7 +173,7 @@ function sign(obj, selfEdPem) {
   return 'payload=' + JSON.stringify(obj);
 }
 function parseSigned(text, senderEd25519Pem, kind) {
-  if (typeof text !== 'string' || text.length > 1024 * 1024) throw new Error('payload too large');
+  if (typeof text !== 'string' || text.length > MAX_WIRE) throw new Error('payload too large');
   const i = text.indexOf('payload=');
   if (i < 0) throw new Error('plaintext rejected: encrypted payload required');
   let p; try { p = JSON.parse(text.slice(i + 8).trim()); } catch (e) { throw new Error('invalid payload JSON'); }
@@ -461,6 +462,11 @@ function rotateGroupKey(ring, params) {
   const reason = o.reason === undefined ? 'periodic' : o.reason;
   const now = nowOr(o.now);
   checkName(from);
+  // G52: a present distribution id binds to the envelope id, so
+  // it must be a UUID; checked before any wrap/sign/install.
+  if (id !== undefined &&
+      (typeof id !== 'string' || !UUID_RE.test(id)))
+    throw new TypeError('rotateGroupKey params.id must be a UUID');
   if (!REASONS.includes(reason)) throw new Error('invalid rotation reason');
   if (!safeIsObj(o.members))
     throw new TypeError('rotateGroupKey params.members must be an object');
@@ -552,6 +558,18 @@ function encryptGroupMessage(ring, text, params) {
     'encryptGroupMessage');
   if (typeof text !== 'string')
     throw new TypeError('encryptGroupMessage: text string required');
+  // G52: present id must be the envelope UUID, present ts a
+  // parseable date string; both rejected before encrypt/sign and
+  // before the counter moves. Oversize plaintext likewise.
+  if (o.id !== undefined &&
+      (typeof o.id !== 'string' || !UUID_RE.test(o.id)))
+    throw new TypeError('encryptGroupMessage params.id must be a UUID');
+  if (o.ts !== undefined &&
+      (typeof o.ts !== 'string' ||
+       !Number.isFinite(Date.parse(o.ts))))
+    throw new TypeError(
+      'encryptGroupMessage params.ts must be a parseable date string');
+  if (text.length > MAX_WIRE) throw new Error('message too large');
   checkName(o.from);
   if (typeof snap.messagesSinceRotation !== 'number' ||
       !Number.isFinite(snap.messagesSinceRotation) ||
@@ -563,6 +581,11 @@ function encryptGroupMessage(ring, text, params) {
   if (!key) throw new Error('no group key for room ' +
     (typeof snap.room === 'string' ? snap.room : '') +
     ' (not joined / no distribution applied)');
+  // G52: sender must be in the current member set (decrypt side
+  // already refuses non-members; producing such a wire is a bug).
+  if (!Array.isArray(snap.members) || !snap.members.includes(o.from))
+    throw new TypeError(
+      'encryptGroupMessage from must be a ring member');
   const nonce = c.randomBytes(12);
   const enc = c.createCipheriv('aes-256-gcm', key, nonce);
   enc.setAAD(aad(snap.room, epoch, o.from));
@@ -573,6 +596,9 @@ function encryptGroupMessage(ring, text, params) {
     nonce_b64: nonce.toString('base64'), ciphertext_b64: ct.toString('base64'),
     tag_b64: enc.getAuthTag().toString('base64'),
   }, o.selfEd);
+  // G52: wire past the receiver bound throws before the counter
+  // moves, so a rejected message consumes no rotation budget.
+  checkWireSize(payload);
   ring.messagesSinceRotation = snap.messagesSinceRotation + 1;
   return payload;
 }

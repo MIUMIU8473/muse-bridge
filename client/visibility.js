@@ -105,20 +105,13 @@ function requireKeys(keys, fn) {
 }
 // Pairwise keys view from snapshots: keysForPeer (G40) snapshots
 // the peers entry itself; the keys.peer fallback (single-peer
-// shape, or no own entry) is snapshotted here, once, before any
-// packet exists. selfEd comes from the entry snapshot.
+// shape only, G52: peers present + legal name + no own entry is
+// keysForPeer's fixed 'unknown peer', never the default peer) is
+// snapshotted here, once, before any packet exists. selfEd comes
+// from the entry snapshot.
 function pairwiseKeys(keys, keysSnap, peer, fn) {
   const { keysForPeer } = require('./crypto');
-  let needFallback = keysSnap.peers === undefined;
-  if (!needFallback) {
-    let own;
-    try {
-      own = Object.prototype.hasOwnProperty.call(keysSnap.peers, peer);
-    } catch {
-      throw new TypeError(fn + ' keys.peers unreadable');
-    }
-    needFallback = !own;
-  }
+  const needFallback = keysSnap.peers === undefined;
   let peerSnap;
   if (needFallback) {
     const peerEntry = readStrict(keys, 'peer', fn + ' keys');
