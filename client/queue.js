@@ -33,7 +33,9 @@ class OfflineQueue{
     // breaking mutual exclusion. Illegal lock fields fall back
     // to defaults (timeout 0 kept: try once, no wait), huge
     // finite values are clamped. max/maxBytes/maxRetries keep
-    // their explicit TypeError contract.
+    // their explicit TypeError contract and are deliberately
+    // NOT clamped (batch G11): a huge value there is explicit
+    // operator configuration, i.e. intent, not poison.
     if(!opts||typeof opts!=='object')opts={};
     const {max=1000,maxBytes=DEFAULT_MAX_BYTES,maxRetries=5,
       lockTimeoutMs=5000,lockStaleMs=10000,log=console.error}=opts;
@@ -65,7 +67,12 @@ class OfflineQueue{
       if(data.version!==1||!Array.isArray(data.items)||!Array.isArray(data.dead))
         throw new Error('unrecognized queue file shape');
       for(const item of [...data.items,...data.dead])
-        if(!item||typeof item.id!=='string'||!Number.isInteger(item.attempts))
+        // attempts must be a non-negative integer (batch G11):
+        // a negative attempts would never reach maxRetries and
+        // the item would retry forever. id stays string-only
+        // and nextRetryAt is not quarantined on.
+        if(!item||typeof item.id!=='string'||
+           !Number.isInteger(item.attempts)||item.attempts<0)
           throw new Error('unrecognized queue item shape');
       this.items=data.items; this.dead=data.dead;
     }catch(e){
@@ -145,7 +152,14 @@ class OfflineQueue{
     let serialized;
     try{ serialized=JSON.stringify(payload); }catch(e){ serialized=undefined; }
     if(serialized===undefined) throw new TypeError('payload must be JSON-serializable');
-    const itemId=id||crypto.randomUUID();
+    // id contract (batch G11): undefined generates a UUID, a
+    // non-empty string is accepted as-is, anything else (123,
+    // object, null, '', 0) is a TypeError thrown BEFORE _mutate
+    // so a poison id never reaches disk — a non-string id in
+    // the file would quarantine the whole queue on next load.
+    if(id!==undefined&&(typeof id!=='string'||!id))
+      throw new TypeError('queue id must be a non-empty string');
+    const itemId=id===undefined?crypto.randomUUID():id;
     return this._mutate(()=>{
       const existing=this.items.find(i=>i.id===itemId);
       if(existing) return clone(existing);
