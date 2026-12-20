@@ -18,6 +18,8 @@ function envOrThrow(env, fn) {
     throw new TypeError(fn + ': env object required');
   return env;
 }
+// G33: e.code getter throwing reads as non-ENOENT, never bare-throws.
+function errCode(e) { try { return e && e.code; } catch { return undefined; } }
 function homeOrDefault(home) {
   return (typeof home === 'string' && home) ? home : os.homedir();
 }
@@ -32,7 +34,7 @@ function pick(envVal, home, name) {
   try { freshHas = fs.readdirSync(fresh).length > 0; warnedPick.delete(fresh); }
   catch (e) { // ENOENT = fresh not created yet, normal; anything else
     // (EACCES) may hide real keys behind a silent legacy fallback.
-    if (e && e.code !== 'ENOENT' && !warnedPick.has(fresh)) {
+    if (errCode(e) !== 'ENOENT' && !warnedPick.has(fresh)) {
       warnedPick.add(fresh);
       console.error('警告：读取目录失败 (' + fresh + ')：' +
         require('./broker').brokerErrLabel(e) + '，按空目录回退判定');
@@ -41,11 +43,18 @@ function pick(envVal, home, name) {
   if (!freshHas && fs.existsSync(legacy)) return legacy;
   return fresh;
 }
+function envVal(env, fn, name) {
+  // G33: env getter throwing is a fixed-shape config error, no
+  // echo of the original error, no silent fallback to default.
+  envOrThrow(env, fn);
+  try { return env[name]; }
+  catch { throw new TypeError(fn + ': ' + name + ' 配置读取失败'); }
+}
 function keysDirFromEnv(env = process.env, home = os.homedir()) {
-  return pick(envOrThrow(env, 'keysDirFromEnv').MB_KEYS_DIR, home, 'keys');
+  return pick(envVal(env, 'keysDirFromEnv', 'MB_KEYS_DIR'), home, 'keys');
 }
 function inboxFromEnv(env = process.env, home = os.homedir()) {
-  return pick(envOrThrow(env, 'inboxFromEnv').MB_INBOX, home, 'inbox');
+  return pick(envVal(env, 'inboxFromEnv', 'MB_INBOX'), home, 'inbox');
 }
 function isLegacyDir(dir, home = os.homedir()) {
   home = homeOrDefault(home);
@@ -71,34 +80,40 @@ function inboxUsage(dir) {
   let files = 0, bytes = 0;
   let names;
   try { names = fs.readdirSync(dir); }
-  catch (e) { if (e && e.code === 'ENOENT') return { files, bytes }; throw e; }
+  catch (e) { if (errCode(e) === 'ENOENT') return { files, bytes }; throw e; }
   for (const name of names) {
     try {
       const st = fs.statSync(path.join(dir, name));
       if (st.isFile()) { files++; bytes += st.size; }
-    } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+    } catch (e) { if (errCode(e) !== 'ENOENT') throw e; }
   }
   return { files, bytes };
 }
-function validUsage(u) {
-  return !!u && typeof u === 'object' && !Array.isArray(u) &&
-    Number.isFinite(u.files) && u.files >= 0 &&
-    Number.isFinite(u.bytes) && u.bytes >= 0;
+function validUsage(u) { return usageSnapshot(u) !== null; }
+// G33: read files/bytes once into a snapshot; a throwing getter
+// yields null (fail closed) and error construction never re-reads.
+function usageSnapshot(u) {
+  try {
+    if (!u || typeof u !== 'object' || Array.isArray(u)) return null;
+    const files = u.files, bytes = u.bytes;
+    if (!Number.isFinite(files) || files < 0 ||
+        !Number.isFinite(bytes) || bytes < 0) return null;
+    return { files, bytes };
+  } catch { return null; }
 }
 function assertInboxQuota(dir, incomingBytes, env, usage) {
   const limits = inboxLimits(env);
-  const u = usage === undefined ? inboxUsage(dir) : usage;
+  const u = usageSnapshot(usage === undefined ? inboxUsage(dir) : usage);
   // Fail closed (batch G15): a non-finite/negative incoming size or
   // a malformed usage shape must refuse, never compare NaN and
   // wave the write through past the quota.
-  if (!validUsage(u) ||
+  if (!u ||
       !Number.isFinite(incomingBytes) || incomingBytes < 0 ||
       u.files + 1 > limits.maxFiles ||
       u.bytes + incomingBytes > limits.maxBytes) {
-    const files = u && typeof u === 'object' ? u.files : u;
-    const bytes = u && typeof u === 'object' ? u.bytes : u;
-    const e = new Error('inbox quota exceeded (' + files + '/' +
-      limits.maxFiles + ' files, ' + bytes + '/' + limits.maxBytes +
+    const e = new Error('inbox quota exceeded (' +
+      (u ? u.files : '?') + '/' + limits.maxFiles + ' files, ' +
+      (u ? u.bytes : '?') + '/' + limits.maxBytes +
       ' bytes); refusing new message, nothing deleted');
     e.code = 'INBOX_QUOTA';
     throw e;
@@ -107,7 +122,7 @@ function assertInboxQuota(dir, incomingBytes, env, usage) {
 }
 // Quota refusal is identified by code only, never by message text:
 // a real fs error (EACCES/ENOSPC/...) must not be mislabeled as quota.
-function isInboxQuotaError(e) { return !!e && e.code === 'INBOX_QUOTA'; }
+function isInboxQuotaError(e) { return errCode(e) === 'INBOX_QUOTA'; }
 // Cached inbox usage for the quota check (batch 4b): rescanning up
 // to 10k files per message is wasteful, so cache for ttlMs and count
 // our own writes via noteWrite. External writes are detected by the
@@ -125,16 +140,20 @@ function makeInboxUsageCache(dir, opts = {}) {
   // rescan-every-time meaning); non-function now/scan fall back.
   if (!opts || typeof opts !== 'object' || Array.isArray(opts))
     throw new TypeError('makeInboxUsageCache: opts object required');
-  const ttlMs = (Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0)
-    ? Math.min(opts.ttlMs, 3600000) : 60000;
-  const now = typeof opts.now === 'function' ? opts.now : Date.now;
-  const scan = typeof opts.scan === 'function' ? opts.scan : inboxUsage;
+  // G33: each opt read independently; one throwing getter falls
+  // back alone, legal siblings survive.
+  const opt = (name) => { try { return opts[name]; } catch { return undefined; } };
+  const rawTtl = opt('ttlMs'), rawNow = opt('now'), rawScan = opt('scan');
+  const ttlMs = (Number.isFinite(rawTtl) && rawTtl >= 0)
+    ? Math.min(rawTtl, 3600000) : 60000;
+  const now = typeof rawNow === 'function' ? rawNow : Date.now;
+  const scan = typeof rawScan === 'function' ? rawScan : inboxUsage;
   let cache = null, cacheAt = 0, cacheStamp;
   const stamp = () => {
     try {
       const st = fs.statSync(dir);
       return st.mtimeMs + ':' + st.ctimeMs + ':' + st.size;
-    } catch (e) { return e && e.code === 'ENOENT' ? null : undefined; }
+    } catch (e) { return errCode(e) === 'ENOENT' ? null : undefined; }
   };
   return {
     usage() {
@@ -150,8 +169,9 @@ function makeInboxUsageCache(dir, opts = {}) {
         // A malformed scan shape is not cached and is returned
         // as-is so assertInboxQuota fails closed on it; the next
         // usage() rescans instead of serving poison until the TTL.
-        if (!validUsage(scanned)) { cache = null; return scanned; }
-        cache = { files: scanned.files, bytes: scanned.bytes };
+        const snap = usageSnapshot(scanned);
+        if (!snap) { cache = null; return scanned; }
+        cache = snap;
         cacheAt = t; cacheStamp = st;
       }
       return { ...cache };

@@ -14,11 +14,20 @@ const crypto = require('crypto'), fs = require('fs');
 // own throw / best-effort semantics.
 function warnUnlink(file, err, label = '文件', log = console.error) {
   if (typeof log !== 'function') log = console.error;
-  if (err && err.code !== 'ENOENT') {
-    // A throwing log must not mask the original cleanup error the
-    // caller is about to rethrow (G25).
+  // G33: a throwing err.code getter reads as non-ENOENT (warn
+  // unknown), and Symbol / throwing-toString label/file fall back
+  // to fixed placeholders — cleanup warning must never mask the
+  // original error the caller is about to rethrow.
+  let code;
+  try { code = err && err.code; } catch { code = undefined; }
+  if (err && code !== 'ENOENT') {
+    const safe = (v, fb) => {
+      try { return typeof v === 'string' && v ? v : fb; }
+      catch { return fb; }
+    };
     try {
-      log('警告：' + label + ' unlink 失败 (' + file + ')：' +
+      log('警告：' + safe(label, '文件') + ' unlink 失败 (' +
+        safe(file, '<path>') + ')：' +
         require('./broker').brokerErrLabel(err));
     } catch {}
   }

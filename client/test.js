@@ -799,6 +799,32 @@ test('paths direct-call guards (G15)', () => {
   }
 });
 
+test('G33 paths getter guards', () => {
+  const { assertInboxQuota, isInboxQuotaError, makeInboxUsageCache } =
+    require('./paths');
+  const boom = () => { throw new Error('SECRET'); };
+  const getter = (obj, name) =>
+    Object.defineProperty(obj, name, { get: boom, enumerable: true });
+  // env getter: fixed config error, no echo, no silent default.
+  assert.throws(() => keysDirFromEnv(getter({}, 'MB_KEYS_DIR'), dir),
+    (e) => e instanceof TypeError && !String(e).includes('SECRET'));
+  assert.throws(() => inboxFromEnv(getter({}, 'MB_INBOX'), dir),
+    (e) => e instanceof TypeError && !String(e).includes('SECRET'));
+  // usage getter: fail closed INBOX_QUOTA, no re-read, no echo.
+  assert.throws(() => assertInboxQuota(dir, 1, {},
+    getter({ files: 0 }, 'bytes')),
+    (e) => e.code === 'INBOX_QUOTA' && !String(e).includes('SECRET'));
+  assert.strictEqual(isInboxQuotaError(getter({}, 'code')), false);
+  assert.strictEqual(isInboxQuotaError({ code: 'INBOX_QUOTA' }), true);
+  // cache opts: one throwing getter, legal siblings survive.
+  let scans = 0;
+  const cache = makeInboxUsageCache(dir, getter(
+    { now: () => 1000, scan: () => { scans++; return { files: 1, bytes: 2 }; } },
+    'ttlMs'));
+  assert.deepEqual(cache.usage(), { files: 1, bytes: 2 });
+  assert.strictEqual(scans, 1);
+});
+
 test('G20 crypto direct-call guards: names, keys, recipients, binding', () => {
   for (const bad of [42, null, '__proto__', 'constructor', 'prototype', '../a'])
     assert.throws(() => checkName(bad), /invalid member name/);
