@@ -24,6 +24,8 @@ function makeSameErrorLogger(prefix,log){
 const MAX_DEDUP_ID_LEN=512;
 const MAX_DEDUP_FILE_BYTES=16*1024*1024;
 const errCode=e=>{try{return e&&e.code;}catch{return undefined;}}; // G34
+const opt=(o,n)=>{try{return o[n];}catch{return undefined;}}; // G35
+const dflt=(v,d)=>v===undefined?d:v;
 const validDedupId=id=>typeof id==='string'&&id.length>0&&id.length<=MAX_DEDUP_ID_LEN;
 class Dedup{
   constructor(max=1000,opts={}){
@@ -36,17 +38,21 @@ class Dedup{
     // keeps its meaning (age pruning disabled).
     if(!opts||typeof opts!=='object'||Array.isArray(opts))opts={}; // G24: array opts = non-object
     this.max=Number.isInteger(max)&&max>0?Math.min(max,100000):1000;
-    this.file=typeof opts.file==='string'&&opts.file?opts.file:null;
-    this.maxAgeMs=opts.maxAgeMs===undefined?7*24*60*60*1000
-      :Number.isFinite(opts.maxAgeMs)?opts.maxAgeMs:7*24*60*60*1000;
-    const nowFn=typeof opts.now==='function'?opts.now:null;
+    const rawFile=opt(opts,'file');
+    this.file=typeof rawFile==='string'&&rawFile?rawFile:null;
+    const rawAge=opt(opts,'maxAgeMs');
+    this.maxAgeMs=rawAge===undefined?7*24*60*60*1000
+      :Number.isFinite(rawAge)?rawAge:7*24*60*60*1000;
+    const rawNow=opt(opts,'now');
+    const nowFn=typeof rawNow==='function'?rawNow:null;
     // G24: now/log throwing must not penetrate the delivery path
     // (check is hot-path; a logging/clock fault must not suppress
     // or block delivery). now throw/non-finite -> Date.now,
     // log throw -> swallowed.
     this.now=()=>{try{const t=nowFn?nowFn():Date.now();
       return Number.isFinite(t)?t:Date.now();}catch{return Date.now();}};
-    const rawLog=typeof opts.log==='function'?opts.log:console.error;
+    const optLog=opt(opts,'log');
+    const rawLog=typeof optLog==='function'?optLog:console.error;
     const log=(...a)=>{try{rawLog(...a);}catch{/* swallow */}};
     this._loadErrorLog=makeSameErrorLogger(
       '警告：Dedup 状态文件读取/解析失败，重启后重放抑制可能失效 ('+
@@ -149,7 +155,11 @@ async function sendWithRetry(opts){
   // error, not a transient failure: throw, do not retry-mask it.
   if(!opts||typeof opts!=='object'||Array.isArray(opts))
     throw new TypeError('sendWithRetry opts required');
-  let {publish,waitAck,text,from,retries=3,timeoutMs=6000,id,backoffMs=500}=opts;
+  // G35: per-field safe read, throwing getter = not provided.
+  let publish=opt(opts,'publish'),waitAck=opt(opts,'waitAck'),
+    text=opt(opts,'text'),from=opt(opts,'from'),
+    retries=dflt(opt(opts,'retries'),3),timeoutMs=dflt(opt(opts,'timeoutMs'),6000),
+    id=opt(opts,'id'),backoffMs=dflt(opt(opts,'backoffMs'),500);
   if(typeof publish!=='function'||typeof waitAck!=='function')
     throw new TypeError('publish/waitAck must be functions');
   // G24: caller id, when present, must be a non-empty string

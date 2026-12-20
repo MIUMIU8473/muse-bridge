@@ -386,6 +386,19 @@ try{
     assert.strictEqual(q.size,1);
     ok('G34 throwing log swallowed, quarantine lands');
   }
+  // G35: opts getter throw = not provided, siblings survive;
+  // readable malformed keeps TypeError.
+  {
+    const boom=()=>{throw new Error('SECRET');};
+    const g=(o,n)=>Object.defineProperty(o,n,{get:boom,enumerable:true});
+    const q=new OfflineQueue(path.join(dir,'g35.json'),g({maxRetries:2},'max'));
+    assert.strictEqual(q.max,1000); assert.strictEqual(q.maxRetries,2);
+    assert.throws(()=>new OfflineQueue(path.join(dir,'g35b.json'),{max:null}),TypeError);
+    const item=q.enqueue({text:'x'},g({},'id'));
+    assert.ok(typeof item.id==='string'&&item.id);
+    assert.throws(()=>q.enqueue({text:'x'},{id:42}),TypeError);
+    ok('G35 queue opts getter guards');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
