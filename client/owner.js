@@ -40,7 +40,7 @@
 //   sendMessage('...', {keysDir, recipients:['mua','miumiu'],
 //                       allowSend:true});       // -> MQTT envelope object
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
-const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic} = require('./crypto');
+const {encryptForRecipients, decryptAsRecipient, loadPrivate, loadPeerPublic, checkName} = require('./crypto');
 const {writeTmpExclusiveDurable, warnUnlink} = require('./atomic');
 const {Dedup} = require('./reliability');
 
@@ -62,16 +62,34 @@ function writeExclusive(file, data, mode, created) {
   try { fs.closeSync(fd); } catch {}
 }
 
-function checkName(name) {
-  if (!/^[A-Za-z0-9_-]+$/.test(name || '')) throw new Error('invalid member name: ' + name);
-  return name;
+// Direct-call guards (G21): identity/action surfaces throw a clear
+// TypeError on malformed opts instead of deep property errors or
+// silently falling back to the default identity/keys dir.
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+function requireOpts(opts, fn) {
+  if (!isObj(opts)) throw new TypeError(fn + ' opts 必须是对象');
+  if (opts.name !== undefined && typeof opts.name !== 'string')
+    throw new TypeError(fn + ' opts.name 必须是字符串');
+  if (opts.keysDir !== undefined && typeof opts.keysDir !== 'string')
+    throw new TypeError(fn + ' opts.keysDir 必须是字符串');
+  return opts;
 }
+const envStr = (v) => typeof v === 'string' && v ? v : null;
 function resolveKeysDir(dir) {
-  const d = dir || process.env.MB_OWNER_KEYS_DIR || process.env.MB_KEYS_DIR ||
+  if (dir !== undefined && typeof dir !== 'string')
+    throw new TypeError('keysDir 必须是字符串');
+  const d = dir || envStr(process.env.MB_OWNER_KEYS_DIR) ||
+    envStr(process.env.MB_KEYS_DIR) ||
     path.join(os.homedir(), '.muse-bridge', 'keys');
   return path.resolve(d.replace(/^~(?=\/)/, os.homedir()));
 }
-function ownerName(name) { return checkName(name || process.env.MB_OWNER || 'owner'); }
+function ownerName(name) {
+  // Non-string truthy is a caller bug: never default the identity.
+  if (name !== undefined && name !== null && name !== '' &&
+      typeof name !== 'string')
+    throw new TypeError('owner name 必须是字符串');
+  return checkName(name || envStr(process.env.MB_OWNER) || 'owner');
+}
 function keyPaths(dir, name) {
   return {
     xPriv: path.join(dir, name + '-x25519-private.pem'),
@@ -87,6 +105,7 @@ function publicFromPrivate(pem) {
 // overwrites: a mismatched/partial key set means something is wrong and
 // silently minting a new identity would lock the owner out of history.
 function loadOwner(opts = {}) {
+  requireOpts(opts, 'loadOwner');
   const name = ownerName(opts.name), dir = resolveKeysDir(opts.keysDir), p = keyPaths(dir, name);
   const hasX = fs.existsSync(p.xPriv), hasEd = fs.existsSync(p.edPriv), hasPub = fs.existsSync(p.pub);
   if (!hasX && !hasEd && !hasPub) throw new Error('owner identity not found in ' + dir + '; run join first');
@@ -97,7 +116,9 @@ function loadOwner(opts = {}) {
   if (hasPub) {
     try { publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8')); }
     catch (e) { throw new Error('cannot parse ' + p.pub + ' (invalid JSON)'); }
-    if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
+    if (!isObj(publicKeys) ||
+        (publicKeys.from !== undefined && publicKeys.from !== name) ||
+        publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
       throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
   } else {
     // Recover the lost public file atomically: durable exclusive tmp,
@@ -112,7 +133,9 @@ function loadOwner(opts = {}) {
       if (e.code !== 'EEXIST') throw e;
       try { publicKeys = JSON.parse(fs.readFileSync(p.pub, 'utf8')); }
       catch (err) { throw new Error('cannot parse ' + p.pub + ' (invalid JSON)'); }
-      if (publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
+      if (!isObj(publicKeys) ||
+          (publicKeys.from !== undefined && publicKeys.from !== name) ||
+          publicKeys.x25519 !== derived.x25519 || publicKeys.ed25519 !== derived.ed25519)
         throw new Error(p.pub + ' does not match the owner private keys; refusing to use it');
     } finally {
       try { fs.unlinkSync(tmp); }
@@ -124,6 +147,8 @@ function loadOwner(opts = {}) {
 
 // join: load the owner's keypair if present, otherwise generate one.
 function joinOwner(opts = {}) {
+  // Validate identity/dir before anything touches disk.
+  requireOpts(opts, 'joinOwner');
   const name = ownerName(opts.name), dir = resolveKeysDir(opts.keysDir), p = keyPaths(dir, name);
   if (fs.existsSync(p.xPriv) || fs.existsSync(p.edPriv) || fs.existsSync(p.pub)) return loadOwner(opts);
   fs.mkdirSync(dir, {recursive: true, mode: 0o700});
@@ -159,6 +184,8 @@ function loadPublicKeys(keysDir, name) {
 // Accept a raw "payload=..." wire string, an MQTT envelope object
 // {from,id,ts,text}, or that envelope as a JSON string.
 function parseWire(input) {
+  if (typeof input !== 'string' && !isObj(input))
+    throw new TypeError('viewMessage input 必须是字符串或 envelope 对象');
   let wire = input, envelopeFrom;
   if (input && typeof input === 'object') { wire = input.text; envelopeFrom = input.from; }
   else if (typeof input === 'string' && input.trim().startsWith('{')) {
@@ -170,18 +197,26 @@ function parseWire(input) {
   let payload;
   try { payload = JSON.parse(wire.slice(wire.indexOf('payload=') + 8).trim()); }
   catch (e) { throw new Error('cannot parse payload (invalid JSON)'); }
+  if (!isObj(payload)) throw new Error('cannot parse payload (not an object)');
   return {wire, payload, envelopeFrom};
 }
 
 // view: verify the sender signature and decrypt as the owner recipient.
 function viewMessage(input, opts = {}) {
+  requireOpts(opts, 'viewMessage');
+  if (opts.sender !== undefined && typeof opts.sender !== 'string')
+    throw new TypeError('viewMessage opts.sender 必须是字符串');
+  if (opts.senderEd25519Pem !== undefined &&
+      typeof opts.senderEd25519Pem !== 'string')
+    throw new TypeError('viewMessage opts.senderEd25519Pem 必须是字符串');
   const owner = loadOwner(opts);
   const {wire, payload, envelopeFrom} = parseWire(input);
-  const sender = opts.sender ? checkName(opts.sender) : (payload.from || envelopeFrom);
-  if (!sender) throw new Error('sender unknown; pass sender / --sender');
+  const rawSender = opts.sender || payload.from || envelopeFrom;
+  if (!rawSender) throw new Error('sender unknown; pass sender / --sender');
+  const sender = checkName(rawSender);
   if (payload.from && payload.from !== sender)
-    throw new Error('sender mismatch: payload is from ' + payload.from + ', not ' + sender);
-  if (!payload.wraps || !payload.wraps[owner.name])
+    throw new Error('sender mismatch (payload from field)');
+  if (!isObj(payload.wraps) || !payload.wraps[owner.name])
     throw new Error('owner "' + owner.name + '" is not a recipient of this message');
   const senderEd = opts.senderEd25519Pem || loadPublicKeys(owner.keysDir, sender).ed25519;
   const text = decryptAsRecipient(wire, owner.keys, owner.name, senderEd);
@@ -193,6 +228,9 @@ function viewMessage(input, opts = {}) {
 // recipients: array of member names (public keys loaded from keys dir)
 // or a {name: x25519Pem} map. The owner is always added as a recipient.
 function sendMessage(text, opts = {}) {
+  requireOpts(opts, 'sendMessage');
+  if (typeof text !== 'string')
+    throw new TypeError('sendMessage text 必须是字符串');
   if (opts.allowSend !== true)
     throw new Error('owner is read-only by default; pass allowSend:true / --allow-send to send');
   const owner = loadOwner(opts);
@@ -203,13 +241,18 @@ function sendMessage(text, opts = {}) {
     for (const [name, pem] of Object.entries(opts.recipients)) recipients[checkName(name)] = pem;
   }
   if (!Object.keys(recipients).length) throw new Error('no recipients; pass recipients / --to name[,name...]');
-  recipients[owner.name] = owner.publicKeys.x25519; // owner can re-read own messages
+  // Owner is always added (re-read own messages); listing the owner
+  // among recipients is allowed and collapses to the same wrap.
+  recipients[owner.name] = owner.publicKeys.x25519;
   const wire = encryptForRecipients(text, owner.keys, owner.name, recipients);
   return {from: owner.name, id: c.randomUUID(), ts: new Date().toISOString(), text: wire};
 }
 
 // Publish one envelope over MQTT/WSS (same transport as client/send.js).
 function publishMessage(envelope, opts = {}) {
+  requireOpts(opts, 'publishMessage');
+  if (!isObj(envelope))
+    throw new TypeError('publishMessage envelope 必须是对象');
   const topic = opts.topic || process.env.MB_TOPIC;
   const _te = require('./topic').topicError(topic); if (_te) return Promise.reject(new Error(_te));
   const mqtt = require('mqtt'); // lazy: library/tests need no mqtt install
@@ -238,6 +281,7 @@ function publishMessage(envelope, opts = {}) {
 const WATCH_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createSkipLogger(log = console.error) {
+  if (typeof log !== 'function') log = console.error;
   let last = null, suppressed = 0;
   return (e) => {
     const label = require('./broker').brokerErrLabel(e);
@@ -250,7 +294,12 @@ function createSkipLogger(log = console.error) {
   };
 }
 function createWatchGate(dedup, view, logSkip) {
-  const skip = logSkip || createSkipLogger();
+  if (!dedup || typeof dedup.has !== 'function' ||
+      typeof dedup.check !== 'function')
+    throw new TypeError('createWatchGate dedup 畸形');
+  if (typeof view !== 'function')
+    throw new TypeError('createWatchGate view 必须是函数');
+  const skip = typeof logSkip === 'function' ? logSkip : createSkipLogger();
   return {
     // Returns the viewed message, or null for a suppressed
     // duplicate / skipped unverified envelope.
@@ -269,6 +318,10 @@ function createWatchGate(dedup, view, logSkip) {
 
 // view --listen: print each decryptable message live. Never publishes.
 function watch(opts = {}) {
+  requireOpts(opts, 'watch');
+  if (opts.seconds !== undefined &&
+      !(Number.isFinite(opts.seconds) && opts.seconds > 0))
+    throw new TypeError('watch opts.seconds 必须是正有限数');
   const owner = loadOwner(opts);
   const topic = opts.topic || process.env.MB_TOPIC;
   const _te2 = require('./topic').topicError(topic); if (_te2) throw new Error(_te2);
@@ -320,6 +373,8 @@ function suggestFlagName(name, known) {
   return best;
 }
 async function main(argv) {
+  if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string'))
+    throw new TypeError('main argv 必须是字符串数组');
   const [cmd, ...rest] = argv;
   // Unknown flags fail by name: a typo (--keys-dri/--allow-sned)
   // used to be silently swallowed, running with the wrong dir or
