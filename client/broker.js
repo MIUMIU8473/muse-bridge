@@ -11,7 +11,12 @@ function isPlaceholderBroker(broker) {
     .some(d => host === d || host.endsWith('.' + d));
 }
 function brokerError(broker) {
-  if (!broker) return '未设置 MB_BROKER';
+  // Non-string / blank / padded values read as unset (G25): a
+  // truthy non-string used to pass as a valid broker.
+  if (typeof broker !== 'string' || broker.trim() === '' ||
+      broker !== broker.trim())
+    return '未设置 MB_BROKER';
+  if (broker.length > 2048) return 'MB_BROKER 过长（上限 2048）';
   if (isPlaceholderBroker(broker))
     return 'MB_BROKER 还是文档占位值，请换成真实 broker 地址';
   return null;
@@ -19,9 +24,15 @@ function brokerError(broker) {
 const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
 // Explicit placeholder fails fast; unset keeps the default fallback.
 function resolveBroker(env = process.env, explicit) {
-  const broker = explicit || (env && env.MB_BROKER);
+  if (!env || typeof env !== 'object') env = {};
+  const broker = explicit || env.MB_BROKER;
   if (!broker) return DEFAULT_BROKER;
-  if (isPlaceholderBroker(broker)) throw new Error(brokerError(broker));
+  // A truthy non-string explicit/env value is a config error, not
+  // a broker to hand to mqtt.connect (G25); never echo it.
+  if (typeof broker !== 'string')
+    throw new Error('MB_BROKER 不是合法字符串，请换成真实 broker 地址');
+  const err = brokerError(broker);
+  if (err) throw new Error(err);
   return broker;
 }
 function resolveBrokerOrExit(env = process.env, explicit) {
@@ -36,8 +47,10 @@ function resolveBrokerOrExit(env = process.env, explicit) {
 // ENOENT/EACCES pass the code whitelist and stay visible).
 function brokerErrLabel(e) {
   const code = e && e.code, name = e && e.name;
-  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
-  if (typeof name === 'string' && /^[A-Za-z]*Error$/.test(name)) return name;
+  if (typeof code === 'string' && code.length <= 64 &&
+      /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
+  if (typeof name === 'string' && name.length <= 64 &&
+      /^[A-Za-z]*Error$/.test(name)) return name;
   return 'unknown';
 }
 // Crash-log stack: the head is the whitelist label and only a
@@ -53,7 +66,7 @@ const FRAME_POS =
   /(?:\((.+:\d+:\d+)\)|^\s+at\s+(?:async\s+)?(\S+:\d+:\d+))\s*$/;
 function stackLabel(e) {
   const frames = e && typeof e.stack === 'string'
-    ? e.stack.split('\n').map((l) => {
+    ? e.stack.slice(0, 65536).split('\n').slice(0, 64).map((l) => {
         const m = FRAME_POS.exec(l);
         const pos = m && (m[1] || m[2]);
         if (!pos) return null;
@@ -63,7 +76,7 @@ function stackLabel(e) {
           return require('fs').existsSync(pos.replace(/:\d+:\d+$/, ''))
             ? '    at ' + pos : null;
         } catch { return null; }
-      }).filter(Boolean).join('\n')
+      }).filter(Boolean).slice(0, 32).join('\n')
     : '';
   return brokerErrLabel(e) + (frames ? '\n' + frames : '');
 }

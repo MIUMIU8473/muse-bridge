@@ -151,5 +151,46 @@ check('durable cleanup unlink failure warns, original error throws', () => {
   assert.ok(!lines.join(' ').includes('KEY'), lines);
 });
 
+check('G25 guards: attempts/file/data/mode/warnUnlink log', () => {
+  const file = path.join(dir, 'guard.json');
+  // attempts 0/NaN used to throw undefined; now default 3.
+  const tmp = writeTmpExclusive(file, 'X', 0o600, 0);
+  fs.unlinkSync(tmp);
+  const tmp2 = writeTmpExclusive(file, 'X', 0o600, NaN);
+  fs.unlinkSync(tmp2);
+  // attempts clamped to 10.
+  const realWrite = fs.writeFileSync; let calls = 0;
+  fs.writeFileSync = () => { calls++;
+    throw Object.assign(new Error('exists'), { code: 'EEXIST' }); };
+  try {
+    assert.throws(() => writeTmpExclusive(file, 'X', 0o600, 999),
+      (e) => e.code === 'EEXIST');
+    assert.strictEqual(calls, 10, 'attempts clamped to 10');
+  } finally { fs.writeFileSync = realWrite; }
+  assert.throws(() => writeTmpExclusive(42, 'X'), TypeError);
+  assert.throws(() => writeTmpExclusive('', 'X'), TypeError);
+  assert.throws(() => writeTmpExclusive(file, 42), TypeError);
+  assert.throws(() => writeTmpExclusive(file, null), TypeError);
+  assert.throws(() => writeTmpExclusive(file, 'X', 0o1000), TypeError);
+  assert.throws(() => writeTmpExclusive(file, 'X', -1), TypeError);
+  assert.throws(() => writeTmpExclusive(file, 'X', 1.5), TypeError);
+  assert.throws(() => openTmpExclusive(file, '600'), TypeError);
+  assert.throws(() => writeExclusiveDurable(file, {}), TypeError);
+  assert.throws(() => writeTmpExclusiveDurable(file, 'X', NaN), TypeError);
+  // Buffer/Uint8Array data still accepted.
+  const tmp3 = writeTmpExclusive(file, Buffer.from('B'), 0o600);
+  assert.strictEqual(fs.readFileSync(tmp3, 'utf8'), 'B');
+  fs.unlinkSync(tmp3);
+  // warnUnlink: non-function log falls back, throwing log swallowed.
+  const lines = [], realErr = console.error;
+  console.error = (m) => lines.push(String(m));
+  try {
+    warnUnlink('/x/tmp', { code: 'EPERM' }, 'tmp 文件', 'not-a-fn');
+  } finally { console.error = realErr; }
+  assert.strictEqual(lines.length, 1);
+  warnUnlink('/x/tmp', { code: 'EPERM' }, 'tmp 文件',
+    () => { throw new Error('log boom'); }); // must not throw
+});
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`atomic-test: ${passed} passed`);
