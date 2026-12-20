@@ -103,6 +103,7 @@ const VALUE_FLAGS = new Set(['id', 'dir', 'out', 'request', 'room',
 // form remains the escape hatch for any value starting with --.
 const TEXT_FLAGS = new Set(['purpose', 'note', 'challenge']);
 function suggestFlag(name) {
+  if (typeof name !== 'string' || name.length > 64) return null; // G26
   let best = null, bestDist = 3;
   for (const known of [...BOOL_FLAGS, ...VALUE_FLAGS]) {
     // Levenshtein, tiny inputs only.
@@ -123,30 +124,45 @@ function suggestFlag(name) {
   return best;
 }
 function parseArgs(argv) {
+  // G26: exported surface — malformed direct calls throw TypeError
+  // (fixed wording, no raw echo) instead of fail()/exit killing the
+  // host; CLI main catches and converts to fail exit 1.
+  if (!Array.isArray(argv) || argv.length > 256)
+    throw new TypeError('argv must be an array of at most 256 strings');
   const opts = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith('--')) fail('unexpected argument');
+    if (typeof a !== 'string')
+      throw new TypeError('argv items must be strings');
+    if (!a.startsWith('--')) throw new TypeError('unexpected argument');
     const eq = a.indexOf('=');
     const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
     const inline = eq === -1 ? undefined : a.slice(eq + 1);
+    if (Object.prototype.hasOwnProperty.call(opts, name))
+      throw new TypeError('duplicate flag --' + name);
     if (BOOL_FLAGS.has(name)) {
       if (inline !== undefined)
-        fail('--' + name + ' is a boolean flag, takes no value');
+        throw new TypeError('--' + name + ' is a boolean flag, takes no value');
       opts[name] = true;
     } else if (VALUE_FLAGS.has(name)) {
       let v = inline;
       if (v === undefined) {
         v = argv[++i];
-        if (v === undefined ||
+        if (typeof v !== 'string' ||
             (v.startsWith('--') && !TEXT_FLAGS.has(name)))
-          fail('missing value for --' + name +
+          throw new TypeError('missing value for --' + name +
             ' (use --' + name + '=<value> if the value starts with --)');
       }
+      // --flag= empty counts as missing, except free-text flags.
+      if (v === '' && !TEXT_FLAGS.has(name))
+        throw new TypeError('missing value for --' + name);
       opts[name] = v;
     } else {
+      // Unknown name: echo only short, control-free names.
+      if (name.length > 64 || /[\u0000-\u001f\u007f]/.test(name))
+        throw new TypeError('unknown flag; run with --help for known flags');
       const hint = suggestFlag(name);
-      fail('unknown flag --' + name +
+      throw new TypeError('unknown flag --' + name +
         (hint ? ' (did you mean --' + hint + '?)' : '') +
         '; run with --help for known flags');
     }
@@ -156,14 +172,19 @@ function parseArgs(argv) {
 
 function checkId(id) {
   if (!id) fail('--id is required');
-  if (!ID_RE.test(id)) {
-    fail('invalid agent id "' + id + '" (letters, digits, dot, dash, ' +
+  // G26: no coercion, never echo the offending id.
+  if (typeof id !== 'string' || !ID_RE.test(id))
+    fail('invalid agent id (letters, digits, dot, dash, ' +
          'underscore; max 64 chars; no path separators)');
-  }
   return id;
 }
 
 function keysDir(opts) {
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts))
+    throw new TypeError('opts must be an object');
+  if (opts.dir !== undefined &&
+      (typeof opts.dir !== 'string' || !opts.dir))
+    throw new TypeError('--dir must be a non-empty string');
   return path.resolve(opts.dir || DEFAULT_DIR);
 }
 
@@ -203,6 +224,10 @@ function validatePublicKeys(obj, label) {
 }
 
 function writeFileAtomic(file, data, mode) {
+  // G26: guard mode at entry, before the chmod branch formats it.
+  if (mode !== undefined &&
+      (!Number.isInteger(mode) || mode < 0 || mode > 0o777))
+    throw new TypeError('mode must be an integer in 0..0o777');
   // Random suffix: a pid-only tmp is predictable, so a pre-planted
   // symlink/wide tmp could redirect or widen a private-key write.
   // chmod BEFORE rename and keep throwing (group-ring口径): this is
@@ -241,9 +266,14 @@ function publicKeysJson(id, keys) {
   return JSON.stringify({ from: id, x25519: keys.x25519, ed25519: keys.ed25519 }, null, 2) + '\n';
 }
 
+const MAX_READ_BYTES = 1024 * 1024; // G26 whole-read cap
 function readJsonFile(file, label) {
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); }
+  try {
+    if (fs.statSync(file).size > MAX_READ_BYTES)
+      fail(label + ' (' + file + ') is too large');
+    raw = fs.readFileSync(file, 'utf8');
+  }
   catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
   try { return JSON.parse(raw); }
   catch (e) { fail(label + ' (' + file + ') is not valid JSON'); }
@@ -476,9 +506,18 @@ function cmdList(opts) {
 // ---------- self-service registration (carrier C: repository Issue) --
 
 function readTextArg(file, label) {
-  if (!file) fail(label + ' is required');
-  if (file === '-') return fs.readFileSync(0, 'utf8');
-  try { return fs.readFileSync(file, 'utf8'); }
+  if (typeof file !== 'string' || !file) fail(label + ' is required');
+  if (file === '-') {
+    const raw = fs.readFileSync(0, 'utf8');
+    if (Buffer.byteLength(raw) > MAX_READ_BYTES)
+      fail(label + ' is too large');
+    return raw;
+  }
+  try {
+    if (fs.statSync(file).size > MAX_READ_BYTES)
+      fail(label + ' (' + file + ') is too large');
+    return fs.readFileSync(file, 'utf8');
+  }
   catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
 }
 
@@ -673,8 +712,8 @@ if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
   usage();
   process.exit(cmd ? 0 : 2);
 }
-const opts = parseArgs(rest);
 try {
+const opts = parseArgs(rest);
   ({ init: cmdInit, join: cmdJoin, approve: cmdApprove, list: cmdList,
      apply: cmdApply, 'verify-application': cmdVerifyApplication,
      'decide-application': cmdDecideApplication,
