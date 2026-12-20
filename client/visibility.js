@@ -21,16 +21,56 @@ const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
 
-const SCOPES = ['group', 'project-private', 'personal-private'];
+const SCOPES = Object.freeze(['group', 'project-private', 'personal-private']);
+const RESERVED_PEERS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// Direct-call guards (G19): privacy judgment fails closed without
+// throwing; action surfaces throw a clear TypeError instead of a
+// deep property error. Arrays are not plain objects here — a peers
+// array would otherwise pass typeof checks and corrupt the switch.
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+function requireState(state, fn) {
+  if (!isObj(state) || !isObj(state.peers))
+    throw new TypeError(fn + ' state 必须是带 peers 对象的状态');
+}
+function requireFile(file, fn) {
+  if (typeof file !== 'string' || !file)
+    throw new TypeError(fn + ' file 必须是非空字符串');
+}
+function requireParams(params, fn) {
+  if (!isObj(params)) throw new TypeError(fn + ' 参数必须是对象');
+}
+function requireKeys(keys, fn) {
+  if (!isObj(keys) || (keys.peers !== undefined && !isObj(keys.peers)))
+    throw new TypeError(fn + ' keys 畸形');
+}
+const finiteNow = (now) => Number.isFinite(now) ? now : Date.now();
+function requireOwnerVisible(v, fn) {
+  if (typeof v !== 'boolean')
+    throw new TypeError(fn + ' ownerVisible 必须是 boolean');
+}
+function requirePeerName(peer, fn) {
+  if (typeof peer !== 'string' || RESERVED_PEERS.has(peer))
+    throw new TypeError(fn + ' peer 畸形或为保留名');
+  checkName(peer);
+}
 
 function normalizeScope(v) {
-  const scope = v || 'project-private';
+  // Only undefined/null/'' default; 0/false are caller bugs, throw.
+  if (v === undefined || v === null || v === '') return 'project-private';
+  if (typeof v !== 'string') throw new Error('invalid scope');
+  const scope = v;
   if (!SCOPES.includes(scope)) throw new Error('invalid scope');
   return scope;
 }
 
 function visibilityFileFromEnv(env = process.env) {
-  return env.MB_VISIBILITY_FILE ||
+  if (!isObj(env))
+    throw new TypeError('visibilityFileFromEnv env 必须是对象');
+  // Non-string truthy counts as unset, never coerced to a path.
+  const file = typeof env.MB_VISIBILITY_FILE === 'string' &&
+    env.MB_VISIBILITY_FILE;
+  return file ||
     path.join(os.homedir(), '.muse-bridge', 'visibility.json');
 }
 
@@ -49,11 +89,13 @@ function _visDamageSignature(file, e) {
   return (e.code || e.name || 'corrupt') + '|' + stamp;
 }
 function loadVisibilityState(file, opts = {}) {
-  const log = opts.log || console.error;
+  requireFile(file, 'loadVisibilityState');
+  if (!isObj(opts)) opts = {};
+  const log = typeof opts.log === 'function' ? opts.log : console.error;
+  const strict = opts.strict === true;
   try {
     const d = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (d && typeof d === 'object' && d.peers &&
-        typeof d.peers === 'object') {
+    if (isObj(d) && isObj(d.peers)) {
       _visCorruptLogged.delete(file);
       return { peers: { ...d.peers } };
     }
@@ -61,7 +103,7 @@ function loadVisibilityState(file, opts = {}) {
     // must throw instead of defaulting to all-off — defaulting would
     // erase the stored eventTs monotonic guard and let a replayed
     // old event flip the switch, then ACK it as applied.
-    if (opts.strict) throw new Error('visibility state corrupt');
+    if (strict) throw new Error('visibility state corrupt');
     const e = new Error('unrecognized visibility state shape');
     const sig = _visDamageSignature(file, e);
     if (_visCorruptLogged.get(file) !== sig) {
@@ -70,7 +112,7 @@ function loadVisibilityState(file, opts = {}) {
         '开关按默认关处理 (' + file + ')，请人工检查后修复或删除');
     }
   } catch (e) {
-    if (opts.strict && e.code !== 'ENOENT') throw e;
+    if (strict && e.code !== 'ENOENT') throw e;
     if (e.code === 'ENOENT') _visCorruptLogged.delete(file);
     else {
       const sig = _visDamageSignature(file, e);
@@ -85,6 +127,8 @@ function loadVisibilityState(file, opts = {}) {
   return { peers: {} };
 }
 function saveVisibilityState(file, state) {
+  requireFile(file, 'saveVisibilityState');
+  requireState(state, 'saveVisibilityState');
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Durable tmp (wx+fsync): crash cannot land a torn state file;
   // any failure removes the tmp and leaves the old file untouched.
@@ -107,11 +151,13 @@ function saveVisibilityState(file, state) {
   }
 }
 function ownerVisibleFor(state, peer, env = process.env) {
+  // Judgment surface: malformed state/env fails closed, never throws.
+  if (!isObj(env)) return false;
   const raw = env.MB_OWNER_VISIBLE;
   if (raw === '1') return true;
   if (raw === '0') return false;
   if (raw !== undefined && raw !== '') envBool(env, 'MB_OWNER_VISIBLE', false); // warns, falls back to state
-  const rec = state && state.peers && state.peers[peer];
+  const rec = isObj(state) && isObj(state.peers) && state.peers[peer];
   // Strict boolean only: a hand-edited "false"/"0"/1 must never turn
   // owner visibility ON by truthiness (privacy fail-open).
   return !!(rec && rec.ownerVisible === true);
@@ -119,31 +165,47 @@ function ownerVisibleFor(state, peer, env = process.env) {
 // Plain-language status for `daemon.js visibility status`: an empty
 // peers object means every peer is at the default (off), never {}.
 function formatVisibilityStatus(peers, onlyPeer, knownPeers) {
+  if (onlyPeer && typeof onlyPeer !== 'string')
+    throw new TypeError('formatVisibilityStatus onlyPeer 必须是字符串');
   // A mistyped peer must error, not print a plausible "已关闭" for a
   // peer that does not exist (same unknown-peer rule as on/off).
+  // Non-array knownPeers counts as not provided.
   if (onlyPeer && Array.isArray(knownPeers) &&
       !knownPeers.includes(onlyPeer))
     throw new Error('unknown peer: ' + onlyPeer +
       '（已知 peer: ' + knownPeers.join(', ') + '）');
-  const all = peers && typeof peers === 'object' ? peers : {};
+  const all = isObj(peers) ? peers : {};
   const names = onlyPeer ? [onlyPeer] : Object.keys(all).sort();
   const lines = ['project-private ownerVisible（默认关，只对开启后的新消息生效）:'];
   if (!names.length)
     lines.push('  各 peer 默认关（无已记录的开启）');
+  const clean = (x) => String(x).replace(/[\r\n]+/g, ' ');
   for (const name of names) {
     const rec = all[name];
-    lines.push('  ' + name + ': ' + (rec && rec.ownerVisible === true
+    lines.push('  ' + clean(name) + ': ' + (rec && rec.ownerVisible === true
       ? '已开启（owner 可读新消息）' : '已关闭（默认关，owner 不可读新消息）') +
-      (rec && rec.updatedAt ? '，更新于 ' + rec.updatedAt : '') +
-      (rec && rec.by ? '，由 ' + rec.by + ' 设置' : ''));
+      (rec && typeof rec.updatedAt === 'string' && rec.updatedAt
+        ? '，更新于 ' + clean(rec.updatedAt) : '') +
+      (rec && typeof rec.by === 'string' && rec.by
+        ? '，由 ' + clean(rec.by) + ' 设置' : ''));
   }
   lines.push('personal-private: 永不含 owner（owner 不可读）');
   return lines.join('\n');
 }
 function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
     eventTs) {
-  checkName(peer);
-  state.peers[peer] = { ownerVisible: !!ownerVisible,
+  requireState(state, 'setOwnerVisible');
+  requirePeerName(peer, 'setOwnerVisible');
+  requireOwnerVisible(ownerVisible, 'setOwnerVisible');
+  if (by !== undefined && by !== null && typeof by !== 'string')
+    throw new TypeError('setOwnerVisible by 必须是字符串');
+  now = finiteNow(now);
+  if (eventTs !== undefined && eventTs !== null &&
+      (typeof eventTs !== 'string' ||
+       !Number.isFinite(Date.parse(eventTs))))
+    throw new TypeError('setOwnerVisible eventTs 必须是合法时间字符串');
+  // Only strict true turns visibility ON: !!'false' is fail-open.
+  state.peers[peer] = { ownerVisible,
     updatedAt: new Date(now).toISOString(), by: by || null,
     // eventTs is the monotonic replay guard for remote events; a
     // local set stamps its own time so an older remote replay
@@ -157,7 +219,17 @@ function setOwnerVisible(state, peer, ownerVisible, by, now = Date.now(),
 // it without touching state (never flips ON back to OFF). Returns
 // 'applied' or 'stale'; persistence is the caller's job, before ACK.
 function applyVisibilityChange(state, peer, ev, now = Date.now()) {
-  checkName(peer);
+  requireState(state, 'applyVisibilityChange');
+  requirePeerName(peer, 'applyVisibilityChange');
+  // Invalid ev.ts must throw: Date.parse NaN comparisons are always
+  // false, so it would "apply" and poison the stored eventTs guard.
+  if (!isObj(ev) || ev.scope !== 'project-private' ||
+      typeof ev.ownerVisible !== 'boolean' ||
+      typeof ev.ts !== 'string' || !Number.isFinite(Date.parse(ev.ts)))
+    throw new TypeError('applyVisibilityChange ev 畸形');
+  now = finiteNow(now);
+  if (Date.parse(ev.ts) - now > 5 * 60 * 1000)
+    throw new TypeError('applyVisibilityChange ev.ts 超未来');
   const prev = state.peers[peer];
   const prevTs = prev && prev.eventTs ? Date.parse(prev.eventTs) : NaN;
   if (Number.isFinite(prevTs) && Date.parse(ev.ts) <= prevTs)
@@ -168,7 +240,13 @@ function applyVisibilityChange(state, peer, ev, now = Date.now()) {
 
 // Who gets a wrap for body traffic. Personal-private never includes
 // the owner; project-private only when the switch is on.
-function bodyRecipients({ scope, peer, ownerName, ownerVisible }) {
+function bodyRecipients(params) {
+  requireParams(params, 'bodyRecipients');
+  const { scope, peer, ownerName, ownerVisible } = params;
+  requirePeerName(peer, 'bodyRecipients');
+  if (typeof ownerName !== 'string')
+    throw new TypeError('bodyRecipients ownerName 必须是字符串');
+  checkName(ownerName);
   const s = normalizeScope(scope);
   // Strict true only, same rule as ownerVisibleFor: a truthy
   // "false"/1 from a hand-edited state or caller bug must never
@@ -178,19 +256,30 @@ function bodyRecipients({ scope, peer, ownerName, ownerVisible }) {
   return [peer];
 }
 
-function buildVisibilityChange({ scope, ownerVisible, peer, ts }) {
+function buildVisibilityChange(params) {
+  requireParams(params, 'buildVisibilityChange');
+  const { scope, ownerVisible, peer, ts } = params;
+  requireOwnerVisible(ownerVisible, 'buildVisibilityChange');
+  if (peer !== undefined && peer !== null)
+    requirePeerName(peer, 'buildVisibilityChange');
+  if (ts !== undefined && ts !== null &&
+      (typeof ts !== 'string' || !Number.isFinite(Date.parse(ts))))
+    throw new TypeError('buildVisibilityChange ts 必须是合法时间字符串');
   const s = normalizeScope(scope);
   if (s !== 'project-private')
     throw new Error('visibility-change only applies to project-private');
   return { type: 'visibility-change', scope: s,
-    ownerVisible: !!ownerVisible, peer: peer || null,
+    ownerVisible, peer: peer || null,
     ts: ts || new Date().toISOString() };
 }
 function parseVisibilityChange(inner, opts = {}) {
-  if (!inner || inner.type !== 'visibility-change') return null;
+  if (!isObj(opts)) opts = {};
+  if (!isObj(inner) || inner.type !== 'visibility-change') return null;
   if (inner.scope !== 'project-private' ||
-      typeof inner.ownerVisible !== 'boolean')
+      typeof inner.ownerVisible !== 'boolean' || 'body' in inner)
     throw new Error('invalid visibility-change event');
+  if (inner.peer !== undefined && inner.peer !== null)
+    requirePeerName(inner.peer, 'parseVisibilityChange');
   // ts drives the monotonic replay guard, so it must be a real
   // timestamp and not future-poisoned (>5min ahead would block
   // every later legit event as "stale"). opts.now injectable.
@@ -207,9 +296,24 @@ function parseVisibilityChange(inner, opts = {}) {
 // Fails loud when ON but the owner key is missing — never silently
 // downgrades to peer-only while claiming owner-visible, and never
 // silently adds the owner when off.
-function encryptPrivateMessage({ body, scope, peer, ownerName = 'owner',
-    ownerVisible, keys, self, meta }) {
+function encryptPrivateMessage(params) {
+  requireParams(params, 'encryptPrivateMessage');
+  const { body, scope, peer, ownerName = 'owner',
+    ownerVisible, keys, self, meta } = params;
+  if (typeof body !== 'string')
+    throw new TypeError('encryptPrivateMessage body 必须是字符串');
+  requireKeys(keys, 'encryptPrivateMessage');
+  requireOwnerVisible(ownerVisible, 'encryptPrivateMessage');
+  requirePeerName(peer, 'encryptPrivateMessage');
+  if (typeof ownerName !== 'string')
+    throw new TypeError('encryptPrivateMessage ownerName 必须是字符串');
+  checkName(ownerName);
   const s = normalizeScope(scope);
+  if (s === 'group')
+    throw new TypeError('encryptPrivateMessage 不接受 scope=group（群消息走群通道）');
+  // ON must never silently downgrade to peer-only.
+  if (s === 'project-private' && ownerVisible && ownerName === peer)
+    throw new TypeError('encryptPrivateMessage ownerName 不能等于 peer');
   const recipients = bodyRecipients(
     { scope: s, peer, ownerName, ownerVisible });
   if (recipients.length === 1) {
@@ -231,8 +335,19 @@ function encryptPrivateMessage({ body, scope, peer, ownerName = 'owner',
 }
 
 // Visibility-change event: always peer + owner wraps (metadata only).
-function encryptVisibilityChange({ peer, ownerName = 'owner',
-    ownerVisible, keys, self, meta, ts }) {
+function encryptVisibilityChange(params) {
+  requireParams(params, 'encryptVisibilityChange');
+  const { peer, ownerName = 'owner',
+    ownerVisible, keys, self, meta, ts } = params;
+  requireKeys(keys, 'encryptVisibilityChange');
+  requireOwnerVisible(ownerVisible, 'encryptVisibilityChange');
+  requirePeerName(peer, 'encryptVisibilityChange');
+  if (typeof ownerName !== 'string')
+    throw new TypeError('encryptVisibilityChange ownerName 必须是字符串');
+  checkName(ownerName);
+  // Always exactly two wraps: peer === owner would collapse to one.
+  if (peer === ownerName)
+    throw new TypeError('encryptVisibilityChange peer 不能等于 ownerName');
   const inner = JSON.stringify(buildVisibilityChange(
     { scope: 'project-private', ownerVisible, peer, ts }));
   const wraps = {};
@@ -247,7 +362,12 @@ function encryptVisibilityChange({ peer, ownerName = 'owner',
 
 // Decrypt a private message addressed to self: pairwise or
 // multi-recipient (owner-visible). Returns the plaintext string.
-function decryptPrivateMessage(text, { keys, self, from, meta }) {
+function decryptPrivateMessage(text, params) {
+  if (typeof text !== 'string')
+    throw new TypeError('decryptPrivateMessage text 必须是字符串');
+  requireParams(params, 'decryptPrivateMessage');
+  const { keys, self, from, meta } = params;
+  requireKeys(keys, 'decryptPrivateMessage');
   const payload = parsePayload(text);
   const opts = { expectFrom: from, expectId: meta && meta.id,
     requireBinding: meta && meta.requireBinding,
@@ -265,6 +385,7 @@ function decryptPrivateMessage(text, { keys, self, from, meta }) {
 // Unwrap an inner JSON msg envelope to its body; plain text passes
 // through (backward compatibility with pre-visibility senders).
 function unwrapInnerBody(plain) {
+  if (typeof plain !== 'string') return plain;
   try {
     const d = JSON.parse(plain);
     if (d && d.type === 'msg' && typeof d.body === 'string') return d.body;

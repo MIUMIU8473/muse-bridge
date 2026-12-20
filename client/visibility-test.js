@@ -24,8 +24,8 @@ const keysOf = (m, others) => ({ selfX: m.selfX, selfEd: m.selfEd,
 const muaKeys = keysOf(mua, [miumiu, owner]);
 const meta = { id: 'mid-1', ts: new Date().toISOString() };
 const enc = (over) => v.encryptPrivateMessage({ body: '项目私聊正文',
-  scope: 'project-private', peer: 'miumiu', keys: muaKeys,
-  self: 'mua', meta, ...over });
+  scope: 'project-private', peer: 'miumiu', ownerVisible: false,
+  keys: muaKeys, self: 'mua', meta, ...over });
 
 check('project-private OFF: peer only, owner cannot decrypt', () => {
   const text = enc({ ownerVisible: false });
@@ -269,6 +269,149 @@ check('replay monotonic: old ON cannot flip OFF, future ts rejected', () => {
   assert.throws(() => v.loadVisibilityState(file, { strict: true }));
   assert.deepStrictEqual(v.loadVisibilityState(file), { peers: {} });
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+check('G19 direct-call guards: privacy fail-closed, actions throw clear', () => {
+  // ① Only strict true turns ON; 'false' string must stay OFF.
+  const st = { peers: {} };
+  for (const bad of ['false', 'true', 1, {}, undefined]) {
+    assert.throws(() => v.setOwnerVisible(st, 'miumiu', bad, 'mua'),
+      TypeError);
+    assert.throws(() => v.buildVisibilityChange(
+      { ownerVisible: bad, peer: 'miumiu' }), TypeError);
+    assert.throws(() => enc({ ownerVisible: bad }), TypeError);
+    assert.throws(() => v.encryptVisibilityChange({ peer: 'miumiu',
+      ownerVisible: bad, keys: muaKeys, self: 'mua', meta }), TypeError);
+  }
+  assert.deepStrictEqual(st, { peers: {} }, 'rejected set writes nothing');
+  // Judgment surface stays ===true, never throws on truthy junk.
+  assert.deepStrictEqual(v.bodyRecipients({ scope: 'project-private',
+    peer: 'miumiu', ownerName: 'owner', ownerVisible: 'false' }),
+    ['miumiu']);
+  v.setOwnerVisible(st, 'miumiu', true, 'mua');
+  assert.strictEqual(st.peers.miumiu.ownerVisible, true);
+  // ownerVisibleFor malformed state/env: false, never throws.
+  for (const badState of [null, 42, [], { peers: [] }, { peers: 42 }])
+    assert.strictEqual(v.ownerVisibleFor(badState, 'miumiu', {}), false);
+  for (const badEnv of [null, 42, 'x', []])
+    assert.strictEqual(v.ownerVisibleFor(st, 'miumiu', badEnv), false);
+  // ② Action surface: clear TypeError, no deep throw / no poison.
+  for (const bad of [null, 42, '', []]) {
+    assert.throws(() => v.loadVisibilityState(bad), TypeError);
+    assert.throws(() => v.saveVisibilityState(bad, { peers: {} }), TypeError);
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-vis-g19-'));
+  const file = path.join(dir, 'visibility.json');
+  for (const bad of [null, 42, [], {}, { peers: [] }, { peers: 42 }])
+    assert.throws(() => v.saveVisibilityState(file, bad), TypeError);
+  assert.ok(!fs.existsSync(file), 'rejected save writes nothing');
+  for (const bad of [null, 42, {}, { peers: [] }]) {
+    assert.throws(() => v.setOwnerVisible(bad, 'miumiu', true), TypeError);
+    assert.throws(() => v.applyVisibilityChange(bad, 'miumiu',
+      { scope: 'project-private', ownerVisible: true,
+        ts: new Date().toISOString() }), TypeError);
+  }
+  const st2 = { peers: {} };
+  const nowIso = new Date().toISOString();
+  for (const badEv of [null, 42, [], {},
+    { scope: 'project-private', ownerVisible: 'true', ts: nowIso },
+    { scope: 'personal-private', ownerVisible: true, ts: nowIso },
+    { ownerVisible: true, ts: nowIso },
+    { scope: 'project-private', ownerVisible: true, ts: 'not-a-time' },
+    { scope: 'project-private', ownerVisible: true },
+    { scope: 'project-private', ownerVisible: true, ts: 42 },
+    { scope: 'project-private', ownerVisible: true,
+      ts: new Date(Date.now() + 3600000).toISOString() }])
+    assert.throws(() => v.applyVisibilityChange(st2, 'miumiu', badEv),
+      TypeError);
+  assert.deepStrictEqual(st2, { peers: {} }, 'bad ev leaves state untouched');
+  assert.throws(() => v.setOwnerVisible(st2, 'miumiu', true, 'mua',
+    Date.now(), 'not-a-time'), TypeError);
+  assert.throws(() => v.setOwnerVisible(st2, 'miumiu', true, 'mua',
+    Date.now(), 42), TypeError);
+  // now non-finite falls back instead of RangeError.
+  v.setOwnerVisible(st2, 'miumiu', true, 'mua', NaN);
+  assert.ok(Number.isFinite(Date.parse(st2.peers.miumiu.updatedAt)));
+  assert.strictEqual(v.applyVisibilityChange({ peers: {} }, 'miumiu',
+    { scope: 'project-private', ownerVisible: false,
+      ts: new Date().toISOString() }, Infinity), 'applied');
+  for (const bad of [null, 42, 'x', []]) {
+    assert.throws(() => v.bodyRecipients(bad), TypeError);
+    assert.throws(() => v.buildVisibilityChange(bad), TypeError);
+    assert.throws(() => v.encryptPrivateMessage(bad), TypeError);
+    assert.throws(() => v.encryptVisibilityChange(bad), TypeError);
+    assert.throws(() => v.decryptPrivateMessage('payload=x', bad), TypeError);
+  }
+  assert.throws(() => v.buildVisibilityChange(
+    { ownerVisible: true, peer: 42 }), TypeError);
+  assert.throws(() => v.buildVisibilityChange(
+    { ownerVisible: true, peer: '__proto__' }), TypeError);
+  assert.throws(() => v.buildVisibilityChange(
+    { ownerVisible: true, peer: 'miumiu', ts: 'junk' }), TypeError);
+  assert.throws(() => v.setOwnerVisible({ peers: {} }, '__proto__', true),
+    TypeError);
+  assert.throws(() => v.setOwnerVisible({ peers: {} }, 'miumiu', true, 42),
+    TypeError);
+  assert.ok(Object.isFrozen(v.SCOPES));
+  // encryptPrivate: group rejected, ON never silently downgrades.
+  assert.throws(() => enc({ scope: 'group' }), TypeError);
+  assert.throws(() => enc({ ownerVisible: true, ownerName: 'miumiu' }),
+    TypeError);
+  assert.throws(() => enc({ ownerVisible: true, ownerName: 42 }), TypeError);
+  assert.throws(() => enc({ peer: '__proto__' }), TypeError);
+  assert.throws(() => v.encryptVisibilityChange({ peer: 'owner',
+    ownerVisible: true, keys: muaKeys, self: 'mua', meta }), TypeError);
+  assert.throws(() => v.bodyRecipients({ scope: 'project-private',
+    ownerName: 'owner', ownerVisible: true }), TypeError);
+  assert.throws(() => v.bodyRecipients({ scope: 'project-private',
+    peer: 'miumiu', ownerVisible: true }), TypeError);
+  assert.throws(() => enc({ body: 42 }), TypeError);
+  assert.throws(() => enc({ keys: null }), TypeError);
+  assert.throws(() => enc({ keys: { peers: [] } }), TypeError);
+  assert.throws(() => v.decryptPrivateMessage(42,
+    { keys: muaKeys, self: 'mua', from: 'miumiu', meta }), TypeError);
+  assert.throws(() => v.decryptPrivateMessage('payload=x',
+    { keys: null, self: 'mua', from: 'miumiu', meta }), TypeError);
+  // load opts/log/strict guards; peers-array file is corrupt shape.
+  fs.writeFileSync(file, JSON.stringify({ peers: [] }));
+  assert.deepStrictEqual(v.loadVisibilityState(file, 'junk'), { peers: {} });
+  assert.deepStrictEqual(v.loadVisibilityState(file, { log: 'junk' }),
+    { peers: {} });
+  assert.deepStrictEqual(
+    v.loadVisibilityState(file, { strict: 'true' }), { peers: {} },
+    'strict only ===true');
+  assert.throws(() => v.loadVisibilityState(file, { strict: true }));
+  fs.rmSync(dir, { recursive: true, force: true });
+  // ③ Judgment/parse surface.
+  assert.strictEqual(v.normalizeScope(null), 'project-private');
+  assert.strictEqual(v.normalizeScope(undefined), 'project-private');
+  assert.strictEqual(v.normalizeScope(''), 'project-private');
+  for (const bad of [42, {}, true, 0, false])
+    assert.throws(() => v.normalizeScope(bad), /invalid scope/);
+  for (const bad of [null, 42, 'x', []])
+    assert.throws(() => v.visibilityFileFromEnv(bad), TypeError);
+  assert.ok(v.visibilityFileFromEnv({ MB_VISIBILITY_FILE: 42 })
+    .endsWith('visibility.json'), 'non-string file env counts as unset');
+  assert.strictEqual(v.parseVisibilityChange(null), null);
+  assert.strictEqual(v.parseVisibilityChange(42), null);
+  const evOk = { type: 'visibility-change', scope: 'project-private',
+    ownerVisible: true, ts: new Date().toISOString() };
+  assert.strictEqual(v.parseVisibilityChange(evOk, 'junk'), evOk);
+  assert.throws(() => v.parseVisibilityChange({ ...evOk, body: 'x' }));
+  assert.throws(() => v.parseVisibilityChange(
+    { ...evOk, peer: '__proto__' }), TypeError);
+  const injected = v.formatVisibilityStatus(
+    { 'miumiu\nfake: 已开启': { ownerVisible: false, updatedAt: 42,
+      by: 'x\ny' } });
+  assert.ok(!injected.includes('\nfake'), injected);
+  assert.ok(!injected.includes('42'), injected);
+  assert.match(v.formatVisibilityStatus(null), /各 peer 默认关/);
+  assert.match(v.formatVisibilityStatus([]), /各 peer 默认关/);
+  assert.throws(() => v.formatVisibilityStatus({}, 42), TypeError);
+  assert.match(v.formatVisibilityStatus({}, 'miumiu', 'junk'),
+    /miumiu: 已关闭/);
+  assert.strictEqual(v.unwrapInnerBody(42), 42);
+  assert.strictEqual(v.unwrapInnerBody(null), null);
 });
 
 console.log(`visibility-test: ${n} passed`);
