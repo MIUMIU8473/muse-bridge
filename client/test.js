@@ -640,6 +640,105 @@ test('inbox quota error split by code; usage cache stamp/TTL', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('paths direct-call guards (G15)', () => {
+  const { assertInboxQuota, makeInboxUsageCache } = require('./paths');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-home-g15-'));
+  const realHomedir = os.homedir;
+  try {
+    // env non-object fails loud; home empty/non-string falls back
+    // to homedir; non-string env value counts as unset.
+    for (const badEnv of [null, 'x', 42, []]) {
+      assert.throws(() => keysDirFromEnv(badEnv, home), TypeError);
+      assert.throws(() => inboxFromEnv(badEnv, home), TypeError);
+    }
+    os.homedir = () => home;
+    try {
+      for (const badHome of ['', 42, null]) {
+        assert.equal(keysDirFromEnv({}, badHome),
+          path.join(home, '.muse-bridge', 'keys'));
+        assert.equal(isLegacyDir(path.join(home, 'workspace',
+          'muse-bridge-shared', 'inbox'), badHome), true);
+      }
+    } finally { os.homedir = realHomedir; }
+    for (const badVal of [42, true, {}, '']) {
+      assert.equal(keysDirFromEnv({ MB_KEYS_DIR: badVal }, home),
+        path.join(home, '.muse-bridge', 'keys'));
+      assert.equal(inboxFromEnv({ MB_INBOX: badVal }, home),
+        path.join(home, '.muse-bridge', 'inbox'));
+    }
+    // Quota fails closed on malformed incoming/usage, never NaN-open.
+    const quota = (e) => e.code === 'INBOX_QUOTA';
+    for (const badIn of [NaN, Infinity, -1, '1', undefined])
+      assert.throws(() => assertInboxQuota(home, badIn, {},
+        { files: 0, bytes: 0 }), quota);
+    for (const badUsage of [null, 'x', {}, { files: NaN, bytes: 0 },
+        { files: 0, bytes: -1 }, { files: Infinity, bytes: 0 }])
+      assert.throws(() => assertInboxQuota(home, 1, {}, badUsage), quota);
+    assert.deepEqual(assertInboxQuota(home, 0, {}, { files: 0, bytes: 0 }),
+      { files: 0, bytes: 0 });
+    // Cache opts/ttl/now/scan guards.
+    for (const badOpts of [null, 'x', 42, []])
+      assert.throws(() => makeInboxUsageCache(home, badOpts), TypeError);
+    let scans = 0, t = 1000000;
+    const scan = () => { scans++; return { files: scans, bytes: scans }; };
+    const clamped = makeInboxUsageCache(home,
+      { ttlMs: 999999999, now: () => t, scan });
+    clamped.usage(); t += 3600000; clamped.usage();
+    assert.strictEqual(scans, 1, 'ttl clamped to 1h, not yet expired');
+    t += 1; clamped.usage();
+    assert.strictEqual(scans, 2, 'clamped ttl expires after 1h');
+    for (const badTtl of [NaN, -5, 'x']) {
+      scans = 0; t = 1000000;
+      const c2 = makeInboxUsageCache(home,
+        { ttlMs: badTtl, now: () => t, scan });
+      c2.usage(); t += 60000; c2.usage();
+      assert.strictEqual(scans, 1, 'bad ttlMs falls back to 60s');
+      t += 1; c2.usage();
+      assert.strictEqual(scans, 2);
+    }
+    scans = 0; t = 1000000;
+    const zero = makeInboxUsageCache(home, { ttlMs: 0, now: () => t, scan });
+    zero.usage(); t += 1; zero.usage();
+    assert.strictEqual(scans, 2, 'ttlMs=0 keeps rescan-every-time');
+    // Non-function now/scan fall back to the real ones.
+    fs.writeFileSync(path.join(home, 'a.txt'), '123');
+    assert.deepEqual(makeInboxUsageCache(home,
+      { now: 'x', scan: 42 }).usage(), { files: 1, bytes: 3 });
+    // now() non-finite reads as expired: every usage() rescans.
+    scans = 0;
+    const nanClock = makeInboxUsageCache(home, { now: () => NaN, scan });
+    nanClock.usage(); nanClock.usage();
+    assert.strictEqual(scans, 2);
+    // Malformed scan shape: not cached, returned as-is for the
+    // quota check to refuse, next usage() rescans.
+    let shape = { files: NaN, bytes: 0 }; scans = 0; t = 1000000;
+    const poison = makeInboxUsageCache(home, { now: () => t,
+      scan: () => { scans++; return shape; } });
+    assert.deepEqual(poison.usage(), { files: NaN, bytes: 0 });
+    assert.throws(() => assertInboxQuota(home, 1, {}, poison.usage()),
+      quota);
+    shape = { files: 1, bytes: 3 };
+    assert.deepEqual(poison.usage(), { files: 1, bytes: 3 });
+    assert.strictEqual(scans, 3, 'invalid shape never served from cache');
+    // noteWrite malformed: no throw, count ignored, cache cleared.
+    scans = 0; t = 1000000;
+    const noted = makeInboxUsageCache(home, { now: () => t, scan });
+    assert.deepEqual(noted.usage(), { files: 1, bytes: 1 });
+    noted.noteWrite(10);
+    assert.deepEqual(noted.usage(), { files: 2, bytes: 11 });
+    for (const badBytes of [NaN, -1, '3', Infinity]) {
+      noted.noteWrite(badBytes);
+      const before = scans;
+      noted.usage();
+      assert.strictEqual(scans, before + 1,
+        'bad noteWrite clears cache for a rescan');
+    }
+  } finally {
+    os.homedir = realHomedir;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 (async () => {
   let failed = 0;
   try {
