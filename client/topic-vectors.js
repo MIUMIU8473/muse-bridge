@@ -10,4 +10,6 @@ module.exports = [
   ['example-topic-123', true],
   ['mb-exampleton-9f27', false],
   ['your-private-group-topic', true],
+  ['example-topic.', true],
+  ['mb-9f27-secret.', false],
 ];

@@ -9,4 +9,8 @@ module.exports = [
   ['wss://broker.emqx.io:8084/mqtt', false],
   ['wss://exampleton.example.io/mqtt', false],
   ['ws://localhost:1883', false],
+  ['wss://broker.example.com./mqtt', true],
+  ['wss://example.org./mqtt', true],
+  ['wss://example.com.evil.io/mqtt', false],
+  ['wss://notexample.com/mqtt', false],
 ];

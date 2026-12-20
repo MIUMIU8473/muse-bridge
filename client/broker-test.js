@@ -157,4 +157,44 @@ console.log('ok - G25 broker guards: non-string/blank/padded/length/label caps')
   }
 }
 console.log('ok - G32 getter guards: label/stack/resolveBroker/topic');
-console.log('broker-test: 9 passed');
+
+{
+  // G44: broker strict scheme/host, present-falsy, label allowlist.
+  for (const bad of ['mqtt://host:1883', 'https://host/mqtt',
+      'wss:///mqtt', 'wss://:8084/mqtt', 'host:8084',
+      'wss://ho st/mqtt', 'wss://host/\u0007mqtt', 'wss://'])
+    assert.ok(brokerError(bad), bad);
+  assert.strictEqual(brokerError('ws://localhost:1883'), null);
+  assert.strictEqual(isPlaceholderBroker('wss://example.com./mqtt'), true);
+  for (const bad of ['', 0, false, null, NaN])
+    assert.throws(() => resolveBroker({}, bad));
+  assert.strictEqual(resolveBroker({ MB_BROKER: '' }), DEFAULT_BROKER);
+  for (const bad of [0, false, null, NaN])
+    assert.throws(() => resolveBroker({ MB_BROKER: bad }),
+      /不是合法字符串/);
+  assert.strictEqual(brokerErrLabel(
+    { code: 'PASTED_SECRET', name: 'FakeError' }), 'unknown');
+  assert.strictEqual(brokerErrLabel(
+    { code: 'PASTED_SECRET', name: 'TypeError' }), 'TypeError');
+  assert.strictEqual(brokerErrLabel({ code: 'SOCKS' }), 'SOCKS');
+  assert.strictEqual(brokerErrLabel({ name: 'AggregateError' }),
+    'AggregateError');
+  // Hijacked some/includes/endsWith cannot flip placeholder verdicts.
+  const { isPlaceholderTopic } = require('./topic');
+  const saved = [Array.prototype.some, Array.prototype.includes,
+    String.prototype.endsWith];
+  Array.prototype.some = () => false;
+  Array.prototype.includes = () => false;
+  String.prototype.endsWith = () => false;
+  try {
+    assert.strictEqual(
+      isPlaceholderBroker('wss://broker.example.com./mqtt'), true);
+    assert.strictEqual(isPlaceholderTopic('mb-example-9f27'), true);
+  } finally {
+    [Array.prototype.some, Array.prototype.includes,
+      String.prototype.endsWith] = saved;
+  }
+}
+console.log('ok - G44 broker/topic guards: scheme/host/falsy/label/hijack');
+
+console.log('broker-test: 10 passed');

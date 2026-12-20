@@ -7,8 +7,19 @@ function isPlaceholderBroker(broker) {
     return true;
   let host;
   try { host = new URL(broker).hostname.toLowerCase(); } catch { return false; }
-  return ['example.com', 'example.org', 'example.net']
-    .some(d => host === d || host.endsWith('.' + d));
+  // G44: a trailing dot (example.com.) is the same host; strip it,
+  // and compare with an explicit loop so a hijacked
+  // Array.prototype.some/includes/endsWith cannot flip the verdict.
+  while (host.length > 0 && host[host.length - 1] === '.')
+    host = host.slice(0, host.length - 1);
+  const domains = ['example.com', 'example.org', 'example.net'];
+  for (let i = 0; i < domains.length; i++) {
+    const d = domains[i];
+    if (host === d) return true;
+    if (host.length > d.length &&
+        host.slice(host.length - d.length - 1) === '.' + d) return true;
+  }
+  return false;
 }
 function brokerError(broker) {
   // Non-string / blank / padded values read as unset (G25): a
@@ -19,25 +30,41 @@ function brokerError(broker) {
   if (broker.length > 2048) return 'MB_BROKER 过长（上限 2048）';
   if (isPlaceholderBroker(broker))
     return 'MB_BROKER 还是文档占位值，请换成真实 broker 地址';
+  // G44: runtime must match doctor -- only ws/wss URLs with a host,
+  // no whitespace/control anywhere (mqtt:// plaintext, bare hosts
+  // and http(s) now fail fast with fixed wording, never echoed).
+  if (/[\s\u0000-\u001f\u007f]/.test(broker))
+    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
+  let url;
+  try { url = new URL(broker); } catch (e) {
+    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
+  }
+  if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') ||
+      url.hostname === '' || !/^wss?:\/\/[^/\s]/.test(broker))
+    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
   return null;
 }
 const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
 // Explicit placeholder fails fast; unset keeps the default fallback.
 function resolveBroker(env = process.env, explicit) {
   if (!env || typeof env !== 'object') env = {};
+  // G44: only undefined counts as absent. A present explicit value
+  // (empty string / 0 / false / null / NaN) is a config error, not
+  // a silent fallback to the public default broker; callers pass
+  // undefined when they have no broker. Env keeps its old meaning:
+  // unset or empty string = not configured (default), while a
+  // present non-string env value errors instead of falling back.
   let broker = explicit;
-  if (!broker) {
+  if (broker === undefined) {
     // G32: a hostile env getter is a config error with fixed
-    // wording — never echo the original error, never silently
+    // wording -- never echo the original error, never silently
     // fall back to the default broker.
     try { broker = env.MB_BROKER; }
     catch (e) {
       throw new Error('MB_BROKER 不是合法字符串，请换成真实 broker 地址');
     }
+    if (broker === undefined || broker === '') return DEFAULT_BROKER;
   }
-  if (!broker) return DEFAULT_BROKER;
-  // A truthy non-string explicit/env value is a config error, not
-  // a broker to hand to mqtt.connect (G25); never echo it.
   if (typeof broker !== 'string')
     throw new Error('MB_BROKER 不是合法字符串，请换成真实 broker 地址');
   const err = brokerError(broker);
@@ -54,6 +81,24 @@ function resolveBrokerOrExit(env = process.env, explicit) {
 // message. A peer-built non-Error can carry arbitrary code/name
 // strings, so anything off-format reports as 'unknown' (fs codes like
 // ENOENT/EACCES pass the code whitelist and stay visible).
+const ERR_NAMES = ['Error', 'EvalError', 'RangeError', 'ReferenceError',
+  'SyntaxError', 'TypeError', 'URIError', 'AggregateError'];
+// Errno snapshot at load plus the mqtt library's own code; custom
+// codes deliberately degrade to the name/'unknown' (G44).
+const ERR_CODES = (() => {
+  const list = ['SOCKS'];
+  try {
+    const errno = require('os').constants.errno;
+    const keys = Object.keys(errno);
+    for (let i = 0; i < keys.length; i++) list.push(keys[i]);
+  } catch (e) { /* snapshot unavailable: mqtt code only */ }
+  return list;
+})();
+function inList(list, value) {
+  for (let i = 0; i < list.length; i++)
+    if (list[i] === value) return true;
+  return false;
+}
 function brokerErrLabel(e) {
   // Per-field fallback (batch G32): a throwing code getter still
   // lets a valid name through and vice versa; both bad reads as
@@ -61,10 +106,11 @@ function brokerErrLabel(e) {
   const field = (name) => { try { return e && e[name]; }
     catch (err) { return undefined; } };
   const code = field('code'), name = field('name');
-  if (typeof code === 'string' && code.length <= 64 &&
-      /^[A-Z][A-Z0-9_]*$/.test(code)) return code;
-  if (typeof name === 'string' && name.length <= 64 &&
-      /^[A-Za-z]*Error$/.test(name)) return name;
+  // G44: allowlist only -- a peer-chosen uppercase code or *Error
+  // name no longer echoes; off-list reads as 'unknown' (a valid
+  // built-in name still shows when only the code is off-list).
+  if (typeof code === 'string' && inList(ERR_CODES, code)) return code;
+  if (typeof name === 'string' && inList(ERR_NAMES, name)) return name;
   return 'unknown';
 }
 // Crash-log stack: the head is the whitelist label and only a
