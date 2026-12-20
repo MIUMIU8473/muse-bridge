@@ -135,7 +135,11 @@ test('flush: time budget stops between items, remainder stays queued', async () 
   const ids = [c.randomUUID(), c.randomUUID()];
   ids.forEach((id, i) => enqueueMessage(q, { id, ...msg(i) }));
   const r = recorder('all');
-  const res = await flushQueue(q, { ...r, budgetMs: 0 });
+  // Fake clock jumps past the budget after the first item (批G14:
+  // budgetMs<=0 now means the default, not an expired budget).
+  let tick = 1000;
+  const res = await flushQueue(q, { ...r, budgetMs: 5000,
+    now: () => (tick += 10000) });
   assert.deepEqual(res.sent, [ids[0]]);
   assert.equal(res.remaining, 1);
   assert.equal(q.peek().id, ids[1]);
@@ -401,6 +405,75 @@ test('AckTracker direct construction guards (G7)', async () => {
   assert.equal(t5.self, null); assert.equal(t5.peer, null);
   assert.deepEqual(t5.peers, ['b']);
   assert.equal(new AckTracker({ peers: ['', 1] }).peers, null);
+});
+
+test('outbox direct-call guards (G14)', async () => {
+  // nextFlushDelayMs: malformed queue/clock/nextRetryAt never NaN.
+  assert.equal(nextFlushDelayMs(null), null);
+  assert.equal(nextFlushDelayMs({}), null);
+  assert.equal(nextFlushDelayMs(makeQueue()), null);
+  const q = makeQueue();
+  const id = c.randomUUID();
+  enqueueMessage(q, { id, ...msg(1) });
+  assert.equal(nextFlushDelayMs(q, NaN), 0);
+  const bad = { peek: () => ({ nextRetryAt: 'not-a-date' }) };
+  assert.equal(nextFlushDelayMs(bad), 0);
+  assert.equal(nextFlushDelayMs(bad, Infinity), 0);
+  const future = { peek: () => ({ nextRetryAt: new Date(60000).toISOString() }) };
+  assert.equal(nextFlushDelayMs(future, 1000), 59000);
+  assert.ok(Number.isFinite(nextFlushDelayMs(future, NaN)));
+  // flushQueue: malformed queue -> remaining 0, never throws.
+  for (const badQ of [null, undefined, {}, { peek: () => null },
+      { peek: () => null, size: 'x' }]) {
+    const res = await flushQueue(badQ, recorder('all'));
+    assert.equal(res.remaining, 0);
+    assert.deepEqual(res.sent, []);
+  }
+  // Non-function publish/waitAck/retriesForItem fail closed: queue
+  // untouched, no drop, no failure counted.
+  const r = recorder('all');
+  for (const opts of [null, 'x', { ...r, publish: 'x' },
+      { ...r, waitAck: null }, { ...r, retriesForItem: 1 }]) {
+    const res = await flushQueue(q, opts);
+    assert.equal(res.remaining, 1);
+    assert.deepEqual(res.sent, []); assert.deepEqual(res.dropped, []);
+    assert.equal(q.size, 1); assert.equal(q.peek().attempts, 0);
+  }
+  assert.equal(r.published.length, 0, 'nothing published on caller bug');
+  // shouldStop/now/budget/timeout guards: bad values fall back and
+  // the flush still works.
+  const res2 = await flushQueue(q, { ...r, shouldStop: 'x',
+    now: () => NaN, budgetMs: NaN, timeoutMs: -1 });
+  assert.deepEqual(res2.sent, [id]);
+  const q2 = makeQueue();
+  const id2 = c.randomUUID();
+  enqueueMessage(q2, { id: id2, ...msg(2) });
+  const res3 = await flushQueue(q2, { ...recorder('all'),
+    now: 'x', budgetMs: 0, timeoutMs: Infinity });
+  assert.deepEqual(res3.sent, [id2], 'budgetMs/timeoutMs invalid -> defaults');
+  // enqueueMessage null/non-object: explicit TypeError, zero disk.
+  const q3 = makeQueue();
+  for (const badMsg of [null, undefined, 'x', 42, []])
+    assert.throws(() => enqueueMessage(q3, badMsg), TypeError);
+  assert.equal(q3.size, 0);
+  // queueFileFromEnv: missing keysDir fails loud, MB_QUEUE_FILE wins.
+  assert.throws(() => queueFileFromEnv({}, undefined), TypeError);
+  assert.throws(() => queueFileFromEnv({}, ''), TypeError);
+  assert.equal(queueFileFromEnv({ MB_QUEUE_FILE: '/y/q.json' }, undefined),
+    '/y/q.json');
+  // makePublish timeout guard: NaN/negative do not false-timeout.
+  const okClient = { publish: (t, m, o, cb) => setTimeout(() => cb(null), 20) };
+  await makePublish(okClient, 't', NaN)({});
+  await makePublish(okClient, 't', -5)({});
+  // makeSameErrorLogger non-function log falls back, never throws.
+  const report = makeSameErrorLogger('poll: ', 'x');
+  const origErr = console.error, logged = [];
+  console.error = (s) => logged.push(s);
+  try {
+    assert.equal(report(new Error('boom')), true);
+    assert.equal(report(new Error('boom')), false);
+  } finally { console.error = origErr; }
+  assert.deepEqual(logged, ['poll: Error']);
 });
 
 (async () => {
