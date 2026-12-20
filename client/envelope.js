@@ -18,35 +18,71 @@ const DEFAULT_FUTURE_SKEW_MS = 2 * 60 * 1000;
 // disables (kept), finite positive passes through, anything
 // else (NaN/Infinity/negative/non-numeric) -> default: illegal
 // is NOT disable. futureSkewMs finite >=0 passes, else default.
+// G36: judgment surface never throws on hostile getters. Each
+// field is read exactly once into a snapshot; a throwing getter
+// reads as not-provided for window opts, and fail-closed
+// (rejection string / false) for peer/peers/envelope fields.
+const safeRead = (o, k) => {
+  try { return { ok: true, value: o[k] }; }
+  catch { return { ok: false, value: undefined }; }
+};
 function normWindowOpts(opts) {
   const o = opts && typeof opts === 'object' ? opts : {};
+  const nowR = safeRead(o, 'now');
+  const maxR = safeRead(o, 'maxAgeMs');
+  const skewR = safeRead(o, 'futureSkewMs');
+  const nowV = nowR.ok ? nowR.value : undefined;
+  const maxV = maxR.ok ? maxR.value : undefined;
+  const skewV = skewR.ok ? skewR.value : undefined;
   return { o,
-    now: Number.isFinite(o.now) ? o.now : Date.now(),
-    maxAgeMs: o.maxAgeMs === undefined ? DEFAULT_MAX_AGE_MS
-      : o.maxAgeMs === 0 ? 0
-      : Number.isFinite(o.maxAgeMs) && o.maxAgeMs > 0
-        ? o.maxAgeMs : DEFAULT_MAX_AGE_MS,
-    futureSkewMs: Number.isFinite(o.futureSkewMs) && o.futureSkewMs >= 0
-      ? o.futureSkewMs : DEFAULT_FUTURE_SKEW_MS };
+    now: Number.isFinite(nowV) ? nowV : Date.now(),
+    maxAgeMs: maxV === undefined ? DEFAULT_MAX_AGE_MS
+      : maxV === 0 ? 0
+      : Number.isFinite(maxV) && maxV > 0
+        ? maxV : DEFAULT_MAX_AGE_MS,
+    futureSkewMs: Number.isFinite(skewV) && skewV >= 0
+      ? skewV : DEFAULT_FUTURE_SKEW_MS };
 }
 
 function validateEnvelope(d, opts = {}) {
   const { o, now, maxAgeMs, futureSkewMs } = normWindowOpts(opts);
-  const { peer, peers } = o;
+  const peerR = safeRead(o, 'peer');
+  const peersR = safeRead(o, 'peers');
+  if (!peerR.ok || !peersR.ok) return '信封 peers 列表不合法';
+  const peer = peerR.value, peers = peersR.value;
   if (!d || typeof d !== 'object' || Array.isArray(d)) return '信封不是 JSON 对象';
-  if (typeof d.from !== 'string' || !d.from) return '信封缺少 from';
+  const fromR = safeRead(d, 'from');
+  if (!fromR.ok || typeof fromR.value !== 'string' || !fromR.value)
+    return '信封缺少 from';
+  const from = fromR.value;
   // peers undefined/[] = unrestricted; a non-array truthy peers
   // (e.g. 'alice') fails closed instead of silently unrestricted.
+  // G36: length/includes/element reads that throw (Proxy array)
+  // also fail closed, never leak into unrestricted.
   if (peers && !Array.isArray(peers)) return '信封 peers 列表不合法';
-  if (Array.isArray(peers) && peers.length && !peers.includes(d.from))
-    return '信封 from 不在预期对方列表';
-  if (peer && d.from !== peer) return '信封 from 不是预期对方';
-  if (typeof d.id !== 'string' || !UUID_RE.test(d.id)) return '信封 id 不是 UUID';
-  if (typeof d.text !== 'string' || !d.text) return '信封缺少 text';
-  if (d.attempt !== undefined &&
-      (!Number.isInteger(d.attempt) || d.attempt < 0 || d.attempt > 10))
+  if (Array.isArray(peers)) {
+    let len, included;
+    try { len = peers.length; included = len ? peers.includes(from) : true; }
+    catch { return '信封 peers 列表不合法'; }
+    if (len && !included) return '信封 from 不在预期对方列表';
+  }
+  if (peer && from !== peer) return '信封 from 不是预期对方';
+  const idR = safeRead(d, 'id');
+  if (!idR.ok || typeof idR.value !== 'string' || !UUID_RE.test(idR.value))
+    return '信封 id 不是 UUID';
+  const textR = safeRead(d, 'text');
+  if (!textR.ok || typeof textR.value !== 'string' || !textR.value)
+    return '信封缺少 text';
+  const attemptR = safeRead(d, 'attempt');
+  if (!attemptR.ok) return '信封 attempt 不合法';
+  if (attemptR.value !== undefined &&
+      (!Number.isInteger(attemptR.value) || attemptR.value < 0 ||
+       attemptR.value > 10))
     return '信封 attempt 不合法';
-  const ts = Date.parse(d.ts);
+  const tsR = safeRead(d, 'ts');
+  if (!tsR.ok || typeof tsR.value !== 'string')
+    return '信封 ts 不是合法时间';
+  const ts = Date.parse(tsR.value);
   if (!Number.isFinite(ts)) return '信封 ts 不是合法时间';
   if (ts - now > futureSkewMs) return '信封 ts 在未来（时钟偏差过大或重放）';
   if (maxAgeMs > 0 && now - ts > maxAgeMs) return '信封 ts 超出重放时间窗';
@@ -66,6 +102,7 @@ function innerMaxAgeFromEnv(env = process.env) {
 // Missing/invalid/stale/future ts -> not a countable ACK.
 function ackTsFresh(ts, opts = {}) {
   const { now, maxAgeMs, futureSkewMs } = normWindowOpts(opts);
+  if (typeof ts !== 'string') return false; // G36: Symbol/toString
   const t = Date.parse(ts);
   if (!Number.isFinite(t)) return false;
   if (t - now > futureSkewMs) return false;

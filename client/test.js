@@ -411,6 +411,43 @@ test('validateEnvelope: peer, UUID id, attempt, replay window', () => {
   assert.match(validateEnvelope(null, { peer: 'b', now }), /信封/);
 });
 
+test('G36 envelope judgment getters fail closed, read once', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const good = { from: 'b', id: c.randomUUID(), ts: new Date(now).toISOString(), text: 'x', attempt: 0 };
+  const boom = { get() { throw new Error('boom-secret'); } };
+  for (const f of ['from', 'id', 'text', 'attempt', 'ts']) {
+    const r = validateEnvelope(Object.defineProperty({ ...good }, f, boom), { peer: 'b', now });
+    assert.ok(typeof r === 'string' && !r.includes('boom'), f);
+  }
+  // opts window getters read as not-provided, legal fields kept.
+  const fresh = { ...good, ts: new Date().toISOString() };
+  assert.equal(validateEnvelope(fresh,
+    Object.defineProperty({ peer: 'b' }, 'now', boom)), null);
+  assert.equal(ackTsFresh(fresh.ts,
+    Object.defineProperty({}, 'maxAgeMs', boom)), true);
+  // peer/peers getters and Proxy peers fail closed, not unrestricted.
+  assert.match(validateEnvelope(good,
+    Object.defineProperty({ now }, 'peer', boom)), /peers/);
+  assert.match(validateEnvelope(good,
+    Object.defineProperty({ now }, 'peers', boom)), /peers/);
+  const proxyPeers = new Proxy(['b'], { get(t, k) {
+    if (k === 'length' || k === 'includes') throw new Error('boom');
+    return t[k]; } });
+  assert.match(validateEnvelope(good, { peers: proxyPeers, now }), /peers/);
+  const elemBoom = ['b'];
+  Object.defineProperty(elemBoom, '0', boom);
+  assert.match(validateEnvelope(good, { peers: elemBoom, now }), /peers|from/);
+  // ts non-string / Symbol / throwing toString: invalid, no throw.
+  assert.match(validateEnvelope({ ...good, ts: Symbol('s') }, { now }), /ts/);
+  assert.equal(ackTsFresh(Symbol('s')), false);
+  assert.equal(ackTsFresh({ toString() { throw new Error('boom'); } }), false);
+  // Window opts read exactly once (changing getter cannot flip).
+  let reads = 0;
+  const flip = { peer: 'b', get now() { reads++; return reads === 1 ? now : now + 99999999; } };
+  assert.equal(validateEnvelope(good, flip), null);
+  assert.equal(reads, 1);
+});
+
 
 test('inner id/ts binding: mismatch, stale, requireBinding', () => {
   const id = c.randomUUID(), ts = new Date().toISOString();
