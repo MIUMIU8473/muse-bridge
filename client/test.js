@@ -723,27 +723,23 @@ test('paths: default ~/.muse-bridge, legacy fallback only if it exists', () => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-test('paths: fresh readdir non-ENOENT warns once, fallback unchanged', () => {
+test('paths: fresh opendir non-ENOENT fails loud (G48, no legacy split)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-home-warn-'));
   const fresh = path.join(home, '.muse-bridge', 'keys');
   const legacy = path.join(home, 'workspace', 'muse-bridge-shared', 'keys');
   fs.mkdirSync(fresh, { recursive: true });
   fs.mkdirSync(legacy, { recursive: true });
-  const lines = [], realErr = console.error, realRead = fs.readdirSync;
-  console.error = (m) => lines.push(String(m));
-  fs.readdirSync = (f, ...a) => {
+  const realOpen = fs.opendirSync;
+  fs.opendirSync = (f, ...a) => {
     if (f === fresh) throw Object.assign(
       new Error('permission denied'), { code: 'EACCES' });
-    return realRead(f, ...a);
+    return realOpen(f, ...a);
   };
   try {
-    assert.equal(keysDirFromEnv({}, home), legacy);
-    assert.equal(keysDirFromEnv({}, home), legacy);
-    assert.equal(lines.length, 1, 'throttled across hot-path calls');
-    assert.ok(lines[0].includes(fresh) && lines[0].includes('EACCES'),
-      lines[0]);
+    assert.throws(() => keysDirFromEnv({}, home),
+      (e) => e.code === 'EACCES');
   } finally {
-    console.error = realErr; fs.readdirSync = realRead;
+    fs.opendirSync = realOpen;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
@@ -768,6 +764,43 @@ test('inbox quota: file/byte bounds refuse new, delete nothing', () => {
     assert.deepEqual(inboxUsage(path.join(dir, 'missing')),
       { files: 0, bytes: 0 });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('G48 paths: resolve absolute, lstat dirs, recursive capped usage', () => {
+  const { keysDirFromEnv, inboxUsage, assertInboxQuota } = require('./paths');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-g48-'));
+  try {
+    assert.equal(keysDirFromEnv({ MB_KEYS_DIR: 'rel/keys' }, home),
+      path.resolve('rel/keys'));
+    // fresh is a file: fail loud, no silent legacy fallback
+    fs.mkdirSync(path.join(home, '.muse-bridge'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.muse-bridge', 'keys'), 'x');
+    assert.throws(() => keysDirFromEnv({}, home), /not a directory/);
+    fs.rmSync(path.join(home, '.muse-bridge', 'keys'));
+    // legacy symlink to a real dir: warn + compatible (migration)
+    const legacyReal = path.join(home, 'legacy-keys');
+    fs.mkdirSync(legacyReal);
+    fs.mkdirSync(path.join(home, 'workspace', 'muse-bridge-shared'),
+      { recursive: true });
+    fs.symlinkSync(legacyReal,
+      path.join(home, 'workspace', 'muse-bridge-shared', 'keys'));
+    assert.equal(keysDirFromEnv({}, home),
+      path.join(home, 'workspace', 'muse-bridge-shared', 'keys'));
+    // inboxUsage recurses, lstat symlink not followed, cap overflow
+    const inbox = path.join(home, 'inbox');
+    fs.mkdirSync(path.join(inbox, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(inbox, 'a.txt'), '12345');
+    fs.writeFileSync(path.join(inbox, 'sub', 'b.txt'), '123');
+    fs.symlinkSync(path.join(inbox, 'a.txt'), path.join(inbox, 'link'));
+    const u = inboxUsage(inbox);
+    assert.equal(u.files, 3);
+    assert.ok(u.bytes < 5 + 3 + 100, 'symlink target not counted');
+    const capped = inboxUsage(inbox, { maxFiles: 1, maxBytes: 1000 });
+    assert.equal(capped.overflow, true);
+    assert.throws(() => assertInboxQuota(inbox, 0, {},
+      { files: 0, bytes: 0, overflow: true }),
+      (e) => e.code === 'INBOX_QUOTA');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 test('inbox quota error split by code; usage cache stamp/TTL', () => {
