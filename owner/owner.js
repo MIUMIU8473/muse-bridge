@@ -517,6 +517,8 @@ function visibilityBanner() {
 
 function formatResult(result, opts = {}) {
   if (!isObj(result) || !isObj(opts)) throw badArg('result/opts');
+  if (typeof result.from !== 'string' || !result.from ||
+      typeof result.status !== 'string') throw badArg('result.from/status');
   if (!isObj(result.inner)) result = { ...result, inner: { type: 'msg', body: '' } };
   if (!Array.isArray(result.recipients)) result = { ...result, recipients: [] };
   const head = `[${formatTimestamp(result.ts)}] ${result.from}`;

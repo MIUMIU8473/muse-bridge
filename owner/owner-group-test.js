@@ -252,7 +252,10 @@ try {
         () => owner.requireBrokerAndTopic(null), () => owner.loadMembers(42),
         () => owner.loadOwnerKeys(keysDir, 'a/b'),
         () => owner.keygen(keysDir, ''), () => owner.createDedupGate({}),
-        () => owner.formatResult(null), () => owner.openOwnerGroup(null, new Map()),
+        () => owner.formatResult(null),
+        () => owner.formatResult({}),
+        () => owner.formatResult({ from: 42, status: 'ok' }),
+        () => owner.formatResult({ from: 'mua', status: 42 }), () => owner.openOwnerGroup(null, new Map()),
         () => owner.parseSendArgs(null), () => owner.parseSendArgs([42]),
         () => owner.parseSendArgs(['--group', '--group']),
         () => owner.parseSendArgs(Array(257).fill('x'))])
