@@ -311,7 +311,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     fs.writeFileSync(file, '[1,2]');
     assert.strictEqual(readSupervisorStateFile(file, 'shape', log), null);
     assert.strictEqual(logs.length, 4);
-    assert.ok(logs[3].includes('InvalidShape'), logs[3]);
+    assert.ok(logs[3].includes('unknown') &&
+      !logs[3].includes('InvalidShape'), logs[3]); // G44 custom name -> unknown
     // Unreadable (a directory): warn with error class, still null.
     assert.strictEqual(readSupervisorStateFile(dir, 'dir', log), null);
     assert.strictEqual(logs.length, 5);
