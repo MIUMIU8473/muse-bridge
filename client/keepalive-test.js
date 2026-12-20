@@ -215,4 +215,46 @@ check('health lastError whitelist: off-format code/name -> unknown', () => {
   assert.ok(!JSON.stringify(h.snapshot()).includes('pasted-secret'));
 });
 
+check('direct construction guards: HealthTracker/brokerReconnect (G3)', () => {
+  // Null/non-object opts and non-function clocks: defaults, no throw.
+  for (const bad of [null, 'x', 42]) {
+    const h = new HealthTracker(bad);
+    const s = h.snapshot();
+    assert.strictEqual(s.endpoint, 'resident');
+    assert.ok(s.disconnectedSince && Number.isFinite(s.monotonicMs));
+  }
+  const h = new HealthTracker({ now: 'x', mono: 42, endpoint: 7 });
+  assert.strictEqual(h.snapshot().endpoint, 'resident');
+  assert.ok(h.snapshot().disconnectedSince);
+  // Broker delay: illegal opts/attempt/unitMs/rng never NaN/Infinity.
+  const dNull = brokerReconnectDelayMs(1, null);
+  assert.ok(Number.isFinite(dNull) && dNull >= 800 && dNull <= 1200, dNull);
+  assert.strictEqual(brokerReconnectDelayMs(NaN, { jitter: false }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(Infinity, { jitter: false }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1.9, { jitter: false }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1, { jitter: false, unitMs: Infinity }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1, { jitter: false, unitMs: NaN }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1, { jitter: false, unitMs: 1e9 }), 60000);
+  assert.strictEqual(brokerReconnectDelayMs(1, { rng: 'x' }) >= 800, true);
+  assert.strictEqual(brokerReconnectDelayMs(1, { rng: () => NaN }), 1000);
+  assert.strictEqual(brokerReconnectDelayMs(1, { rng: () => 99 }), 1200);
+  assert.strictEqual(brokerReconnectDelayMs(1, { rng: () => -99 }), 800);
+  // Clocks returning NaN/non-finite: fall back, snapshot must not throw.
+  const hNaN = new HealthTracker({ now: () => NaN, mono: () => Infinity });
+  const sNaN = hNaN.snapshot();
+  assert.ok(sNaN.disconnectedSince && Number.isFinite(sNaN.monotonicMs));
+  // StableHealthGate: bad stableMs -> 120000 (0 kept), bad mono -> default.
+  const healthy = { brokerConnected: true, subscribed: true };
+  for (const badMs of [-1, NaN, Infinity, 'x', null]) {
+    const g = new StableHealthGate(badMs, () => 0);
+    assert.strictEqual(g.stableMs, 120000);
+    assert.strictEqual(g.observe(healthy), false); // no immediate fire
+  }
+  assert.strictEqual(new StableHealthGate(0, () => 0).stableMs, 0);
+  const gMono = new StableHealthGate(0, 'x');
+  assert.strictEqual(gMono.observe(healthy), true); // default mono, 0ms gate
+  const gNaN = new StableHealthGate(0, () => NaN);
+  assert.strictEqual(gNaN.observe(healthy), true); // NaN mono falls back
+});
+
 console.log(`keepalive-test: ${n} passed`);
