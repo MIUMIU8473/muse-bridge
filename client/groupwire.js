@@ -50,12 +50,31 @@ const {
 
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
+// Direct-call guards (G18): judgment surfaces fail closed without
+// throwing; action surfaces throw a clear TypeError instead of a
+// deep property error. A ctx is only usable with its ring object.
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const hasCtx = (ctx) => isObj(ctx) && isObj(ctx.ring);
+function requireCtx(ctx, fn) {
+  if (!hasCtx(ctx)) throw new TypeError(fn + ' ctx 必须是带 ring 的群上下文对象');
+}
+function requireKeysDir(keysDir, fn) {
+  if (typeof keysDir !== 'string' || !keysDir)
+    throw new TypeError(fn + ' keysDir 必须是非空字符串');
+}
+
 function parseMembers(v) {
   let out;
-  if (Array.isArray(v)) out = [...new Set(v.map((n) => checkName(String(n).trim())))];
-  else if (!v) return null;
+  if (Array.isArray(v)) {
+    // Non-string / blank entries are dropped, never String()-coerced
+    // (42 must not become a member named '42'); empty after filtering
+    // is null, same as an empty string.
+    const names = v.filter((n) => typeof n === 'string')
+      .map((n) => n.trim()).filter(Boolean);
+    out = names.length ? [...new Set(names.map(checkName))] : null;
+  } else if (typeof v !== 'string' || !v) return null;
   else {
-    const names = String(v).split(',').map((s) => s.trim()).filter(Boolean);
+    const names = v.split(',').map((s) => s.trim()).filter(Boolean);
     out = names.length ? [...new Set(names.map(checkName))] : null;
   }
   if (out && out.length > MAX_MEMBERS)
@@ -64,6 +83,7 @@ function parseMembers(v) {
 }
 
 function loadSelfKeys(keysDir, self) {
+  requireKeysDir(keysDir, 'loadSelfKeys');
   checkName(self);
   const { loadPrivate } = require('./crypto');
   return {
@@ -76,6 +96,8 @@ function loadSelfKeys(keysDir, self) {
 // file: derive from the private keys instead (and cross-check the
 // file when present, so a swapped self file cannot redirect wraps).
 function loadPublicKeys(ctx, name) {
+  requireCtx(ctx, 'loadPublicKeys');
+  requireKeysDir(ctx.keysDir, 'loadPublicKeys');
   checkName(name);
   const file = path.join(ctx.keysDir, name + '-public-keys.json');
   let pub = null;
@@ -108,13 +130,27 @@ function loadPublicKeys(ctx, name) {
 }
 
 function groupFileFromEnv(env, keysDir, room) {
-  return env.MB_GROUP_FILE || path.join(keysDir, room + '-group.json');
+  if (!isObj(env)) throw new TypeError('groupFileFromEnv env 必须是对象');
+  requireKeysDir(keysDir, 'groupFileFromEnv');
+  if (typeof room !== 'string' || !room)
+    throw new TypeError('groupFileFromEnv room 必须是非空字符串');
+  // A non-string truthy MB_GROUP_FILE counts as unset, not a path.
+  const file = typeof env.MB_GROUP_FILE === 'string' ? env.MB_GROUP_FILE : '';
+  return file || path.join(keysDir, room + '-group.json');
 }
 
 // Returns a group context, or null when group mode is off (no MB_ROOM).
-function openGroup(env, { keysDir, self }) {
+function openGroup(env, opts) {
+  if (!isObj(env)) throw new TypeError('openGroup env 必须是对象');
+  if (!isObj(opts)) throw new TypeError('openGroup 第二参必须是对象');
+  const { keysDir, self } = opts;
   const room = env.MB_ROOM;
+  // A non-string truthy room is a config error, not group mode off:
+  // silently disabling the room is more dangerous than failing loud.
+  if (room && typeof room !== 'string')
+    throw new TypeError('MB_ROOM 必须是字符串');
   if (!room) return null;
+  requireKeysDir(keysDir, 'openGroup');
   checkName(self);
   const { selfX, selfEd } = loadSelfKeys(keysDir, self);
   const file = groupFileFromEnv(env, keysDir, room);
@@ -129,7 +165,8 @@ function openGroup(env, { keysDir, self }) {
   const configuredMembers = parseMembers(env.MB_MEMBERS);
   if (configuredMembers && !configuredMembers.includes(self))
     throw new Error('MB_MEMBERS 必须包含自己（' + self + '）');
-  const rotate = env.MB_GROUP_ROTATE || null;
+  const rotate = typeof env.MB_GROUP_ROTATE === 'string'
+    ? (env.MB_GROUP_ROTATE || null) : null;
   if (rotate && !REASONS.includes(rotate))
     throw new Error('MB_GROUP_ROTATE 不合法：' + rotate + '（应为 ' + REASONS.join('|') + '）');
   return {
@@ -144,13 +181,15 @@ function openGroup(env, { keysDir, self }) {
 // key (a leaver drops out immediately), else the configured list
 // (who may init/rotate us into the room). Null = nobody approved yet.
 function approvedMembers(ctx) {
-  if (ctx.ring.currentEpoch) return ctx.ring.members;
-  return ctx.configuredMembers;
+  if (!hasCtx(ctx)) return null;
+  if (ctx.ring.currentEpoch)
+    return Array.isArray(ctx.ring.members) ? ctx.ring.members : null;
+  return Array.isArray(ctx.configuredMembers) ? ctx.configuredMembers : null;
 }
 
 function isApproved(ctx, name) {
   const approved = approvedMembers(ctx);
-  return !!approved && approved.includes(name);
+  return Array.isArray(approved) && approved.includes(name);
 }
 
 // Corrupt-ring logging, throttled per file+damage signature: refresh
@@ -182,6 +221,9 @@ function ringStamp(file) {
 // Pick up a newer ring written by a concurrent process (listen.js
 // applying a distribution while send.js runs, or vice versa).
 function refresh(ctx) {
+  requireCtx(ctx, 'refresh');
+  if (typeof ctx.file !== 'string' || !ctx.file)
+    throw new TypeError('refresh ctx.file 必须是非空字符串');
   const stamp = ringStamp(ctx.file);
   if (stamp === null) return false;
   if (stamp !== undefined && stamp === ctx._ringStamp) return false;
@@ -208,6 +250,9 @@ function refresh(ctx) {
 // Persist the ring, unless a concurrent process already advanced it
 // past us (then adopt theirs instead of rolling the file back).
 function save(ctx) {
+  requireCtx(ctx, 'save');
+  if (typeof ctx.file !== 'string' || !ctx.file)
+    throw new TypeError('save ctx.file 必须是非空字符串');
   try {
     if (fs.existsSync(ctx.file)) {
       const stamp = ringStamp(ctx.file);
@@ -257,20 +302,33 @@ function rotate(ctx, reason, names, id) {
 // opts: {rotate, members, autoRotate, now, save} — save defaults true;
 // send.js passes save:false and saves after write-ahead enqueue.
 function prepareGroupSend(ctx, input, opts = {}) {
+  requireCtx(ctx, 'prepareGroupSend');
+  if (!isObj(opts)) throw new TypeError('prepareGroupSend opts 必须是对象');
   refresh(ctx);
   const distributions = [], distributionIds = [];
   const reason = opts.rotate !== undefined ? opts.rotate : ctx.rotate;
+  if (reason && !REASONS.includes(reason))
+    throw new Error('轮换原因不合法：' + reason);
+  // Input must be a string, except rotate-only: undefined/null/''
+  // with a rotation (explicit, or periodic due) sends no message.
+  // Without a rotation '' still sends an empty message, while
+  // undefined/null and any other non-string throw before rotating.
+  const autoDue = !reason && !!ctx.ring.currentEpoch &&
+    (opts.autoRotate !== undefined ? opts.autoRotate : ctx.autoRotate) &&
+    typeof ctx.ring.needsRotation === 'function' &&
+    ctx.ring.needsRotation({ now: opts.now });
+  if (typeof input !== 'string' &&
+      !((input === undefined || input === null) && (reason || autoDue)))
+    throw new TypeError('prepareGroupSend input 必须是字符串');
   const members = opts.members !== undefined ? parseMembers(opts.members)
     : (ctx.configuredMembers || (ctx.ring.currentEpoch ? ctx.ring.members : null));
   if (reason) {
-    if (!REASONS.includes(reason)) throw new Error('轮换原因不合法：' + reason);
     const did = c.randomUUID(); distributionIds.push(did);
     distributions.push(rotate(ctx, reason, members, did));
   } else if (!ctx.ring.currentEpoch) {
     throw new Error('房间 ' + ctx.room + ' 还没有群密钥：先 listen 接收分发，' +
       '或用 MB_GROUP_ROTATE=init MB_MEMBERS=自己,成员... 创建房间');
-  } else if ((opts.autoRotate !== undefined ? opts.autoRotate : ctx.autoRotate) &&
-             ctx.ring.needsRotation({ now: opts.now })) {
+  } else if (autoDue) {
     // Periodic policy due: rotate for the ring's current member set.
     // Membership changes go through an explicit MB_GROUP_ROTATE with
     // MB_MEMBERS, so a stale configured list cannot revert them here.
@@ -304,6 +362,11 @@ function peekGroupPayload(text) {
 // Group control payload (ACK §5 / read receipt §5.1) for envelope d,
 // encrypted under the current epoch. kind: 'ack' | 'read'.
 function groupControlText(ctx, kind, d, envId) {
+  requireCtx(ctx, 'groupControlText');
+  if (kind !== 'ack' && kind !== 'read')
+    throw new TypeError('groupControlText kind 必须是 ack 或 read');
+  if (!isObj(d) || typeof d.id !== 'string' || !d.id)
+    throw new TypeError('groupControlText d 必须是带 id 的信封对象');
   const ts = new Date().toISOString();
   const inner = JSON.stringify(kind === 'read'
     ? { from: ctx.self, type: 'read', read_id: d.id, ts }
@@ -341,6 +404,7 @@ function throttledUnapprovedRefresh(ctx) {
 }
 
 function groupControl(ctx, d) {
+  if (!hasCtx(ctx) || !isObj(d)) return null;
   try {
     // Approved check before refresh (batch 4d): peek fields are
     // unauthenticated, so unapproved traffic must not amplify into
@@ -398,7 +462,8 @@ function groupReadId(ctx, d) {
 // An applied distribution is persisted before returning, so the
 // caller can ACK only after the new key is safely on disk.
 function handleGroupEnvelope(ctx, d) {
-  if (!d || typeof d.from !== 'string' || !d.from) throw new Error('信封缺少 from');
+  requireCtx(ctx, 'handleGroupEnvelope');
+  if (!isObj(d) || typeof d.from !== 'string' || !d.from) throw new Error('信封缺少 from');
   if (d.from === ctx.self) throw new Error('自己的消息回声');
   const peek = peekGroupPayload(d.text);
   if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key）');
