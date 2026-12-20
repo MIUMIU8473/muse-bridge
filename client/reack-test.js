@@ -121,4 +121,58 @@ t('daemon/listen group duplicate goes through digest gate first', () => {
       seg.includes('entry.kind===\'msg\''), f + ' group-key not fast-pathed');
   }
 });
+t('direct construction guards: window/capacity/log (G2)', () => {
+  // Defaults and legal custom values are kept; capacity clamps
+  // at 1024 so the bounded-map invariant cannot be built away.
+  const d = new DuplicateGate();
+  assert.strictEqual(d.windowMs, 10000);
+  assert.strictEqual(d.maxEntries, 1024);
+  const c = new DuplicateGate({ windowMs: 5000, maxEntries: 3 });
+  assert.strictEqual(c.windowMs, 5000);
+  assert.strictEqual(c.maxEntries, 3);
+  assert.strictEqual(
+    new DuplicateGate({ maxEntries: 999999 }).maxEntries, 1024);
+  assert.strictEqual(
+    new FailureLogThrottle({ maxKeys: 999999 }).maxKeys, 1024);
+  // Illegal window (non-numeric / non-finite / <= 0) falls back
+  // per-field; the other legal field is untouched.
+  for (const bad of [NaN, Infinity, -Infinity, '5000', null, true,
+      0, -1]) {
+    const g = new DuplicateGate({ windowMs: bad, maxEntries: 3 });
+    assert.strictEqual(g.windowMs, 10000, `windowMs=${String(bad)}`);
+    assert.strictEqual(g.maxEntries, 3);
+    const th = new FailureLogThrottle({ windowMs: bad, maxKeys: 3 });
+    assert.strictEqual(th.windowMs, 60000, `windowMs=${String(bad)}`);
+    assert.strictEqual(th.maxKeys, 3);
+  }
+  // Illegal capacity (non-positive-integer, incl. fractional)
+  // falls back to 1024 per-field.
+  for (const bad of [NaN, Infinity, '3', null, true, 0, -1, 2.5]) {
+    assert.strictEqual(
+      new DuplicateGate({ maxEntries: bad }).maxEntries, 1024,
+      `maxEntries=${String(bad)}`);
+    assert.strictEqual(
+      new FailureLogThrottle({ maxKeys: bad }).maxKeys, 1024,
+      `maxKeys=${String(bad)}`);
+  }
+  // Non-object opts never throw and take all defaults.
+  for (const bad of [null, 42, 'x', true]) {
+    assert.strictEqual(new DuplicateGate(bad).windowMs, 10000);
+    assert.strictEqual(new FailureLogThrottle(bad).windowMs, 60000);
+  }
+  // Non-function log falls back instead of throwing on report.
+  const th = new FailureLogThrottle({ log: 'not-a-function' });
+  assert.strictEqual(th.log, console.error);
+  const lines = [];
+  const th2 = new FailureLogThrottle({ log: s => lines.push(s) });
+  th2.report('k', 'msg', 0);
+  assert.deepStrictEqual(lines, ['msg']);
+  // Behavior, not just fields: a negative window must not
+  // disable suppression, a negative capacity must not clear
+  // the map on every insert.
+  const g = new DuplicateGate({ windowMs: -1, maxEntries: -1 });
+  assert.strictEqual(g.allow('ack', ID, 'mua', APPR, 1000), true);
+  assert.strictEqual(g.allow('ack', ID, 'mua', APPR, 2000), false);
+  assert.strictEqual(g.rate.size, 1);
+});
 console.log(`reack-test: ${pass} passed`);

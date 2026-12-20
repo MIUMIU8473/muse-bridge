@@ -57,10 +57,35 @@ function evictOldest(map, max) {
   while (map.size > max) map.delete(map.keys().next().value);
 }
 
+// Direct-construction guards (batch G2, defense in depth: the
+// daemon/listen paths use defaults, but a direct caller must not
+// bypass the bounds). Fields are independent — no relation
+// between window and capacity — so each falls back on its own:
+// a window that is non-numeric, non-finite or <= 0 takes the
+// default (a negative window silently disables rate limiting),
+// and a capacity that is not a positive integer takes 1024
+// (a negative capacity makes evictOldest clear the whole map).
+// A finite huge capacity clamps to 1024 so the bounded-map
+// invariant cannot be constructed away; a huge window is an
+// explicit caller policy and is not clamped (the map stays
+// bounded by the capacity clamp). Non-object opts never throw.
+function guardWindowMs(value, dflt) {
+  return typeof value === 'number' && Number.isFinite(value) &&
+    value > 0 ? value : dflt;
+}
+function guardMaxEntries(value) {
+  return Number.isInteger(value) && value > 0
+    ? Math.min(value, REACK_MAX_ENTRIES) : REACK_MAX_ENTRIES;
+}
+function optsObject(opts) {
+  return opts && typeof opts === 'object' ? opts : {};
+}
+
 class DuplicateGate {
   constructor(opts = {}) {
-    this.windowMs = opts.windowMs ?? REACK_WINDOW_MS;
-    this.maxEntries = opts.maxEntries ?? REACK_MAX_ENTRIES;
+    const o = optsObject(opts);
+    this.windowMs = guardWindowMs(o.windowMs, REACK_WINDOW_MS);
+    this.maxEntries = guardMaxEntries(o.maxEntries);
     this.rate = new Map();      // kind|id|from -> last reply ms
     this.delivered = new Map(); // id|from|digest -> {acked, read}
   }
@@ -111,9 +136,11 @@ class DuplicateGate {
 
 class FailureLogThrottle {
   constructor(opts = {}) {
-    this.windowMs = opts.windowMs ?? FAILURE_LOG_WINDOW_MS;
-    this.maxKeys = opts.maxKeys ?? REACK_MAX_ENTRIES;
-    this.log = opts.log || console.error;
+    const o = optsObject(opts);
+    this.windowMs = guardWindowMs(o.windowMs, FAILURE_LOG_WINDOW_MS);
+    this.maxKeys = guardMaxEntries(o.maxKeys);
+    // A non-function log would throw on first report/reset.
+    this.log = typeof o.log === 'function' ? o.log : console.error;
     this.entries = new Map(); // key -> {last, suppressed}
   }
   report(key, message, now = Date.now()) {
