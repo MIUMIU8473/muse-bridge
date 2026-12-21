@@ -1097,6 +1097,8 @@ function serve() {
   try { group = groupwire.openGroup(process.env, { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const inbox = inboxFromEnv();
+  const sentLog = require('./sent-log').makeSentLogger(
+    process.env, keysDir);
   const ackTimeoutMs = envInt('MB_ACK_TIMEOUT_MS', 6000, 1);
   const flushBudgetMs = envInt('MB_QUEUE_FLUSH_MS', 30000);
   const pollMs = queuePollMsFromEnv(process.env);
@@ -1354,7 +1356,9 @@ function serve() {
   // resolves the current client at call time (proxy rebuilds swap
   // `client` underneath queued/flushing sends).
   const publish = (obj) => makePublish(client, topic, ackTimeoutMs)(obj);
-  const waitAck = (id, ms) => tracker.waitAck(id, ms);
+  const waitAck = (id, ms, opts) => tracker.waitAck(id, ms, opts);
+  const ackInfoFor = (id) => tracker.ackInfoFor(id);
+  const onSent = (info) => sentLog({ ...info, status: 'acked' });
   function publishPresence() {
     if (!presenceCfg.enabled || !health.brokerConnected || !client)
       return;
@@ -1385,7 +1389,8 @@ function serve() {
         do {
           flushAgain = false;
           const r = await flushQueue(queue, { publish, waitAck,
-            timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs });
+            timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
+            onSent, ackInfoFor });
           if (r.sent.length)
             console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
               ' 条，剩余 ' + r.remaining + ' 条');
@@ -1677,7 +1682,7 @@ function serve() {
   // Cached inbox usage (60s TTL + directory-stamp external-write
   // detection, paths.makeInboxUsageCache).
   const inboxCache = makeInboxUsageCache(inbox);
-  function writeInbox(from, plain, groupRoom) {
+  function writeInbox(from, plain, groupRoom, mid) {
     const incoming = Buffer.byteLength(plain) + 1;
     assertInboxQuota(inbox, incoming, process.env, inboxCache.usage());
     const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
@@ -1691,7 +1696,10 @@ function serve() {
     writeExclusiveDurable(path.join(inbox, name), plain + '\n', 0o600);
     inboxCache.noteWrite(incoming, stampBefore);
     received++;
-    console.error('[daemon] 收到消息 ' + name);
+    // Metadata only: mid + filename reconcile against the sender's
+    // sent.jsonl; the body never goes to the log.
+    console.error('[daemon] 收到消息 ' + name + ' mid=' + (mid || '-') +
+      ' from=' + from);
     return name;
   }
   // Inbound room envelope: distribution applied+persisted before ACK,
@@ -1757,14 +1765,17 @@ function serve() {
         ? '已应用 epoch ' + r.epoch + ' 群密钥（' + r.reason +
           '，成员 ' + r.members.join(',') + '）'
         : '已持有 epoch ' + r.epoch + ' 群密钥，重复分发'));
+      let keyInboxName = null;
       if (r.kind === 'group-key') {
         try {
-          writeInbox(r.from, '[group-key] room=' + group.room + ' epoch=' +
+          keyInboxName = writeInbox(r.from,
+            '[group-key] room=' + group.room + ' epoch=' +
             r.epoch + ' reason=' + r.reason + ' members=' +
-            r.members.join(','), group.room);
+            r.members.join(','), group.room, d.id);
         } catch (e) { fail('daemon-group', '群密钥通知写 inbox 失败，不回 ACK', e); return; }
       }
-      dedup.check(d.id);
+      dedup.check(d.id, { from: d.from, kind: 'group-key',
+        inboxName: keyInboxName });
       dupGate.record(d.id, d.from, d.text,
         { acked: true, kind: 'group-key' });
       client.publish(topic, groupAckPayload(d), { qos: 1 });
@@ -1784,9 +1795,11 @@ function serve() {
       failLog.reset('daemon-group|');
       return;
     }
-    try { writeInbox(r.from, r.plain, group.room); }
+    let groupInboxName;
+    try { groupInboxName = writeInbox(r.from, r.plain, group.room, d.id); }
     catch (e) { fail('daemon-group', '群消息写 inbox 失败，不回 ACK', e); return; }
-    dedup.check(d.id);
+    dedup.check(d.id, { from: d.from, kind: 'msg',
+      inboxName: groupInboxName });
     dupGate.record(d.id, d.from, d.text,
       { acked: true, read: readEnabled });
     client.publish(topic, groupAckPayload(d), { qos: 1 });
@@ -1885,6 +1898,8 @@ function serve() {
         // metadata, ACK, never write to inbox as a message.
         // Duplicate first: re-ACK without re-applying state/audit.
         if (dedup.has(d.id)) {
+          console.error('[daemon] 重复 visibility-change mid=' + d.id +
+            ' from=' + d.from + '，re-ACK 不重复应用');
           let payload = null;
           try { payload = ackPayload(d); }
           catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (visibility duplicate)', e); }
@@ -1901,7 +1916,8 @@ function serve() {
           { strict: true });
         if (visibility.applyVisibilityChange(state, d.from, ev) ===
             'stale') {
-          dedup.check(d.id);
+          dedup.check(d.id, { from: d.from,
+            kind: 'visibility-change' });
           client.publish(topic, ackPayload(d), { qos: 1 });
           return;
         }
@@ -1910,7 +1926,8 @@ function serve() {
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
         catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
           d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
-        dedup.check(d.id);
+        dedup.check(d.id, { from: d.from,
+          kind: 'visibility-change' });
         client.publish(topic, ackPayload(d), { qos: 1 });
         return;
       }
@@ -1930,6 +1947,27 @@ function serve() {
     if (dedup.has(d.id)) {
       // Pairwise duplicates reach here only after decrypt/verify
       // above, so no digest gate is needed; rate-limit the reply.
+      // Ack-semantics batch: re-ACK only a recorded kind=msg
+      // delivery (a group-key/visibility id collision must not earn
+      // a message ACK), always log mid/from, and warn when the
+      // recorded inbox file is gone. Legacy rows without metadata
+      // still re-ACK (migration) with a visible note.
+      const dupMeta = dedup.meta(d.id);
+      if (dupMeta && dupMeta.kind && dupMeta.kind !== 'msg') {
+        console.error('[daemon] 重复非 msg 条目不 re-ACK mid=' + d.id +
+          ' from=' + d.from + ' kind=' + dupMeta.kind);
+        return;
+      }
+      if (dupMeta && dupMeta.inboxName &&
+          !fs.existsSync(path.join(inbox,
+            path.basename(dupMeta.inboxName))))
+        console.error('警告：重复消息的 inbox 文件缺失 mid=' + d.id +
+          ' from=' + d.from + ' inbox=' + dupMeta.inboxName +
+          '（可能已被消费删除；仍 re-ACK）');
+      console.error('[daemon] 重复消息 re-ACK mid=' + d.id +
+        ' from=' + d.from +
+        (dupMeta && dupMeta.inboxName
+          ? ' inbox=' + dupMeta.inboxName : ' inbox=-'));
       let ackP = null, readP = null;
       try { ackP = ackPayload(d); }
       catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (pairwise duplicate)', e); }
@@ -1947,9 +1985,10 @@ function serve() {
     }
     // Record dedup only after the inbox write succeeds (see group
     // path): a failed write must stay retryable, never ACKed away.
-    try { writeInbox(d.from, plain, null); }
+    let inboxName;
+    try { inboxName = writeInbox(d.from, plain, null, d.id); }
     catch (e) { fail('daemon-pairwise', '消息写 inbox 失败，不回 ACK', e); return; }
-    dedup.check(d.id);
+    dedup.check(d.id, { from: d.from, kind: 'msg', inboxName });
     client.publish(topic, ackPayload(d), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d), { qos: 1 }); }
@@ -1974,8 +2013,9 @@ function serve() {
       } catch (e) { console.error('警告：入队失败，直接发送（' + require('./broker').brokerErrLabel(e) + '）'); }
     }
     if (!connected) {
-      return { ok: true, acked: false, queued, id: mainId,
-        ids: items.map(i => i.id), attempts: 0, ms: Date.now() - t0 };
+      return { ok: true, acked: false, queued, status: 'queued',
+        unknown: false, id: mainId, ids: items.map(i => i.id),
+        attempts: 0, ms: Date.now() - t0 };
     }
     if (queue && queued) {
       const deadline = Date.now() + flushBudgetMs + 4 * ackTimeoutMs;
@@ -1983,6 +2023,7 @@ function serve() {
       for (;;) {
         r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
+          onSent, ackInfoFor,
           retriesForItem: (item) => currentIds.has(item.id) ? 3 : 0 });
         if (r.sent.includes(mainId) || r.dropped.includes(mainId)) break;
         if (!queue.list().some(i => i.id === mainId)) break;
@@ -1991,24 +2032,54 @@ function serve() {
         await new Promise(res => setTimeout(res, Math.min(Math.max(delay, 250), 5000)));
         if (!connected) break;
       }
-      const acked = r.sent.includes(mainId) ||
-        !queue.list().some(i => i.id === mainId) &&
-        !queue.deadLetters().some(i => i.id === mainId);
+      // Ack-semantics batch: only flush's sent list proves delivery.
+      // A queue item that vanished without landing in sent (another
+      // process removed it, external edit, isolation) is unknown --
+      // never inferred acked from disappearance.
+      const acked = r.sent.includes(mainId);
+      const stillQueued = queue.list().some(i => i.id === mainId);
+      const dead = queue.deadLetters().some(i => i.id === mainId);
+      const status = acked ? 'acked'
+        : (r.dropped.includes(mainId) || dead) ? 'dropped'
+        : stillQueued ? 'queued' : 'unknown';
+      if (status === 'unknown') {
+        console.error('警告：队列条目消失但未收到 ACK，状态 unknown' +
+          ' mid=' + mainId + ' to=' + items[items.length - 1].to);
+        sentLog({ mid: mainId, to: items[items.length - 1].to,
+          ackedBy: null, status: 'unknown', ms: Date.now() - t0 });
+      }
       if (acked) sent++;
-      return { ok: true, acked, queued: !acked && !r.dropped.includes(mainId),
+      return { ok: true, acked, queued: status === 'queued', status,
+        unknown: status === 'unknown',
+        ackedBy: (r.ackInfo && r.ackInfo[mainId] &&
+          r.ackInfo[mainId].ackedBy) || null,
+        queue: { remaining: r.remaining, sent: r.sent,
+          dropped: r.dropped, stillQueued, deadLetter: dead },
         id: mainId, ids: items.map(i => i.id),
         attempts: acked ? 1 : 4, ms: Date.now() - t0 };
     }
-    let acked = true, attempts = 0;
+    let acked = true, attempts = 0, ackedBy = null;
     for (const item of items) {
+      const itemT0 = Date.now();
       const r = await sendWithRetry({ id: item.id, text: item.text,
-        from: self, timeoutMs: ackTimeoutMs, publish, waitAck });
+        from: self, timeoutMs: ackTimeoutMs, publish, waitAck,
+        expectFrom: item.to,
+        kind: item.to.startsWith('room:') ? 'group' : 'pairwise',
+        ackInfoFor });
       attempts = r.attempts;
       if (!r.acked) acked = false;
+      else {
+        if (item.id === mainId) ackedBy = r.ackedBy || null;
+        sentLog({ mid: item.id, to: item.to, ackedBy: r.ackedBy,
+          kind: item.to.startsWith('room:') ? 'group' : 'pairwise',
+          status: 'acked', ms: Date.now() - itemT0 });
+      }
     }
     if (acked) sent++;
-    return { ok: true, acked, queued: false, id: mainId,
-      ids: items.map(i => i.id), attempts, ms: Date.now() - t0 };
+    return { ok: true, acked, queued: false,
+      status: acked ? 'acked' : 'no-ack', unknown: false, ackedBy,
+      id: mainId, ids: items.map(i => i.id), attempts,
+      ms: Date.now() - t0 };
   }
 
   async function doSend(body, to, scope) {
@@ -2455,8 +2526,16 @@ async function cli() {
     }
     if (envBool(process.env, 'MB_TIMING', false))
       console.error('[耗时] daemon 发送 ' + r.ms + 'ms');
+    // mid on stderr for sent.jsonl/inbox reconciliation; stdout
+    // keeps the single status token existing callers parse.
+    console.error('mid=' + (r.id || '-') + ' status=' +
+      (r.status || (r.acked ? 'acked' : r.queued ? 'queued' : 'no-ack')) +
+      (r.ackedBy ? ' ackedBy=' + r.ackedBy : ''));
     if (r.acked) { console.log('acked'); process.exit(0); }
     if (r.queued) { console.log('queued'); process.exit(4); }
+    if (r.unknown || r.status === 'unknown') {
+      console.log('unknown'); process.exit(4);
+    }
     console.log('no-ack'); process.exit(4);
   }
   console.error(DAEMON_USAGE);

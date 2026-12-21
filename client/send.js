@@ -29,6 +29,7 @@ const {AckTracker,flushQueue,enqueueMessages,openQueue,makePublish}=require('./o
 const groupwire=require('./groupwire');
 const {ReadTracker,readLogLine}=require('./read');
 const {keysDirFromEnv}=require('./paths');
+const sentLogFor=(keysDir)=>require('./sent-log').makeSentLogger(process.env,keysDir);
 const t0=Date.now();
 const logT=n=>{if(timing)console.error('[耗时] '+n+' '+(Date.now()-t0)+'ms')};
 const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d)=>strictEnvInt(process.env,name,d,{min:1});const timing=envBool(process.env,'MB_TIMING',false);
@@ -132,20 +133,33 @@ const tracker=new AckTracker({keys,self,peer,peers:group?null:peers,onAck:()=>lo
   },
   extraControl:group?(d=>groupwire.groupControl(group,d)):null});
 const publish=makePublish(client,topic,ackTimeoutMs);
-const waitAck=(ackId,ms)=>tracker.waitAck(ackId,ms);
+const waitAck=(ackId,ms,opts)=>tracker.waitAck(ackId,ms,opts);
+const ackInfoFor=(id)=>tracker.ackInfoFor(id);
+const sentLog=sentLogFor(keysDir);
+const onSent=(info)=>sentLog({...info,status:'acked'});
 let finished=false,lastError=null;
+let unknown=false;
 function finish(acked,reason,fatal){
   if(finished)return;finished=true;
-  // A concurrent listen.js flush may have delivered+acked our item.
+  // Ack-semantics batch: queue disappearance never proves delivery.
+  // Only flush's sent list (checked by the caller) sets acked; an
+  // item gone from queue+deadLetters without that proof is unknown.
   if(!acked&&queued&&queue){
     try{
       const stillQueued=queue.list().some(i=>i.id===mainId);
       const dead=queue.deadLetters().some(i=>i.id===mainId);
-      if(!stillQueued&&!dead)acked=true;
+      if(!stillQueued&&!dead&&!partial)unknown=true; // partial: main never landed, not vanished
       if(dead)queued=false;
     }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告（'+require('./broker').brokerErrLabel(e)+'）')}
   }
   try{client.end(true)}catch(e){}
+  const status=acked?'acked':unknown?'unknown':queued?(partial?'partial':'queued'):'no-ack';
+  console.error('mid='+mainId+' status='+status);
+  if(unknown){
+    console.error('警告：队列条目消失但未收到 ACK，状态 unknown mid='+mainId);
+    sentLog({mid:mainId,to:items[items.length-1].to,ackedBy:null,status:'unknown',ms:Date.now()-t0});
+    console.log('unknown');process.exit(4);
+  }
   if(acked){console.log('acked');process.exit(0)}
   if(queued){
     if(partial){console.error('未收到 ACK，本批仅部分入离线队列（partial），已落盘部分将自动重发'+(reason?'（'+reason+'）':''));
@@ -180,7 +194,7 @@ client.once('connect',()=>{
         // Older queued items get one attempt per flush round; the new
         // items (distribution + message) keep the full retry count.
         const r=await flushQueue(queue,{publish,waitAck,timeoutMs:ackTimeoutMs,
-          budgetMs:flushBudgetMs,retriesForItem:item=>currentIds.has(item.id)?3:0});
+          budgetMs:flushBudgetMs,onSent,ackInfoFor,retriesForItem:item=>currentIds.has(item.id)?3:0});
         if(r.dropped.length)console.error('警告：'+r.dropped.length+' 条队列消息已进死信（重试耗尽或内容不合法），见队列文件 deadLetters');
         if(r.sent.includes(mainId))return finish(true);
         if(r.dropped.includes(mainId)){queued=false;return finish(false,'消息已进死信，未送达')}
@@ -188,8 +202,11 @@ client.once('connect',()=>{
       }
       let acked=true;
       for(const item of items){
-        const r=await sendWithRetry({id:item.id,text:item.text,from:self,timeoutMs:ackTimeoutMs,publish,waitAck});
+        const itemT0=Date.now();
+        const kind=item.to.startsWith('room:')?'group':'pairwise';
+        const r=await sendWithRetry({id:item.id,text:item.text,from:self,timeoutMs:ackTimeoutMs,publish,waitAck,expectFrom:item.to,kind,ackInfoFor});
         if(!r.acked)acked=false;
+        else sentLog({mid:item.id,to:item.to,ackedBy:r.ackedBy,kind,status:'acked',ms:Date.now()-itemT0});
       }
       finish(acked);
     }catch(e){finish(false,require('./broker').brokerErrLabel(e))}

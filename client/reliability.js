@@ -36,6 +36,23 @@ const lockPid=content=>{const m=/^(\d+)(?::[0-9a-f]+)?$/i.exec(
   return m?Number(m[1]):null;};
 const readLock=lock=>fs.statSync(lock).size>1024
   ?'\0oversize-lock':fs.readFileSync(lock,'utf8');
+// Delivery metadata whitelist for dedup entries: bounded,
+// control-char-free strings; inboxName is a basename only (never a
+// path). Anything else is dropped, never stored or echoed.
+const cleanMetaStr=(v,max)=>typeof v==='string'&&v&&v.length<=max&&
+  !/[\u0000-\u001f\u007f]/.test(v)?v:undefined;
+function cleanDedupMeta(meta){
+  const out={};
+  if(!meta||typeof meta!=='object'||Array.isArray(meta))return out;
+  const from=cleanMetaStr(opt(meta,'from'),128);
+  const kind=cleanMetaStr(opt(meta,'kind'),32);
+  const inboxName=cleanMetaStr(opt(meta,'inboxName'),256);
+  if(from)out.from=from;
+  if(kind)out.kind=kind;
+  if(inboxName&&!inboxName.includes('/')&&!inboxName.includes('\\'))
+    out.inboxName=inboxName;
+  return out;
+}
 class Dedup{
   // S6: default capacity must cover the 7-day inner mts window at
   // real group traffic (1000 FIFO evicted within days, measured
@@ -92,7 +109,7 @@ class Dedup{
   }
   _prune(){
     if(this.maxAgeMs>0){const cut=this.now()-this.maxAgeMs;
-      for(const [id,ts] of this.seen) if(ts<cut) this.seen.delete(id);}
+      for(const [id,e] of this.seen) if(e.ts<cut) this.seen.delete(id);}
     while(this.seen.size>this.max&&this.seen.size>0)
       this.seen.delete(this.seen.keys().next().value);
   }
@@ -115,7 +132,9 @@ class Dedup{
       const now=this.now();
       for(const r of rows)
         if(Array.isArray(r)&&validDedupId(r[0])&&Number.isFinite(r[1]))
-          if(!this.seen.has(r[0])) this.seen.set(r[0],Math.min(r[1],now));
+          if(!this.seen.has(r[0]))
+            this.seen.set(r[0],{ts:Math.min(r[1],now),
+              ...cleanDedupMeta(r[2])});
       this._loadErrorLog.reset();
     }catch(e){
       // Missing file is the normal first-run state; anything else
@@ -132,8 +151,12 @@ class Dedup{
     let tmp=null;
     try{
       fs.mkdirSync(path.dirname(this.file),{recursive:true,mode:0o700});
-      tmp=writeTmpExclusiveDurable(this.file,
-        JSON.stringify([...this.seen]),0o600);
+      // Rows stay [id,ts] for meta-less entries (old readers keep
+      // working); metadata rides as a third element [id,ts,meta].
+      tmp=writeTmpExclusiveDurable(this.file,JSON.stringify(
+        [...this.seen].map(([id,e])=>{
+          const meta=cleanDedupMeta(e);
+          return Object.keys(meta).length?[id,e.ts,meta]:[id,e.ts];})),0o600);
       // chmod before rename: a pre-planted wide tmp/symlink target must
       // not land wide. Failure logs with context, never throws and
       // never carries ids; delivery must not block on dedup hygiene.
@@ -206,24 +229,46 @@ class Dedup{
   // has=false, check=true (deliver, do not suppress), never throw.
   has(id){ if(!validDedupId(id)) return false;
     this._load(); return this.seen.has(id); }
-  check(id){ if(!validDedupId(id)) return true;
+  // Ack-semantics batch: delivery metadata {id,from,kind,inboxName,
+  // ts} for a recorded id, or null. Lets the duplicate path log
+  // mid/from, re-ACK only kind=msg, and warn when the recorded
+  // inbox file is gone -- instead of silently re-ACKing any dup.
+  meta(id){ if(!validDedupId(id)) return null;
+    this._load(); const e=this.seen.get(id); if(!e) return null;
+    return {id,from:e.from||null,kind:e.kind||null,
+      inboxName:e.inboxName||null,ts:e.ts}; }
+  check(id,meta){ if(!validDedupId(id)) return true;
+    const clean=cleanDedupMeta(meta);
+    // First delivery record wins; a later check only fills fields
+    // the first record lacked (legacy rows carry no metadata).
+    const record=()=>{
+      const prev=this.seen.get(id);
+      if(prev){
+        let filled=false;
+        for(const k of ['from','kind','inboxName'])
+          if(!prev[k]&&clean[k]){prev[k]=clean[k];filled=true;}
+        return filled;
+      }
+      this.seen.set(id,{ts:this.now(),...clean});this._prune();
+      return true;
+    };
     if(!this.file){
-      if(this.seen.has(id))return false;
-      this.seen.set(id,this.now());this._prune();return true;
+      const isNew=!this.seen.has(id); record(); return isNew;
     }
     const held=this._acquireLock();
     if(!held){
       this._load();
-      if(this.seen.has(id))return false;
-      this.seen.set(id,this.now());this._prune();
-      this._lockWarnLog(new Error('dedup lock timeout'));
-      return true;
+      const isNew=!this.seen.has(id);
+      if(record()&&!isNew){/* filled in memory only */}
+      if(isNew)this._lockWarnLog(new Error('dedup lock timeout'));
+      return isNew;
     }
     try{
-      this._load(); if(this.seen.has(id)) return false;
-      this.seen.set(id,this.now()); this._prune(); this._save();
+      this._load();
+      const isNew=!this.seen.has(id);
+      if(record())this._save();
       this._lockWarnLog.reset();
-      return true;
+      return isNew;
     }finally{this._releaseLock(held);} }
 }
 function ackFor(msg,self){
@@ -261,7 +306,9 @@ async function sendWithRetry(opts){
   let publish=opt(opts,'publish'),waitAck=opt(opts,'waitAck'),
     text=opt(opts,'text'),from=opt(opts,'from'),
     retries=dflt(opt(opts,'retries'),3),timeoutMs=dflt(opt(opts,'timeoutMs'),6000),
-    id=opt(opts,'id'),backoffMs=dflt(opt(opts,'backoffMs'),500);
+    id=opt(opts,'id'),backoffMs=dflt(opt(opts,'backoffMs'),500),
+    expectFrom=opt(opts,'expectFrom'),kind=opt(opts,'kind'),
+    ackInfoFor=opt(opts,'ackInfoFor');
   if(typeof publish!=='function'||typeof waitAck!=='function')
     throw new TypeError('publish/waitAck must be functions');
   // G24: caller id, when present, must be a non-empty string
@@ -293,13 +340,24 @@ async function sendWithRetry(opts){
     // (a truthy string/object must not fake delivery).
     let acked=false,timer=null;
     try{
-      const waitP=Promise.resolve().then(()=>waitAck(id,timeoutMs));
+      // Ack binding: the tracker only resolves for an ACK from the
+      // intended recipient (pairwise) / a group ACK for group items.
+      const waitP=Promise.resolve().then(()=>
+        waitAck(id,timeoutMs,{expectFrom,kind}));
       waitP.catch(()=>{});
       acked=await Promise.race([waitP,
         new Promise(r=>{timer=setTimeout(()=>r(false),timeoutMs);})]);
     }catch{ acked=false; }
     finally{ if(timer)clearTimeout(timer); }
-    if(acked===true) return {id,attempts:attempt+1,acked:true};
+    if(acked===true){
+      let ackedBy=null;
+      if(typeof ackInfoFor==='function'){
+        try{const info=ackInfoFor(id);
+          if(info&&typeof info.from==='string'&&info.from)
+            ackedBy=info.from;}catch{/* metadata only */}
+      }
+      return {id,attempts:attempt+1,acked:true,ackedBy};
+    }
     if(attempt<retries) await new Promise(r=>setTimeout(r,Math.min(backoffMs*2**attempt,4000)));
   }
   return {id,attempts:retries+1,acked:false};
