@@ -119,6 +119,8 @@ if(peer===self)
   if(peers.length)ok('MB_PEERS 名字合法 ('+safeEcho(peers.join(','))+')',peers.every(nameOk),'MB_PEERS 逗号分隔，每项只能用字母/数字/下划线/连字符');
   if(process.env.MB_ENDPOINT&&!['resident','mobile'].includes(process.env.MB_ENDPOINT))
     ok('MB_ENDPOINT 合法',false,'MB_ENDPOINT 只能是 resident 或 mobile（当前值不入日志，改成 resident/mobile 之一）');
+  if(process.env.MB_REQUIRE_INNER_BINDING==='0')
+    warn('MB_REQUIRE_INNER_BINDING=0','内层绑定已降级关闭，无绑定旧密文可换id重放；确认无legacy流量后删除该设置恢复默认强制');
   const gs=process.env.MB_GUARDIAN_SOURCE;
   if(!gs)warn('MB_GUARDIAN_SOURCE 未写','owner 页守护来源将显未知；部署时在 unit/env 写 systemd-system/systemd-user/launchd/windows-service/manual 之一（只写真实守护）');
   else if(!['systemd-system','systemd-user','launchd','windows-service','manual','unknown'].includes(gs))
