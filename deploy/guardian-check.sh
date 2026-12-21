@@ -23,6 +23,19 @@ UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PING_CMD="${MB_DAEMON_PING:-node $REPO/client/daemon.js ping}"
 
+# Unit name shape is config, not evidence: a name starting with '-'
+# would be parsed by systemctl as an option (false inactive ->
+# needless reinstall), and '/' breaks mktemp paths downstream.
+# Real names (muc-daemon.service, muse-bridge.service, @instance)
+# must pass; anything else is a usage/env error (exit 2), never a
+# verdict. A directory at UNIT_FILE likewise cannot be a unit.
+if ! [[ "$UNIT_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?\.(service|timer|socket|target|path|slice|scope|mount|automount|device|swap)$ ]]; then
+  echo "错误：unit 名形状非法（须为 name[@instance].service 等 systemd unit 名）" >&2; exit 2
+fi
+if [ -d "$UNIT_FILE" ]; then
+  echo "错误：MB_UNIT_FILE 是目录，不是 unit 文件" >&2; exit 2
+fi
+
 unit_present=0; unit_active=0; daemon_ok=0
 [ -f "$UNIT_FILE" ] && unit_present=1
 if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" 2>/dev/null; then

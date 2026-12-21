@@ -13,8 +13,27 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/muse-bridge"
 # Check node before creating anything: a missing node must fail
 # loudly, not leave half-installed directories behind.
 NODE_BIN="${MB_NODE_BIN:-$(command -v node || true)}"
-if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
-  echo "错误：没找到可执行的 Node.js（PATH 里没有 node）。请先安装 Node 18 或更新版本：https://nodejs.org" >&2; exit 1
+# Absolute path, regular file, executable, Node >=18 (bounded
+# probe): a directory passes -x and a relative path renders a
+# crash-looping unit. All checked before creating anything.
+node_ok=1
+case "$NODE_BIN" in /*) ;; *) node_ok=0 ;; esac
+if [ "$node_ok" = 1 ] && { [ ! -f "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; }; then node_ok=0; fi
+if [ "$node_ok" = 1 ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    _major="$(timeout 5 "$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+  else
+    _major="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+  fi
+  case "$_major" in ''|*[!0-9]*) node_ok=0 ;; *) [ "$_major" -ge 18 ] || node_ok=0 ;; esac
+fi
+if [ "$node_ok" != 1 ]; then
+  echo "错误：没找到 Node 18+ 的绝对路径可执行文件（MB_NODE_BIN/PATH）。请先安装 Node 18 或更新版本：https://nodejs.org" >&2; exit 1
+fi
+# A directory where the unit/env file belongs would swallow the
+# rendered tmp file via mv; refuse before creating anything.
+if [ -d "$UNIT_DIR/muse-bridge.service" ] || [ -d "$ENV_DIR/muse-bridge.env" ]; then
+  echo "错误：unit/env 目标路径是目录，无法安装" >&2; exit 1
 fi
 # Paths are rendered with sed: | & \ would corrupt the unit/env.
 for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"; do
@@ -45,6 +64,17 @@ if [ ! -f "$ENV_DIR/muse-bridge.env" ]; then
   echo "wrote $ENV_DIR/muse-bridge.env — fill in MB_TOPIC etc. before starting"
 else
   echo "keeping existing $ENV_DIR/muse-bridge.env"
+  # Env holds the private topic: tighten a group/other-readable
+  # regular file to 0600 (content never read/printed); a symlink
+  # is only reported, never chmodded through to a shared target.
+  if [ -L "$ENV_DIR/muse-bridge.env" ]; then
+    if [ -n "$(find "$ENV_DIR/muse-bridge.env" -perm /077 2>/dev/null)" ]; then
+      echo "WARNING: env is a symlink with group/other-readable target; not chmodding through symlink — tighten the target yourself" >&2
+    fi
+  elif [ -n "$(find "$ENV_DIR/muse-bridge.env" -perm /077 2>/dev/null)" ]; then
+    chmod 600 "$ENV_DIR/muse-bridge.env"
+    echo "tightened existing env permissions to 0600"
+  fi
 fi
 if ! "${MB_SYSTEMCTL_BIN:-systemctl}" --user daemon-reload 2>/dev/null; then
   cat >&2 <<'EOF'

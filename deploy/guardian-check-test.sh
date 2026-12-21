@@ -52,5 +52,22 @@ out="$(cd / && PATH="$TMP/bin:$PATH" MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMC
 if [ "$code" = 0 ] && printf '%s' "$out" | grep -q "verdict=ok"; then
   echo "ok - default ping absolute from cwd=/"; pass=$((pass+1))
 else echo "FAIL - default ping cwd=/ code=$code out=$out"; fail=$((fail+1)); fi
+# Unit name shape: option-injection / slash names are env errors
+# (exit 2, no verdict); @instance names pass; UNIT_FILE directory too.
+run_name() { # name unit_name want_exit
+  out="$(MB_UNIT_FILE="$TMP/unit.service" MB_UNIT_NAME="$2" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh 2>/dev/null)"; code=$?
+  if [ "$code" = "$3" ]; then echo "ok - $1"; pass=$((pass+1));
+  else echo "FAIL - $1 code=$code out=$out"; fail=$((fail+1)); fi
+}
+run_name "unit name option injection" "--all.service" 2
+run_name "unit name slash" "a/b.service" 2
+run_name "unit name no suffix" "muse-bridge" 2
+run_name "unit name empty instance" "muse-bridge@.service" 2
+run_name "unit name instance ok" "muse-bridge@taotao.service" 0
+run_name "unit name muc-daemon ok" "muc-daemon.service" 0
+mkdir -p "$TMP/unitdir.service"
+out="$(MB_UNIT_FILE="$TMP/unitdir.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh 2>/dev/null)"; code=$?
+if [ "$code" = 2 ]; then echo "ok - unit file directory exit2"; pass=$((pass+1));
+else echo "FAIL - unit file directory code=$code out=$out"; fail=$((fail+1)); fi
 echo "guardian-check-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
