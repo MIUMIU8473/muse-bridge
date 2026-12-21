@@ -250,8 +250,9 @@ function deliver(from,plain,makeAck,makeRead,onWritten){
     fs.mkdirSync(inbox,{recursive:true,mode:0o700});
     assertInboxQuota(inbox,Buffer.byteLength(plain)+1,process.env,inboxCache.usage());
     // fsync before ACK (see daemon writeInbox): ACKed must survive crash.
+    const stampBefore=inboxCache.stamp(); // G60① tight pre-write proof
     writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
-    inboxCache.noteWrite(Buffer.byteLength(plain)+1);
+    inboxCache.noteWrite(Buffer.byteLength(plain)+1,stampBefore);
   }catch(e){
     if(isInboxQuotaError(e)){console.error('inbox 配额已满，拒收不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(0)}
     else{console.error('写 inbox 失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(1)}

@@ -200,21 +200,22 @@ t('G25 guards: opts/min/max/clamp/cliInt/envBool default', () => {
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, []), 7);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, 'junk'), 7);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, undefined), 5);
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: NaN }), 5);
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { max: NaN }), 5);
+  // G60④: present malformed bounds fall back wholesale (the old
+  // delete-to-default is gone).
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: NaN }), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { max: NaN }), 7);
   assert.strictEqual(envInt({ X: '999999' }, 'X', 7,
-    { clampMax: NaN }), 999999);
+    { clampMax: NaN }), 7);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7,
-    { clampMin: 'x' }), 5);
-  // min>max broken range reads as defaults.
-  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: 10, max: 3 }), 5);
+    { clampMin: 'x' }), 7);
+  assert.strictEqual(envInt({ X: '5' }, 'X', 7, { min: 10, max: 3 }), 7);
   assert.strictEqual(envInt({ X: '5' }, 'X', 7,
-    { clampMin: 100, clampMax: 10 }), 5);
+    { clampMin: 100, clampMax: 10 }), 7);
   assert.strictEqual(cliInt(42), null);
   assert.strictEqual(cliInt(null), null);
   assert.strictEqual(cliInt('42', null), null); // G43 present opts
   assert.strictEqual(cliInt('42', undefined), 42);
-  assert.strictEqual(cliInt('42', { min: NaN, max: NaN }), 42);
+  assert.strictEqual(cliInt('42', { min: NaN, max: NaN }), null);
   assert.strictEqual(envBool({}, 'X', 'yes'), false);
   assert.strictEqual(envBool({}, 'X', 1), false);
   assert.strictEqual(envBool({}, 'X', true), true);
@@ -299,20 +300,38 @@ t('G43 opts shape revoked-safe present fallback, snapshot once, fallback finite'
   assert.strictEqual(envInt({ X: '5' }, 'X', 7, opts), 5);
   assert.deepStrictEqual(reads,
     { min: 1, max: 1, clampMin: 1, clampMax: 1, allowZero: 1 });
-  // Fallback must be a finite number: fixed TypeError, the
-  // value never echoed and its toString never called.
+  // G60④: fallback must be a non-negative safe integer: fixed
+  // TypeError, the value never echoed, toString never called.
   let calls = 0;
   const secret = { toString() { calls++; return 'pasted-secret'; } };
   for (const bad of ['7', NaN, Infinity, -Infinity, null, undefined,
-      secret, Symbol('x'), 7n])
+      secret, Symbol('x'), 7n, -1, 1.5, 2 ** 53])
     assert.throws(() => envInt({}, 'X', bad),
       e => e instanceof TypeError &&
-        e.message === 'envInt fallback must be a finite number' &&
+        e.message ===
+          'envInt fallback must be a non-negative safe integer' &&
         !e.message.includes('pasted-secret'));
   assert.strictEqual(calls, 0);
-  // A finite fallback is returned as-is when unset.
-  assert.strictEqual(envInt({}, 'X', -1.5), -1.5);
   assert.strictEqual(envInt({}, 'X', 0), 0);
+});
+
+
+t('G60 malformed bounds fall back wholesale, max=Infinity exception', () => {
+  for (const bad of [{ min: 1.5 }, { min: -1 }, { min: 2 ** 53 },
+      { max: 10.5 }, { max: -5 }, { max: 'x' }, { clampMin: -50 },
+      { clampMin: 50.5 }, { clampMax: Infinity }, { clampMax: -1 },
+      { min: 20, max: 10 }, { clampMin: 100, clampMax: 10 }]) {
+    assert.strictEqual(envInt({ X: '5' }, 'X', 7, bad), 7,
+      JSON.stringify(bad));
+    assert.strictEqual(cliInt('5', bad), null, JSON.stringify(bad));
+  }
+  // max=Infinity stays legal for non-timer fields; legal bounds
+  // keep clamping exactly as before.
+  assert.strictEqual(envInt({ X: '9999999999' }, 'X', 7,
+    { max: Infinity }), 9999999999);
+  assert.strictEqual(cliInt('9999999999', { max: Infinity }), 9999999999);
+  assert.strictEqual(envInt({ X: '1' }, 'X', 1000,
+    { min: 1, clampMin: 50, clampMax: 10000 }), 50);
 });
 
 console.log(`env-int-test: ${pass} passed`);

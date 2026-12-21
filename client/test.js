@@ -826,9 +826,10 @@ test('inbox quota error split by code; usage cache stamp/TTL', () => {
     assert.deepEqual(cache.usage(), { files: 1, bytes: 5 });
     assert.deepEqual(cache.usage(), { files: 1, bytes: 5 });
     assert.strictEqual(scans, 1); // TTL hit
-    // Own write counted without a rescan.
+    // Own write counted without a rescan (G60① stamp proof).
+    const stampBefore = cache.stamp();
     fs.writeFileSync(path.join(dir, 'b.txt'), '123');
-    cache.noteWrite(3);
+    cache.noteWrite(3, stampBefore);
     assert.deepEqual(cache.usage(), { files: 2, bytes: 8 });
     assert.strictEqual(scans, 1);
     // External write inside the TTL: directory stamp forces rescan.
@@ -848,6 +849,96 @@ test('inbox quota error split by code; usage cache stamp/TTL', () => {
     cache.usage();
     assert.strictEqual(scans, 4);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test('G60 paths: noteWrite proof, fresh tmp scan, env checkDir, legacy realpath', () => {
+  const { makeInboxUsageCache, inboxUsage } = require('./paths');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-g60-'));
+  try {
+    // ① external writes are not absorbed: proof mismatch/missing
+    // invalidates and the next usage() rescans the real count.
+    const inbox = path.join(home, 'inbox'); fs.mkdirSync(inbox);
+    fs.writeFileSync(path.join(inbox, 'a.txt'), '12345');
+    let scans = 0; const t = 1000000;
+    const cache = makeInboxUsageCache(inbox, { ttlMs: 60000,
+      now: () => t, scan: (d) => { scans++; return inboxUsage(d); } });
+    assert.deepEqual(cache.usage(), { files: 1, bytes: 5 });
+    for (let i = 0; i < 50; i++)
+      fs.writeFileSync(path.join(inbox, 'ext' + i + '.txt'), 'x');
+    const later = new Date(Date.now() + 2000);
+    fs.utimesSync(inbox, later, later);
+    cache.noteWrite(1); // missing proof: invalidate, no increment
+    assert.deepEqual(cache.usage(), { files: 51, bytes: 55 });
+    assert.strictEqual(scans, 2);
+    fs.writeFileSync(path.join(inbox, 'ext50.txt'), 'x');
+    const later2 = new Date(Date.now() + 4000);
+    fs.utimesSync(inbox, later2, later2);
+    cache.noteWrite(1, 'stale-stamp'); // mismatched proof likewise
+    assert.deepEqual(cache.usage(), { files: 52, bytes: 56 });
+    // Matching proof increments without a rescan.
+    const before = scans, stampBefore = cache.stamp();
+    fs.writeFileSync(path.join(inbox, 'own.txt'), '123');
+    cache.noteWrite(3, stampBefore);
+    assert.deepEqual(cache.usage(), { files: 53, bytes: 59 });
+    assert.strictEqual(scans, before);
+
+    // ② fresh with only crash tmp leftovers falls back to legacy;
+    // a real entry (or 64 tmp) keeps fresh; tmp never deleted.
+    const freshKeys = path.join(home, '.muse-bridge', 'keys');
+    const legacyKeys = path.join(home, 'workspace',
+      'muse-bridge-shared', 'keys');
+    fs.mkdirSync(freshKeys, { recursive: true });
+    fs.mkdirSync(legacyKeys, { recursive: true });
+    fs.writeFileSync(path.join(legacyKeys, 'a-x25519-private.pem'), 'K');
+    const tmpName = (i) => 'a-x25519-private.pem.tmp-1234-' +
+      i.toString(16).padStart(12, '0');
+    fs.writeFileSync(path.join(freshKeys, tmpName(1)), 'partial');
+    assert.equal(keysDirFromEnv({}, home), legacyKeys);
+    assert.ok(fs.existsSync(path.join(freshKeys, tmpName(1))),
+      'tmp leftover not deleted');
+    // Non-strict tmp lookalike counts as a real entry.
+    fs.writeFileSync(path.join(freshKeys, 'x.tmp-1234-XYZ'), 'real');
+    assert.equal(keysDirFromEnv({}, home), freshKeys);
+    fs.unlinkSync(path.join(freshKeys, 'x.tmp-1234-XYZ'));
+    // Bound: 64 strict tmp entries reads conservatively fresh.
+    for (let i = 2; i <= 64; i++)
+      fs.writeFileSync(path.join(freshKeys, tmpName(i)), 'p');
+    assert.equal(keysDirFromEnv({}, home), freshKeys);
+
+    // ③ blank env is unset; non-empty untrimmed through checkDir.
+    assert.equal(keysDirFromEnv({ MB_KEYS_DIR: '   ' }, home), freshKeys);
+    assert.equal(inboxFromEnv({ MB_INBOX: '\t ' }, home),
+      path.join(home, '.muse-bridge', 'inbox'));
+    const filePath = path.join(home, 'a-file');
+    fs.writeFileSync(filePath, 'x');
+    assert.throws(() => keysDirFromEnv({ MB_KEYS_DIR: filePath }, home),
+      /not a directory/);
+    assert.throws(() => inboxFromEnv({ MB_INBOX: filePath }, home),
+      /not a directory/);
+    assert.equal(inboxFromEnv(
+      { MB_INBOX: path.join(filePath, 'inbox') }, home),
+      path.join(filePath, 'inbox'),
+      'ENOTDIR ancestor reads as not-yet-existing');
+    const missing = path.join(home, 'not-yet', 'keys');
+    assert.equal(keysDirFromEnv({ MB_KEYS_DIR: missing }, home), missing,
+      'nonexistent env dir allowed, created later');
+    const spaced = path.join(home, 'spaced');
+    fs.mkdirSync(spaced);
+    assert.equal(keysDirFromEnv({ MB_KEYS_DIR: spaced + ' ' }, home),
+      spaced + ' ', 'non-empty value is not trimmed');
+    // Symlink env dir stays compatible (warn once).
+    const link = path.join(home, 'keys-link');
+    fs.symlinkSync(freshKeys, link);
+    assert.equal(keysDirFromEnv({ MB_KEYS_DIR: link }, home), link);
+    // isLegacyDir sees through a symlink spelling; missing paths
+    // fall back to string comparison.
+    const legacyLink = path.join(home, 'legacy-link');
+    fs.symlinkSync(legacyKeys, legacyLink);
+    assert.equal(isLegacyDir(legacyLink, home), true);
+    assert.equal(isLegacyDir(freshKeys, home), false);
+    assert.equal(isLegacyDir(path.join(home, 'nope'), home), false);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 test('paths direct-call guards (G15)', () => {
@@ -934,7 +1025,7 @@ test('paths direct-call guards (G15)', () => {
     scans = 0; t = 1000000;
     const noted = makeInboxUsageCache(home, { now: () => t, scan });
     assert.deepEqual(noted.usage(), { files: 1, bytes: 1 });
-    noted.noteWrite(10);
+    noted.noteWrite(10, noted.stamp());
     assert.deepEqual(noted.usage(), { files: 2, bytes: 11 });
     for (const badBytes of [NaN, -1, '3', Infinity]) {
       noted.noteWrite(badBytes);

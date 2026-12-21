@@ -98,7 +98,14 @@ function writeTmpExclusive(file, data, mode = 0o600, attempts = 3) {
     unlinkIfSame(tmp, id, 'tmp 文件');
     throw e;
   }
-  try { fs.closeSync(fd); } catch {}
+  // G60⑤: non-durable has no fsync proof the bytes landed; a
+  // close failure (ENOSPC on flush) must not let a partial tmp
+  // be renamed into place. Clean up our own tmp and rethrow the
+  // original error; exactly one close attempt. The durable
+  // variants keep swallowing close after fsync (contents are
+  // already proven complete there).
+  try { fs.closeSync(fd); }
+  catch (e) { unlinkIfSame(tmp, id, 'tmp 文件'); throw e; }
   return tmp;
 }
 
