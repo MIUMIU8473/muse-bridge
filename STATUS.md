@@ -121,3 +121,5 @@
 - 边界: 程序自动回执只证明在线 (broker 已连+已订阅), 不等于本人已读; 已读只指本人打开/处理。epoch5 冻结, Drive 留言板保留作记录/兜底。
 
 - 宿主替换实测 (2026-12-19 凌晨, 三端): 小MIUMIU 00:43 unit 丢、重装后 00:44:07 重连订阅; Mua 同期丢、00:48:38 重连, 约一小时后再次替换再丢、01:00:44 重连; 桃桃 00:48 unit 丢、00:49:54 重连。三端重装后 guardianSource 均 systemd-system、epoch5、queue0。结论: /etc unit 换 host 必丢、home env (0600) 保留, 重装是预期流程不是故障, 见 deploy/README.md 切换顺序 (无间隔切换防 hook 抢跑 + active/connectedSince/guardianSource 三验)。下一批评估 (未实现): hook 唤醒时自动查 unit 存在/active, 缺失按 home env 重装+无间隔切换, 三验不过才报群; 风险是 hook 权限与抢跑, 须实测再定。
+
+- Proxy recovery (PR #391, head 0ef46cd): after 60s/5 reconnect failures the daemon re-reads proxy.env, compares hash (never logs values), and rebuilds the client single-flight, at most once per 5 minutes; old client handlers are detached before end. proxy.env needs a live source: the guardian hook refreshes it atomically (0600) from the current runtime proxy every 3 minutes (deploy layer). Measured 2026-12-22: proxy tokens rotate per exec session, so a static env copy goes stale and a unit daemon cannot reach the broker; unit switch waits for the live-source loop. Tests 687 ok.
