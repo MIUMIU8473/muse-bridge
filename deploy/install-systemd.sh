@@ -42,6 +42,19 @@ for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"; do
   esac
 done
 mkdir -p "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"
+# S2: state/env dirs are owner-only (0700) and must belong to
+# the installing user; a directory owned by someone else would
+# put the 0600 env and daemon state under another account's
+# control. A symlink is reported, never chmodded through.
+for _d in "$ENV_DIR" "$STATE_DIR"; do
+  if [ -L "$_d" ]; then
+    echo "WARNING: $_d is a symlink; not chmodding through it — ensure the target is 0700 and owned by you" >&2
+  elif [ "$(stat -c %u "$_d" 2>/dev/null || echo -1)" != "$(id -u)" ]; then
+    echo "错误：$_d 不属于当前用户，拒绝安装（state/env 必须与运行用户 owner 一致）" >&2; exit 1
+  else
+    chmod 700 "$_d"
+  fi
+done
 # Render to a temp file and mv, so a failed render never truncates
 # an existing unit.
 _tmp="$(mktemp "$UNIT_DIR/.muse-bridge.service.XXXXXX")"

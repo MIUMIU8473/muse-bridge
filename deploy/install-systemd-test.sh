@@ -56,5 +56,17 @@ if [ "$code" = 0 ] && [ -n "$(find "$TMP/shared.env" -perm /077)" ] \
    && printf '%s' "$out" | grep -q 'symlink'; then
   echo "ok - install-systemd env symlink reported not chmodded"; pass=$((pass+1))
 else echo "FAIL - env symlink code=$code out=$out"; fail=$((fail+1)); fi
+# S2: rendered unit carries the sandbox; state/env dirs 0700.
+_s2ok=1
+for _kv in 'NoNewPrivileges=true' 'UMask=0077' 'PrivateTmp=true' \
+  'ProtectSystem=full' 'PrivateDevices=true' 'RestrictSUIDSGID=true'; do
+  grep -qx "$_kv" "$TMP/cfg/systemd/user/muse-bridge.service" || _s2ok=0
+done
+grep -q "^ReadOnlyPaths=$PWD\$" "$TMP/cfg/systemd/user/muse-bridge.service" || _s2ok=0
+grep -q "^ReadWritePaths=$TMP/state/muse-bridge\$" "$TMP/cfg/systemd/user/muse-bridge.service" || _s2ok=0
+[ -z "$(find "$TMP/state/muse-bridge" -maxdepth 0 -perm /077)" ] || _s2ok=0
+[ -z "$(find "$TMP/cfg/muse-bridge" -maxdepth 0 -perm /077)" ] || _s2ok=0
+if [ "$_s2ok" = 1 ]; then echo "ok - install-systemd S2 sandbox + 0700 dirs"; pass=$((pass+1));
+else echo "FAIL - S2 sandbox/dirs"; fail=$((fail+1)); fi
 echo "install-systemd-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -1113,6 +1113,11 @@ function serve() {
   // Batch E2: duplicate re-ACK/read rate limit + group digest
   // gate + inbound failure-log throttle (client/reack.js).
   const dupGate = new DuplicateGate();
+  // S5: per-sender + global inbound token buckets, checked
+  // after length/shape prechecks, before verify/decrypt/fsync.
+  const inboundLimit = require('./inbound-limit');
+  const inboundLimiter = new inboundLimit.InboundLimiter(
+    inboundLimit.configFromEnv(process.env));
   const failLog = new FailureLogThrottle();
   const fail = (site, what, e) => {
     const label = require('./broker').brokerErrLabel(e);
@@ -1617,6 +1622,10 @@ function serve() {
   client.on('message', (t, m) => {
     if (presenceTopics.has(t)) {
       const member = presenceTopics.get(t);
+      // S5: length check before toString()/verify; over-limit
+      // presence is dropped, never applied.
+      if (m.length > inboundLimit.MAX_PRESENCE_BYTES) return;
+      if (!inboundLimiter.allowPresence(member)) return;
       try {
         const pub = group ? groupwire.loadPublicKeys(group, member)
           : keys.peers[member];
@@ -1636,6 +1645,11 @@ function serve() {
     const allowed = isGroup
       ? [...new Set([...peers, ...(groupwire.approvedMembers(group) || [])])]
       : peers;
+    // S5: rate limit before envelope validation/verify/decrypt;
+    // only approved names key a per-sender bucket. Over-limit:
+    // silent drop (no ACK/inbox/dedup), sender queue retries.
+    if (!inboundLimiter.allow(
+      d && allowed.includes(d.from) ? d.from : null)) return;
     if (validateEnvelope(d, { peers: allowed, maxAgeMs: maxAgeFromEnv() })) return;
     notePeerBinding(d, isGroup, false);
     if (tracker.handle(d)) { // ACK/read: verified+decrypted, consumed
