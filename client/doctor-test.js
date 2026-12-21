@@ -42,7 +42,8 @@ const base = (f) => ({ MB_TOPIC: 'test-topic-123456', MB_SELF: 'newmuse',
   MB_DAEMON_SOCKET: path.join(f.dir, 'daemon.sock'),
   MB_ROOM: '', MB_MEMBERS: '', MB_PEERS: '', MB_BROKER: '',
   MB_GUARDIAN_SOURCE: '', MB_UNIT_FILE: '', MB_ENDPOINT: '', MB_INBOX: f.dir,
-  HTTPS_PROXY: '', https_proxy: '', NODE_USE_ENV_PROXY: '' });
+  HTTPS_PROXY: '', https_proxy: '', NODE_USE_ENV_PROXY: '',
+  MB_PROXY_ENV: path.join(f.dir, 'proxy.env') });
 
 check('clean newcomer setup passes; guardian/daemon are warn not FAIL', () => {
   const f = fixture();
@@ -514,6 +515,57 @@ check('G58 connected=false warns; rewrapped PEM still pairs', () => {
     assert.match(r.out, /ok\s+自己私钥与 public-keys\.json 配对 \(ed25519\)/,
       r.out);
   } finally { child.kill(); }
+});
+
+check('proxy stale vs broker unreachable classification, value never echoed', () => {
+  const f = fixture();
+  const pr = require('./proxy-refresh');
+  const proxyFile = path.join(f.dir, 'proxy.env');
+  fs.writeFileSync(proxyFile,
+    'HTTPS_PROXY=http://127.0.0.1:2222\nNODE_USE_ENV_PROXY=1\n',
+    { mode: 0o600 });
+  const freshHash = pr.readProxyEnvFile(proxyFile).hash;
+  const staleHash = pr.proxyHash({ proxy: 'http://127.0.0.1:1111',
+    nodeUseEnvProxy: '1' });
+  const { spawn } = require('child_process');
+  const runWithDaemon = (hash) => {
+    const sock = path.join(f.dir, 'fake-' + hash.slice(0, 8) + '.sock');
+    const srv = path.join(f.dir, 'fake-daemon.js');
+    fs.writeFileSync(srv, "const net=require('net');" +
+      'net.createServer((c)=>{c.on("data",()=>c.end(' +
+      'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+    const reply = JSON.stringify({ ok: true, connected: false,
+      queueRemaining: 0, group: null,
+      health: { brokerConnected: false, subscribed: false,
+        degradedReason: 'broker-disconnected', disconnectCount: 1,
+        proxyHash: hash },
+      proxy: { hash, mtimeMs: 123 }, supervisor: null,
+      presence: null });
+    const child = spawn(process.execPath, [srv],
+      { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+        stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(sock) && Date.now() < deadline)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return run({ ...base(f), MB_DAEMON_SOCKET: sock,
+        MB_PROXY_ENV: proxyFile });
+    } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+  };
+  // daemon recorded the stale proxy, file has rotated: 代理过期
+  let r = runWithDaemon(staleHash);
+  assert.strictEqual(r.status, 0, r.out); // warn, never FAIL
+  assert.match(r.out, /warn 代理过期/, r.out);
+  assert.match(r.out, /warn daemon 未连接 broker.*分类=代理过期/, r.out);
+  assert.ok(!r.out.includes('127.0.0.1:2222'), r.out);
+  assert.ok(!r.out.includes(staleHash), r.out);
+  // daemon record matches the file: no stale warn, broker 不可达
+  r = runWithDaemon(freshHash);
+  assert.strictEqual(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /warn 代理过期/, r.out);
+  assert.match(r.out, /ok\s+代理与 daemon 记录一致/, r.out);
+  assert.match(r.out, /warn daemon 未连接 broker.*分类=broker 不可达/,
+    r.out);
 });
 
 console.log(`doctor-test: ${n} passed`);

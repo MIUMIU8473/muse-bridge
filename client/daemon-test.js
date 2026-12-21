@@ -617,6 +617,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
     MB_KEYS_DIR: keysDir, MB_INBOX: path.join(root, 'inbox'),
     MB_BROKER: 'wss://127.0.0.1:9/mqtt', HTTPS_PROXY: '',
+    https_proxy: '', NODE_USE_ENV_PROXY: '',
+    MB_PROXY_ENV: path.join(root, 'proxy.env'),
     MB_DAEMON_SOCKET: path.join(root, 'daemon.sock'),
     // Audit file pointing at a directory: record() throws, so the
     // visibility-change audit failure must surface in daemon stderr
@@ -665,6 +667,12 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(h.updatedAt);
       assert.strictEqual(h.endpoint, 'resident');
       assert.strictEqual(h.disconnectCount, 0); // corrupt seed -> 0
+      // Proxy record for doctor: hash+mtime only, no proxy here.
+      assert.match(status.proxy.hash, /^[0-9a-f]{64}$/);
+      assert.strictEqual(status.proxy.present, false);
+      assert.strictEqual(status.proxy.mtimeMs, null);
+      assert.strictEqual(status.proxy.lastRebuildAt, null);
+      assert.strictEqual(h.proxyHash, status.proxy.hash);
     });
     const sent = await run(['send'], env, 'hello daemon');
     check('send with broker down queues (exit 4)', () => {
@@ -1341,7 +1349,9 @@ const run = (args, env, input) => new Promise((resolve) => {
     const blocker = path.join(root3, 'blocker');
     fs.writeFileSync(blocker, 'not a directory');
     const logA = path.join(root3, 'mqtt-a.log');
-    const envA = { ...process.env, HTTPS_PROXY: '',
+    const envA = { ...process.env, HTTPS_PROXY: '', https_proxy: '',
+      NODE_USE_ENV_PROXY: '',
+      MB_PROXY_ENV: path.join(root3, 'proxy.env'),
       NODE_OPTIONS: '--require ' + fakeMqtt,
       MB_TEST_MQTT_LOG: logA,
       MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
@@ -1673,8 +1683,132 @@ const run = (args, env, input) => new Promise((resolve) => {
       await new Promise(r => daemonB.on('exit', r));
     } finally {
       try { daemonB.kill('SIGKILL'); } catch (e) {}
-      fs.rmSync(root3, { recursive: true, force: true });
     }
+    // (f) Proxy-refresh rebuild: stale proxy never connects;
+    // past 5 failed attempts the daemon re-reads MB_PROXY_ENV
+    // (unchanged first: no rebuild), then a rotated file rebuilds
+    // the client (old unbound+ended, new subscribes + presence).
+    {
+      const fakeProxyMqtt = path.join(root3, 'fake-proxy-mqtt.js');
+      fs.writeFileSync(fakeProxyMqtt, `
+        const Module = require('module'), fs = require('fs');
+        const { EventEmitter } = require('events');
+        const orig = Module._load;
+        const log = (o) => fs.appendFileSync(
+          process.env.MB_TEST_MQTT_LOG, JSON.stringify(o) + '\\n');
+        const agentPort = (opts) => {
+          const a = opts && opts.wsOptions && opts.wsOptions.agent;
+          return a && a.proxy ? String(a.proxy.port) : null;
+        };
+        class Fake extends EventEmitter {
+          constructor(opts) {
+            super(); this.options = opts;
+            this.port = agentPort(opts);
+            log({ op: 'connect', port: this.port,
+              will: !!(opts && opts.will) });
+          }
+          settle() {
+            if (this.port === '2222') this.emit('connect');
+            else {
+              const e = new Error('fake proxy down');
+              e.code = 'ECONNREFUSED';
+              this.emit('error', e); this.emit('close');
+            }
+          }
+          subscribe(t, o, cb) {
+            log({ op: 'subscribe', topic: t, port: this.port });
+            if (typeof o === 'function') cb = o;
+            cb && cb(null, [{ topic: t, qos: 1 }]);
+          }
+          unsubscribe(t, cb) { cb && cb(null); }
+          publish(t, p, o, cb) {
+            log({ op: 'publish', topic: t, port: this.port });
+            if (typeof o === 'function') cb = o;
+            cb && cb(null);
+          }
+          end(force) {
+            log({ op: 'end', port: this.port, force: !!force });
+            this.emit('close'); // must not reach daemon handlers
+          }
+          reconnect() {
+            log({ op: 'reconnect', port: this.port });
+            process.nextTick(() => this.settle());
+          }
+        }
+        Module._load = function (req, ...a) {
+          if (req === 'mqtt') return { connect: (url, opts) => {
+            const c = new Fake(opts);
+            process.nextTick(() => c.settle());
+            return c; } };
+          return orig.call(this, req, ...a);
+        };
+      `);
+      const proxyFile = path.join(root3, 'proxy-f.env');
+      const writeProxy = (port) => {
+        const tmp = proxyFile + '.tmp';
+        fs.writeFileSync(tmp, 'HTTPS_PROXY=http://127.0.0.1:' + port +
+          '\nNODE_USE_ENV_PROXY=1\n', { mode: 0o600 });
+        fs.renameSync(tmp, proxyFile); // atomic refresh, like hook
+      };
+      writeProxy(1111);
+      const logF = path.join(root3, 'mqtt-f.log');
+      const envF = { ...envA, NODE_OPTIONS: '--require ' + fakeProxyMqtt,
+        MB_TEST_MQTT_LOG: logF,
+        MB_TOPIC: 'test-topic-' + crypto.randomUUID(),
+        MB_INBOX: path.join(root3, 'inbox-f'),
+        MB_DAEMON_SOCKET: path.join(root3, 'f.sock'),
+        MB_QUEUE_FILE: path.join(root3, 'f-queue.json'),
+        MB_DEDUP_FILE: path.join(root3, 'f-dedup.json'),
+        MB_PRESENCE: '1', MB_PROXY_ENV: proxyFile,
+        HTTPS_PROXY: 'http://127.0.0.1:1111', NODE_USE_ENV_PROXY: '1',
+        MB_BROKER_RECONNECT_UNIT_MS: '50' };
+      const daemonF = spawn(process.execPath,
+        [path.join(__dirname, 'daemon.js')], { env: envF });
+      let errF = '';
+      daemonF.stderr.on('data', d => { errF += d; });
+      try {
+        // Threshold crossed with the stale file still in place:
+        // re-read happens, hash unchanged, no rebuild.
+        assert.ok(await wait3(() => errF.includes('代理未变化'), 10000),
+          'unchanged proxy re-read past threshold: ' + errF);
+        assert.ok(!mqttLog(logF).some(e => e.op === 'end'),
+          'no rebuild while hash unchanged');
+        writeProxy(2222); // guardian hook rotates the live proxy
+        assert.ok(await wait3(async () => {
+          try { const st = await request(envF.MB_DAEMON_SOCKET,
+            { cmd: 'status' }, 2000); return st.connected; }
+          catch (e) { return false; }
+        }, 10000), 'rebuilt client connects: ' + errF);
+        const stF = await request(envF.MB_DAEMON_SOCKET,
+          { cmd: 'status' }, 5000);
+        const ops = mqttLog(logF);
+        const endIdx = ops.findIndex(e => e.op === 'end');
+        const newIdx = ops.findIndex(e =>
+          e.op === 'connect' && e.port === '2222');
+        check('proxy refresh rebuild: old ended, new subscribed+presence', () => {
+          assert.ok(errF.includes('代理已刷新'), errF);
+          assert.ok(endIdx >= 0 && ops[endIdx].port === '1111' &&
+            ops[endIdx].force === true, JSON.stringify(ops));
+          assert.ok(newIdx > endIdx, JSON.stringify(ops));
+          assert.strictEqual(ops[newIdx].will, true); // fresh LWT
+          assert.ok(ops.some(e => e.op === 'subscribe' &&
+            e.topic === envF.MB_TOPIC && e.port === '2222'));
+          assert.ok(ops.some(e => e.op === 'publish' &&
+            e.port === '2222'), 'presence publish on new client');
+          assert.strictEqual(stF.proxy.present, true);
+          assert.ok(stF.proxy.lastRebuildAt);
+          assert.strictEqual(stF.health.proxyHash, stF.proxy.hash);
+          // proxy values never reach the log
+          assert.ok(!errF.includes(':1111') && !errF.includes(':2222'),
+            errF);
+        });
+        await request(envF.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
+        await new Promise(r => daemonF.on('exit', r));
+      } finally {
+        try { daemonF.kill('SIGKILL'); } catch (e) {}
+      }
+    }
+    fs.rmSync(root3, { recursive: true, force: true });
   }
 
   check('dedup recorded only after inbox write (daemon+listen)', () => {

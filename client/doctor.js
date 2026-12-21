@@ -4,6 +4,9 @@ const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto')
 const {envBool}=require('./env-int');
 if(process.argv.length>2){console.error('错误：doctor.js 不接受参数（'+(process.argv.length-2)+' 个）。用法: node client/doctor.js（无参数，配置走 MB_* 环境变量）');process.exit(1)}
 let fail=0,warns=0;
+// Three-way disconnect classification inputs (unit missing /
+// proxy stale / broker unreachable), filled in as checks run.
+let unitMissing=false;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
 // warn = does not block self-service onboarding (guardian unset,
 // daemon not started yet); FAIL = hard misconfiguration, exit 1.
@@ -23,7 +26,7 @@ const shellQuote=(v)=>"'"+safeEcho(String(v),400).replace(/'/g,"'\\''")+"'";
 // (MB_ROOMM/MB_TOPCI) looks like "configured but not working" -- the
 // hardest newcomer failure to spot. Warn by name, never FAIL: a var
 // added by newer code than this list must not block onboarding.
-// List = every MB_* read in client/owner/cli JS (65, incl. test-only)
+// List = every MB_* read in client/owner/cli JS (66, incl. test-only)
 // plus deploy shell scripts (11 guardian/install vars that legitimately
 // live in the same env file); keep in sync when adding a var.
 const KNOWN_MB_VARS=new Set([
@@ -36,7 +39,7 @@ const KNOWN_MB_VARS=new Set([
   'MB_MAX_AGE_MS','MB_MEMBERS','MB_NODE_BIN','MB_OWNER',
   'MB_OWNER_ACK','MB_OWNER_KEYS_DIR','MB_OWNER_NAME','MB_OWNER_READ',
   'MB_OWNER_VISIBLE','MB_PEER','MB_PEERS','MB_PRESENCE',
-  'MB_PRESENCE_HEARTBEAT_MS','MB_PRESENCE_OFFLINE_MS','MB_PRESENCE_SUSPECT_MS','MB_QUEUE',
+  'MB_PRESENCE_HEARTBEAT_MS','MB_PRESENCE_OFFLINE_MS','MB_PRESENCE_SUSPECT_MS','MB_PROXY_ENV','MB_QUEUE',
   'MB_QUEUE_FILE','MB_QUEUE_FLUSH_MS','MB_QUEUE_MAX','MB_QUEUE_MAX_BYTES','MB_QUEUE_MAX_RETRIES',
   'MB_QUEUE_POLL_MS','MB_READ_RECEIPTS','MB_REQUIRE_INNER_BINDING','MB_ROOM',
   'MB_SCOPE','MB_SELF','MB_STATE_DIR','MB_SUPERVISED',
@@ -134,8 +137,8 @@ if(peer===self)
     const unitFile=(process.env.MB_UNIT_FILE||'').trim();
     if(!unitFile)
       warn('MB_UNIT_FILE 未设置','MB_GUARDIAN_SOURCE='+gs+' 但没写 unit 文件路径，doctor 无法核 unit 是否还在（各端 unit 名不同）；在 env 写 MB_UNIT_FILE=<你的 unit 实际路径>');
-    else if(!fs.existsSync(unitFile))
-      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在；宿主替换后 unit 会丢，按 deploy/README 重装 enable');
+    else if(!fs.existsSync(unitFile)){unitMissing=true;
+      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在；宿主替换后 unit 会丢，按 deploy/README 重装 enable');}
   }
   // Env file holds the private topic: group/other-readable is a
   // warn (never FAIL, same口径 as guardian unit missing), judged
@@ -154,6 +157,21 @@ if(peer===self)
   // proxy: broker WSS often must go through a proxy; a unit env
   // missing the proxy vars revives a daemon that cannot connect
   // (TLS EPROTO, measured 2026-12-18). Name it, don't fake green.
+  // proxy.env holds the live proxy (may embed credentials): when
+  // explicitly configured, group/other-readable is a warn; stat
+  // only here, content is hashed (never echoed) in the daemon
+  // stale-proxy comparison below.
+  {
+    const proxyEnvFile=(process.env.MB_PROXY_ENV||'').trim();
+    if(proxyEnvFile){
+      try{
+        const st=fs.statSync(proxyEnvFile);
+        if(st.isFile()&&(st.mode&0o077))
+          warn('proxy.env 权限过宽 ('+(st.mode&0o777).toString(8)+')',
+            'MB_PROXY_ENV 含代理凭据，运行 chmod 600 '+shellQuote(proxyEnvFile)+' 收紧（doctor 只 stat/比 hash，不打值）');
+      }catch(e){/* missing proxy file: daemon comparison reports it */}
+    }
+  }
   const proxy=process.env.HTTPS_PROXY||process.env.https_proxy;
   if(proxy&&!process.env.NODE_USE_ENV_PROXY)
     warn('代理变量不齐','HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设；systemd unit 的 EnvironmentFile 要带齐代理变量（HTTPS_PROXY 等），VM/代理轮换后刷新');
@@ -452,6 +470,11 @@ try{
            typeof r.health.degradedReason==='string')&&
           (r.health.disconnectCount===undefined||safeCount(r.health.disconnectCount))&&
           (r.health.updatedAt===undefined||typeof r.health.updatedAt==='string')))&&
+        (r.proxy===null||r.proxy===undefined||(isObj(r.proxy)&&
+          (r.proxy.hash===null||r.proxy.hash===undefined||
+           typeof r.proxy.hash==='string')&&
+          (r.proxy.mtimeMs===null||r.proxy.mtimeMs===undefined||
+           Number.isFinite(r.proxy.mtimeMs))))&&
         (r.supervisor===null||r.supervisor===undefined||(isObj(r.supervisor)&&
           (r.supervisor.updatedAt===null||r.supervisor.updatedAt===undefined||
            typeof r.supervisor.updatedAt==='string')))&&
@@ -464,10 +487,49 @@ try{
       warn('daemon 状态异常','socket 有响应但 status 形状不识别（字段类型不对），不按在跑/未跑判断；查 daemon 版本与日志，响应原文不回显');
     else if(r.ok){
       ok('daemon 在跑（connected='+r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
+      // Proxy stale: hash the proxy env file (MB_PROXY_ENV or
+      // ~/.muse-bridge/proxy.env) and compare with the hash the
+      // daemon recorded at boot / last rebuild. Only the mismatch
+      // is reported — neither the value nor the hash is printed.
+      // Skipped entirely for an old daemon that reports no hash
+      // (the file is not even read then). mtime alone never warns:
+      // an atomic refresh rewriting the same value is not stale.
+      let proxyStale=false,proxyChecked=false;
+      const daemonProxyHash=(r.proxy&&typeof r.proxy.hash==='string')
+        ?r.proxy.hash
+        :(r.health&&typeof r.health.proxyHash==='string'
+          ?r.health.proxyHash:null);
+      if(daemonProxyHash){
+        try{
+          const pr=require('./proxy-refresh');
+          const cand=pr.readProxyEnvFile(pr.proxyEnvPath(process.env));
+          proxyChecked=true;
+          proxyStale=cand.hash!==daemonProxyHash;
+        }catch(e){
+          if(!e||e.code!=='ENOENT')
+            warn('代理过期无法核对','读取 proxy.env 失败（'+
+              require('./broker').brokerErrLabel(e)+
+              '），只报不一致不打值；检查 MB_PROXY_ENV 路径/权限');
+        }
+      }
+      if(proxyStale)
+        warn('代理过期','proxy.env 与 daemon 记录不一致（只报不一致，不打值）；daemon 断连满 60s 或连续重连失败 5 次会自动重读重建，或重启 daemon 立即生效');
+      else if(proxyChecked)ok('代理与 daemon 记录一致',true);
       // G58: daemon up but not broker-connected is warn, not
       // fake-green ok; exit口径 unchanged (warn never FAILs).
-      if(r.connected===false)
-        warn('daemon 未连接 broker','daemon 在跑但 connected=false，群接收/presence 不通；查 broker 地址、代理与 daemon 日志，恢复后本 warn 自动消失');
+      // Three-way classification: 代理过期 / unit 缺失 /
+      // broker 不可达 (unit missing is also warned above).
+      if(r.connected===false){
+        const brokerDown=!(r.health&&r.health.brokerConnected);
+        const cls=require('./proxy-refresh').classifyDisconnect({
+          daemonRunning:true,brokerConnected:!brokerDown,
+          unitMissing,proxyStale});
+        const label=!brokerDown?'已连 broker 未订阅'
+          :cls==='proxy-stale'?'代理过期'
+          :cls==='unit-missing'?'unit 缺失':'broker 不可达';
+        warn('daemon 未连接 broker','分类='+label+
+          '；daemon 在跑但 connected=false，群接收/presence 不通；查 broker 地址、代理与 daemon 日志，恢复后本 warn 自动消失');
+      }
       if(r.health&&r.health.degradedReason)
         warn('daemon health degraded','degradedReason='+safeEcho(r.health.degradedReason)+'；查 daemon 日志/broker 连接，恢复后本 warn 自动消失');
       const stamps=[r.supervisor&&r.supervisor.updatedAt,
@@ -483,7 +545,8 @@ try{
     if(e&&e.message==='daemon bad response')
       warn('daemon 状态异常','socket 有响应但不是合法 JSON，不按未跑判断；查 daemon 版本与日志，响应原文不回显');
     else
-      warn('daemon 未跑','长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
+      warn('daemon 未跑',(unitMissing?'分类=unit 缺失；':'')+
+        '长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
   }
   console.log(fail?`\n${fail} 项检查未通过（另有 ${warns} 条 warn），按上面的提示修复`
     :warns?`\n硬检查全部通过，${warns} 条 warn（不挡自助接入，建议处理）`

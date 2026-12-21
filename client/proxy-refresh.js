@@ -1,0 +1,205 @@
+'use strict';
+// Proxy refresh after reconnect threshold (proxy recovery batch).
+//
+// The daemon builds its MQTT client once at boot from HTTPS_PROXY;
+// a rotated proxy therefore never takes effect without a restart.
+// Pure logic lives here so the decision surface is unit-testable
+// with fake values only: parse the proxy env file (only the three
+// proxy keys, nothing else is read into state), hash the effective
+// proxy state (values themselves are never logged or returned in
+// status), and decide whether a disconnect has lasted long enough
+// to re-read the file and rebuild the client.
+//
+// Thresholds (三席定版): disconnected >= 60s OR >= 5 consecutive
+// failed reconnect attempts, whichever comes first. Rebuilds are
+// single-flight and capped at one per 5 minutes. A hash-identical
+// re-read never rebuilds; the caller continues the normal
+// reconnect ladder.
+const crypto = require('crypto'), fs = require('fs');
+const os = require('os'), path = require('path');
+
+const PROXY_DISCONNECT_THRESHOLD_MS = 60000;
+const PROXY_FAILED_ATTEMPTS_THRESHOLD = 5;
+const PROXY_REBUILD_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const PROXY_ENV_MAX_BYTES = 1024 * 1024;
+const PROXY_KEYS = ['HTTPS_PROXY', 'https_proxy', 'NODE_USE_ENV_PROXY'];
+
+// Parse env-file text, keeping ONLY the three proxy keys. Supports
+// `export KEY=value`, single/double quotes, blank lines and #/;
+// comments; the last assignment wins (systemd EnvironmentFile and
+// shell `source` agree on that). Any other key in the file (topic,
+// keys, unrelated config) is dropped here and never reaches state,
+// logs, or status.
+function parseProxyEnv(text) {
+  if (typeof text !== 'string')
+    throw new TypeError('proxy env text must be a string');
+  const out = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    if (!m || !PROXY_KEYS.includes(m[1])) continue;
+    let value = m[2].trim();
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+         (value.startsWith("'") && value.endsWith("'")))) {
+      const quote = value[0];
+      value = value.slice(1, -1);
+      if (quote === '"') value = value.replace(/\\(["\\])/g, '$1');
+    }
+    out[m[1]] = value;
+  }
+  return out;
+}
+
+// Normalize an env-like object (process.env or parseProxyEnv output)
+// to the effective proxy state. HTTPS_PROXY wins over https_proxy
+// (doctor's existing口径); empty/non-string reads as absent, so an
+// explicitly cleared proxy is a real state change (direct connect),
+// not a parse failure. Hostile getters read as absent.
+function proxyStateFromEnv(env) {
+  const read = (key) => {
+    try {
+      const v = env && typeof env === 'object' ? env[key] : undefined;
+      return typeof v === 'string' && v.trim() ? v.trim() : null;
+    } catch (e) { return null; }
+  };
+  return {
+    proxy: read('HTTPS_PROXY') || read('https_proxy'),
+    nodeUseEnvProxy: read('NODE_USE_ENV_PROXY'),
+  };
+}
+
+// Change-detection hash over the normalized state. Only this hash
+// (never the proxy value) is logged, put in status, or compared by
+// doctor.
+function proxyHash(state) {
+  const s = state && typeof state === 'object' ? state : {};
+  const proxy = typeof s.proxy === 'string' && s.proxy ? s.proxy : null;
+  const node = typeof s.nodeUseEnvProxy === 'string' && s.nodeUseEnvProxy
+    ? s.nodeUseEnvProxy : null;
+  return crypto.createHash('sha256')
+    .update(JSON.stringify([proxy, node])).digest('hex');
+}
+
+function proxyEnvPath(env = process.env, home = os.homedir()) {
+  let override;
+  try { override = env && typeof env === 'object'
+    ? env.MB_PROXY_ENV : undefined; } catch (e) { override = undefined; }
+  if (typeof override === 'string' && override.trim())
+    return override.trim();
+  const base = typeof home === 'string' && home ? home : os.homedir();
+  return path.join(base, '.muse-bridge', 'proxy.env');
+}
+
+// Atomic read: open once, fstat the same inode, read the whole
+// file in one call, then parse. A concurrent atomic-rename refresh
+// (deployment guardian hook) therefore yields either the whole old
+// file or the whole new one, never a torn mix. Throws on missing/
+// unreadable/oversized file; the caller logs a label only.
+function readProxyEnvFile(filePath, fsImpl = fs) {
+  const fd = fsImpl.openSync(filePath, 'r');
+  try {
+    const st = fsImpl.fstatSync(fd);
+    if (st.size > PROXY_ENV_MAX_BYTES) {
+      const e = new Error('proxy env file too large');
+      e.code = 'MB_PROXY_TOO_LARGE';
+      throw e;
+    }
+    const text = fsImpl.readFileSync(fd, 'utf8');
+    const parsed = parseProxyEnv(text);
+    const state = proxyStateFromEnv(parsed);
+    return { parsed, state, hash: proxyHash(state),
+      mtimeMs: Number.isFinite(st.mtimeMs) ? Math.round(st.mtimeMs) : null };
+  } finally {
+    try { fsImpl.closeSync(fd); } catch (e) { /* already closed */ }
+  }
+}
+
+// Startup record for doctor: stat only, content is not read at
+// boot (the daemon's effective proxy comes from its own env).
+function statProxyEnvMtimeMs(filePath, fsImpl = fs) {
+  try {
+    const st = fsImpl.statSync(filePath);
+    return Number.isFinite(st.mtimeMs) ? Math.round(st.mtimeMs) : null;
+  } catch (e) { return null; }
+}
+
+// Single-flight + frequency-capped rebuild gate. All decisions are
+// synchronous, so decide-and-acquire cannot race the reconnect
+// ladder in the same event loop.
+class ProxyRefreshGate {
+  constructor(opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const pos = (v, d) => Number.isFinite(v) && v > 0 ? v : d;
+    this.disconnectThresholdMs = pos(o.disconnectThresholdMs,
+      PROXY_DISCONNECT_THRESHOLD_MS);
+    this.failedAttemptsThreshold = Number.isInteger(
+      o.failedAttemptsThreshold) && o.failedAttemptsThreshold >= 1
+      ? o.failedAttemptsThreshold : PROXY_FAILED_ATTEMPTS_THRESHOLD;
+    this.rebuildMinIntervalMs = pos(o.rebuildMinIntervalMs,
+      PROXY_REBUILD_MIN_INTERVAL_MS);
+    this.inFlight = false;
+    this.lastRebuildAtMs = null;
+  }
+  thresholdReached(input = {}) {
+    const { disconnectedSinceMs, nowMs, failedAttempts } = input;
+    if (!Number.isFinite(disconnectedSinceMs) ||
+        !Number.isFinite(nowMs)) return false;
+    if (nowMs - disconnectedSinceMs >= this.disconnectThresholdMs)
+      return true;
+    return Number.isInteger(failedAttempts) &&
+      failedAttempts >= this.failedAttemptsThreshold;
+  }
+  // Returns one of: 'rebuild' (lock acquired; caller must release),
+  // 'unchanged', 'below-threshold', 'connected', 'in-flight',
+  // 'rate-limited'. Only 'rebuild' mutates the gate.
+  tryAcquire(input = {}) {
+    const { disconnectedSinceMs, nowMs, failedAttempts,
+      currentHash, candidateHash } = input;
+    if (!Number.isFinite(disconnectedSinceMs)) return 'connected';
+    if (!this.thresholdReached({ disconnectedSinceMs, nowMs,
+        failedAttempts }))
+      return 'below-threshold';
+    if (typeof candidateHash !== 'string' || !candidateHash ||
+        candidateHash === currentHash)
+      return 'unchanged';
+    if (this.inFlight) return 'in-flight';
+    if (this.lastRebuildAtMs !== null && Number.isFinite(nowMs) &&
+        nowMs - this.lastRebuildAtMs < this.rebuildMinIntervalMs)
+      return 'rate-limited';
+    this.inFlight = true;
+    return 'rebuild';
+  }
+  // success=true stamps the frequency-cap clock; a failed rebuild
+  // (e.g. unusable new proxy value) does not burn the 5-minute
+  // budget, so a corrected file can be picked up on the next
+  // ladder attempt.
+  release(success, nowMs) {
+    this.inFlight = false;
+    if (success && Number.isFinite(nowMs)) this.lastRebuildAtMs = nowMs;
+  }
+}
+
+// Doctor three-way classification for a daemon that is down or
+// disconnected: unit missing / proxy stale / broker unreachable.
+// A running-but-disconnected daemon with a stale proxy is
+// proxy-stale even if its unit is also missing (the unit affects
+// restart, not the live connection); unit-missing is still warned
+// separately by doctor.
+function classifyDisconnect(input = {}) {
+  const { daemonRunning, brokerConnected, unitMissing,
+    proxyStale } = input && typeof input === 'object' ? input : {};
+  if (!daemonRunning) return unitMissing ? 'unit-missing' : null;
+  if (brokerConnected) return null;
+  if (proxyStale) return 'proxy-stale';
+  return 'broker-unreachable';
+}
+
+module.exports = {
+  PROXY_DISCONNECT_THRESHOLD_MS, PROXY_FAILED_ATTEMPTS_THRESHOLD,
+  PROXY_REBUILD_MIN_INTERVAL_MS, PROXY_ENV_MAX_BYTES, PROXY_KEYS,
+  parseProxyEnv, proxyStateFromEnv, proxyHash, proxyEnvPath,
+  readProxyEnvFile, statProxyEnvMtimeMs, ProxyRefreshGate,
+  classifyDisconnect,
+};

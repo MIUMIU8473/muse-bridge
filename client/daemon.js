@@ -56,6 +56,15 @@
 //                                    is running (MB_DAEMON=0 disables).
 // Env: same MB_* as send.js/listen.js, plus MB_DAEMON_SOCKET
 // (default <state-dir>/daemon.sock, state dir = dirname(keys dir)).
+// Proxy recovery: the MQTT client is built from HTTPS_PROXY at
+// boot; if the broker stays disconnected >= 60s or 5 consecutive
+// reconnect attempts fail, the daemon re-reads the proxy env file
+// (MB_PROXY_ENV, default ~/.muse-bridge/proxy.env; only
+// HTTPS_PROXY/https_proxy/NODE_USE_ENV_PROXY are parsed) and, when
+// the hash changed, rebuilds the client on the new proxy (single-
+// flight, at most one rebuild per 5 minutes; values never logged).
+// Refreshing that file with the live proxy is the deployment
+// guardian hook's job, not the daemon's.
 // Multi-peer pairwise: MB_PEERS=alice,bob allowlists inbound peers
 // (verified by sender; ACK/read encrypted back to the sender);
 // MB_PEER is the default send target, IPC send accepts {to}.
@@ -1127,6 +1136,10 @@ function serve() {
   const socketPath = socketPathFromEnv();
   const startedAt = new Date().toISOString();
   let connected = false, flushing = null, flushAgain = false;
+  // Mutable client reference (proxy recovery): every closure below
+  // reads the CURRENT client, so a proxy-refresh rebuild swaps the
+  // connection under publish/presence/message handling atomically.
+  let client = null;
   let lastPeerBinding = null, received = 0, sent = 0;
   const sendGate = createSendGate(envInt('MB_DAEMON_SEND_MAX_PENDING', 100, 1));
   // One serialized chain for send + visibility (G50).
@@ -1179,8 +1192,7 @@ function serve() {
     presencePub.epoch = epoch;
     // LWT topic must follow epoch too (takes effect next CONNECT;
     // the live connection's will cannot be changed).
-    if (typeof client !== 'undefined' && client.options &&
-        client.options.will)
+    if (client && client.options && client.options.will)
       client.options.will.topic = presenceTopicFor(self, epoch);
     const members = currentPresenceMembers();
     // Leave: drop only the presence tracker record (a rejoin's
@@ -1216,7 +1228,9 @@ function serve() {
     // Roster/ReadTracker refresh runs even with presence disabled;
     // only the wire subscribe/unsubscribe ops are gated.
     const desired = new Set(refreshPresenceTopics());
-    if (!presenceCfg.enabled || !health.brokerConnected) return;
+    if (!presenceCfg.enabled || !health.brokerConnected || !client)
+      return;
+    const c = client;
     // F1 SUBACK timeout: expire stale pending first so this same
     // sync retries them; log throttled, count only (no topics).
     const expired = presenceLedger.expirePending(Date.now(), desired);
@@ -1237,7 +1251,7 @@ function serve() {
         SUBACK_TIMEOUT_MS);
       wake.unref && wake.unref();
       try {
-        client.subscribe(t, { qos: 1 }, (err, granted) => {
+        c.subscribe(t, { qos: 1 }, (err, granted) => {
           // granted qos 128 is a broker refusal with err null;
           // a topic removed while pending must not land subscribed.
           const refused = subackRefused(granted);
@@ -1252,7 +1266,7 @@ function serve() {
     for (const r of presenceLedger.removals(desired)) {
       if (presenceLedger.gen !== syncGen) return;
       try {
-        client.unsubscribe(r.topic, (err) => {
+        c.unsubscribe(r.topic, (err) => {
           // Broker still holds it: restore the ledger entry so
           // the next sync retries the unsubscribe (pending topics
           // included — see createPresenceLedger).
@@ -1267,16 +1281,46 @@ function serve() {
   // Broker reconnect is daemon-owned (reconnectPeriod 0): independent
   // 1/2/5/10/20/30s ±20% jitter ladder, never counted as crash-loop.
   const brokerCfg = keepalive.brokerConfigFromEnv(process.env);
-  const opts = { connectTimeout: 8000, reconnectPeriod: 0, keepalive: 30 };
-  if (presenceCfg.enabled) opts.will = {
-    topic: presenceTopicFor(self, presencePub.epoch),
-    payload: presencePub.willPayload(), qos: 1, retain: true };
-  if (process.env.HTTPS_PROXY) {
-    const { HttpsProxyAgent } = require('https-proxy-agent');
-    opts.wsOptions = { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) };
+  // Proxy state at boot comes from the process env (systemd
+  // EnvironmentFile); only its hash + the proxy file's mtime (stat
+  // only, content not read at boot) are recorded for doctor.
+  const proxyRefresh = require('./proxy-refresh');
+  const proxyEnvFile = proxyRefresh.proxyEnvPath(process.env);
+  let currentProxyState = proxyRefresh.proxyStateFromEnv(process.env);
+  let proxyMeta = { hash: proxyRefresh.proxyHash(currentProxyState),
+    mtimeMs: proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile) };
+  const proxyGate = new proxyRefresh.ProxyRefreshGate();
+  const brokerUrl = require('./broker').resolveBrokerOrExit(process.env);
+  // One construction path for cold start and proxy-refresh rebuild:
+  // same connect options, fresh LWT (topic follows current epoch,
+  // payload carries the current connId), agent from the given
+  // proxy state. Options are built (and can throw on an unusable
+  // proxy value) separately from connecting, so a rebuild can
+  // validate the candidate, then unbind+end the old client, and
+  // only then connect the new one — no overlap, and a bad
+  // candidate keeps the old client untouched.
+  function buildClientOpts(proxyState) {
+    const opts = { connectTimeout: 8000, reconnectPeriod: 0,
+      keepalive: 30 };
+    if (presenceCfg.enabled) opts.will = {
+      topic: presenceTopicFor(self, presencePub.epoch),
+      payload: presencePub.willPayload(), qos: 1, retain: true };
+    if (proxyState.proxy) {
+      const { HttpsProxyAgent } = require('https-proxy-agent');
+      opts.wsOptions = { agent: new HttpsProxyAgent(proxyState.proxy) };
+    }
+    return opts;
   }
-  const client = mqtt.connect(
-    require('./broker').resolveBrokerOrExit(process.env), opts);
+  client = mqtt.connect(brokerUrl, buildClientOpts(currentProxyState));
+  // IPC health/status carry the proxy hash+mtime (never the value)
+  // for doctor's stale-proxy check; presence keeps the raw health
+  // snapshot, so the hash never goes on the wire.
+  const healthSnapshot = () => ({ ...health.snapshot(),
+    proxyHash: proxyMeta.hash, proxyMtimeMs: proxyMeta.mtimeMs });
+  const proxyStatus = () => ({ hash: proxyMeta.hash,
+    mtimeMs: proxyMeta.mtimeMs, present: !!currentProxyState.proxy,
+    lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
+      : new Date(proxyGate.lastRebuildAtMs).toISOString() });
   const groupReadIds = new Set();
   const tracker = new AckTracker({ keys, self, peer, peers,
     onAck: () => health.onAck(),
@@ -1306,10 +1350,14 @@ function serve() {
         if (line) console.error(line);
       }
     } });
-  const publish = makePublish(client, topic, ackTimeoutMs);
+  // makePublish captures its client, so wrap it: every publish
+  // resolves the current client at call time (proxy rebuilds swap
+  // `client` underneath queued/flushing sends).
+  const publish = (obj) => makePublish(client, topic, ackTimeoutMs)(obj);
   const waitAck = (id, ms) => tracker.waitAck(id, ms);
   function publishPresence() {
-    if (!presenceCfg.enabled || !health.brokerConnected) return;
+    if (!presenceCfg.enabled || !health.brokerConnected || !client)
+      return;
     try { client.publish(presenceTopicFor(self, presencePub.epoch),
       presencePub.payload(), { qos: 1, retain: true },
       (e) => { if (!e) health.onPresencePublished(); }); }
@@ -1362,8 +1410,107 @@ function serve() {
     t.unref && t.unref();
   }
   let reconnectTimer = null, shuttingDown = false;
+  let subscribeAttempts = 0, unbindClient = null;
+  let lastProxyRefreshLogKey = null;
+  const proxyRefreshLog = (key, line) => {
+    if (key === lastProxyRefreshLogKey) return;
+    lastProxyRefreshLogKey = key;
+    console.error(new Date().toISOString() + ' [daemon] ' + line);
+  };
+  // Swap the live client for one built on the candidate proxy.
+  // Candidate options are validated first (a bad proxy value
+  // throws with the old client untouched); then the old client's
+  // handlers are removed BEFORE end(true), and only then is the
+  // new client connected and bound, so the old one can never
+  // deliver a second message/ACK alongside the new one. All
+  // synchronous: no event can interleave between unbind, end,
+  // connect, and rebind.
+  // Subscribe/presence/LWT/queue-flush then follow the exact cold-
+  // start path (connect -> subscribeMain -> SUBACK -> presence
+  // sync + publishPresence + runFlush).
+  function rebuildClient(candidate) {
+    refreshPresenceTopics(); // epoch/roster current for LWT topic
+    if (presenceCfg.enabled) presencePub.newConnection();
+    let opts;
+    try { opts = buildClientOpts(candidate.state); }
+    catch (e) {
+      console.error('警告：代理已变化但新 client 构建失败（' +
+        require('./broker').brokerErrLabel(e) +
+        '），未变化，继续原重连阶梯 (proxy rebuild failed)');
+      return false;
+    }
+    const old = client;
+    if (unbindClient) unbindClient();
+    unbindClient = null;
+    try { old.end(true); } catch (e) { /* already dead */ }
+    client = mqtt.connect(brokerUrl, opts);
+    unbindClient = bindClient(client);
+    currentProxyState = candidate.state;
+    proxyMeta = { hash: candidate.hash, mtimeMs: candidate.mtimeMs };
+    // Keep the process env consistent with the effective proxy
+    // (values are never logged). https_proxy is folded into
+    // HTTPS_PROXY so no stale lowercase copy shadows it.
+    if (candidate.state.proxy)
+      process.env.HTTPS_PROXY = candidate.state.proxy;
+    else delete process.env.HTTPS_PROXY;
+    delete process.env.https_proxy;
+    if (candidate.state.nodeUseEnvProxy)
+      process.env.NODE_USE_ENV_PROXY = candidate.state.nodeUseEnvProxy;
+    else delete process.env.NODE_USE_ENV_PROXY;
+    presenceLedger.clear(); // broker-side subs died with old client
+    subscribeAttempts = 0;
+    console.error(new Date().toISOString() +
+      ' [daemon] 代理已刷新，client 已重建 (proxy refresh rebuild)');
+    return true;
+  }
+  // Threshold gate (proxy-refresh.js): only a disconnect >= 60s or
+  // >= 5 consecutive failed reconnect attempts re-reads the proxy
+  // file at all. Hash unchanged / rate-limited / unreadable all
+  // continue the original ladder; only a changed hash rebuilds.
+  // Returns true when a rebuild happened (caller must not also
+  // reconnect the old client).
+  function maybeRefreshProxy() {
+    if (shuttingDown || health.brokerConnected || !client)
+      return false;
+    const nowMs = Date.now();
+    const gateInput = {
+      disconnectedSinceMs: health.disconnectedSince, nowMs,
+      failedAttempts: health.reconnectAttempts };
+    if (!proxyGate.thresholdReached(gateInput)) return false;
+    let candidate;
+    try { candidate = proxyRefresh.readProxyEnvFile(proxyEnvFile); }
+    catch (e) {
+      proxyRefreshLog('read|' + health.disconnectedSince,
+        '代理刷新读取失败（' +
+        require('./broker').brokerErrLabel(e) +
+        '），未变化，继续原重连阶梯 (proxy unchanged)');
+      return false;
+    }
+    const action = proxyGate.tryAcquire({ ...gateInput,
+      currentHash: proxyMeta.hash, candidateHash: candidate.hash });
+    if (action === 'unchanged') {
+      proxyRefreshLog('unchanged|' + health.disconnectedSince + '|' +
+        candidate.hash,
+        '代理未变化，继续原重连阶梯 (proxy unchanged)');
+      return false;
+    }
+    if (action !== 'rebuild') {
+      proxyRefreshLog(action + '|' + health.disconnectedSince + '|' +
+        candidate.hash,
+        '代理已变化但重建受限（' + action +
+        '），继续原重连阶梯 (proxy rebuild deferred)');
+      return false;
+    }
+    let ok = false;
+    try { ok = rebuildClient(candidate); }
+    finally { proxyGate.release(ok, Date.now()); }
+    return ok;
+  }
   function scheduleBrokerReconnect() {
     if (shuttingDown || reconnectTimer) return;
+    // Past the threshold, a rotated proxy rebuilds immediately
+    // instead of waiting out another ladder step on the dead one.
+    if (maybeRefreshProxy()) return;
     const attempt = health.reconnectAttempts + 1;
     const delayMs = keepalive.brokerReconnectDelayMs(attempt, brokerCfg);
     console.error(new Date().toISOString() +
@@ -1372,6 +1519,8 @@ function serve() {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (shuttingDown || health.brokerConnected) return;
+      // The proxy may have rotated while this ladder step waited.
+      if (maybeRefreshProxy()) return;
       health.onReconnectAttempt();
       // Fresh LWT for this connection: rotate connId first so the
       // will and this connection's heartbeats share the new connId
@@ -1384,13 +1533,16 @@ function serve() {
     }, delayMs);
     reconnectTimer.unref && reconnectTimer.unref();
   }
-  let subscribeAttempts = 0;
   function subscribeMain() {
-    client.subscribe(topic, { qos: 1 }, (err, granted) => {
-      // Stale SUBACK (disconnected/shutting down since the SUB):
-      // neither claim subscribed nor schedule a retry against a
-      // dead connection — reconnect re-subscribes from scratch.
-      if (shuttingDown || !health.brokerConnected) return;
+    const c = client;
+    if (!c) return;
+    c.subscribe(topic, { qos: 1 }, (err, granted) => {
+      // Stale SUBACK (disconnected/shutting down/client rebuilt
+      // since the SUB): neither claim subscribed nor schedule a
+      // retry against a dead connection — reconnect/rebuild
+      // re-subscribes from scratch.
+      if (shuttingDown || c !== client || !health.brokerConnected)
+        return;
       // G50: granted qos 128 is a broker refusal with err null —
       // same口径 as presence: retry on the ladder, health stays
       // not-subscribed, never report subscribed.
@@ -1424,11 +1576,13 @@ function serve() {
       runFlush();
     });
   }
-  client.on('connect', () => {
+  function onClientConnect(c) {
+    if (c !== client || shuttingDown) return; // stale client
     health.onBrokerConnected(); syncConnected();
     subscribeMain();
-  });
-  const onBrokerDown = (err) => {
+  }
+  function onBrokerDown(c, err) {
+    if (c !== client) return; // stale client (proxy rebuild)
     // Broker-side subscriptions die with the connection: clear
     // the ledger (bumps its generation, invalidating pending
     // subscribe tokens and in-flight unsubscribe failures) so
@@ -1440,14 +1594,36 @@ function serve() {
       ' [daemon] broker 已断开 disconnectedSince=' +
       health.snapshot().disconnectedSince);
     scheduleBrokerReconnect();
-  };
-  client.on('close', () => onBrokerDown());
-  client.on('offline', () => onBrokerDown());
-  client.on('error', (e) => {
+  }
+  function onClientError(c, e) {
+    if (c !== client) return; // stale client (proxy rebuild)
     console.error('警告：broker 连接错误（' + require('./broker').brokerErrLabel(e) + '）');
     health.lastError = require('./broker').brokerErrLabel(e);
     if (!health.brokerConnected) scheduleBrokerReconnect();
-  });
+  }
+  // All client event handlers in one place: a proxy-refresh
+  // rebuild unbinds the old client (exact handler refs) before
+  // end(true) and binds the new one, so no double message/ACK.
+  // Handlers also stale-check `c !== client` as a second guard.
+  function bindClient(c) {
+    const onConnect = () => onClientConnect(c);
+    const onClose = () => onBrokerDown(c);
+    const onOffline = () => onBrokerDown(c);
+    const onError = (e) => onClientError(c, e);
+    const onMessage = (t, m) => onClientMessage(c, t, m);
+    c.on('connect', onConnect);
+    c.on('close', onClose);
+    c.on('offline', onOffline);
+    c.on('error', onError);
+    c.on('message', onMessage);
+    return () => {
+      c.removeListener('connect', onConnect);
+      c.removeListener('close', onClose);
+      c.removeListener('offline', onOffline);
+      c.removeListener('error', onError);
+      c.removeListener('message', onMessage);
+    };
+  }
 
   function ackPayload(d) {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
@@ -1619,7 +1795,8 @@ function serve() {
     } catch (e) { /* unverifiable payload: state untouched */ }
   }
 
-  client.on('message', (t, m) => {
+  function onClientMessage(c, t, m) {
+    if (c !== client) return; // stale client (proxy rebuild)
     if (presenceTopics.has(t)) {
       const member = presenceTopics.get(t);
       // S5: length check before toString()/verify; over-limit
@@ -1752,7 +1929,8 @@ function serve() {
       try { client.publish(topic, readPayload(d), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-pairwise|');
-  });
+  }
+  unbindClient = bindClient(client);
 
   // Publish write-ahead-queued items FIFO (pairwise: one item; group:
   // optional rotation distribution first, then the room message).
@@ -1937,13 +2115,14 @@ function serve() {
         if (!req || typeof req !== 'object' || Array.isArray(req) ||
             typeof req.cmd !== 'string' || !req.cmd)
           return reply({ ok: false, error: 'bad request' });
-        if (req.cmd === 'ping') return reply({ ok: true, connected, health: health.snapshot() });
+        if (req.cmd === 'ping') return reply({ ok: true, connected,
+          health: healthSnapshot(), proxy: proxyStatus() });
         if (req.cmd === 'status') {
           // Refresh + roster sync before assembling status so
           // presence/group member lists never disagree in one reply.
           syncPresenceSubscriptions();
           return reply({ ok: true, connected,
-          health: health.snapshot(),
+          health: healthSnapshot(), proxy: proxyStatus(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
           supervised: envBool(process.env, 'MB_SUPERVISED', false),
           // Self-reported guardian source as loaded at boot, so a
@@ -2052,7 +2231,7 @@ function serve() {
     try { fs.unlinkSync(socketPath); }
     catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
     const finish = () => {
-      try { client.end(true); } catch (e) {}
+      try { if (client) client.end(true); } catch (e) {}
       process.exit(code);
     };
     if (!(presenceCfg.enabled && health.brokerConnected)) return finish();
