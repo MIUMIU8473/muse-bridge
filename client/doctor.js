@@ -129,6 +129,20 @@ if(peer===self)
     else if(!fs.existsSync(unitFile))
       warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在；宿主替换后 unit 会丢，按 deploy/README 重装 enable');
   }
+  // Env file holds the private topic: group/other-readable is a
+  // warn (never FAIL, same口径 as guardian unit missing), judged
+  // by stat only — content is never read or echoed.
+  {
+    const envFile=(process.env.MB_ENV_FILE||'').trim();
+    if(envFile){
+      try{
+        const st=fs.statSync(envFile);
+        if(st.isFile()&&(st.mode&0o077))
+          warn('env 文件权限过宽 ('+(st.mode&0o777).toString(8)+')',
+            'MB_ENV_FILE 含私密 topic，运行 chmod 600 '+shellQuote(envFile)+' 收紧（doctor 只 stat 不读内容）');
+      }catch(e){/* missing env file is reported by other checks */}
+    }
+  }
   // proxy: broker WSS often must go through a proxy; a unit env
   // missing the proxy vars revives a daemon that cannot connect
   // (TLS EPROTO, measured 2026-12-18). Name it, don't fake green.

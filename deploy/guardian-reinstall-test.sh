@@ -138,5 +138,55 @@ if [ "$code" = 0 ] && grep -q 'muc-daemon.service' "$TMP/enable-args" \
 else bad "custom unit name" "code=$code out=$out args=$(cat "$TMP/enable-args" 2>/dev/null)"; fi
 rm -rf "$TMP"
 
+# 8. Oversized poll/timeout: env error before state dir creation.
+setup
+out="$(MB_UNIT_FILE="$TMP/unitdir/muse-bridge.service" MB_STATE_DIR="$TMP/newstate" \
+  MB_VERIFY_POLL_S=999999999 MB_VERIFY_TIMEOUT_S=60 \
+  bash deploy/guardian-reinstall.sh 2>&1)"; code=$?
+if [ "$code" = 2 ] && [ ! -e "$TMP/newstate" ]; then
+  ok "huge poll exit2 before state creation"
+else bad "huge poll" "code=$code out=$out"; fi
+out="$(MB_UNIT_FILE="$TMP/unitdir/muse-bridge.service" MB_STATE_DIR="$TMP/newstate" \
+  MB_VERIFY_POLL_S=5 MB_VERIFY_TIMEOUT_S=999999999 \
+  bash deploy/guardian-reinstall.sh 2>&1)"; code=$?
+if [ "$code" = 2 ] && [ ! -e "$TMP/newstate" ]; then
+  ok "huge timeout exit2 before state creation"
+else bad "huge timeout" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 9. Bad NODE_BIN (directory): env error, no failed marker burned.
+setup
+out="$(MB_NODE_BIN="$TMP" run_reinstall)"; code=$?
+if [ "$code" = 2 ] && printf '%s' "$out" | grep -q 'verdict=env-error' \
+   && [ ! -f "$TMP/state/guardian-reinstall-failed.txt" ] \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ]; then
+  ok "node directory exit2 no marker"
+else bad "node directory" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 10. Wide env permissions tightened during reinstall, content kept.
+setup; chmod 644 "$TMP/env"
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 0 ] && [ -z "$(find "$TMP/env" -perm /077)" ] \
+   && [ "$(cat "$TMP/env")" = "MB_TOPIC=fake" ]; then
+  ok "env 644 tightened on reinstall"
+else bad "env tighten" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 11. Poll longer than timeout: sleep capped at remaining time.
+setup; printf 'unknown\n' > "$TMP/guardian-source"
+_start="$(date +%s)"
+out="$(MB_UNIT_FILE="$TMP/unitdir/muse-bridge.service" \
+  MB_SYSTEMCTL="$TMP/systemctl" MB_DAEMON_PING="$TMP/ping" \
+  MB_DAEMON_STATUS_CMD="$TMP/status" MB_ENV_FILE="$TMP/env" \
+  MB_STATE_DIR="$TMP/state" MB_HEARTBEAT_AGE_S=5 \
+  MB_VERIFY_POLL_S=30 MB_VERIFY_TIMEOUT_S=2 \
+  bash deploy/guardian-reinstall.sh 2>&1)"; code=$?
+_elapsed=$(( $(date +%s) - _start ))
+if [ "$code" = 20 ] && [ "$_elapsed" -lt 15 ]; then
+  ok "poll sleep capped at deadline (${_elapsed}s)"
+else bad "poll sleep cap" "code=$code elapsed=${_elapsed} out=$out"; fi
+rm -rf "$TMP"
+
 echo "guardian-reinstall-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -39,6 +39,22 @@ for _v in "$POLL_S" "$TIMEOUT_S"; do
     echo "错误：MB_VERIFY_POLL_S/MB_VERIFY_TIMEOUT_S 必须是非负整数" >&2; exit 2 ;;
   esac
 done
+# Length caps before any arithmetic (huge values overflow the
+# deadline) and value caps so one sleep cannot overshoot the
+# deadline and hold the lock, blocking the recovery channel.
+if [ "${#POLL_S}" -gt 4 ] || [ "${#TIMEOUT_S}" -gt 5 ] \
+   || [ "$((10#$POLL_S))" -gt 300 ] || [ "$((10#$TIMEOUT_S))" -gt 3600 ]; then
+  echo "错误：MB_VERIFY_POLL_S 须 ≤300、MB_VERIFY_TIMEOUT_S 须 ≤3600" >&2; exit 2
+fi
+POLL_S=$((10#$POLL_S)); TIMEOUT_S=$((10#$TIMEOUT_S))
+# Unit name/file shape (same rule as guardian-check): config
+# errors exit 2 before any state dir/lock/marker is created.
+if ! [[ "$UNIT_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?\.(service|timer|socket|target|path|slice|scope|mount|automount|device|swap)$ ]]; then
+  echo "错误：unit 名形状非法（须为 name[@instance].service 等 systemd unit 名）" >&2; exit 2
+fi
+if [ -d "$UNIT_FILE" ]; then
+  echo "错误：MB_UNIT_FILE 是目录，不是 unit 文件" >&2; exit 2
+fi
 mkdir -p "$STATE_DIR" || { echo "错误：无法创建状态目录 $STATE_DIR" >&2; exit 2; }
 LOG_FILE="$STATE_DIR/guardian-reinstall.log"
 PENDING_FILE="$STATE_DIR/guardian-reinstall-pending-report.txt"
@@ -62,6 +78,9 @@ case "$check_code" in
     log "guardian-check report-human, no reinstall attempted: $check_out"
     echo "verdict=report-human"; exit 20 ;;
   10) ;;
+  2)
+    # Config/env error: no marker burned, fix config and retry.
+    echo "verdict=env-error"; exit 2 ;;
   *)
     log "guardian-check unexpected exit $check_code: $check_out"
     echo "verdict=report-human"; exit 20 ;;
@@ -79,8 +98,38 @@ fail() {
 }
 
 [ -f "$ENV_FILE" ] || fail "home env file missing: $ENV_FILE"
+# Env holds the private topic: a group/other-readable regular file
+# is tightened to 0600 (content never read/printed); a symlink is
+# only reported, never chmodded through to a possibly shared target.
+if [ -L "$ENV_FILE" ]; then
+  if [ -n "$(find "$ENV_FILE" -perm /077 2>/dev/null)" ]; then
+    log "env file is a symlink with group/other-readable target; not chmodding through symlink: $ENV_FILE"
+  fi
+elif [ -n "$(find "$ENV_FILE" -perm /077 2>/dev/null)" ]; then
+  chmod 600 "$ENV_FILE" && log "env file permissions tightened to 0600: $ENV_FILE" \
+    || log "env file chmod 600 failed: $ENV_FILE"
+fi
 NODE_BIN="${MB_NODE_BIN:-$(command -v node || true)}"
-[ -n "$NODE_BIN" ] && [ -x "$NODE_BIN" ] || fail "node not found/executable"
+# Node must be an absolute-path regular executable file, version
+# >=18 (probe bounded): a directory passes -x and a relative path
+# renders a crash-looping unit. This is an env error (exit 2, no
+# failed marker) so fixing MB_NODE_BIN lets the next trigger retry.
+node_ok=1
+case "$NODE_BIN" in /*) ;; *) node_ok=0 ;; esac
+if [ "$node_ok" = 1 ] && { [ ! -f "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; }; then node_ok=0; fi
+if [ "$node_ok" = 1 ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    _major="$(timeout 5 "$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+  else
+    _major="$("$NODE_BIN" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+  fi
+  case "$_major" in ''|*[!0-9]*) node_ok=0 ;; *) [ "$_major" -ge 18 ] || node_ok=0 ;; esac
+fi
+if [ "$node_ok" != 1 ]; then
+  log "MB_NODE_BIN invalid (need absolute path to Node >=18 regular executable); env error, no marker"
+  echo "错误：MB_NODE_BIN 须为 Node ≥18 的绝对路径普通可执行文件" >&2
+  echo "verdict=env-error"; exit 2
+fi
 for _p in "$REPO" "$HOME" "$NODE_BIN" "$ENV_FILE" "$STATE_DIR" "$UNIT_FILE"; do
   case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*|*'"'*|*';'*|*$'\n'*|*$'\r'*|*$'\t'*)
     fail "path contains characters unsafe to render: $_p" ;;
@@ -151,8 +200,10 @@ while :; do
       echo "verdict=reinstalled"; exit 0
     fi
   fi
-  [ "$(date +%s)" -ge "$deadline" ] && break
-  sleep "$POLL_S"
+  _remaining=$(( deadline - $(date +%s) ))
+  [ "$_remaining" -le 0 ] && break
+  # Never sleep past the deadline (POLL=0 keeps busy-poll semantics).
+  if [ "$POLL_S" -lt "$_remaining" ]; then sleep "$POLL_S"; else sleep "$_remaining"; fi
 done
 log "verification timed out after ${TIMEOUT_S}s: $last"
 fail "post-reinstall verification failed: $last (log: $LOG_FILE)"

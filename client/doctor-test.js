@@ -231,6 +231,21 @@ check('wide keys/inbox dirs warn (not FAIL), missing dir not double-reported', (
   assert.ok(!r.out.includes('MB_INBOX 目录权限过宽'), r.out);
 });
 
+check('wide env file warns (not FAIL), content never echoed', () => {
+  const f = fixture();
+  const envFile = path.join(f.dir, 'muse-bridge.env');
+  fs.writeFileSync(envFile, 'MB_TOPIC=SECRET-TOPIC-VALUE\n');
+  fs.chmodSync(envFile, 0o644);
+  let r = run({ ...base(f), MB_ENV_FILE: envFile });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn env 文件权限过宽 \(644\)/);
+  assert.ok(!r.out.includes('SECRET-TOPIC-VALUE'), r.out);
+  fs.chmodSync(envFile, 0o600);
+  r = run({ ...base(f), MB_ENV_FILE: envFile });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.ok(!r.out.includes('env 文件权限过宽'), r.out);
+});
+
 check('throwaway tmp: wx writes, rmSync failure warns path+code', () => {
   const f = fixture();
   // Preload patches fs in the doctor child: record writeFileSync
