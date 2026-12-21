@@ -667,12 +667,18 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.ok(h.updatedAt);
       assert.strictEqual(h.endpoint, 'resident');
       assert.strictEqual(h.disconnectCount, 0); // corrupt seed -> 0
-      // Proxy record for doctor: hash+mtime only, no proxy here.
+      // Proxy record for doctor: source+hash+mtime only, no value.
+      // No proxy.env and no env proxy: source none, direct connect
+      // stated in the startup log (not silent, not an error).
       assert.match(status.proxy.hash, /^[0-9a-f]{64}$/);
       assert.strictEqual(status.proxy.present, false);
       assert.strictEqual(status.proxy.mtimeMs, null);
       assert.strictEqual(status.proxy.lastRebuildAt, null);
+      assert.strictEqual(status.proxy.source, 'none');
       assert.strictEqual(h.proxyHash, status.proxy.hash);
+      assert.strictEqual(h.proxySource, 'none');
+      assert.ok(daemonErr.includes('proxySource=none') &&
+        daemonErr.includes('无代理，直连'), daemonErr);
     });
     const sent = await run(['send'], env, 'hello daemon');
     check('send with broker down queues (exit 4)', () => {
@@ -1764,7 +1770,9 @@ const run = (args, env, input) => new Promise((resolve) => {
         MB_QUEUE_FILE: path.join(root3, 'f-queue.json'),
         MB_DEDUP_FILE: path.join(root3, 'f-dedup.json'),
         MB_PRESENCE: '1', MB_PROXY_ENV: proxyFile,
-        HTTPS_PROXY: 'http://127.0.0.1:1111', NODE_USE_ENV_PROXY: '1',
+        // Stale static env proxy: cold start must ignore it in
+        // favour of proxy.env (1111), never connect via 9999.
+        HTTPS_PROXY: 'http://127.0.0.1:9999', NODE_USE_ENV_PROXY: '1',
         MB_BROKER_RECONNECT_UNIT_MS: '50' };
       const daemonF = spawn(process.execPath,
         [path.join(__dirname, 'daemon.js')], { env: envF });
@@ -1810,9 +1818,18 @@ const run = (args, env, input) => new Promise((resolve) => {
           assert.strictEqual(stF.proxy.present, true);
           assert.ok(stF.proxy.lastRebuildAt);
           assert.strictEqual(stF.health.proxyHash, stF.proxy.hash);
+          // Cold start took proxy.env over the stale env static
+          // copy, and the running rotation rebuild kept source.
+          assert.strictEqual(stF.proxy.source, 'proxy.env');
+          assert.strictEqual(stF.health.proxySource, 'proxy.env');
+          assert.ok(errF.includes('proxySource=proxy.env'), errF);
+          assert.ok(ops.some(e => e.op === 'connect' &&
+            e.port === '1111'), JSON.stringify(ops));
+          assert.ok(!ops.some(e => e.port === '9999'),
+            JSON.stringify(ops));
           // proxy values never reach the log
           assert.ok(!errF.includes(':1111') && !errF.includes(':2222') &&
-            !errF.includes(':3333'),
+            !errF.includes(':3333') && !errF.includes(':9999'),
             errF);
         });
         await request(envF.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);

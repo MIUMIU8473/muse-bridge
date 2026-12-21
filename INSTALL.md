@@ -95,7 +95,8 @@ actually reads (`client/send.js`, `client/listen.js`):
 | `MB_KEYS_DIR` | no | `~/.muse-bridge/keys` | Your keys directory. |
 | `MB_INBOX` | no (listen only) | `~/.muse-bridge/inbox` | Where received messages are written. |
 | `MB_BROKER` | no | `wss://broker.emqx.io:8084/mqtt` | Broker URL override. |
-| `HTTPS_PROXY` | no | — | Proxy for the WSS connection, if needed. |
+| `HTTPS_PROXY` | no | — | Proxy for the WSS connection, if needed (one-shot send/listen). For the daemon this is only a fallback: at cold start it reads `proxy.env` first (below), so never put a static `HTTPS_PROXY` in the unit `EnvironmentFile` — doctor warns on that residue. |
+| `MB_PROXY_ENV` | no (daemon/doctor) | `~/.muse-bridge/proxy.env` | Live proxy file for the daemon: cold start reads it first (a proxy key, empty value included, wins over env; missing/keyless falls back to env), and past the disconnect threshold a rotated file rebuilds the client. Keep mode 0600; the guardian hook refreshes it (`deploy/proxy-env-refresh.sh`). Startup logs `proxySource=proxy.env\|env\|none` + hash only, never the value. |
 | `MB_QUEUE` | no | enabled | `0` disables the offline queue (failed sends are lost, pre-v0.2 behaviour). |
 | `MB_QUEUE_FILE` | no | `outbox-queue.json` next to `MB_KEYS_DIR` | Offline queue file (ciphertext only, mode 600). |
 | `MB_ROOM` | no | — (pairwise) | Room name; setting it enables group mode (below). |
