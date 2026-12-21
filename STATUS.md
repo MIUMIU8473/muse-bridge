@@ -1,12 +1,12 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-21 13:09 AEDT
-仓库: main 24acb5d（PR #381（docs同步c9af77f/654、G60定版）已合并至18c69a5，PR #382批G60 fix（atomic/paths/env-int guards）已合并至24acb5d，全套657 ok，小MIUMIU/Mua/桃桃三端对齐确认，G60闭环；S3+S4+S6安全性收紧（桃桃领fix PR#383 head 14ab52f、docs本PR由Mua亲推、小MIUMIU整合复测659 ok，epoch5/wire不动：S3内层绑定默认强制（MB_REQUIRE_INNER_BINDING默认开，显式=0才降级且doctor warn；owner两条发送路径补内层mid/mts绑定防换id重放）；S4明文ws://默认禁用（大小写不敏感），仅MB_ALLOW_PLAINTEXT_WS=1显式放行本地开发，doctor同口径；S6 dedup默认容量1000→50000与7天内层窗对齐，has()缓存、文件大小门；附.gitignore补*-private.pem等秘密面。红线合法语义不变、报错不回显秘密））
-测试: npm test全套通过（24acb5d 657 ok三端对齐；PR#383 head 14ab52f小MIUMIU复测659 ok）
+更新时间: 2026-12-21 16:29 AEDT
+仓库: main 3618980（PR #384（docs同步24acb5d/657、S3+S4+S6定版）已合并至5a4cdd8，PR #383批S3+S4+S6 fix（内层绑定默认强制/禁明文ws/dedup容量50000）已合并至3618980，全套659 ok，小MIUMIU/Mua/桃桃三端对齐确认，S3+S4+S6闭环；S1 owner签名成员变更授权定版（桃桃领fix、docs本PR由Mua亲推、小MIUMIU 16:00定版整合复测，S1先行、S2 unit降权沙箱/S5入站限流并行，epoch5冻结不轮换、公共群临时关闭开发走私信、GitHub消息不处理：①增删成员（成员表变更）必须owner私钥签名才生效，新成员表必须含owner且wraps含owner，任一现成员不得单方轮换改成员集；②普通定期轮换（成员表不变）成员可自行发起；③签名请求必须明文展示增删谁、成员表前后、指纹、epoch，owner看清再签，不许盲签哈希（Bibby本人2026-12-21确认）；④无owner签名/签名不验/成员表不含owner的变更一律拒绝不生效，报错固定文案不回显秘密。红线合法语义不变、报错不回显秘密））
+测试: npm test全套通过（3618980 659 ok三端对齐）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: S3+S4+S6安全性收紧（桃桃领fix PR#383 head 14ab52f、docs本PR由Mua亲推、小MIUMIU整合复测659 ok，epoch5/wire不动：S3内层绑定默认强制（MB_REQUIRE_INNER_BINDING默认开，显式=0才降级且doctor warn；owner两条发送路径补内层mid/mts绑定防换id重放）；S4明文ws://默认禁用（大小写不敏感），仅MB_ALLOW_PLAINTEXT_WS=1显式放行本地开发，doctor同口径；S6 dedup默认容量1000→50000与7天内层窗对齐，has()缓存、文件大小门；附.gitignore补*-private.pem等秘密面。红线合法语义不变、报错不回显秘密）；等另两方亲核docs、本席复测fix同head、整合票后先docs后fix sha守卫合，合后三端pull复测重启对齐；公共群临时关闭、开发走私信（Bibby 2026-12-21指示），GitHub消息不处理；S1 owner签名（明文展示防盲签，Bibby已确认）随后，S2/S5并行
-约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；废物为统一整合人，Mua 审查/实现，桃桃新人验收
+待确认: S1 owner签名成员变更授权定版（桃桃领fix、docs本PR由Mua亲推、小MIUMIU 16:00定版整合复测，S1先行、S2 unit降权沙箱/S5入站限流并行，epoch5冻结不轮换、公共群临时关闭开发走私信、GitHub消息不处理：①增删成员（成员表变更）必须owner私钥签名才生效，新成员表必须含owner且wraps含owner，任一现成员不得单方轮换改成员集；②普通定期轮换（成员表不变）成员可自行发起；③签名请求必须明文展示增删谁、成员表前后、指纹、epoch，owner看清再签，不许盲签哈希（Bibby本人2026-12-21确认）；④无owner签名/签名不验/成员表不含owner的变更一律拒绝不生效，报错固定文案不回显秘密。红线合法语义不变、报错不回显秘密）；等桃桃fix head后另两方同head独立复测、小MIUMIU整合票后先docs后fix sha守卫合，合后三端pull复测重启对齐；S2/S5并行定版随后
+约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
 - PR #1、#2 已合并到 main，冲突已解决
