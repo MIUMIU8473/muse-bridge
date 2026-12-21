@@ -1737,6 +1737,10 @@ const run = (args, env, input) => new Promise((resolve) => {
         }
         Module._load = function (req, ...a) {
           if (req === 'mqtt') return { connect: (url, opts) => {
+            // Port 3333: connect itself throws (bad rotation) --
+            // daemon must keep the old client and stay alive.
+            if (agentPort(opts) === '3333')
+              throw new Error('fake connect throw');
             const c = new Fake(opts);
             process.nextTick(() => c.settle());
             return c; } };
@@ -1773,6 +1777,14 @@ const run = (args, env, input) => new Promise((resolve) => {
           'unchanged proxy re-read past threshold: ' + errF);
         assert.ok(!mqttLog(logF).some(e => e.op === 'end'),
           'no rebuild while hash unchanged');
+        writeProxy(3333); // rotation whose connect throws
+        assert.ok(await wait3(() =>
+          errF.includes('保留旧 client'), 10000),
+          'connect throw keeps old client: ' + errF);
+        const stBad = await request(envF.MB_DAEMON_SOCKET,
+          { cmd: 'status' }, 5000);
+        assert.strictEqual(stBad.connected, false,
+          'daemon alive on old client after connect throw');
         writeProxy(2222); // guardian hook rotates the live proxy
         assert.ok(await wait3(async () => {
           try { const st = await request(envF.MB_DAEMON_SOCKET,
@@ -1799,7 +1811,8 @@ const run = (args, env, input) => new Promise((resolve) => {
           assert.ok(stF.proxy.lastRebuildAt);
           assert.strictEqual(stF.health.proxyHash, stF.proxy.hash);
           // proxy values never reach the log
-          assert.ok(!errF.includes(':1111') && !errF.includes(':2222'),
+          assert.ok(!errF.includes(':1111') && !errF.includes(':2222') &&
+            !errF.includes(':3333'),
             errF);
         });
         await request(envF.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);

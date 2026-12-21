@@ -67,6 +67,14 @@ if ! flock -n 9; then
   echo "verdict=already-running"; exit 0
 fi
 
+# Live proxy refresh first (every hook wake): proxy tokens rotate
+# per session, proxy.env is the daemon's live source. A refresh
+# failure never blocks the reinstall verdict; it is logged only,
+# and the old proxy.env stays untouched on a bad value.
+if ! bash "$REPO/deploy/proxy-env-refresh.sh" >/dev/null 2>&1; then
+  log "proxy-env-refresh failed (old proxy.env kept)"
+fi
+
 check_out="$(MB_UNIT_FILE="$UNIT_FILE" MB_UNIT_NAME="$UNIT_NAME" MB_SYSTEMCTL="$SYSTEMCTL" \
   bash "$REPO/deploy/guardian-check.sh" 2>&1)"; check_code=$?
 echo "$check_out"

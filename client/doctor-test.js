@@ -168,6 +168,20 @@ check('systemd guardian claimed but unit missing warns, not FAIL', () => {
   const r3 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system' });
   assert.strictEqual(r3.status, 0, r3.out);
   assert.match(r3.out, /warn MB_UNIT_FILE 未设置/);
+  // MB_UNIT_FILE unset: classification is unit-unknown, and the
+  // daemon-down line names it instead of staying silent
+  assert.match(r3.out, /分类=unit 未核/);
+  // a directory at MB_UNIT_FILE is not a unit file
+  const dirUnit = path.join(f.dir, 'dir.service');
+  fs.mkdirSync(dirUnit);
+  const r5 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system',
+    MB_UNIT_FILE: dirUnit });
+  assert.match(r5.out, /warn guardian unit 文件不存在/);
+  // placeholder path: unit-unknown, value never echoed
+  const r6 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'systemd-system',
+    MB_UNIT_FILE: '<your-unit>.service' });
+  assert.match(r6.out, /warn guardian unit 未核/);
+  assert.ok(!r6.out.includes('<your-unit>'), r6.out);
   // manual guardian never triggers the unit check
   const r4 = run({ ...base(f), MB_GUARDIAN_SOURCE: 'manual',
     MB_UNIT_FILE: path.join(f.dir, 'no-such.service') });

@@ -188,9 +188,14 @@ class ProxyRefreshGate {
 // restart, not the live connection); unit-missing is still warned
 // separately by doctor.
 function classifyDisconnect(input = {}) {
-  const { daemonRunning, brokerConnected, unitMissing,
+  const { daemonRunning, brokerConnected, unitMissing, unitUnknown,
     proxyStale } = input && typeof input === 'object' ? input : {};
-  if (!daemonRunning) return unitMissing ? 'unit-missing' : null;
+  // unitUnknown: systemd guardian claimed but MB_UNIT_FILE unset, so
+  // doctor cannot tell whether the unit survived host replacement.
+  // That is its own verdict, never silently broker-unreachable.
+  if (!daemonRunning)
+    return unitMissing ? 'unit-missing'
+      : unitUnknown ? 'unit-unknown' : null;
   if (brokerConnected) return null;
   if (proxyStale) return 'proxy-stale';
   return 'broker-unreachable';

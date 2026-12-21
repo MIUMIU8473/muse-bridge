@@ -7,6 +7,7 @@ let fail=0,warns=0;
 // Three-way disconnect classification inputs (unit missing /
 // proxy stale / broker unreachable), filled in as checks run.
 let unitMissing=false;
+let unitUnknown=false;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
 // warn = does not block self-service onboarding (guardian unset,
 // daemon not started yet); FAIL = hard misconfiguration, exit 1.
@@ -135,10 +136,18 @@ if(peer===self)
   // (same override guardian-check/reinstall use); never hardcode a name.
   if(gs==='systemd-system'||gs==='systemd-user'){
     const unitFile=(process.env.MB_UNIT_FILE||'').trim();
-    if(!unitFile)
-      warn('MB_UNIT_FILE 未设置','MB_GUARDIAN_SOURCE='+gs+' 但没写 unit 文件路径，doctor 无法核 unit 是否还在（各端 unit 名不同）；在 env 写 MB_UNIT_FILE=<你的 unit 实际路径>');
-    else if(!fs.existsSync(unitFile)){unitMissing=true;
-      warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在；宿主替换后 unit 会丢，按 deploy/README 重装 enable');}
+    if(!unitFile){unitUnknown=true;
+      warn('MB_UNIT_FILE 未设置','MB_GUARDIAN_SOURCE='+gs+' 但没写 unit 文件路径，doctor 无法核 unit 是否还在（各端 unit 名不同）；在 env 写 MB_UNIT_FILE=<你的 unit 实际路径>');}
+    else if(/<[^>]+>|__[A-Z_]+__/.test(unitFile)){unitUnknown=true;
+      // Template placeholder: named by the placeholder check above;
+      // never echo the value or call it a missing unit.
+      warn('guardian unit 未核','MB_UNIT_FILE 仍是模板占位符，无法核 unit 是否还在；换成 unit 实际路径');}
+    else{
+      let isFile=false;
+      try{isFile=fs.statSync(unitFile).isFile();}catch(e){}
+      if(!isFile){unitMissing=true;
+        warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在或不是普通文件；宿主替换后 unit 会丢，按 deploy/README 重装 enable');}
+    }
   }
   // Env file holds the private topic: group/other-readable is a
   // warn (never FAIL, same口径 as guardian unit missing), judged
@@ -523,10 +532,12 @@ try{
         const brokerDown=!(r.health&&r.health.brokerConnected);
         const cls=require('./proxy-refresh').classifyDisconnect({
           daemonRunning:true,brokerConnected:!brokerDown,
-          unitMissing,proxyStale});
+          unitMissing,unitUnknown,proxyStale});
         const label=!brokerDown?'已连 broker 未订阅'
           :cls==='proxy-stale'?'代理过期'
-          :cls==='unit-missing'?'unit 缺失':'broker 不可达';
+          :cls==='unit-missing'?'unit 缺失'
+          :cls==='unit-unknown'?'unit 未核（MB_UNIT_FILE 未设置）'
+          :'broker 不可达';
         warn('daemon 未连接 broker','分类='+label+
           '；daemon 在跑但 connected=false，群接收/presence 不通；查 broker 地址、代理与 daemon 日志，恢复后本 warn 自动消失');
       }
@@ -545,7 +556,7 @@ try{
     if(e&&e.message==='daemon bad response')
       warn('daemon 状态异常','socket 有响应但不是合法 JSON，不按未跑判断；查 daemon 版本与日志，响应原文不回显');
     else
-      warn('daemon 未跑',(unitMissing?'分类=unit 缺失；':'')+
+      warn('daemon 未跑',(unitMissing?'分类=unit 缺失；':unitUnknown?'分类=unit 未核（MB_UNIT_FILE 未设置）；':'')+
         '长连接/presence/群接收需要 daemon：node client/daemon.js supervise，或装 deploy/ 的 systemd unit 保活；一次性 send/listen 不受影响');
   }
   console.log(fail?`\n${fail} 项检查未通过（另有 ${warns} 条 warn），按上面的提示修复`
