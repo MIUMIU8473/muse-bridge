@@ -256,8 +256,43 @@ class AckTracker {
       : () => Date.now();
     this.extraAck = fn(extraAck);
     this.extraControl = fn(extraControl);
-    this.waiters = new Map(); // id -> Set of resolvers (批G7)
-    this.early = new Set(); // ACK arrived before waitAck registered
+    // id -> Set of {resolve, expectFrom, kind} (批G7 multi-resolver;
+    // ack-semantics batch adds the recipient binding per waiter).
+    this.waiters = new Map();
+    // id -> [{from, kind, ts}] ACKs that arrived before a matching
+    // waitAck registered; entries expire after 60s (EARLY_ACK_TTL_MS).
+    this.early = new Map();
+    // id -> {from, kind, ts} most recent verified ACK, for ackedBy
+    // metadata (sent.jsonl). Bounded like early.
+    this.ackInfo = new Map();
+  }
+  // Does a verified ACK {from,kind} satisfy a waiter binding
+  // {expectFrom,kind}? Pairwise: only the intended recipient's ACK
+  // counts (from === expectFrom). Group: any approved member's
+  // group ACK counts, but only for a group waiter -- a group ACK
+  // never resolves a pairwise send and vice versa. An unspecified
+  // binding (legacy waitAck(id, ms)) matches any verified ACK.
+  static ackMatches(waiter, ack) {
+    if (waiter.kind && waiter.kind !== ack.kind) return false;
+    if (ack.kind === 'pairwise' && waiter.expectFrom &&
+        ack.from !== waiter.expectFrom) return false;
+    return true;
+  }
+  _pruneEarly(nowMs) {
+    for (const [id, entries] of this.early) {
+      const kept = entries.filter(
+        (e) => nowMs - e.ts <= AckTracker.EARLY_ACK_TTL_MS);
+      if (!kept.length) this.early.delete(id);
+      else if (kept.length !== entries.length) this.early.set(id, kept);
+    }
+  }
+  // Most recent verified ACK metadata for id: {from,kind,ts}|null.
+  ackInfoFor(id) {
+    const r = safeRead(this, 'ackInfo');
+    if (!r.ok || !r.value || typeof r.value.get !== 'function')
+      return null;
+    const info = r.value.get(id);
+    return info ? { from: info.from, kind: info.kind, ts: info.ts } : null;
   }
   // Feed a parsed outer envelope. Returns true when it was an ACK or
   // read receipt for us (consumed; never delivered, never re-ACKed),
@@ -272,7 +307,8 @@ class AckTracker {
   handle(d) {
     const self = {};
     for (const f of ['extraControl', 'extraAck', 'peers', 'peer',
-        'keys', 'self', 'onAck', 'onRead', 'now', 'waiters', 'early']) {
+        'keys', 'self', 'onAck', 'onRead', 'now', 'waiters', 'early',
+        'ackInfo']) {
       const r = safeRead(this, f);
       if (!r.ok) return false;
       self[f] = r.value;
@@ -299,6 +335,7 @@ class AckTracker {
     const extraAck = typeof self.extraAck === 'function'
       ? self.extraAck : null;
     let ackId = null, readId = null, readFrom = null;
+    let ackFrom = null, ackKind = null;
     if ((extraControl || extraAck) &&
         !validateEnvelope(env, { maxAgeMs: maxAgeFromEnv() })) {
       try {
@@ -313,19 +350,26 @@ class AckTracker {
             const id = safeRead(ctl, 'id');
             const from = safeRead(ctl, 'from');
             if (kind.ok && id.ok && from.ok &&
-                typeof id.value === 'string' && UUID_RE.test(id.value)) {
-              if (kind.value === 'ack') ackId = id.value;
-              else if (kind.value === 'read' &&
-                  typeof from.value === 'string' && from.value) {
+                typeof id.value === 'string' && UUID_RE.test(id.value) &&
+                typeof from.value === 'string' && from.value) {
+              if (kind.value === 'ack') {
+                ackId = id.value; ackFrom = from.value;
+                ackKind = 'group';
+              } else if (kind.value === 'read') {
                 readId = id.value; readFrom = from.value;
               }
             }
           }
         } else {
           const id = extraAck(env);
-          if (typeof id === 'string' && UUID_RE.test(id)) ackId = id;
+          if (typeof id === 'string' && UUID_RE.test(id)) {
+            ackId = id; ackKind = 'group'; // legacy form: no from
+          }
         }
-      } catch (e) { ackId = null; readId = null; readFrom = null; }
+      } catch (e) {
+        ackId = null; readId = null; readFrom = null;
+        ackFrom = null; ackKind = null;
+      }
     }
     if (!ackId && !readId) {
       const sender = peers
@@ -346,8 +390,9 @@ class AckTracker {
         // fresh envelope) must not resolve a waiter / drop the queue.
         if (inner && inner.type === 'ack' && inner.from === sender &&
             typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
-            ackTsFresh(inner.ts, { now: nowMs, maxAgeMs: maxAgeFromEnv() }))
-          ackId = inner.ack_id;
+            ackTsFresh(inner.ts, { now: nowMs, maxAgeMs: maxAgeFromEnv() })) {
+          ackId = inner.ack_id; ackFrom = sender; ackKind = 'pairwise';
+        }
         else {
           readId = parseReadInner(inner,
             { from: sender, now: nowMs, maxAgeMs: maxAgeFromEnv() });
@@ -364,62 +409,141 @@ class AckTracker {
       return true; // consumed; never ACK a read receipt
     }
     if (!ackId) return false;
+    const ack = { from: ackFrom, kind: ackKind, ts: nowMs };
     if (typeof self.onAck === 'function') {
-      try { self.onAck(ackId); } catch (e) {}
+      try { self.onAck(ackId, { from: ackFrom, kind: ackKind }); }
+      catch (e) {}
     }
     const waiters = self.waiters, early = self.early;
     if (!waiters || typeof waiters.has !== 'function' ||
-        !early || typeof early.has !== 'function')
+        typeof waiters.get !== 'function' ||
+        !early || typeof early.has !== 'function' ||
+        typeof early.get !== 'function' ||
+        typeof early.set !== 'function')
       return true; // consumed; bookkeeping unreadable, nothing to wake
-    if (waiters.has(ackId)) {
-      const resolvers = waiters.get(ackId);
-      waiters.delete(ackId);
-      for (const resolve of resolvers) resolve(true);
+    if (self.ackInfo && typeof self.ackInfo.set === 'function') {
+      if (!self.ackInfo.has(ackId)) {
+        while (self.ackInfo.size >= 1024)
+          self.ackInfo.delete(self.ackInfo.keys().next().value);
+      }
+      self.ackInfo.set(ackId, ack);
     }
-    else {
-      // Bounded: forged valid-UUID ACKs must not grow this without
-      // limit; evict oldest (insertion order) past 1024.
+    if (waiters.has(ackId)) {
+      // Resolve only waiters whose recipient/kind binding this ACK
+      // satisfies; a non-recipient ACK leaves the waiter (and thus
+      // the queue item) untouched.
+      const pending = waiters.get(ackId);
+      for (const waiter of [...pending]) {
+        if (AckTracker.ackMatches(waiter, ack)) {
+          pending.delete(waiter);
+          waiter.resolve(true);
+        }
+      }
+      if (!pending.size) waiters.delete(ackId);
+    }
+    {
+      // Always cache {from,kind,ts} (60s expiry), even when a
+      // waiter matched: an ACK landing between retry rounds may
+      // resolve only the previous round's waiter, and the next
+      // round's waitAck must still observe the proof. Bounded: forged
+      // valid-UUID ACKs must not grow this without limit; evict
+      // oldest (insertion order) past 1024 ids. A repeat ACK from
+      // the same peer/kind refreshes its entry, never duplicates.
+      this._pruneEarly(nowMs);
+      const entries = early.get(ackId) || [];
+      const dup = entries.find(
+        (e) => e.from === ackFrom && e.kind === ackKind);
+      if (dup) dup.ts = nowMs;
+      else entries.push(ack);
       if (!early.has(ackId)) {
         while (early.size >= 1024)
-          early.delete(early.values().next().value);
-        early.add(ackId);
+          early.delete(early.keys().next().value);
       }
+      early.set(ackId, entries);
     }
     return true;
   }
-  waitAck(id, ms) {
+  // waitAck(id, ms, {expectFrom, kind}) or waitAck(id,
+  // {expectFrom, kind, ms}): resolves true only for a verified ACK
+  // matching the binding (pairwise from === expectFrom; group ACK
+  // only for kind='group'). Unspecified binding keeps the legacy
+  // any-verified-ACK behaviour; a malformed binding never matches
+  // (fail closed, never widened).
+  waitAck(id, ms, opts) {
     if (typeof id !== 'string' || !id) return Promise.resolve(false);
+    if (ms && typeof ms === 'object' && !Array.isArray(ms)) {
+      opts = ms;
+      const r = safeRead(opts, 'ms');
+      const r2 = safeRead(opts, 'timeoutMs');
+      ms = r.ok && r.value !== undefined ? r.value
+        : (r2.ok ? r2.value : undefined);
+    }
+    const o = safeIsObj(opts) ? opts : {};
+    const bindField = (f) => {
+      const r = safeRead(o, f);
+      return r.ok ? r.value : '\0unreadable';
+    };
+    const rawFrom = bindField('expectFrom');
+    const rawKind = bindField('kind');
+    const waiter = {
+      resolve: null,
+      expectFrom: rawFrom === undefined || rawFrom === null ? null
+        : (typeof rawFrom === 'string' && rawFrom ? rawFrom
+          : '\0invalid'),
+      kind: rawKind === undefined || rawKind === null ? null
+        : (rawKind === 'pairwise' || rawKind === 'group' ? rawKind
+          : '\0invalid'),
+    };
     const earlyR = safeRead(this, 'early');
     const waitersR = safeRead(this, 'waiters');
     if (!earlyR.ok || !waitersR.ok ||
         !earlyR.value || typeof earlyR.value.has !== 'function' ||
-        !waitersR.value || typeof waitersR.value.has !== 'function')
+        typeof earlyR.value.get !== 'function' ||
+        !waitersR.value || typeof waitersR.value.has !== 'function' ||
+        typeof waitersR.value.get !== 'function')
       return Promise.resolve(false);
     const early = earlyR.value, waiters = waitersR.value;
-    if (early.has(id)) { early.delete(id); return Promise.resolve(true); }
+    let nowMs;
+    try {
+      const v = typeof this.now === 'function' ? this.now() : Date.now();
+      nowMs = Number.isFinite(v) ? v : Date.now();
+    } catch { nowMs = Date.now(); }
+    this._pruneEarly(nowMs);
+    const entries = early.get(id);
+    if (entries) {
+      const idx = entries.findIndex(
+        (e) => AckTracker.ackMatches(waiter, e));
+      if (idx >= 0) {
+        entries.splice(idx, 1);
+        if (!entries.length) early.delete(id);
+        return Promise.resolve(true);
+      }
+      // A non-matching early ACK (wrong peer/kind) stays cached for
+      // its own waiter and does not resolve this one.
+    }
     // Only a finite positive ms is honoured (clamped to the timer
     // ceiling); anything else gets the 6s default instead of a
     // 1ms false timeout or an overflowing timer (批G7).
     const waitMs = (Number.isFinite(ms) && ms > 0)
       ? Math.min(ms, 2147483647) : 6000;
     return new Promise((res) => {
-      const resolve = (v) => { clearTimeout(t); res(v); };
+      waiter.resolve = (v) => { clearTimeout(t); res(v); };
       const t = setTimeout(() => {
         // Timeout removes only this waiter; other waiters on the
         // same id keep waiting (批G7 multi-resolver).
-        const resolvers = waiters.get(id);
-        if (resolvers) {
-          resolvers.delete(resolve);
-          if (!resolvers.size) waiters.delete(id);
+        const pending = waiters.get(id);
+        if (pending) {
+          pending.delete(waiter);
+          if (!pending.size) waiters.delete(id);
         }
         res(false);
       }, waitMs);
       if (!waiters.has(id)) waiters.set(id, new Set());
-      waiters.get(id).add(resolve);
+      waiters.get(id).add(waiter);
     });
   }
 }
-
+AckTracker.EARLY_ACK_TTL_MS = 60000;
 // Milliseconds until the head item is due for another flush round:
 // 0 when due now, null when the queue is empty.
 function nextFlushDelayMs(queue, now = Date.now()) {
@@ -558,7 +682,8 @@ async function flushQueue(queue, opts) {
   const o = safeIsObj(opts) ? opts : {};
   const opt = {};
   for (const f of ['publish', 'waitAck', 'backoffMs', 'force',
-      'retriesForItem', 'shouldStop', 'now', 'timeoutMs', 'budgetMs']) {
+      'retriesForItem', 'shouldStop', 'now', 'timeoutMs', 'budgetMs',
+      'onSent', 'ackInfoFor']) {
     const r = safeRead(o, f);
     if (!r.ok) return { ...empty, remaining: initialSize };
     opt[f] = r.value;
@@ -584,7 +709,10 @@ async function flushQueue(queue, opts) {
   const timeoutMs = ms(opt.timeoutMs, 6000);
   const budgetMs = ms(opt.budgetMs, 30000);
   const result = { sent: [], dropped: [], failed: null, deferred: null,
-    remaining: initialSize };
+    remaining: initialSize, ackInfo: {} };
+  const onSent = typeof opt.onSent === 'function' ? opt.onSent : null;
+  const ackInfoFor = typeof opt.ackInfoFor === 'function'
+    ? opt.ackInfoFor : null;
   const deadline = now() + budgetMs;
   const blockedLanes = new Set();
   const attempted = new Set();
@@ -663,13 +791,24 @@ async function flushQueue(queue, opts) {
       blockedLanes.add(snap.to);
       continue;
     }
+    const kind = snap.to.startsWith('room:') ? 'group' : 'pairwise';
+    const sendT0 = now();
     const r = await sendWithRetry({
       id: snap.id, from: snap.from, text: snap.text,
       publish, waitAck, timeoutMs, backoffMs, retries,
+      // ACK bound to this item's recipient: a pairwise ACK from any
+      // other peer, or a group ACK, must not clear this queue item.
+      expectFrom: snap.to, kind, ackInfoFor,
     });
     if (r.acked) {
       methods.ack.call(queue, snap.id);
       result.sent.push(snap.id);
+      const info = { to: snap.to, kind,
+        ackedBy: r.ackedBy || null, ms: Math.max(0, now() - sendT0) };
+      result.ackInfo[snap.id] = info;
+      if (onSent) {
+        try { onSent({ mid: snap.id, ...info }); } catch (e) {}
+      }
       continue;
     }
     const rec = methods.recordFailure.call(queue, snap.id);

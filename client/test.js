@@ -378,7 +378,7 @@ test('reliability direct-call guards (G24)', async () => {
   fs.writeFileSync(f, JSON.stringify([['future', now + 10 ** 12],
     ['', now], ['x'.repeat(513), now], ['ok', now]]));
   const d4 = new Dedup(10, { file: f, now: () => now, log: () => {} });
-  assert.equal(d4.seen.get('future'), now);
+  assert.equal(d4.meta('future').ts, now); // entry {ts,from,kind,inboxName}
   assert.equal(d4.seen.has(''), false);
   assert.equal(d4.seen.size, 2);
   const lines = [];

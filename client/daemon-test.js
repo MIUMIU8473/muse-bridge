@@ -1829,16 +1829,16 @@ const run = (args, env, input) => new Promise((resolve) => {
     // group + pairwise: every writeInbox call precedes its dedup.check,
     // and no dedup.check gates delivery via !dedup.check anymore.
     assert.ok(!daemon.includes('if (!dedup.check(d.id))'), 'daemon pairwise dedup-first gone');
-    const gw = daemon.indexOf('writeInbox(r.from, r.plain, group.room)');
-    const gc = daemon.indexOf('dedup.check(d.id);', gw);
+    const gw = daemon.indexOf('writeInbox(r.from, r.plain, group.room, d.id)');
+    const gc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', gw);
     assert.ok(gw >= 0 && gc > gw, 'daemon group write before dedup');
-    const pw = daemon.indexOf('writeInbox(d.from, plain, null)');
-    const pc = daemon.indexOf('dedup.check(d.id);', pw);
+    const pw = daemon.indexOf('writeInbox(d.from, plain, null, d.id)');
+    const pc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', pw);
     assert.ok(pw >= 0 && pc > pw, 'daemon pairwise write before dedup');
     const listen = fs.readFileSync(path.join(__dirname, 'listen.js'), 'utf8');
     assert.ok(!listen.includes('if(!dedup.check(d.id))'), 'listen dedup-first gone');
     const lw = listen.indexOf('writeExclusiveDurable(path.join(inbox,name)');
-    const lc = listen.indexOf('if(onWritten)onWritten();', lw);
+    const lc = listen.indexOf('if(onWritten)onWritten(name);', lw);
     assert.ok(lw >= 0 && lc > lw, 'listen dedup callback after write');
   });
 
