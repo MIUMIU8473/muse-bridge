@@ -1600,6 +1600,14 @@ const run = (args, env, input) => new Promise((resolve) => {
       [path.join(__dirname, 'daemon.js')], { env: envB });
     let errB = '';
     daemonB.stderr.on('data', d => { errB += d; });
+    // S1: owner-signed auth for roster member changes.
+    const { memberChangeStatement, signMemberChange } = require('./group');
+    const ownerAuthFor = (epoch, reason, prev, next) =>
+      signMemberChange(memberChangeStatement(
+        { room: 'roster-room', epoch, reason,
+          prevMembers: prev, members: next }),
+        fs.readFileSync(path.join(root3,
+          'owner-ed25519-private.pem'), 'utf8'));
     const { presenceTopic } = require('./presence');
     const pTopic = (epoch, member) =>
       presenceTopic(envB.MB_TOPIC, 'roster-room', epoch, member);
@@ -1629,7 +1637,10 @@ const run = (args, env, input) => new Promise((resolve) => {
       });
       rot = await request(envB.MB_DAEMON_SOCKET,
         { cmd: 'group-rotate', rotate: 'join',
-          members: ['mua', 'miumiu', 'owner', 'taotao'] }, 10000);
+          members: ['mua', 'miumiu', 'owner', 'taotao'],
+          ownerAuth: ownerAuthFor(2, 'join',
+            ['mua', 'miumiu', 'owner'],
+            ['mua', 'miumiu', 'owner', 'taotao']) }, 10000);
       assert.strictEqual(rot.ok, true, JSON.stringify(rot) + errB);
       st = await request(envB.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
       check('join rotation: newcomer presence subscribed, no restart', () => {
@@ -1641,7 +1652,10 @@ const run = (args, env, input) => new Promise((resolve) => {
       });
       rot = await request(envB.MB_DAEMON_SOCKET,
         { cmd: 'group-rotate', rotate: 'leave',
-          members: ['mua', 'miumiu', 'owner'] }, 10000);
+          members: ['mua', 'miumiu', 'owner'],
+          ownerAuth: ownerAuthFor(3, 'leave',
+            ['mua', 'miumiu', 'owner', 'taotao'],
+            ['mua', 'miumiu', 'owner']) }, 10000);
       assert.strictEqual(rot.ok, true, JSON.stringify(rot) + errB);
       st = await request(envB.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
       check('leave rotation: leaver unsubscribed and out of roster', () => {

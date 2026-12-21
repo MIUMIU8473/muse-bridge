@@ -16,6 +16,14 @@ const {
 const { AckTracker } = require('./outbox');
 const { OfflineQueue } = require('./queue');
 const { encryptText, loadKeys } = require('./crypto');
+const { memberChangeStatement, signMemberChange } = require('./group');
+// S1: owner-signed member-change auth for fixtures that change an
+// owner room's table.
+const ownerAuthFor = (room, epoch, reason, prev, next) =>
+  signMemberChange(memberChangeStatement(
+    { room, epoch, reason, prevMembers: prev, members: next }),
+    fs.readFileSync(path.join(keysDirs.owner,
+      'owner-ed25519-private.pem'), 'utf8'));
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-groupwire-'));
 const NAMES = ['a', 'b', 'owner', 'd'];
@@ -263,7 +271,7 @@ test('send.js group mode: distribution+message queued FIFO when broker down', ()
 });
 
 test('corrupt ring: refresh/save log throttled, no key material, state kept', () => {
-  const a = ctx('a', { MB_MEMBERS: 'a,b' });
+  const a = ctx('a', { MB_ROOM: 'room-corrupt', MB_MEMBERS: 'a,b' });
   prepareGroupSend(a, 'seed', { rotate: 'init', members: 'a,b' });
   const epoch = a.ring.currentEpoch;
   fs.writeFileSync(a.file, '{corrupt SECRET-KEY-MATERIAL');
@@ -477,7 +485,8 @@ test('quiet room: new member retry converges via throttled refresh', () => {
 });
 
 test('G18 direct-call guards: judgment fail-closed, actions throw clear', () => {
-  const a = ctx('a', { MB_MEMBERS: 'a,b' });
+  const a = ctx('a', { MB_ROOM: 'room-g18a', MB_MEMBERS: 'a,b' });
+  prepareGroupSend(a, 'seed', { rotate: 'init', members: 'a,b' });
   // parseMembers: non-string/blank array entries dropped, not coerced.
   assert.deepEqual(parseMembers(['a', 42, ' ', null, 'b', 'a']), ['a', 'b']);
   assert.equal(parseMembers([42, ' ']), null);
@@ -675,7 +684,9 @@ test('G41 handleGroupEnvelope snapshot once, throw = fixed TypeError, no side ef
   // Throwing getters: fixed TypeError, no echo, ring/file/stamps
   // untouched (throw happens before refresh/apply/persist).
   const p2 = prepareGroupSend(a, 'epoch two',
-    { rotate: 'join', members: 'a,b,owner' });
+    { rotate: 'join', members: 'a,b,owner',
+      ownerAuth: ownerAuthFor(a.room, 2, 'join', ['a', 'b'],
+        ['a', 'b', 'owner']) });
   const dist2 = envelope('a', p2.distributions[0]);
   const fileBefore = fs.readFileSync(b.file, 'utf8');
   const stampBefore = b._ringStamp, lastBefore = b._lastUnapprovedRefreshAt;
@@ -714,7 +725,9 @@ test('G41 prepareGroupSend opts+ctx snapshot before rotate/persist', () => {
     members: [['a', 'b', 'owner'], ['a']],
     autoRotate: [false, true],
     now: [Date.now(), 0],
-    save: [false, true] });
+    save: [false, true],
+    ownerAuth: [ownerAuthFor(room, 2, 'join', ['a', 'b'],
+      ['a', 'b', 'owner']), null] });
   const p = prepareGroupSend(a, 'joined owner', optsC.o);
   for (const k of Object.keys(optsC.counts))
     assert.equal(optsC.counts[k], 1, 'opts.' + k + ' read once');
@@ -775,7 +788,9 @@ test('G41 refresh/save snapshot before IO, file/ring snapshot values only', () =
   handleGroupEnvelope(b, envelope('a', p.distributions[0]));
   // External process advances b's ring file to epoch 2.
   const p2 = prepareGroupSend(a, 'two',
-    { rotate: 'join', members: 'a,b,owner' });
+    { rotate: 'join', members: 'a,b,owner',
+      ownerAuth: ownerAuthFor(room, 2, 'join', ['a', 'b'],
+        ['a', 'b', 'owner']) });
   const bExt = g41Room('b', room, { MB_MEMBERS: 'a,b' });
   handleGroupEnvelope(bExt, envelope('a', p2.distributions[0]));
   const later = new Date(Date.now() + 2000);
