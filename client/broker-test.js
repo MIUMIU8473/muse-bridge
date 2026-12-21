@@ -166,7 +166,8 @@ console.log('ok - G32 getter guards: label/stack/resolveBroker/topic');
       'wss:///mqtt', 'wss://:8084/mqtt', 'host:8084',
       'wss://ho st/mqtt', 'wss://host/\u0007mqtt', 'wss://'])
     assert.ok(brokerError(bad), bad);
-  assert.strictEqual(brokerError('ws://localhost:1883'), null);
+  assert.ok(brokerError('ws://localhost:1883')); // S4 plaintext banned by default
+  assert.strictEqual(brokerError('ws://localhost:1883', true), null);
   assert.strictEqual(isPlaceholderBroker('wss://example.com./mqtt'), true);
   for (const bad of ['', 0, false, null, NaN])
     assert.throws(() => resolveBroker({}, bad));
@@ -202,10 +203,17 @@ console.log('ok - G44 broker/topic guards: scheme/host/falsy/label/hijack');
 
 // G56: uppercase scheme legal; port 0 / fragment / bare '#' rejected.
 assert.strictEqual(brokerError('WSS://broker.emqx.io:8084/mqtt'), null);
-assert.strictEqual(brokerError('Ws://broker.emqx.io:8084/mqtt'), null);
+assert.ok(brokerError('Ws://broker.emqx.io:8084/mqtt')); // S4 case-insensitive ban
+assert.strictEqual(brokerError('Ws://broker.emqx.io:8084/mqtt', true), null);
 assert.ok(brokerError('wss://broker.emqx.io:0/mqtt'));
 assert.ok(brokerError('wss://broker.emqx.io:8084/mqtt#frag'));
 assert.ok(brokerError('wss://broker.emqx.io:8084/mqtt#'));
 console.log('ok - G56 broker scheme case/port0/fragment');
 
 console.log('broker-test: 11 passed');
+
+// S4: plaintext ws banned unless explicit opt-in.
+assert.throws(() => resolveBroker({ MB_BROKER: 'ws://localhost:1883' }), /明文/);
+assert.strictEqual(resolveBroker({ MB_BROKER: 'ws://localhost:1883', MB_ALLOW_PLAINTEXT_WS: '1' }), 'ws://localhost:1883');
+assert.throws(() => resolveBroker({ MB_BROKER: 'ws://localhost:1883', MB_ALLOW_PLAINTEXT_WS: 'yes' }), /明文/);
+console.log('ok - S4 plaintext ws banned by default, explicit opt-in only');

@@ -111,7 +111,7 @@ if(peer===self)
   const broker=process.env.MB_BROKER;
   if(!broker)warn('MB_BROKER 未设置','将用默认 broker；自建/指定 broker 时设置 MB_BROKER=wss://…/mqtt');
   else if(require('./broker').isPlaceholderBroker(broker))ok('MB_BROKER 非占位',false,'MB_BROKER 还是文档占位值（example 域名），换成真实 broker 地址');
-  else ok('MB_BROKER 格式',!require('./broker').brokerError(broker),'MB_BROKER 应为 ws:// 或 wss:// 地址（含 host、无空白），当前值不是');
+  else ok('MB_BROKER 格式',!require('./broker').brokerError(broker,process.env.MB_ALLOW_PLAINTEXT_WS==='1'),'MB_BROKER 应为 wss:// 地址（含 host、无空白；明文 ws:// 已禁用，本地开发设 MB_ALLOW_PLAINTEXT_WS=1），当前值不是');
   const nameOk=(n)=>/^[A-Za-z0-9_-]+$/.test(n||'');
   ok('MB_SELF 名字合法 ('+safeEcho(self)+')',nameOk(self),'成员名只能用字母/数字/下划线/连字符');
   ok('MB_PEER 名字合法 ('+safeEcho(peer)+')',nameOk(peer),'成员名只能用字母/数字/下划线/连字符');
