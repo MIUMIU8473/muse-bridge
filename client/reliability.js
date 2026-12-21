@@ -37,7 +37,11 @@ const lockPid=content=>{const m=/^(\d+)(?::[0-9a-f]+)?$/i.exec(
 const readLock=lock=>fs.statSync(lock).size>1024
   ?'\0oversize-lock':fs.readFileSync(lock,'utf8');
 class Dedup{
-  constructor(max=1000,opts={}){
+  // S6: default capacity must cover the 7-day inner mts window at
+  // real group traffic (1000 FIFO evicted within days, measured
+  // full on a live seat); 50000 ids ~2.8MB file, under the 16MB
+  // load cap. Age pruning (7d) retires first; count is backstop.
+  constructor(max=50000,opts={}){
     // Direct-construction guards (批G4): a negative max made
     // _prune loop forever on an empty Map (size > max never
     // false), NaN/Infinity meant unbounded growth. Illegal max
@@ -46,7 +50,7 @@ class Dedup{
     // non-finite maxAgeMs likewise fall back; maxAgeMs <= 0
     // keeps its meaning (age pruning disabled).
     if(!opts||typeof opts!=='object'||Array.isArray(opts))opts={}; // G24: array opts = non-object
-    this.max=Number.isInteger(max)&&max>0?Math.min(max,100000):1000;
+    this.max=Number.isInteger(max)&&max>0?Math.min(max,100000):50000;
     const rawFile=opt(opts,'file');
     this.file=typeof rawFile==='string'&&rawFile?rawFile:null;
     const rawAge=opt(opts,'maxAgeMs');
@@ -95,10 +99,16 @@ class Dedup{
   _load(){
     if(!this.file)return;
     try{
+      // S6: has() runs per inbound message; skip the full read+parse
+      // when the file identity (ino/mtime/size) is unchanged.
+      const st=fs.statSync(this.file);
+      const sig=st.ino+':'+st.mtimeMs+':'+st.size;
+      if(sig===this._loadSig){this._prune();return;}
+      this._loadSig=sig;
       // G24: cap whole-file read; oversized state is ignored+logged,
       // never blocks delivery. Future timestamps clamp to now so
       // age pruning can still retire them.
-      if(fs.statSync(this.file).size>MAX_DEDUP_FILE_BYTES)
+      if(st.size>MAX_DEDUP_FILE_BYTES)
         throw new Error('dedup file too large');
       const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
       if(!Array.isArray(rows)) throw new Error('dedup file is not a JSON array');

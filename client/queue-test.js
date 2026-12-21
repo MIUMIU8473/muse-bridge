@@ -659,6 +659,19 @@ try{
     assert.strictEqual(dq.size,1,'drained, enqueue works again');
     ok('G51 _load hard-cap isolation preserved, over-maxBytes drains');
   }
+  { const {Dedup}=require('./reliability'); // S6: default capacity covers 7d window; has() cache stays correct
+    assert.strictEqual(new Dedup().max,50000);
+    assert.strictEqual(new Dedup(0).max,50000);
+    const df=path.join(dir,'s6-dedup.json');
+    const d=new Dedup(50000,{file:df,log:()=>{}});
+    assert.strictEqual(d.check('s6-a'),true);
+    assert.strictEqual(d.has('s6-a'),true);
+    assert.strictEqual(d.has('s6-a'),true); // cached load path
+    const d2=new Dedup(50000,{file:df,log:()=>{}});
+    assert.strictEqual(d2.has('s6-a'),true); // restart still suppressed
+    assert.strictEqual(d2.check('s6-a'),false);
+    ok('S6 dedup capacity 50000 + has cache + restart suppression');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});
