@@ -179,3 +179,5 @@
 - owner 客户端、密钥 CLI
 - ACK/retry/dedup 接入 client send/listen
 - 17 项测试
+
+- fix(daemon): proxy refresh rebuild after reconnect threshold (PR #391): 60s/5 threshold re-read of proxy.env with hash compare, single-flight + 5-minute cap, old-client handler detach, doctor stale-proxy classification. Guardian-hook live refresh of proxy.env is the deploy-layer follow-up.
