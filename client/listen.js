@@ -88,7 +88,7 @@ function onReadReceipt(readId,from){
 }
 // Persisted dedup (MB_DEDUP_FILE, MB_DEDUP=0 disables): a restarted
 // listener must still suppress replays of already-delivered ids.
-const dedup=new Dedup(1000,!envBool(process.env,'MB_DEDUP',true)?{}:
+const dedup=new Dedup(50000,!envBool(process.env,'MB_DEDUP',true)?{}:
   {file:process.env.MB_DEDUP_FILE||path.join(path.dirname(keysDir),'dedup.json')});
 // Batch E2 mirror of daemon: duplicate rate limit + group digest
 // gate + inbound failure-log throttle (client/reack.js).

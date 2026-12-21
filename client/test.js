@@ -158,8 +158,9 @@ test('Dedup: capacity eviction is FIFO and duplicates do not refresh order', () 
   assert.equal(dedup.check('2'), true, 'next-oldest was evicted next');
 });
 
-test('Dedup: default capacity remembers the most recent 1000 ids', () => {
-  const dedup = new Dedup();
+test('Dedup: capacity remembers the most recent ids (S6 default 50000)', () => {
+  assert.equal(new Dedup().max, 50000);
+  const dedup = new Dedup(1000);
   for (let i = 0; i < 1000; i++) assert.equal(dedup.check('id-' + i), true);
   assert.equal(dedup.check('id-0'), false);
   assert.equal(dedup.check('id-1000'), true); // evicts id-0
@@ -170,7 +171,7 @@ test('Dedup: default capacity remembers the most recent 1000 ids', () => {
 test('Dedup: direct construction guards, negative max must not hang (G4)', () => {
   for (const bad of [-1, 0, NaN, Infinity, 1.5, 'x', null]) {
     const d = new Dedup(bad);
-    assert.equal(d.max, 1000);
+    assert.equal(d.max, 50000);
     assert.equal(d.check('a'), true);
     assert.equal(d.check('a'), false);
   }

@@ -113,8 +113,11 @@ function ackTsFresh(ts, opts = {}) {
   if (maxAgeMs > 0 && now - t > maxAgeMs) return false;
   return true;
 }
+// S3: inner binding required by default -- unbound legacy payloads
+// can be replayed forever under a fresh envelope id. Downgrade only
+// via explicit MB_REQUIRE_INNER_BINDING=0 (doctor warns).
 function requireBindingFromEnv(env = process.env) {
-  return envBool(env, 'MB_REQUIRE_INNER_BINDING', false);
+  return envBool(env, 'MB_REQUIRE_INNER_BINDING', true);
 }
 function maxAgeFromEnv(env = process.env) {
   return envInt(env, 'MB_MAX_AGE_MS', DEFAULT_MAX_AGE_MS, { max: Infinity });

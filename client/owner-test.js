@@ -244,7 +244,7 @@ try {
     assert.ok(skips.some(l => /\(x2 suppressed\)/.test(l)),
       skips.join('\n'));
     // Bound: 1001st verified id evicts the oldest (replay shows).
-    const g3 = createWatchGate(new Dedup(),
+    const g3 = createWatchGate(new Dedup(1000), // explicit bound; S6 default is 50000
       () => ({ from: 'mua', text: 'hi' }), () => {});
     for (let i = 0; i <= 1000; i++) g3.process({ id: u(i) });
     assert.strictEqual(g3.process({ id: u(1000) }), null);

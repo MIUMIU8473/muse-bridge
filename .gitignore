@@ -2,3 +2,9 @@ node_modules
 *.env
 keys-private.json
 channel.txt
+*-private.pem
+*-private.json
+owner.config.json
+*-group.json
+*.key
+secrets/

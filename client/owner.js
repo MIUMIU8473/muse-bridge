@@ -244,8 +244,11 @@ function sendMessage(text, opts = {}) {
   // Owner is always added (re-read own messages); listing the owner
   // among recipients is allowed and collapses to the same wrap.
   recipients[owner.name] = owner.publicKeys.x25519;
-  const wire = encryptForRecipients(text, owner.keys, owner.name, recipients);
-  return {from: owner.name, id: c.randomUUID(), ts: new Date().toISOString(), text: wire};
+  // P0: bind inner mid/mts to the outer envelope id/ts, else the
+  // instruction can be replayed forever under a fresh id.
+  const id = c.randomUUID(), ts = new Date().toISOString();
+  const wire = encryptForRecipients(text, owner.keys, owner.name, recipients, {id, ts});
+  return {from: owner.name, id, ts, text: wire};
 }
 
 // Publish one envelope over MQTT/WSS (same transport as client/send.js).

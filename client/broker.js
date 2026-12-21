@@ -21,7 +21,10 @@ function isPlaceholderBroker(broker) {
   }
   return false;
 }
-function brokerError(broker) {
+// S4 (security fix): plaintext ws:// is rejected by default -- the
+// topic and all metadata would travel in clear. Only an explicit
+// MB_ALLOW_PLAINTEXT_WS=1 opt-in (local/dev brokers) allows it.
+function brokerError(broker, allowPlaintext) {
   // Non-string / blank / padded values read as unset (G25): a
   // truthy non-string used to pass as a valid broker.
   if (typeof broker !== 'string' || broker.trim() === '' ||
@@ -34,10 +37,10 @@ function brokerError(broker) {
   // no whitespace/control anywhere (mqtt:// plaintext, bare hosts
   // and http(s) now fail fast with fixed wording, never echoed).
   if (/[\s\u0000-\u001f\u007f]/.test(broker))
-    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
+    return 'MB_BROKER 格式不对，应为 wss:// 地址';
   let url;
   try { url = new URL(broker); } catch (e) {
-    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
+    return 'MB_BROKER 格式不对，应为 wss:// 地址';
   }
   // G56: scheme is case-insensitive (WSS:// is legal); port 0 and
   // any fragment (including a bare '#', where url.hash reads '')
@@ -45,7 +48,9 @@ function brokerError(broker) {
   if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') ||
       url.hostname === '' || url.port === '0' ||
       broker.includes('#') || !/^wss?:\/\/[^/\s]/i.test(broker))
-    return 'MB_BROKER 格式不对，应为 ws:// 或 wss:// 地址';
+    return 'MB_BROKER 格式不对，应为 wss:// 地址';
+  if (url.protocol === 'ws:' && allowPlaintext !== true)
+    return 'MB_BROKER 明文 ws:// 已禁用，请改 wss://（本地开发确需明文设 MB_ALLOW_PLAINTEXT_WS=1）';
   return null;
 }
 const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
@@ -71,7 +76,9 @@ function resolveBroker(env = process.env, explicit) {
   }
   if (typeof broker !== 'string')
     throw new Error('MB_BROKER 不是合法字符串，请换成真实 broker 地址');
-  const err = brokerError(broker);
+  let allowPlaintext = false;
+  try { allowPlaintext = env.MB_ALLOW_PLAINTEXT_WS === '1'; } catch { allowPlaintext = false; }
+  const err = brokerError(broker, allowPlaintext);
   if (err) throw new Error(err);
   return broker;
 }

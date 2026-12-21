@@ -1107,7 +1107,7 @@ function serve() {
   try { queue = openQueue(process.env, keysDir); }
   catch (e) { console.error('警告：离线队列不可用（' + require('./broker').brokerErrLabel(e) + '）'); }
   const readEnabled = readReceiptsEnabled(process.env);
-  const dedup = new Dedup(1000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
+  const dedup = new Dedup(50000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
     { file: process.env.MB_DEDUP_FILE ||
       path.join(path.dirname(keysDir), 'dedup.json') });
   // Batch E2: duplicate re-ACK/read rate limit + group digest
