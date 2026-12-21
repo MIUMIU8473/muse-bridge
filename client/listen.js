@@ -93,6 +93,9 @@ const dedup=new Dedup(50000,!envBool(process.env,'MB_DEDUP',true)?{}:
 // Batch E2 mirror of daemon: duplicate rate limit + group digest
 // gate + inbound failure-log throttle (client/reack.js).
 const dupGate=new DuplicateGate();
+// S5 mirror of daemon: inbound token buckets before verify/decrypt.
+const inboundLimit=require('./inbound-limit');
+const inboundLimiter=new inboundLimit.InboundLimiter(inboundLimit.configFromEnv(process.env));
 const failLog=new FailureLogThrottle();
 const fail=(site,what,e)=>{const label=require('./broker').brokerErrLabel(e);
   failLog.report(site+'|'+what+'|'+label,what+'（'+label+'）')};
@@ -181,6 +184,11 @@ client.on('message',(t,m)=>{
   // consume the id or be ACKed, so a valid retry is still delivered.
   // Group mode accepts any approved member, pairwise only MB_PEER
   // (groupwire additionally checks the approved-member list).
+  // S5: rate limit before validation/verify/decrypt; only
+  // approved names key a per-sender bucket (group: approved
+  // members, pairwise: peers). Over-limit: silent drop.
+  const _approved=group?(groupwire.approvedMembers(group)||[]):peers;
+  if(!inboundLimiter.allow(d&&_approved.includes(d.from)?d.from:null))return;
   const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
   if(bad){failLog.report('listen-envelope|'+bad,'丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed

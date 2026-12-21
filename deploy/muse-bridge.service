@@ -2,6 +2,18 @@
 # Install: deploy/install-systemd.sh (see deploy/README.md).
 # The supervisor inside daemon.js does the restart backoff/degraded
 # slow-retry; systemd only restarts the supervisor itself if it dies.
+#
+# S2 hardening: this is a *user* unit, so the daemon already runs
+# as the unprivileged owner (never root) with direct access to
+# that owner's keys/inbox/state. User=/DynamicUser= are therefore
+# deliberately absent: DynamicUser would run under a different
+# uid and could not read the owner's 0600 env/keys or write the
+# 0700 state/inbox without re-owning them to a system account,
+# which breaks the owner-only permission model. The sandbox
+# below is the equivalent least-privilege boundary for a user
+# unit. MemoryDenyWriteExecute is also deliberately absent:
+# Node's V8 JIT requires W+X memory and the daemon would not
+# start with it.
 [Unit]
 Description=muse-bridge daemon (keep-online guardian)
 After=network-online.target
@@ -24,6 +36,26 @@ StartLimitIntervalSec=300
 StartLimitBurst=10
 StandardOutput=append:__MB_STATE_DIR__/daemon.log
 StandardError=append:__MB_STATE_DIR__/daemon.log
+# S2 sandbox: no privilege gain, owner-only file creation,
+# private /tmp, system dirs and the code tree read-only. Only
+# the state dir (and the env-configured keys/inbox under the
+# owner's home, which ProtectSystem=full leaves writable) may
+# be written; the IPC socket stays 0600 (daemon.js chmod).
+NoNewPrivileges=true
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHostname=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=%h/workspace/muse-bridge-repo
+ReadWritePaths=__MB_STATE_DIR__
 
 [Install]
 WantedBy=default.target
