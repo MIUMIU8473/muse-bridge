@@ -21,7 +21,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# EnvironmentFile holds MB_* (topic secret, keys dir, peers, room).
+# EnvironmentFile holds MB_* only (topic secret, keys dir, peers,
+# room) -- never HTTPS_PROXY: the daemon cold-reads the live proxy
+# from proxy.env (MB_PROXY_ENV, default ~/.muse-bridge/proxy.env)
+# and a static copy here would only go stale (doctor warns on it).
 # Keep it 0600; never commit a filled copy.
 EnvironmentFile=__MB_ENV_FILE__
 # Adjust the repo path if not ~/workspace/muse-bridge-repo.

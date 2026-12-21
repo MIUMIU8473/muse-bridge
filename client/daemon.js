@@ -56,15 +56,19 @@
 //                                    is running (MB_DAEMON=0 disables).
 // Env: same MB_* as send.js/listen.js, plus MB_DAEMON_SOCKET
 // (default <state-dir>/daemon.sock, state dir = dirname(keys dir)).
-// Proxy recovery: the MQTT client is built from HTTPS_PROXY at
-// boot; if the broker stays disconnected >= 60s or 5 consecutive
-// reconnect attempts fail, the daemon re-reads the proxy env file
-// (MB_PROXY_ENV, default ~/.muse-bridge/proxy.env; only
-// HTTPS_PROXY/https_proxy/NODE_USE_ENV_PROXY are parsed) and, when
-// the hash changed, rebuilds the client on the new proxy (single-
-// flight, at most one rebuild per 5 minutes; values never logged).
-// Refreshing that file with the live proxy is the deployment
-// guardian hook's job, not the daemon's.
+// Proxy recovery: at cold start the daemon reads the proxy env
+// file FIRST (MB_PROXY_ENV, default ~/.muse-bridge/proxy.env;
+// only HTTPS_PROXY/https_proxy/NODE_USE_ENV_PROXY are parsed). A
+// file carrying a proxy key (empty value = explicit clear) wins
+// over a static HTTPS_PROXY in the env/unit EnvironmentFile; only
+// a missing file or one with no proxy key falls back to the env.
+// Startup logs source (proxy.env/env/none) + hash prefix only and
+// health/status carry proxySource; values are never logged. If
+// the broker stays disconnected >= 60s or 5 consecutive reconnect
+// attempts fail, the daemon re-reads the file and, when the hash
+// changed, rebuilds the client on the new proxy (single-flight,
+// at most one rebuild per 5 minutes). Refreshing that file with
+// the live proxy is the deployment guardian hook's job.
 // Multi-peer pairwise: MB_PEERS=alice,bob allowlists inbound peers
 // (verified by sender; ACK/read encrypted back to the sender);
 // MB_PEER is the default send target, IPC send accepts {to}.
@@ -1283,14 +1287,26 @@ function serve() {
   // Broker reconnect is daemon-owned (reconnectPeriod 0): independent
   // 1/2/5/10/20/30s ±20% jitter ladder, never counted as crash-loop.
   const brokerCfg = keepalive.brokerConfigFromEnv(process.env);
-  // Proxy state at boot comes from the process env (systemd
-  // EnvironmentFile); only its hash + the proxy file's mtime (stat
-  // only, content not read at boot) are recorded for doctor.
+  // Cold start: proxy.env first (authoritative when it carries a
+  // proxy key, empty = clear), env static proxy only as fallback
+  // for a missing/keyless file. Source + hash are recorded for
+  // doctor and logged; the value never is. An unreadable file
+  // (non-ENOENT) falls back to env and is named by code only, so
+  // a broken proxy.env cannot stop the daemon booting.
   const proxyRefresh = require('./proxy-refresh');
   const proxyEnvFile = proxyRefresh.proxyEnvPath(process.env);
-  let currentProxyState = proxyRefresh.proxyStateFromEnv(process.env);
-  let proxyMeta = { hash: proxyRefresh.proxyHash(currentProxyState),
-    mtimeMs: proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile) };
+  const coldProxy = proxyRefresh.resolveColdStartProxy(process.env,
+    { filePath: proxyEnvFile });
+  let currentProxyState = coldProxy.state;
+  let proxyMeta = { hash: coldProxy.hash,
+    mtimeMs: coldProxy.mtimeMs, source: coldProxy.source };
+  if (coldProxy.source === 'proxy.env')
+    proxyRefresh.applyProxyStateToEnv(process.env, currentProxyState);
+  console.error(new Date().toISOString() + ' [daemon] ' +
+    proxyRefresh.proxySourceLogLine(coldProxy) +
+    (coldProxy.readErrorCode
+      ? '（proxy.env 读取失败 ' + coldProxy.readErrorCode +
+        '，已回退 env）' : ''));
   const proxyGate = new proxyRefresh.ProxyRefreshGate();
   const brokerUrl = require('./broker').resolveBrokerOrExit(process.env);
   // One construction path for cold start and proxy-refresh rebuild:
@@ -1314,13 +1330,15 @@ function serve() {
     return opts;
   }
   client = mqtt.connect(brokerUrl, buildClientOpts(currentProxyState));
-  // IPC health/status carry the proxy hash+mtime (never the value)
-  // for doctor's stale-proxy check; presence keeps the raw health
-  // snapshot, so the hash never goes on the wire.
+  // IPC health/status carry the proxy source+hash+mtime (never the
+  // value) for doctor's source/stale-proxy checks; presence keeps
+  // the raw health snapshot, so neither goes on the wire.
   const healthSnapshot = () => ({ ...health.snapshot(),
-    proxyHash: proxyMeta.hash, proxyMtimeMs: proxyMeta.mtimeMs });
+    proxyHash: proxyMeta.hash, proxyMtimeMs: proxyMeta.mtimeMs,
+    proxySource: proxyMeta.source });
   const proxyStatus = () => ({ hash: proxyMeta.hash,
-    mtimeMs: proxyMeta.mtimeMs, present: !!currentProxyState.proxy,
+    mtimeMs: proxyMeta.mtimeMs, source: proxyMeta.source,
+    present: !!currentProxyState.proxy,
     lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
       : new Date(proxyGate.lastRebuildAtMs).toISOString() });
   const groupReadIds = new Set();
@@ -1469,17 +1487,12 @@ function serve() {
       return false;
     }
     currentProxyState = candidate.state;
-    proxyMeta = { hash: candidate.hash, mtimeMs: candidate.mtimeMs };
+    proxyMeta = { hash: candidate.hash, mtimeMs: candidate.mtimeMs,
+      source: 'proxy.env' };
     // Keep the process env consistent with the effective proxy
-    // (values are never logged). https_proxy is folded into
+    // (values are never logged); https_proxy folds into
     // HTTPS_PROXY so no stale lowercase copy shadows it.
-    if (candidate.state.proxy)
-      process.env.HTTPS_PROXY = candidate.state.proxy;
-    else delete process.env.HTTPS_PROXY;
-    delete process.env.https_proxy;
-    if (candidate.state.nodeUseEnvProxy)
-      process.env.NODE_USE_ENV_PROXY = candidate.state.nodeUseEnvProxy;
-    else delete process.env.NODE_USE_ENV_PROXY;
+    proxyRefresh.applyProxyStateToEnv(process.env, candidate.state);
     presenceLedger.clear(); // broker-side subs died with old client
     subscribeAttempts = 0;
     console.error(new Date().toISOString() +
@@ -1507,6 +1520,15 @@ function serve() {
         '代理刷新读取失败（' +
         require('./broker').brokerErrLabel(e) +
         '），未变化，继续原重连阶梯 (proxy unchanged)');
+      return false;
+    }
+    // Same authority rule as cold start: a file with no proxy key
+    // is not an instruction to clear an env-fallback proxy. Only
+    // an explicit key (empty value included) rebuilds/clears.
+    if (!proxyRefresh.hasProxyKey(candidate.parsed)) {
+      proxyRefreshLog('keyless|' + health.disconnectedSince,
+        'proxy.env 无代理键，不覆盖 env 回退代理，继续原重连阶梯 ' +
+        '(proxy unchanged)');
       return false;
     }
     if (candidate.hash === lastFailedProxyHash) {

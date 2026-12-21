@@ -582,4 +582,56 @@ check('proxy stale vs broker unreachable classification, value never echoed', ()
     r.out);
 });
 
+check('doctor: static proxy residue + daemon source核对, no value echoed', () => {
+  const f = fixture();
+  const pr = require('./proxy-refresh');
+  const proxyFile = path.join(f.dir, 'proxy.env');
+  fs.writeFileSync(proxyFile,
+    'HTTPS_PROXY=http://127.0.0.1:2222\nNODE_USE_ENV_PROXY=1\n',
+    { mode: 0o600 });
+  const freshHash = pr.readProxyEnvFile(proxyFile).hash;
+  const { spawn } = require('child_process');
+  const runWithDaemon = (source) => {
+    const sock = path.join(f.dir, 'fake-src-' + source + '.sock');
+    const srv = path.join(f.dir, 'fake-daemon.js');
+    fs.writeFileSync(srv, "const net=require('net');" +
+      'net.createServer((c)=>{c.on("data",()=>c.end(' +
+      'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+    const reply = JSON.stringify({ ok: true, connected: true,
+      queueRemaining: 0, group: null,
+      health: { brokerConnected: true, subscribed: true,
+        disconnectCount: 0, proxyHash: freshHash,
+        proxySource: source },
+      proxy: { hash: freshHash, mtimeMs: 123, source },
+      supervisor: null, presence: null });
+    const child = spawn(process.execPath, [srv],
+      { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+        stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(sock) && Date.now() < deadline)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      // env still carries the stale static copy (unit residue)
+      return run({ ...base(f), MB_DAEMON_SOCKET: sock,
+        MB_PROXY_ENV: proxyFile,
+        HTTPS_PROXY: 'http://127.0.0.1:1111',
+        NODE_USE_ENV_PROXY: '1' });
+    } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+  };
+  // daemon took proxy.env, env residue remains: warn to delete it
+  let r = runWithDaemon('proxy.env');
+  assert.strictEqual(r.status, 0, r.out); // warn, never FAIL
+  assert.match(r.out, /warn 静态代理残留/, r.out);
+  assert.match(r.out, /ok\s+代理来源 proxySource=proxy\.env/, r.out);
+  assert.ok(!r.out.includes('127.0.0.1:1111') &&
+    !r.out.includes('127.0.0.1:2222'), r.out);
+  // daemon booted from env although proxy.env has a key (hash
+  // coincidentally equal): source mismatch is still named
+  r = runWithDaemon('env');
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn 静态代理残留/, r.out);
+  assert.match(r.out, /warn 代理来源不一致.*daemon 来源=env/, r.out);
+  assert.ok(!r.out.includes('127.0.0.1'), r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);

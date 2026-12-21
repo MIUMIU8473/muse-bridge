@@ -8,6 +8,11 @@ let fail=0,warns=0;
 // proxy stale / broker unreachable), filled in as checks run.
 let unitMissing=false;
 let unitUnknown=false;
+// Cold-start proxy source check inputs, filled in the env section
+// and reused against the daemon status below: the parsed proxy.env
+// candidate (null when missing/unreadable) and whether it carries
+// a proxy key. Values are only hashed/compared, never printed.
+let proxyFileCand=null,proxyFileHasKey=false,proxyFileErr=null;
 const ok=(n,cond,hint)=>{console.log((cond?'ok   ':'FAIL ')+n+(cond?'':'  -> '+hint));if(!cond)fail++};
 // warn = does not block self-service onboarding (guardian unset,
 // daemon not started yet); FAIL = hard misconfiguration, exit 1.
@@ -181,10 +186,31 @@ if(peer===self)
       }catch(e){/* missing proxy file: daemon comparison reports it */}
     }
   }
-  const proxy=process.env.HTTPS_PROXY||process.env.https_proxy;
-  if(proxy&&!process.env.NODE_USE_ENV_PROXY)
-    warn('代理变量不齐','HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设；systemd unit 的 EnvironmentFile 要带齐代理变量（HTTPS_PROXY 等），VM/代理轮换后刷新');
-  else if(proxy)ok('代理变量已设',true);
+  // Cold-start口径: proxy.env (MB_PROXY_ENV, default
+  // ~/.muse-bridge/proxy.env) is authoritative when it carries a
+  // proxy key; a static HTTPS_PROXY left in the env / unit
+  // EnvironmentFile is residue -- the daemon ignores it at cold
+  // start, and the stale copy misleads every other reader. Warn
+  // by name only, never echo a value. Env static proxy remains
+  // the fallback only when proxy.env is missing/keyless.
+  {
+    const pr=require('./proxy-refresh');
+    try{proxyFileCand=pr.readProxyEnvFile(pr.proxyEnvPath(process.env));
+      proxyFileHasKey=pr.hasProxyKey(proxyFileCand.parsed)}
+    catch(e){if(e&&e.code!=='ENOENT')proxyFileErr=e}
+  }
+  const proxy=(process.env.HTTPS_PROXY||'').trim()||
+    (process.env.https_proxy||'').trim();
+  if(proxyFileHasKey&&proxy)
+    warn('静态代理残留','proxy.env 已是 daemon 冷启动的权威代理来源，但 env/unit EnvironmentFile 仍残留静态 HTTPS_PROXY（只点名不打值）；删除静态代理，unit 的 EnvironmentFile 只带 MB_*，活代理只走 proxy.env');
+  else if(proxyFileHasKey)ok('代理来源 proxy.env（env 无静态残留）',true);
+  else if(proxyFileErr)
+    warn('proxy.env 读取失败','读取 proxy.env 失败（'+
+      require('./broker').brokerErrLabel(proxyFileErr)+
+      '），daemon 冷启动将回退 env 代理；检查 MB_PROXY_ENV 路径/权限（只报错误类不打值）');
+  if(!proxyFileHasKey&&proxy&&!process.env.NODE_USE_ENV_PROXY)
+    warn('代理变量不齐','HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设；env 静态代理仅作 proxy.env 缺失/无代理键时的回退，活代理应写入 proxy.env（guardian 钩子刷新），不要只靠 unit EnvironmentFile 静态值');
+  else if(!proxyFileHasKey&&proxy)ok('代理变量已设（env 回退）',true);
   // inbox must exist and be writable, else messages vanish
   {
     const {inboxFromEnv}=require('./paths');
@@ -478,10 +504,14 @@ try{
           (r.health.degradedReason===null||r.health.degradedReason===undefined||
            typeof r.health.degradedReason==='string')&&
           (r.health.disconnectCount===undefined||safeCount(r.health.disconnectCount))&&
+          (r.health.proxySource===undefined||r.health.proxySource===null||
+           typeof r.health.proxySource==='string')&&
           (r.health.updatedAt===undefined||typeof r.health.updatedAt==='string')))&&
         (r.proxy===null||r.proxy===undefined||(isObj(r.proxy)&&
           (r.proxy.hash===null||r.proxy.hash===undefined||
            typeof r.proxy.hash==='string')&&
+          (r.proxy.source===null||r.proxy.source===undefined||
+           typeof r.proxy.source==='string')&&
           (r.proxy.mtimeMs===null||r.proxy.mtimeMs===undefined||
            Number.isFinite(r.proxy.mtimeMs))))&&
         (r.supervisor===null||r.supervisor===undefined||(isObj(r.supervisor)&&
@@ -496,34 +526,47 @@ try{
       warn('daemon 状态异常','socket 有响应但 status 形状不识别（字段类型不对），不按在跑/未跑判断；查 daemon 版本与日志，响应原文不回显');
     else if(r.ok){
       ok('daemon 在跑（connected='+r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
-      // Proxy stale: hash the proxy env file (MB_PROXY_ENV or
-      // ~/.muse-bridge/proxy.env) and compare with the hash the
-      // daemon recorded at boot / last rebuild. Only the mismatch
-      // is reported — neither the value nor the hash is printed.
-      // Skipped entirely for an old daemon that reports no hash
-      // (the file is not even read then). mtime alone never warns:
-      // an atomic refresh rewriting the same value is not stale.
-      let proxyStale=false,proxyChecked=false;
+      // Proxy source + stale: compare the proxy.env candidate
+      // (read once in the env section) with the source/hash the
+      // daemon recorded at cold start / last rebuild. Only the
+      // source name and the mismatch are reported — neither the
+      // value nor the hash is printed. A keyless/missing file is
+      // NOT stale against an env/none daemon (cold-start fallback
+      //口径); a file WITH a proxy key whose hash differs is. An
+      // old daemon reporting no source/hash skips the source
+      // verdict. mtime alone never warns.
+      let proxyStale=false;
       const daemonProxyHash=(r.proxy&&typeof r.proxy.hash==='string')
         ?r.proxy.hash
         :(r.health&&typeof r.health.proxyHash==='string'
           ?r.health.proxyHash:null);
-      if(daemonProxyHash){
-        try{
-          const pr=require('./proxy-refresh');
-          const cand=pr.readProxyEnvFile(pr.proxyEnvPath(process.env));
-          proxyChecked=true;
-          proxyStale=cand.hash!==daemonProxyHash;
-        }catch(e){
-          if(!e||e.code!=='ENOENT')
-            warn('代理过期无法核对','读取 proxy.env 失败（'+
-              require('./broker').brokerErrLabel(e)+
-              '），只报不一致不打值；检查 MB_PROXY_ENV 路径/权限');
-        }
-      }
+      const daemonSource=(r.proxy&&typeof r.proxy.source==='string')
+        ?r.proxy.source
+        :(r.health&&typeof r.health.proxySource==='string'
+          ?r.health.proxySource:null);
+      const knownSource=['proxy.env','env','none'].includes(daemonSource)
+        ?daemonSource:null;
+      if(daemonProxyHash&&proxyFileHasKey&&proxyFileCand)
+        proxyStale=proxyFileCand.hash!==daemonProxyHash;
       if(proxyStale)
-        warn('代理过期','proxy.env 与 daemon 记录不一致（只报不一致，不打值）；daemon 断连满 60s 或连续重连失败 5 次会自动重读重建，或重启 daemon 立即生效');
-      else if(proxyChecked)ok('代理与 daemon 记录一致',true);
+        warn('代理过期','proxy.env 与 daemon 记录不一致'+
+          (knownSource?'（daemon 来源='+knownSource+'）':'')+
+          '（只报不一致，不打值）；daemon 断连满 60s 或连续重连失败 5 次会自动重读重建，或重启 daemon 冷启动立即生效');
+      else if(daemonProxyHash&&proxyFileHasKey)
+        ok('代理与 daemon 记录一致',true);
+      // Source核对: strong mismatches only. proxy.env has a key
+      // but the daemon did not take it (started before the file /
+      // different MB_PROXY_ENV), or the daemon took proxy.env but
+      // the file is now missing/keyless (next cold start falls
+      // back). env-vs-none is not judged: doctor's shell env need
+      // not match the unit env the daemon booted with.
+      if(knownSource&&proxyFileHasKey&&knownSource!=='proxy.env'&&!proxyStale)
+        warn('代理来源不一致','proxy.env 含代理键但 daemon 来源='+knownSource+
+          '（hash 恰一致也应以 proxy.env 为准）；重启 daemon 冷启动重读，或核对 daemon 与 doctor 的 MB_PROXY_ENV 是否同一路径');
+      else if(knownSource==='proxy.env'&&!proxyFileHasKey&&!proxyFileErr)
+        warn('代理来源不一致','daemon 来源=proxy.env 但当前 proxy.env 缺失或无代理键，下次冷启动将回退 env/none；确认 guardian 钩子仍在刷新 proxy.env，或有意直连时忽略');
+      else if(knownSource)
+        ok('代理来源 proxySource='+knownSource,true);
       // G58: daemon up but not broker-connected is warn, not
       // fake-green ok; exit口径 unchanged (warn never FAILs).
       // Three-way classification: 代理过期 / unit 缺失 /

@@ -6,7 +6,8 @@ const {
   PROXY_DISCONNECT_THRESHOLD_MS, PROXY_FAILED_ATTEMPTS_THRESHOLD,
   PROXY_REBUILD_MIN_INTERVAL_MS, parseProxyEnv, proxyStateFromEnv,
   proxyHash, proxyEnvPath, readProxyEnvFile, statProxyEnvMtimeMs,
-  ProxyRefreshGate, classifyDisconnect,
+  hasProxyKey, resolveColdStartProxy, proxySourceLogLine,
+  applyProxyStateToEnv, ProxyRefreshGate, classifyDisconnect,
 } = require('./proxy-refresh');
 
 let n = 0;
@@ -184,6 +185,113 @@ check('readProxyEnvFile: whole-file parse + mtime; missing throws', () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Cold start (保活批 + 桃桃验收1/2/3/6对齐定版): proxy.env with a
+// proxy key (empty included) is authoritative and clears on empty;
+// missing/keyless falls back to env; neither = direct connect with
+// proxySource=none logged explicitly (NOT a startup error --
+// 桃桃修正对齐定版, supersedes her earlier 报错 wording).
+const coldFixture = (content) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-cold-test-'));
+  const file = path.join(dir, 'proxy.env');
+  if (content !== null)
+    fs.writeFileSync(file, content, { mode: 0o600 });
+  return { dir, file };
+};
+
+check('cold start: proxy.env wins over stale env static proxy', () => {
+  const f = coldFixture('HTTPS_PROXY=' + FRESH + '\nNODE_USE_ENV_PROXY=1\n');
+  try {
+    const r = resolveColdStartProxy(
+      { HTTPS_PROXY: STALE, NODE_USE_ENV_PROXY: '1' },
+      { filePath: f.file });
+    assert.strictEqual(r.source, 'proxy.env');
+    assert.deepStrictEqual(r.state,
+      { proxy: FRESH, nodeUseEnvProxy: '1' });
+    assert.strictEqual(r.hash, hashOf(FRESH)); // hash对上 file
+    assert.strictEqual(r.hash, readProxyEnvFile(f.file).hash);
+    assert.strictEqual(r.readErrorCode, null);
+    // MB_PROXY_ENV is honoured when no explicit filePath is given
+    const r2 = resolveColdStartProxy(
+      { HTTPS_PROXY: STALE, MB_PROXY_ENV: f.file });
+    assert.strictEqual(r2.source, 'proxy.env');
+    assert.strictEqual(r2.state.proxy, FRESH);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+check('cold start: missing/empty/keyless/damaged file falls back to env', () => {
+  const env = { HTTPS_PROXY: STALE, NODE_USE_ENV_PROXY: '1' };
+  for (const content of [null, '', 'MB_TOPIC=x\nNODE_USE_ENV_PROXY=1\n',
+      'garbage without equals\n# only comments\n']) {
+    const f = coldFixture(content);
+    try {
+      const r = resolveColdStartProxy(env, { filePath: f.file });
+      assert.strictEqual(r.source, 'env', JSON.stringify(content));
+      assert.strictEqual(r.state.proxy, STALE);
+      assert.strictEqual(r.fileHasProxyKey, false);
+      assert.strictEqual(r.readErrorCode, null);
+    } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+  }
+  // Damaged = unreadable (a directory): fall back, code named for
+  // the startup warn, never throws (daemon must not crash on it).
+  const f = coldFixture(null);
+  try {
+    const r = resolveColdStartProxy(env, { filePath: f.dir });
+    assert.strictEqual(r.source, 'env');
+    assert.strictEqual(r.state.proxy, STALE);
+    assert.ok(r.readErrorCode, 'read error code for warn log');
+    assert.ok(!String(r.readErrorCode).includes('127.0.0.1'));
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+  assert.strictEqual(hasProxyKey({ HTTPS_PROXY: '' }), true);
+  assert.strictEqual(hasProxyKey({ NODE_USE_ENV_PROXY: '1' }), false);
+  assert.strictEqual(hasProxyKey(null), false);
+});
+
+check('cold start: empty proxy.env value clears proxy, no env fallback', () => {
+  const f = coldFixture('HTTPS_PROXY=\n');
+  try {
+    const r = resolveColdStartProxy(
+      { HTTPS_PROXY: STALE, https_proxy: STALE,
+        NODE_USE_ENV_PROXY: '1' }, { filePath: f.file });
+    assert.strictEqual(r.source, 'proxy.env');
+    assert.deepStrictEqual(r.state,
+      { proxy: null, nodeUseEnvProxy: null });
+    const env = { HTTPS_PROXY: STALE, https_proxy: STALE,
+      NODE_USE_ENV_PROXY: '1' };
+    applyProxyStateToEnv(env, r.state);
+    assert.deepStrictEqual(env, {});
+    assert.match(proxySourceLogLine(r), /空值清代理，直连/);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+check('cold start: no proxy anywhere is source none, direct, explicit', () => {
+  const f = coldFixture(null);
+  try {
+    const r = resolveColdStartProxy({}, { filePath: f.file });
+    assert.strictEqual(r.source, 'none');
+    assert.strictEqual(r.state.proxy, null);
+    // Explicit in the log, not silent and not an error (定版).
+    assert.match(proxySourceLogLine(r),
+      /proxySource=none .*（无代理，直连 broker）/);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+check('cold start log line: source + hash only, no value leak', () => {
+  const f = coldFixture('HTTPS_PROXY=' + FRESH + '\nNODE_USE_ENV_PROXY=1\n');
+  try {
+    const r = resolveColdStartProxy({ HTTPS_PROXY: STALE },
+      { filePath: f.file });
+    const line = proxySourceLogLine(r);
+    assert.match(line, /proxySource=proxy\.env/);
+    assert.ok(line.includes('proxyHash=' + r.hash.slice(0, 12)), line);
+    assert.ok(!line.includes(FRESH) && !line.includes(STALE) &&
+      !line.includes('127.0.0.1'), line);
+    const envLine = proxySourceLogLine(resolveColdStartProxy(
+      { HTTPS_PROXY: STALE }, { filePath: path.join(f.dir, 'nope') }));
+    assert.match(envLine, /proxySource=env/);
+    assert.ok(!envLine.includes('127.0.0.1'), envLine);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 check('doctor classification: unit / proxy-stale / broker-unreachable', () => {

@@ -1,10 +1,19 @@
 'use strict';
 // Proxy refresh after reconnect threshold (proxy recovery batch).
 //
-// The daemon builds its MQTT client once at boot from HTTPS_PROXY;
-// a rotated proxy therefore never takes effect without a restart.
-// Pure logic lives here so the decision surface is unit-testable
-// with fake values only: parse the proxy env file (only the three
+// Cold start (保活批): the daemon reads the proxy env file FIRST
+// (MB_PROXY_ENV, default ~/.muse-bridge/proxy.env). If the file
+// carries a proxy key (HTTPS_PROXY/https_proxy, empty value
+// included) it is authoritative and wins over a static HTTPS_PROXY
+// copied into the process env / unit EnvironmentFile -- proxy
+// tokens rotate per session, so the static copy is exactly the
+// stale one. An explicitly empty value clears the proxy (direct
+// connect, no env fallback). Only a missing file or a file with
+// no proxy key falls back to the env, and no proxy anywhere is
+// source 'none'. Past the reconnect threshold the same authority
+// rule applies to re-reads (a keyless file never clears an env
+// fallback). Pure logic lives here so the decision surface is
+// unit-testable with fake values only: parse the proxy env file (only the three
 // proxy keys, nothing else is read into state), hash the effective
 // proxy state (values themselves are never logged or returned in
 // status), and decide whether a disconnect has lasted long enough
@@ -116,8 +125,87 @@ function readProxyEnvFile(filePath, fsImpl = fs) {
   }
 }
 
-// Startup record for doctor: stat only, content is not read at
-// boot (the daemon's effective proxy comes from its own env).
+// A proxy key present in the parsed file -- even with an empty
+// value -- makes the file authoritative. NODE_USE_ENV_PROXY alone
+// is not a proxy key: a file carrying only it (or unrelated keys)
+// counts as "no proxy key" and the env fallback applies whole.
+function hasProxyKey(parsed) {
+  return !!parsed && typeof parsed === 'object' &&
+    (Object.prototype.hasOwnProperty.call(parsed, 'HTTPS_PROXY') ||
+     Object.prototype.hasOwnProperty.call(parsed, 'https_proxy'));
+}
+
+// Cold-start resolution: proxy.env first, env only as fallback.
+// Returns { state, source: 'proxy.env'|'env'|'none', hash,
+// mtimeMs, fileHasProxyKey, readErrorCode }. readErrorCode is set
+// only for a non-ENOENT read failure (unreadable/oversized file):
+// resolution still falls back to env so a broken proxy.env cannot
+// stop the daemon booting, and the caller logs the code only.
+// Values are in state for client construction; source/hash are
+// the only parts that may be logged or put in health/status.
+function resolveColdStartProxy(env = process.env, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const filePath = typeof o.filePath === 'string' && o.filePath
+    ? o.filePath : proxyEnvPath(env, o.home);
+  let file = null, readErrorCode = null;
+  try { file = readProxyEnvFile(filePath, o.fsImpl || fs); }
+  catch (e) {
+    if (!e || e.code !== 'ENOENT')
+      readErrorCode = e && typeof e.code === 'string' ? e.code
+        : 'UNKNOWN';
+  }
+  if (file && hasProxyKey(file.parsed)) {
+    return { state: file.state, source: 'proxy.env',
+      hash: file.hash, mtimeMs: file.mtimeMs,
+      fileHasProxyKey: true, readErrorCode: null };
+  }
+  const state = proxyStateFromEnv(env);
+  return { state, source: state.proxy ? 'env' : 'none',
+    hash: proxyHash(state),
+    mtimeMs: file ? file.mtimeMs : null,
+    fileHasProxyKey: false, readErrorCode };
+}
+
+// Startup log line: source + hash prefix only, never the value.
+// The full hash already rides health/status for doctor's compare;
+// the log keeps a 12-hex prefix so a low-entropy proxy value is
+// not offline-guessable from a copied log.
+function proxySourceLogLine(resolved) {
+  const r = resolved && typeof resolved === 'object' ? resolved : {};
+  const source = ['proxy.env', 'env', 'none'].includes(r.source)
+    ? r.source : 'none';
+  const hash = typeof r.hash === 'string' && /^[0-9a-f]{64}$/.test(r.hash)
+    ? r.hash.slice(0, 12) : 'unknown';
+  // Direct connect is never silent: no proxy anywhere (none) and
+  // an explicitly cleared proxy (proxy.env empty value) both say
+  // so in the startup line. Per the aligned定版 (桃桃修正对齐)
+  // 'none' is a loud log line, not a startup error: direct-connect
+  // deployments are legitimate.
+  const present = !!(r.state && typeof r.state === 'object' &&
+    typeof r.state.proxy === 'string' && r.state.proxy);
+  const note = source === 'none' ? '（无代理，直连 broker）'
+    : source === 'proxy.env' && !present
+      ? '（proxy.env 空值清代理，直连 broker）' : '';
+  return '代理来源 proxySource=' + source + ' proxyHash=' + hash + note;
+}
+
+// Fold the effective state back into an env object (daemon process
+// env after cold start / rebuild) so no stale static copy shadows
+// it in-process. https_proxy folds into HTTPS_PROXY; an empty
+// state deletes both proxy keys (explicit clear stays cleared).
+function applyProxyStateToEnv(env, state) {
+  if (!env || typeof env !== 'object') return;
+  const s = state && typeof state === 'object' ? state : {};
+  if (typeof s.proxy === 'string' && s.proxy)
+    env.HTTPS_PROXY = s.proxy;
+  else delete env.HTTPS_PROXY;
+  delete env.https_proxy;
+  if (typeof s.nodeUseEnvProxy === 'string' && s.nodeUseEnvProxy)
+    env.NODE_USE_ENV_PROXY = s.nodeUseEnvProxy;
+  else delete env.NODE_USE_ENV_PROXY;
+}
+
+// Stat-only mtime for callers that do not read content.
 function statProxyEnvMtimeMs(filePath, fsImpl = fs) {
   try {
     const st = fsImpl.statSync(filePath);
@@ -205,6 +293,7 @@ module.exports = {
   PROXY_DISCONNECT_THRESHOLD_MS, PROXY_FAILED_ATTEMPTS_THRESHOLD,
   PROXY_REBUILD_MIN_INTERVAL_MS, PROXY_ENV_MAX_BYTES, PROXY_KEYS,
   parseProxyEnv, proxyStateFromEnv, proxyHash, proxyEnvPath,
-  readProxyEnvFile, statProxyEnvMtimeMs, ProxyRefreshGate,
-  classifyDisconnect,
+  readProxyEnvFile, statProxyEnvMtimeMs, hasProxyKey,
+  resolveColdStartProxy, proxySourceLogLine, applyProxyStateToEnv,
+  ProxyRefreshGate, classifyDisconnect,
 };

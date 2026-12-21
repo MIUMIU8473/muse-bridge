@@ -65,18 +65,25 @@ chat-hook keepalive does not close keep-online, because a host
 that clears both processes leaves nothing to restart them until
 the next external wake-up.
 
-## System unit + proxy env note (measured 2026-12-18)
+## System unit + proxy env note (measured 2026-12-18, cold-start口径 2026-12-22)
 
 Where the user bus is unavailable, a systemd **system** unit is an
 equivalent guardian (all three current ends run one or the user
-unit; double-kill recovery ~6.1–6.6 s). If the broker WSS connection
-must go through a proxy, the unit's `EnvironmentFile` (mode 0600)
-must carry the current proxy variables — systemd does not inherit
-the interactive shell's environment. After a VM/host replacement or
-proxy rotation, refresh that env file and restart the unit, or the
-daemon will be revived but unable to reach the broker. Keep any
-chat-hook keepalive only as a fallback that re-checks the unit, not
-as the guardian itself.
+unit; double-kill recovery ~6.1–6.6 s). The unit's
+`EnvironmentFile` (mode 0600) carries **only `MB_*` variables —
+never `HTTPS_PROXY`**. Proxy tokens rotate per session, so a
+static copy in the env file is exactly the stale one: the live
+proxy lives in `proxy.env` (`MB_PROXY_ENV`, default
+`~/.muse-bridge/proxy.env`, mode 0600), refreshed atomically by
+the guardian hook (`deploy/proxy-env-refresh.sh`). The daemon
+reads `proxy.env` **first at cold start** — a file carrying a
+proxy key (an empty value explicitly clears the proxy) wins over
+any static env value, and only a missing/keyless file falls back
+to the env. Startup logs `proxySource=proxy.env|env|none` + hash
+prefix (never the value); `doctor` warns on static-proxy residue
+left in the env/unit file. Delete any `HTTPS_PROXY`/`https_proxy`
+lines from existing env files. Keep any chat-hook keepalive only
+as a fallback that re-checks the unit, not as the guardian itself.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
@@ -87,7 +94,8 @@ only on supervisor/chat-hook fallback until the unit is reinstalled.
 One end lost the unit twice in about an hour (reconnected
 00:48:38 and again 01:00:44 AEDT after reinstall). Treat "unit
 missing after host replacement" as expected, not as a fault:
-refresh the proxy variables in the env file, rewrite the unit,
+refresh `proxy.env` (guardian hook / `deploy/proxy-env-refresh.sh`;
+never a static `HTTPS_PROXY` in the env file), rewrite the unit,
 `daemon-reload`, `enable`, then switch guardians.
 
 Switch order matters: if the chat-hook keepalive is still armed, it
