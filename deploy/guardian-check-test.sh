@@ -10,7 +10,7 @@ printf '#!/bin/sh\nexit 3\n' > "$TMP/systemctl-bad"
 chmod +x "$TMP/systemctl-ok" "$TMP/systemctl-bad"
 pass=0; fail=0
 run() { # name unit systemctl ping want_exit want_verdict
-  out="$(MB_UNIT_FILE="$2" MB_SYSTEMCTL="$3" MB_DAEMON_PING="$4" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+  out="$(MB_UNIT_FILE="$2" MB_SYSTEMCTL="$3" MB_DAEMON_PING="$4" MB_DAEMON_STATUS_CMD="${STATUS_CMD:-false}" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
   if [ "$code" = "$5" ] && printf '%s' "$out" | grep -q "verdict=$6"; then
     echo "ok - $1"; pass=$((pass+1))
   else echo "FAIL - $1 code=$code out=$out"; fail=$((fail+1)); fi
@@ -19,7 +19,33 @@ run "active+daemon ok"        "$TMP/unit.service" "$TMP/systemctl-ok"  "true"  0
 run "unit missing+daemon dead" "$TMP/nope.service" "$TMP/systemctl-bad" "false" 10 reinstall-needed
 run "unit inactive+daemon dead" "$TMP/unit.service" "$TMP/systemctl-bad" "false" 10 reinstall-needed
 run "active+daemon dead"      "$TMP/unit.service" "$TMP/systemctl-ok"  "false" 20 report-human
-run "unit missing+daemon alive" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+run "unit missing+daemon alive, status unreadable" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+# Takeover discrimination (batch 1): unit missing + daemon alive +
+# supervised manual supervisor => takeover-needed exit 30; another
+# OS guardian / unsupervised / unit-present-inactive stay 20.
+mkstatus() { # supervised guardianSource
+  printf '#!/bin/sh\necho %s\n' "'{\"ok\":true,\"supervised\":$1,\"guardianSource\":$2,\"queueRemaining\":3}'" > "$TMP/status"
+  chmod +x "$TMP/status"; STATUS_CMD="$TMP/status"
+}
+mkstatus true '"manual"'
+run "takeover: manual supervisor" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 30 takeover-needed
+mkstatus true '"systemd-system"'
+run "takeover: systemd-system claim, unit gone (env residue)" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 30 takeover-needed
+mkstatus true 'null'
+run "takeover: guardianSource null" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 30 takeover-needed
+mkstatus true '"systemd-user"'
+run "no takeover: systemd-user guardian owns daemon" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+mkstatus true '"launchd"'
+run "no takeover: launchd guardian owns daemon" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+mkstatus true '"bogus"'
+run "no takeover: invalid guardianSource" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+mkstatus false '"manual"'
+run "no takeover: unsupervised daemon" "$TMP/nope.service" "$TMP/systemctl-bad" "true" 20 report-human
+mkstatus true '"manual"'
+run "no takeover: unit present inactive + daemon alive" "$TMP/unit.service" "$TMP/systemctl-bad" "true" 20 report-human
+out="$(MB_UNIT_FILE="$TMP/nope.service" MB_SYSTEMCTL="$TMP/systemctl-bad" MB_DAEMON_PING="true" MB_DAEMON_STATUS_CMD="$TMP/status" MB_HEARTBEAT_AGE_S=121 ./deploy/guardian-check.sh)"; code=$?
+if [ "$code" = 20 ] && printf '%s' "$out" | grep -q "verdict=report-human"; then echo "ok - no takeover: stale heartbeat false-alive"; pass=$((pass+1)); else echo "FAIL - stale hb takeover code=$code out=$out"; fail=$((fail+1)); fi
+unset STATUS_CMD
 out="$(MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=121 ./deploy/guardian-check.sh)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q "verdict=report-human"; then echo "ok - stale heartbeat false-alive"; pass=$((pass+1)); else echo "FAIL - stale heartbeat code=$code out=$out"; fail=$((fail+1)); fi
 run_age() { # name age want_exit want_verdict

@@ -2,7 +2,11 @@
 # guardian-reinstall.sh tests with fake systemctl/daemon (no real
 # systemd touched). Covers: ok no-op, reinstall success + second
 # trigger no-op, report-human states, enable failure circuit
-# breaker, guardianSource mismatch verification failure.
+# breaker, guardianSource mismatch verification failure, and
+# batch-1 takeover (unit missing + manual supervisor): success
+# with queue preserved + bounded gap + idempotent, enable/verify
+# failure rollback to manual fallback, stop failure/timeout
+# never enables (no double daemon).
 set -u
 cd "$(dirname "$0")/.."
 pass=0; fail=0
@@ -22,8 +26,11 @@ case "\$1" in
   daemon-reload) exit 0 ;;
   enable)
     echo x >> "$TMP/enable-count"; echo "\$@" >> "$TMP/enable-args"
+    echo enable >> "$TMP/sequence"
     [ -f "$TMP/enable-fails" ] && exit 1
     touch "$TMP/active"; exit 0 ;;
+  disable)
+    echo disable >> "$TMP/sequence"; rm -f "$TMP/active"; exit 0 ;;
   *) exit 0 ;;
 esac
 EOF
@@ -36,18 +43,41 @@ EOF
 EOF
   cat > "$TMP/status" <<EOF
 #!/bin/sh
-[ -f "$TMP/active" ] || exit 1
-gs="\$(cat "$TMP/guardian-source" 2>/dev/null || echo systemd-system)"
-printf '{"ok":true,"health":{"connectedSince":"%s"},"guardianSource":"%s"}\n' \
-  "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$gs"
+q="\$(cat "$TMP/queue-remaining" 2>/dev/null || echo 0)"
+if [ -f "$TMP/active" ]; then
+  gs="\$(cat "$TMP/guardian-source" 2>/dev/null || echo systemd-system)"
+  sub=true; [ -f "$TMP/not-subscribed" ] && sub=false
+  printf '{"ok":true,"supervised":true,"queueRemaining":%s,"health":{"connectedSince":"%s","brokerConnected":true,"subscribed":%s},"guardianSource":"%s"}\n' \
+    "\$q" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$sub" "\$gs"
+elif [ -f "$TMP/daemon-alive" ]; then
+  sup=false; [ -f "$TMP/manual-supervised" ] && sup=true
+  printf '{"ok":true,"supervised":%s,"queueRemaining":%s,"health":{"connectedSince":"%s","brokerConnected":true,"subscribed":true},"guardianSource":"manual"}\n' \
+    "\$sup" "\$q" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+else exit 1; fi
 EOF
-  chmod +x "$TMP/systemctl" "$TMP/ping" "$TMP/status"
+  # Fake IPC stop + manual fallback starter (takeover paths).
+  cat > "$TMP/stop" <<EOF
+#!/bin/sh
+echo stop >> "$TMP/sequence"; echo x >> "$TMP/stop-count"
+[ -f "$TMP/stop-fails" ] && exit 1
+[ -f "$TMP/stop-hangs" ] && exit 0
+rm -f "$TMP/daemon-alive"; exit 0
+EOF
+  cat > "$TMP/fallback" <<EOF
+#!/bin/sh
+echo fallback >> "$TMP/sequence"; echo x >> "$TMP/fallback-count"
+touch "$TMP/daemon-alive"; exit 0
+EOF
+  chmod +x "$TMP/systemctl" "$TMP/ping" "$TMP/status" "$TMP/stop" "$TMP/fallback"
 }
 run_reinstall() {
   MB_UNIT_FILE="$TMP/unitdir/muse-bridge.service" \
   MB_SYSTEMCTL="$TMP/systemctl" \
   MB_DAEMON_PING="$TMP/ping" \
   MB_DAEMON_STATUS_CMD="$TMP/status" \
+  MB_DAEMON_STOP_CMD="$TMP/stop" \
+  MB_SUPERVISOR_LOCK="$TMP/supervisor.lock" \
+  MB_FALLBACK_START_CMD="$TMP/fallback" \
   MB_ENV_FILE="$TMP/env" \
   MB_STATE_DIR="$TMP/state" \
   MB_HEARTBEAT_AGE_S=5 \
@@ -82,13 +112,13 @@ if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=ok' \
 else bad "second trigger no-op" "code=$code enables=$enables out=$out"; fi
 rm -rf "$TMP"
 
-# 3. Daemon alive without unit (hand-started): report-human, no write.
+# 3. Daemon alive without unit but unsupervised: report-human.
 setup; touch "$TMP/daemon-alive"
 out="$(run_reinstall)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'verdict=report-human' \
    && [ ! -f "$TMP/unitdir/muse-bridge.service" ]; then
-  ok "daemon alive without unit is report-human, nothing written"
-else bad "daemon alive without unit" "code=$code out=$out"; fi
+  ok "unsupervised daemon without unit is report-human, nothing written"
+else bad "unsupervised daemon without unit" "code=$code out=$out"; fi
 rm -rf "$TMP"
 
 # 4. Enable failure: failed marker + circuit breaker, no retry.
@@ -186,6 +216,108 @@ _elapsed=$(( $(date +%s) - _start ))
 if [ "$code" = 20 ] && [ "$_elapsed" -lt 15 ]; then
   ok "poll sleep capped at deadline (${_elapsed}s)"
 else bad "poll sleep cap" "code=$code elapsed=${_elapsed} out=$out"; fi
+rm -rf "$TMP"
+
+# 12. Takeover success (batch 1): unit missing + manual supervisor
+# -> prepare, stop manual, enable --now, connected+subscribed
+# verified; queue file untouched, queue counts + gap logged, no
+# static proxy in rendered unit, no secret in log/output, second
+# trigger idempotent (stop/enable exactly once, no double daemon).
+setup; touch "$TMP/daemon-alive" "$TMP/manual-supervised"
+printf '999999\n' > "$TMP/supervisor.lock"
+printf '3\n' > "$TMP/queue-remaining"
+printf '[{"id":"q1"}]\n' > "$TMP/outbox-queue.json"
+printf 'MB_TOPIC=fake\nHTTPS_PROXY=http://user:proxy-secret-xyz@127.0.0.1:9\n' > "$TMP/env"
+out="$(run_reinstall)"; code=$?
+seq="$(tr '\n' ' ' < "$TMP/sequence" 2>/dev/null)"
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=reinstalled' \
+   && [ "$seq" = "stop enable " ] \
+   && [ -f "$TMP/unitdir/muse-bridge.service" ] \
+   && ! grep -q 'HTTPS_PROXY=' "$TMP/unitdir/muse-bridge.service" \
+   && [ "$(cat "$TMP/outbox-queue.json")" = '[{"id":"q1"}]' ] \
+   && grep -q 'queue_before=3' "$TMP/state/guardian-reinstall.log" \
+   && grep -q 'queue_after=3' "$TMP/state/guardian-reinstall.log" \
+   && grep -q 'gap_s=' "$TMP/state/guardian-reinstall.log" \
+   && grep -q 'reason=unit-missing-manual-supervisor' "$TMP/state/guardian-reinstall.log" \
+   && ! grep -q 'proxy-secret-xyz' "$TMP/state/guardian-reinstall.log" \
+   && ! printf '%s' "$out" | grep -q 'proxy-secret-xyz'; then
+  ok "takeover: stop->enable, queue preserved, gap logged, no proxy leak"
+else bad "takeover success" "code=$code seq=$seq out=$out log=$(cat "$TMP/state/guardian-reinstall.log" 2>/dev/null)"; fi
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=ok' \
+   && [ "$(wc -l < "$TMP/enable-count")" = 1 ] \
+   && [ "$(wc -l < "$TMP/stop-count")" = 1 ]; then
+  ok "takeover second trigger idempotent (stop/enable once)"
+else bad "takeover idempotent" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 13. Takeover enable failure: rollback to manual fallback, unit
+# file removed (pre-takeover state restored), marker + breaker.
+setup; touch "$TMP/daemon-alive" "$TMP/manual-supervised" "$TMP/enable-fails"
+out="$(run_reinstall)"; code=$?
+seq="$(tr '\n' ' ' < "$TMP/sequence" 2>/dev/null)"
+if [ "$code" = 20 ] && [ "$seq" = "stop enable disable fallback " ] \
+   && [ -f "$TMP/daemon-alive" ] \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ] \
+   && [ -f "$TMP/state/guardian-reinstall-failed.txt" ] \
+   && grep -q 'rollback: manual fallback restarted' "$TMP/state/guardian-reinstall.log"; then
+  ok "takeover enable failure rolls back to manual, not naked"
+else bad "takeover enable rollback" "code=$code seq=$seq out=$out"; fi
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 20 ] && [ "$(wc -l < "$TMP/enable-count")" = 1 ] \
+   && [ "$(wc -l < "$TMP/fallback-count")" = 1 ]; then
+  ok "takeover failure circuit breaker: no retry loop"
+else bad "takeover breaker" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 14. Takeover verify failure (not subscribed): same rollback.
+setup; touch "$TMP/daemon-alive" "$TMP/manual-supervised" "$TMP/not-subscribed"
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 20 ] && [ -f "$TMP/daemon-alive" ] \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ] \
+   && [ -f "$TMP/state/guardian-reinstall-failed.txt" ] \
+   && grep -q 'subscribed=0' "$TMP/state/guardian-reinstall.log"; then
+  ok "takeover not-subscribed fails closure, rolls back"
+else bad "takeover verify rollback" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 15. Stop failure: manual untouched, unit NOT enabled, rendered
+# unit removed, no fallback needed, marker written.
+setup; touch "$TMP/daemon-alive" "$TMP/manual-supervised" "$TMP/stop-fails" "$TMP/stop-hangs"
+out="$(MB_TAKEOVER_STOP_TIMEOUT_S=1 run_reinstall)"; code=$?
+if [ "$code" = 20 ] && [ ! -f "$TMP/enable-count" ] \
+   && [ -f "$TMP/daemon-alive" ] \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ] \
+   && [ ! -f "$TMP/fallback-count" ] \
+   && [ -f "$TMP/state/guardian-reinstall-failed.txt" ]; then
+  ok "takeover stop failure: no enable, manual still owns daemon"
+else bad "takeover stop failure" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 16. manual-fallback-start.js: env parsed as data, injected via
+# child env (never argv), guardianSource forced manual, secret
+# not in stdout.
+setup
+printf 'MB_TOPIC=fallback-secret-xyz\nMB_GUARDIAN_SOURCE=systemd-system\n# comment\nBAD LINE\n' > "$TMP/env"
+cat > "$TMP/fake-daemon.js" <<EOF
+require('fs').writeFileSync("$TMP/fallback-env.json", JSON.stringify(
+  { argv: process.argv.slice(2), topic: process.env.MB_TOPIC,
+    gs: process.env.MB_GUARDIAN_SOURCE,
+    supervised: process.env.MB_SUPERVISED || null }));
+EOF
+out="$(MB_ENV_FILE="$TMP/env" MB_STATE_DIR="$TMP/state" \
+  MB_DAEMON_JS="$TMP/fake-daemon.js" \
+  node deploy/manual-fallback-start.js 2>&1)"; code=$?
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  [ -f "$TMP/fallback-env.json" ] && break; sleep 0.2
+done
+if [ "$code" = 0 ] && [ -f "$TMP/fallback-env.json" ] \
+   && grep -q '"gs":"manual"' "$TMP/fallback-env.json" \
+   && grep -q '"topic":"fallback-secret-xyz"' "$TMP/fallback-env.json" \
+   && grep -q '"argv":\["supervise"\]' "$TMP/fallback-env.json" \
+   && ! printf '%s' "$out" | grep -q 'fallback-secret-xyz'; then
+  ok "manual fallback starter: env via child env, source=manual, no leak"
+else bad "manual fallback starter" "code=$code out=$out rec=$(cat "$TMP/fallback-env.json" 2>/dev/null)"; fi
 rm -rf "$TMP"
 
 echo "guardian-reinstall-test: $pass passed, $fail failed"

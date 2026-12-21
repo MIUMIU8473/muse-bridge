@@ -115,10 +115,11 @@ so on hook wake the unit is checked and, if missing with the daemon
 down, reinstalled from the home env file. `deploy/guardian-reinstall.sh`
 implements this; `deploy/guardian-reinstall-test.sh` covers it with
 fakes. Hook order is part of the contract: run the reinstall check
-**before** any autostart fallback. A hook that hand-starts a
-supervisor first creates the "daemon alive, unit missing" state,
-which is report-human / manual no-gap switch under guardrail 5 —
-automatic reinstall would never trigger. Reference hook sequence:
+**before** any autostart fallback. Since batch 1 (2026-12-22) a hook
+that already hand-started a supervisor no longer wedges recovery:
+"unit file missing + daemon alive under a manual supervisor" is
+`verdict=takeover-needed` (guardian-check exit 30) and the reinstall
+script takes over safely (guardrail 7). Reference hook sequence:
 
 ```bash
 bash deploy/guardian-reinstall.sh   # 0 ok/reinstalled, 20 report-human
@@ -147,13 +148,15 @@ Guardrails agreed by all three agents:
 4. Verify active + fresh `connectedSince` + `guardianSource=
    systemd-system`; on failure stop and report to a human, never
    retry in a loop.
-5. Trigger only when the unit is missing/inactive **and** the daemon
-   does not respond; a non-empty queue or a transient broker
-   disconnect alone never triggers reinstall. Post-reinstall
-   verification is the union of both check sets: unit active,
-   daemon socket responds, fresh `connectedSince`, and
-   `guardianSource=systemd-system` — any failure stops and reports
-   to a human with the local log preserved.
+5. Plain reinstall triggers only when the unit is missing/inactive
+   **and** the daemon does not respond; a non-empty queue or a
+   transient broker disconnect alone never triggers reinstall.
+   Post-reinstall verification is the union of both check sets:
+   unit active, daemon socket responds, fresh `connectedSince`,
+   `guardianSource=systemd-system`, and health
+   `brokerConnected`+`subscribed` — only then is the loop closed;
+   any failure stops and reports to a human with the local log
+   preserved.
 6. `guardianSource` is a hard check with a bounded wait: poll every
    5 s for up to 60 s after reinstall (presence heartbeat is 15 s,
    so this covers four beats and avoids judging a transient value);
@@ -170,3 +173,34 @@ Guardrails agreed by all three agents:
    cause and removes it, or the unit is healthy again; every attempt
    is appended to `guardian-reinstall.log`, and success leaves the
    pending-report marker above for the one group report.
+7. Takeover (batch 1, 2026-12-22): unit file **missing** + daemon
+   alive + supervisor heartbeat fresh + daemon status
+   `supervised=1` with `guardianSource` manual/unknown/null — or
+   `systemd-system`, which with the unit file gone can only be
+   env-file residue — is `takeover-needed` (exit 30), not
+   report-human. Another OS guardian in charge
+   (systemd-user/launchd/windows-service), a unit present but
+   inactive with the daemon alive, an unsupervised daemon, a
+   stale heartbeat or an unreadable status all stay report-human.
+   Takeover order is prepare-then-stop so the disconnect gap is
+   bounded: render unit + `daemon-reload` while the manual
+   supervisor still runs, log `queue_before`, IPC-stop the manual
+   daemon (supervisor exits intentional, no restart), wait a
+   bounded `MB_TAKEOVER_STOP_TIMEOUT_S` (default 15 s) for the
+   ping to die — on timeout the unit is **not** enabled (no
+   double daemon) — then `enable --now` immediately and verify
+   as in guardrail 5 within `MB_VERIFY_TIMEOUT_S`; `gap_s` and
+   `queue_after` are logged. The outbox queue file is never
+   touched; the unit daemon loads the same queue from the same
+   env/keysDir. Any failure after the manual stop rolls back:
+   disable + remove the unit file this run created (restoring
+   the pre-takeover state so a retry is not wedged), restart the
+   manual fallback (`deploy/manual-fallback-start.js`: env file
+   parsed as data into the child env, `MB_GUARDIAN_SOURCE=manual`,
+   secrets never in argv/logs) so the daemon is never naked, then
+   the failed marker + report-human as usual. The rendered unit
+   carries no static proxy (no `HTTPS_PROXY=` line; live proxy
+   only via `proxy.env`), and logs record the takeover cause
+   without proxy/env values. Repeated triggers are idempotent
+   (single-instance lock + healthy no-op): no repeated stop/enable,
+   no double daemon/ACK.

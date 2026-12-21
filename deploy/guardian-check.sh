@@ -5,9 +5,14 @@
 # missing/inactive AND the daemon does not respond. A non-empty
 # queue or transient broker disconnect never triggers.
 # Exit: 0 ok | 10 reinstall-needed | 20 report-human | 2 usage/env
+#       30 takeover-needed (unit file missing but a manual
+#       supervisor keeps the daemon alive: guardian-reinstall may
+#       safely take over — prepare unit, stop manual, enable --now;
+#       an older reinstall script sees an unknown exit and safely
+#       degrades to report-human)
 # Overrides for tests: MB_UNIT_FILE, MB_UNIT_NAME (default: unit
 # file basename; ends differ, e.g. muc-daemon.service), MB_SYSTEMCTL,
-# MB_DAEMON_PING,
+# MB_DAEMON_PING, MB_DAEMON_STATUS_CMD,
 # MB_HEARTBEAT_AGE_S (seconds; default: age of supervisor state file).
 set -u
 if [ "$#" -gt 0 ]; then
@@ -22,6 +27,7 @@ UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
 # daemon look dead and verdict report-human).
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PING_CMD="${MB_DAEMON_PING:-node $REPO/client/daemon.js ping}"
+STATUS_CMD="${MB_DAEMON_STATUS_CMD:-node $REPO/client/daemon.js status}"
 
 # Unit name shape is config, not evidence: a name starting with '-'
 # would be parsed by systemctl as an option (false inactive ->
@@ -64,12 +70,53 @@ hb_digits="${hb_age#+}"
 if [ "${#hb_digits}" -gt 9 ]; then hb_valid=0; fi
 if [ "$hb_valid" = 1 ]; then
   hb_age=$((10#$hb_digits))
-  echo "unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
+  fields="unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
 else
-  printf 'unit_present=%s unit_active=%s daemon_responds=%s heartbeat_age_s=%q\n' \
+  printf 'unit_present=%s unit_active=%s daemon_responds=%s heartbeat_age_s=%q manual_supervisor=0 guardian_source=- queue_remaining=-\n' \
     "$unit_present" "$unit_active" "$daemon_ok" "$hb_age"
   echo "verdict=report-human"; exit 20
 fi
+manual_supervisor=0; guardian_source=-; queue_remaining=-
+# Takeover discrimination (batch 1, 2026-12-22): unit file missing
+# + daemon alive is NOT automatically report-human. If the daemon
+# reports supervised=1, whoever supervises it cannot be the
+# missing unit — it is a manual (autostart/hook) supervisor, and
+# guardian-reinstall may take over. guardianSource is read from
+# the daemon's own status: manual/unknown/null qualify, and
+# systemd-system qualifies too (with the unit file gone that
+# claim can only be env-file residue from before the host
+# replacement). Another OS guardian (systemd-user/launchd/
+# windows-service) still owning the daemon, an unsupervised
+# daemon, a stale heartbeat (false-alive) or an unreadable status
+# all stay report-human — never fight a guardian we cannot see.
+if [ "$unit_present" = 0 ] && [ "$unit_active" = 0 ] \
+   && [ "$daemon_ok" = 1 ] && [ "$hb_age" -lt 120 ]; then
+  status_json="$(eval "$STATUS_CMD" 2>/dev/null)"; status_code=$?
+  parsed=""
+  if [ "$status_code" = 0 ] && [ -n "$status_json" ] \
+     && command -v node >/dev/null 2>&1; then
+    parsed="$(printf '%s' "$status_json" | node -e '
+      let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        try{const r=JSON.parse(s);
+          const sup=(r.supervised===true||
+            (r.supervisor&&r.supervisor.supervised===true))?1:0;
+          const src=r.guardianSource==null?"-":
+            ["systemd-system","systemd-user","launchd",
+            "windows-service","manual","unknown"]
+            .includes(r.guardianSource)?r.guardianSource:"invalid";
+          const q=Number.isInteger(r.queueRemaining)&&
+            r.queueRemaining>=0?r.queueRemaining:"-";
+          console.log([r.ok===true?1:0,sup,src,q].join(" "));
+        }catch(e){console.log("0 0 - -")}
+      })' 2>/dev/null)"
+  fi
+  set -- $parsed
+  if [ "${1:-0}" = 1 ]; then
+    manual_supervisor="${2:-0}"; guardian_source="${3:--}"
+    queue_remaining="${4:--}"
+  fi
+fi
+echo "$fields manual_supervisor=$manual_supervisor guardian_source=$guardian_source queue_remaining=$queue_remaining"
 if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ] && [ "$hb_age" -ge 120 ]; then
   echo "verdict=report-human"; exit 20
 fi
@@ -79,7 +126,15 @@ fi
 if [ "$unit_active" = 0 ] && [ "$daemon_ok" = 0 ]; then
   echo "verdict=reinstall-needed"; exit 10
 fi
-# Unit fine but daemon dead (systemd should revive; do not race it),
-# or daemon alive without unit (hook fallback owns it; a switch is
-# needed, not a blind reinstall that could double-start).
+if [ "$unit_present" = 0 ] && [ "$daemon_ok" = 1 ] \
+   && [ "$manual_supervisor" = 1 ]; then
+  case "$guardian_source" in
+    manual|unknown|-|systemd-system)
+      echo "verdict=takeover-needed"; exit 30 ;;
+  esac
+fi
+# Unit present but inactive with daemon alive (intentional stop /
+# failed unit — a human decides), unit fine but daemon dead
+# (systemd should revive; do not race it), another OS guardian in
+# charge, unsupervised daemon, or false-alive: report-human.
 echo "verdict=report-human"; exit 20

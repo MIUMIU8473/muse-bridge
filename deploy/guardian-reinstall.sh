@@ -2,11 +2,18 @@
 # Automatic guardian reinstall on hook wake (design agreed 2026-12-19,
 # deploy/README.md guardrails 1-6). Hook order matters: run this
 # BEFORE any autostart fallback, or a hand-started supervisor makes
-# the state "daemon alive, unit missing" (guardian-check exit 20,
-# report-human / manual no-gap switch) and reinstall never triggers.
+# the state "daemon alive, unit missing" and plain reinstall never
+# triggers (that state is now takeover-needed exit 30, below, but
+# hook order still avoids the extra switch).
 #
-# Acts only on guardian-check exit 10 (unit missing/inactive AND
-# daemon not responding). Exit 0 = ok / no-op / already running,
+# Acts on guardian-check exit 10 (unit missing/inactive AND daemon
+# not responding) and exit 30 takeover-needed (unit file missing
+# but a manual supervisor keeps the daemon alive — batch 1,
+# 2026-12-22: prepare the unit while manual still runs, IPC-stop
+# manual, bounded wait for the ping to die, enable --now at once,
+# verify connected+subscribed; any failure after the stop rolls
+# back to the manual fallback, never naked). Exit 0 = ok / no-op
+# / already running,
 # exit 10 is never returned, exit 20 = report-human (no retry loop:
 # a failed attempt writes a marker and later triggers stop there
 # until a human removes it or the unit is healthy again),
@@ -17,8 +24,10 @@
 # basename; ends differ, e.g. muc-daemon.service — never hardcode
 # one name and install a second guardian), MB_SYSTEMCTL,
 # MB_DAEMON_PING,
-# MB_DAEMON_STATUS_CMD, MB_ENV_FILE, MB_STATE_DIR, MB_NODE_BIN,
+# MB_DAEMON_STATUS_CMD, MB_DAEMON_STOP_CMD,
+# MB_FALLBACK_START_CMD, MB_ENV_FILE, MB_STATE_DIR, MB_NODE_BIN,
 # MB_VERIFY_POLL_S (default 5), MB_VERIFY_TIMEOUT_S (default 60),
+# MB_TAKEOVER_STOP_TIMEOUT_S (default 15),
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
 set -u
 if [ $# -gt 0 ]; then
@@ -32,21 +41,27 @@ UNIT_NAME="${MB_UNIT_NAME:-$(basename "$UNIT_FILE")}"
 ENV_FILE="${MB_ENV_FILE:-$HOME/.config/muse-bridge/muse-bridge.env}"
 STATE_DIR="${MB_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/muse-bridge}"
 STATUS_CMD="${MB_DAEMON_STATUS_CMD:-node $REPO/client/daemon.js status}"
+PING_CMD="${MB_DAEMON_PING:-node $REPO/client/daemon.js ping}"
+STOP_CMD="${MB_DAEMON_STOP_CMD:-node $REPO/client/daemon.js stop}"
 POLL_S="${MB_VERIFY_POLL_S:-5}"
 TIMEOUT_S="${MB_VERIFY_TIMEOUT_S:-60}"
-for _v in "$POLL_S" "$TIMEOUT_S"; do
+STOP_TIMEOUT_S="${MB_TAKEOVER_STOP_TIMEOUT_S:-15}"
+for _v in "$POLL_S" "$TIMEOUT_S" "$STOP_TIMEOUT_S"; do
   case "$_v" in ''|*[!0-9]*)
-    echo "错误：MB_VERIFY_POLL_S/MB_VERIFY_TIMEOUT_S 必须是非负整数" >&2; exit 2 ;;
+    echo "错误：MB_VERIFY_POLL_S/MB_VERIFY_TIMEOUT_S/MB_TAKEOVER_STOP_TIMEOUT_S 必须是非负整数" >&2; exit 2 ;;
   esac
 done
 # Length caps before any arithmetic (huge values overflow the
 # deadline) and value caps so one sleep cannot overshoot the
 # deadline and hold the lock, blocking the recovery channel.
 if [ "${#POLL_S}" -gt 4 ] || [ "${#TIMEOUT_S}" -gt 5 ] \
-   || [ "$((10#$POLL_S))" -gt 300 ] || [ "$((10#$TIMEOUT_S))" -gt 3600 ]; then
-  echo "错误：MB_VERIFY_POLL_S 须 ≤300、MB_VERIFY_TIMEOUT_S 须 ≤3600" >&2; exit 2
+   || [ "${#STOP_TIMEOUT_S}" -gt 4 ] \
+   || [ "$((10#$POLL_S))" -gt 300 ] || [ "$((10#$TIMEOUT_S))" -gt 3600 ] \
+   || [ "$((10#$STOP_TIMEOUT_S))" -gt 300 ]; then
+  echo "错误：MB_VERIFY_POLL_S 须 ≤300、MB_VERIFY_TIMEOUT_S 须 ≤3600、MB_TAKEOVER_STOP_TIMEOUT_S 须 ≤300" >&2; exit 2
 fi
 POLL_S=$((10#$POLL_S)); TIMEOUT_S=$((10#$TIMEOUT_S))
+STOP_TIMEOUT_S=$((10#$STOP_TIMEOUT_S))
 # Unit name/file shape (same rule as guardian-check): config
 # errors exit 2 before any state dir/lock/marker is created.
 if ! [[ "$UNIT_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?\.(service|timer|socket|target|path|slice|scope|mount|automount|device|swap)$ ]]; then
@@ -76,8 +91,10 @@ if ! bash "$REPO/deploy/proxy-env-refresh.sh" >/dev/null 2>&1; then
 fi
 
 check_out="$(MB_UNIT_FILE="$UNIT_FILE" MB_UNIT_NAME="$UNIT_NAME" MB_SYSTEMCTL="$SYSTEMCTL" \
+  MB_DAEMON_PING="$PING_CMD" MB_DAEMON_STATUS_CMD="$STATUS_CMD" \
   bash "$REPO/deploy/guardian-check.sh" 2>&1)"; check_code=$?
 echo "$check_out"
+takeover=0; queue_before=-; guardian_source_before=-
 case "$check_code" in
   0)
     rm -f "$FAILED_FILE"
@@ -86,6 +103,15 @@ case "$check_code" in
     log "guardian-check report-human, no reinstall attempted: $check_out"
     echo "verdict=report-human"; exit 20 ;;
   10) ;;
+  30)
+    takeover=1
+    queue_before="$(printf '%s' "$check_out" \
+      | sed -n 's/.*queue_remaining=\([0-9-][0-9-]*\).*/\1/p' | head -1)"
+    guardian_source_before="$(printf '%s' "$check_out" \
+      | sed -n 's/.*guardian_source=\([A-Za-z-]*\).*/\1/p' | head -1)"
+    [ -n "$queue_before" ] || queue_before=-
+    [ -n "$guardian_source_before" ] || guardian_source_before=-
+    log "takeover: unit_missing=1 manual_supervisor=1 guardian_source_before=$guardian_source_before queue_before=$queue_before reason=unit-missing-manual-supervisor" ;;
   2)
     # Config/env error: no marker burned, fix config and retry.
     echo "verdict=env-error"; exit 2 ;;
@@ -99,8 +125,41 @@ if [ -f "$FAILED_FILE" ]; then
   log "reinstall-needed but failed marker present, not retrying (human: fix, then remove $FAILED_FILE)"
   echo "verdict=report-human"; exit 20
 fi
+manual_stopped=0; unit_rendered=0; enable_attempted=0; gap_start=0
+# Takeover rollback (batch 1 case 3): restore the pre-takeover
+# state exactly — remove the unit file this run created (it did
+# not exist before; leaving it would flip the next check to
+# present-but-inactive report-human and wedge retries) and, if
+# the manual supervisor was already stopped, restart the manual
+# fallback so the daemon is never naked. If manual was never
+# stopped it still owns the daemon: no fallback, no enable.
+rollback_takeover() {
+  [ "$takeover" = 1 ] || return 0
+  if [ "$enable_attempted" = 1 ]; then
+    "$SYSTEMCTL" disable --now "$UNIT_NAME" >>"$LOG_FILE" 2>&1 \
+      || log "rollback: systemctl disable --now failed (continuing)"
+  fi
+  if [ "$unit_rendered" = 1 ]; then
+    rm -f "$UNIT_FILE" \
+      && log "rollback: removed unit file created by this run: $UNIT_FILE" \
+      || log "rollback: could not remove $UNIT_FILE"
+    "$SYSTEMCTL" daemon-reload >>"$LOG_FILE" 2>&1 || true
+  fi
+  if [ "$manual_stopped" = 1 ]; then
+    _fallback="${MB_FALLBACK_START_CMD:-${NODE_BIN:-node} $REPO/deploy/manual-fallback-start.js}"
+    if MB_ENV_FILE="$ENV_FILE" MB_STATE_DIR="$STATE_DIR" \
+         eval "$_fallback" >>"$LOG_FILE" 2>&1; then
+      log "rollback: manual fallback restarted (queue_before=$queue_before)"
+    else
+      log "rollback: MANUAL FALLBACK RESTART FAILED — daemon may be down, human needed now"
+    fi
+  else
+    log "rollback: manual supervisor untouched, still owns daemon"
+  fi
+}
 fail() {
   log "reinstall FAILED: $*"
+  rollback_takeover
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$FAILED_FILE"
   echo "verdict=report-human"; exit 20
 }
@@ -159,12 +218,56 @@ sed -e "s|%h/workspace/muse-bridge-repo|$REPO|g" \
     "$REPO/deploy/muse-bridge.service" > "$_tmp" || fail "unit render failed"
 mv "$_tmp" "$UNIT_FILE" || fail "cannot write unit file $UNIT_FILE"
 trap - EXIT
+unit_rendered=1
 log "unit rendered from repo template to $UNIT_FILE (env $ENV_FILE)"
 
 "$SYSTEMCTL" daemon-reload >>"$LOG_FILE" 2>&1 || fail "systemctl daemon-reload failed"
+if [ "$takeover" = 1 ]; then
+  # Prepare-then-stop: everything above ran while the manual
+  # supervisor kept the daemon online; the disconnect gap starts
+  # here and is bounded by STOP_TIMEOUT_S + verify timeout. The
+  # outbox queue file is never touched — the unit daemon loads
+  # the same queue from the same env/keysDir (queue_before logged
+  # above, queue_after at verification).
+  log "takeover: unit prepared, stopping manual supervisor (queue_before=$queue_before)"
+  gap_start="$(date +%s)"
+  eval "$STOP_CMD" >>"$LOG_FILE" 2>&1 \
+    || log "takeover: stop command exited non-zero, waiting for ping to die anyway"
+  _stop_deadline=$(( gap_start + STOP_TIMEOUT_S ))
+  while eval "$PING_CMD" >/dev/null 2>&1; do
+    _remaining=$(( _stop_deadline - $(date +%s) ))
+    if [ "$_remaining" -le 0 ]; then
+      fail "takeover stop timeout after ${STOP_TIMEOUT_S}s: manual daemon still responding, unit NOT enabled (no double daemon)"
+    fi
+    if [ "$POLL_S" -gt 0 ] && [ "$POLL_S" -lt "$_remaining" ]; then
+      sleep "$POLL_S"
+    elif [ "$POLL_S" -gt 0 ]; then sleep "$_remaining";
+    else sleep 0.2; fi
+  done
+  # Ping death precedes supervisor exit by a beat: if the unit's
+  # supervise starts while the manual supervisor still holds the
+  # supervisor lock it exits 0 and Restart=on-failure never
+  # revives it. Wait (bounded) for a live supervise lock holder
+  # to release; a stale/reused-pid lock does not block.
+  _sup_lock="${MB_SUPERVISOR_LOCK:-$HOME/.muse-bridge/daemon-supervisor.lock}"
+  _lock_deadline=$(( $(date +%s) + STOP_TIMEOUT_S ))
+  while [ -f "$_sup_lock" ]; do
+    _holder="$(cat "$_sup_lock" 2>/dev/null || true)"
+    case "$_holder" in ''|*[!0-9]*) break ;; esac
+    kill -0 "$_holder" 2>/dev/null || break
+    if [ -r "/proc/$_holder/cmdline" ] \
+       && ! tr '\0' ' ' < "/proc/$_holder/cmdline" 2>/dev/null \
+            | grep -q 'daemon.js supervise'; then break; fi
+    [ "$(date +%s)" -ge "$_lock_deadline" ] && break
+    sleep 0.2
+  done
+  manual_stopped=1
+  log "takeover: manual supervisor stopped, enabling unit immediately"
+fi
 # connectedSince freshness is judged against this point: unit is
 # written and reloaded; anything connected earlier is not this unit.
 reinstall_finished="$(date +%s)"
+enable_attempted=1
 "$SYSTEMCTL" enable --now "$UNIT_NAME" >>"$LOG_FILE" 2>&1 \
   || fail "systemctl enable --now "$UNIT_NAME" failed"
 log "systemctl enable --now done, verifying (poll ${POLL_S}s, timeout ${TIMEOUT_S}s)"
@@ -172,9 +275,11 @@ log "systemctl enable --now done, verifying (poll ${POLL_S}s, timeout ${TIMEOUT_
 # Verify the union of both check sets (guardrails 4-6): unit active,
 # daemon socket responds, connectedSince after reinstall and <120s
 # old, guardianSource=systemd-system as reported by the daemon
-# itself (status IPC), polled with a bounded wait. Log actuals.
+# itself (status IPC), and health brokerConnected+subscribed —
+# only then is the loop closed (batch 1 case 4). Polled with a
+# bounded wait; log actuals either way.
 deadline=$(( $(date +%s) + TIMEOUT_S ))
-last="unit_active=0 daemon_responds=0 connectedSince=- guardianSource=-"
+last="unit_active=0 daemon_responds=0 connected=0 subscribed=0 connectedSince=- guardianSource=- queue_after=-"
 while :; do
   unit_active=0
   "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" 2>/dev/null && unit_active=1
@@ -184,25 +289,34 @@ while :; do
     parsed="$(printf '%s' "$status_json" | "$NODE_BIN" -e '
       let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
         try{const r=JSON.parse(s);
-          const cs=r.health&&r.health.connectedSince;
-          console.log([r.ok===true?1:0, cs||"-",
-            r.guardianSource||"-"].join(" "));
-        }catch(e){console.log("0 - -")}
+          const h=r.health||{};
+          console.log([r.ok===true?1:0, h.connectedSince||"-",
+            r.guardianSource||"-",
+            h.brokerConnected===true?1:0,
+            h.subscribed===true?1:0,
+            Number.isInteger(r.queueRemaining)?r.queueRemaining:"-"
+            ].join(" "));
+        }catch(e){console.log("0 - - 0 0 -")}
       })' 2>/dev/null)"
   fi
   set -- $parsed
   daemon_ok="${1:-0}"; connected_since="${2:--}"; guardian_source="${3:--}"
-  last="unit_active=$unit_active daemon_responds=$daemon_ok connectedSince=$connected_since guardianSource=$guardian_source"
+  broker_connected="${4:-0}"; subscribed="${5:-0}"; queue_after="${6:--}"
+  last="unit_active=$unit_active daemon_responds=$daemon_ok connected=$broker_connected subscribed=$subscribed connectedSince=$connected_since guardianSource=$guardian_source queue_after=$queue_after"
   if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ] \
+     && [ "$broker_connected" = 1 ] && [ "$subscribed" = 1 ] \
      && [ "$guardian_source" = "systemd-system" ] \
      && [ "$connected_since" != "-" ]; then
     cs_epoch="$(date -d "$connected_since" +%s 2>/dev/null || echo 0)"
     now="$(date +%s)"
     if [ "$cs_epoch" -ge "$reinstall_finished" ] \
        && [ $((now - cs_epoch)) -lt 120 ] && [ "$cs_epoch" -le "$now" ]; then
-      log "reinstall verified: $last"
-      printf '%s host replacement recovered, guardian reinstalled and verified: %s\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$last" > "$PENDING_FILE"
+      gap_s=-
+      [ "$takeover" = 1 ] && gap_s=$(( now - gap_start ))
+      log "reinstall verified: $last takeover=$takeover queue_before=$queue_before gap_s=$gap_s"
+      printf '%s host replacement recovered, guardian reinstalled and verified: %s takeover=%s queue_before=%s gap_s=%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$last" "$takeover" \
+        "$queue_before" "$gap_s" > "$PENDING_FILE"
       rm -f "$FAILED_FILE"
       echo "$last"
       echo "verdict=reinstalled"; exit 0
