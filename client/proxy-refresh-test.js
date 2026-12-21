@@ -199,6 +199,10 @@ check('doctor classification: unit / proxy-stale / broker-unreachable', () => {
   assert.strictEqual(classifyDisconnect({ daemonRunning: true,
     brokerConnected: false, proxyStale: false }),
     'broker-unreachable');
+  assert.strictEqual(classifyDisconnect({ daemonRunning: false,
+    unitUnknown: true }), 'unit-unknown');
+  assert.strictEqual(classifyDisconnect({ daemonRunning: false,
+    unitMissing: true, unitUnknown: true }), 'unit-missing');
   assert.strictEqual(classifyDisconnect(null), null);
 });
 

@@ -1412,6 +1412,7 @@ function serve() {
   let reconnectTimer = null, shuttingDown = false;
   let subscribeAttempts = 0, unbindClient = null;
   let lastProxyRefreshLogKey = null;
+  let lastFailedProxyHash = null;
   const proxyRefreshLog = (key, line) => {
     if (key === lastProxyRefreshLogKey) return;
     lastProxyRefreshLogKey = key;
@@ -1443,8 +1444,25 @@ function serve() {
     if (unbindClient) unbindClient();
     unbindClient = null;
     try { old.end(true); } catch (e) { /* already dead */ }
-    client = mqtt.connect(brokerUrl, opts);
-    unbindClient = bindClient(client);
+    try {
+      client = mqtt.connect(brokerUrl, opts);
+      unbindClient = bindClient(client);
+    } catch (e) {
+      // Connect/bind threw after the old client was ended: never
+      // let it escape into the reconnect ladder (that would kill
+      // the daemon on a bad rotation). Restore the old client,
+      // rebind, and resume the ladder on it; the caller records
+      // the failed candidate hash so the same file is not retried
+      // until it changes again. Value never logged.
+      console.error('警告：代理重建 connect 失败（' +
+        require('./broker').brokerErrLabel(e) +
+        '），保留旧 client 继续原重连阶梯 (proxy rebuild failed)');
+      client = old;
+      try { unbindClient = bindClient(old); } catch (e2) {
+        unbindClient = null; }
+      try { old.reconnect(); } catch (e2) { /* ladder retries */ }
+      return false;
+    }
     currentProxyState = candidate.state;
     proxyMeta = { hash: candidate.hash, mtimeMs: candidate.mtimeMs };
     // Keep the process env consistent with the effective proxy
@@ -1486,6 +1504,12 @@ function serve() {
         '），未变化，继续原重连阶梯 (proxy unchanged)');
       return false;
     }
+    if (candidate.hash === lastFailedProxyHash) {
+      proxyRefreshLog('failed-same|' + candidate.hash,
+        '代理文件未变化且上次重建失败，不重复重建，继续原重连阶梯 ' +
+        '(proxy rebuild failed, awaiting file change)');
+      return false;
+    }
     const action = proxyGate.tryAcquire({ ...gateInput,
       currentHash: proxyMeta.hash, candidateHash: candidate.hash });
     if (action === 'unchanged') {
@@ -1503,7 +1527,9 @@ function serve() {
     }
     let ok = false;
     try { ok = rebuildClient(candidate); }
+    catch (e) { ok = false; }
     finally { proxyGate.release(ok, Date.now()); }
+    lastFailedProxyHash = ok ? null : candidate.hash;
     return ok;
   }
   function scheduleBrokerReconnect() {
