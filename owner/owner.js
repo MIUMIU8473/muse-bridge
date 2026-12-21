@@ -730,13 +730,15 @@ function send(cfg, body, toList, groupSend) {
   if (groupSend) return sendGroup(cfg, body, members);
   const cryptoImpl = require('../client/crypto');
   const inner = JSON.stringify({ type: 'msg', body });
+  // P0: inner mid/mts binding to outer id/ts (anti-replay).
+  const id = nodeCrypto.randomUUID(), ts = new Date().toISOString();
   const text = cryptoImpl.encryptForRecipients(
-    inner, ownerKeys, cfg.ownerName, recipients
+    inner, ownerKeys, cfg.ownerName, recipients, { id, ts }
   );
   const envelope = JSON.stringify({
     from: cfg.ownerName,
-    id: nodeCrypto.randomUUID(),
-    ts: new Date().toISOString(),
+    id,
+    ts,
     text,
   });
   const client = connectMqtt(cfg);
