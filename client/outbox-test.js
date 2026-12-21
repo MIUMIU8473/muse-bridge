@@ -176,14 +176,16 @@ test('AckTracker: only encrypted signed inner ACKs resolve waiters', async () =>
   const tracker = new AckTracker({ keys: ka, self: 'a', peer: 'b' });
   const id = c.randomUUID();
   const ackInner = JSON.stringify({ from: 'b', type: 'ack', ack_id: id, ts: new Date().toISOString() });
-  const ackEnv = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(), text: encryptText(ackInner, kb, 'b', 'a') };
+  const ackId1 = c.randomUUID(), ackTs1 = new Date().toISOString();
+  const ackEnv = { from: 'b', id: ackId1, ts: ackTs1, text: encryptText(ackInner, kb, 'b', 'a', { id: ackId1, ts: ackTs1 }) };
   const waiting = tracker.waitAck(id, 1000);
   assert.equal(tracker.handle(ackEnv), true);
   assert.equal(await waiting, true);
   // Early ACK (before waitAck registers) is buffered.
   const id2 = c.randomUUID();
-  const ack2 = { from: 'b', id: c.randomUUID(), ts: new Date().toISOString(),
-    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id2, ts: new Date().toISOString() }), kb, 'b', 'a') };
+  const ackId2 = c.randomUUID(), ackTs2 = new Date().toISOString();
+  const ack2 = { from: 'b', id: ackId2, ts: ackTs2,
+    text: encryptText(JSON.stringify({ from: 'b', type: 'ack', ack_id: id2, ts: ackTs2 }), kb, 'b', 'a', { id: ackId2, ts: ackTs2 }) };
   assert.equal(tracker.handle(ack2), true);
   assert.equal(await tracker.waitAck(id2, 10), true);
   // Plaintext outer ACK is unauthenticated: ignored.
