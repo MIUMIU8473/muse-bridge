@@ -1923,7 +1923,7 @@ const run = (args, env, input) => new Promise((resolve) => {
     noEcho(() => parseSendArgs(['--pasted-secret']), 'pasted-secret');
     noEcho(() => parseSendArgs(['plain-secret']), 'plain-secret');
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'init']),
-      { autostart: false, group: true, rotate: 'init' });
+      { autostart: false, group: true, rotate: 'init', to: null });
     // 3 supervisorPaths throws / readSupervisorStatus default shape
     for (const bad of ['', 42, null, undefined])
       assert.throws(() => supervisorPaths(bad, {}), TypeError);
