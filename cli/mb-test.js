@@ -139,6 +139,69 @@ try {
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.ok(!r.stderr.includes('pasted-secret'), r.stderr);
   });
+  check('G58 approve roster-first/out guard/per-command flags', () => {
+    const run = (args, input) => spawnSync(process.execPath,
+      [path.join(__dirname, 'mb.js'), ...args],
+      { encoding: 'utf8', input });
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-g58-'));
+    assert.equal(run(['init', '--id', 'g58a', '--dir', d]).status, 0);
+    // ② --out refuses existing + dangling symlink, --force allows,
+    // error echoes no path.
+    const out = path.join(d, 'req.json');
+    fs.writeFileSync(out, 'keep');
+    let r = run(['join', '--id', 'g58a', '--dir', d, '--out', out]);
+    assert.equal(r.status, 1); assert.match(r.stderr, /already exists/);
+    assert.ok(!r.stderr.includes(out), r.stderr);
+    assert.equal(fs.readFileSync(out, 'utf8'), 'keep');
+    const dangling = path.join(d, 'dangling.json');
+    fs.symlinkSync(path.join(d, 'nope.json'), dangling);
+    r = run(['join', '--id', 'g58a', '--dir', d, '--out', dangling]);
+    assert.equal(r.status, 1);
+    r = run(['join', '--id', 'g58a', '--dir', d, '--out', out,
+      '--force']);
+    assert.equal(r.status, 0, r.stderr);
+    // ③ flag valid elsewhere rejected for this command, name only.
+    r = run(['list', '--dir', d, '--force']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /flag --force is not valid/);
+    assert.throws(() => parseArgs(['--json'], 'init'),
+      /flag --json is not valid/);
+    assert.deepEqual(parseArgs(['--json'], 'list'), { json: true });
+    // ① corrupt roster: approve fails, zero mutation (no pub file).
+    const members = path.join(d, 'members');
+    fs.mkdirSync(members);
+    fs.writeFileSync(path.join(members, 'members.json'),
+      JSON.stringify({ v: 1, members: [{ id: 42 }] }));
+    r = run(['approve', '--request', out, '--dir', members]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.ok(!fs.existsSync(
+      path.join(members, 'g58a-public-keys.json')));
+    // Same-key approve repairs a missing roster entry.
+    fs.writeFileSync(path.join(members, 'members.json'),
+      JSON.stringify({ v: 1, members: [] }));
+    assert.equal(run(['approve', '--request', out,
+      '--dir', members]).status, 0);
+    fs.writeFileSync(path.join(members, 'members.json'),
+      JSON.stringify({ v: 1, members: [] }));
+    r = run(['approve', '--request', out, '--dir', members]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /roster entry repaired/);
+    const roster = JSON.parse(fs.readFileSync(
+      path.join(members, 'members.json'), 'utf8'));
+    assert.equal(roster.members.length, 1);
+    assert.equal(roster.members[0].id, 'g58a');
+    // Stale sub-fingerprint with correct combined one also repairs.
+    roster.members[0].x25519_fingerprint = 'stale';
+    fs.writeFileSync(path.join(members, 'members.json'),
+      JSON.stringify(roster));
+    r = run(['approve', '--request', out, '--dir', members]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /roster entry repaired/);
+    const roster2 = JSON.parse(fs.readFileSync(
+      path.join(members, 'members.json'), 'utf8'));
+    assert.notEqual(roster2.members[0].x25519_fingerprint, 'stale');
+    fs.rmSync(d, { recursive: true, force: true });
+  });
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
