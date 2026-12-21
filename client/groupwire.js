@@ -470,7 +470,19 @@ function memberXKeysSnap(snap, names) {
 // payload to publish. Caller persists (save) once the distribution is
 // safely queued/published, so a crash cannot advance the local ring
 // while losing the only copy of the distribution.
-function rotateSnap(snap, reason, names, id) {
+// S1: owner Ed25519 public key for member-change verification;
+// absent owner keys -> undefined (group.js fails closed when the
+// table contains owner).
+function ownerEdSnap(snap, tables) {
+  // Only owner rooms enforce S1; a stray owner key file in an
+  // ownerless room must not switch enforcement on.
+  const inTable = (tables || []).some(
+    (t) => Array.isArray(t) && t.includes('owner'));
+  if (!inTable) return undefined;
+  try { return loadPublicKeysSnap(snap, 'owner').ed25519; }
+  catch { return undefined; }
+}
+function rotateSnap(snap, reason, names, id, ownerAuth) {
   const members = parseMembers(names);
   if (!members || !members.length)
     throw new Error('轮换需要成员名单：设置 MB_MEMBERS=自己,成员1,成员2（新成员集）');
@@ -479,6 +491,7 @@ function rotateSnap(snap, reason, names, id) {
   return rotateGroupKey(snap.ring, {
     from: snap.self, selfEd: snap.selfEd,
     members: memberXKeysSnap(snap, members), reason, id,
+    ownerAuth, ownerEd: ownerEdSnap(snap, [members, snap.ring.members]),
   });
 }
 
@@ -500,7 +513,7 @@ function prepareGroupSend(ctx, input, opts = {}) {
   if (!safeIsObj(opts))
     throw new TypeError('prepareGroupSend opts 必须是对象');
   const optsSnap = snapshotFields(opts,
-    ['rotate', 'members', 'autoRotate', 'now', 'save'],
+    ['rotate', 'members', 'autoRotate', 'now', 'save', 'ownerAuth'],
     'prepareGroupSend opts');
   optsSnap.members = copyArrayStrict(optsSnap.members,
     'prepareGroupSend opts.members');
@@ -539,7 +552,7 @@ function prepareGroupSend(ctx, input, opts = {}) {
     : (snap.configuredMembers || (epoch ? ringMembers() : null));
   if (reason) {
     const did = c.randomUUID(); distributionIds.push(did);
-    distributions.push(rotateSnap(snap, reason, members, did));
+    distributions.push(rotateSnap(snap, reason, members, did, optsSnap.ownerAuth));
   } else if (!epoch) {
     throw new Error('房间 ' + snap.room + ' 还没有群密钥：先 listen 接收分发，' +
       '或用 MB_GROUP_ROTATE=init MB_MEMBERS=自己,成员... 创建房间');
@@ -755,6 +768,7 @@ function handleGroupEnvelope(ctx, d) {
           expectFrom: env.from, expectId: env.id,
           requireBinding: requireBindingFromEnv(),
           maxAgeMs: innerMaxAgeFromEnv(),
+          ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
         });
       } catch (e) {
         const msgR = e && typeof e === 'object'
@@ -778,6 +792,7 @@ function handleGroupEnvelope(ctx, d) {
       expectFrom: env.from, expectId: env.id,
       requireBinding: requireBindingFromEnv(),
       maxAgeMs: innerMaxAgeFromEnv(),
+      ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
     });
     saveSnap(ctx, snap, saveFn);
     return { kind: 'group-key', from: env.from, applied: true, ...applied };

@@ -1837,6 +1837,7 @@ function serve() {
       save: false,
       rotate: opts.rotate || null,
       members: opts.members || undefined,
+      ownerAuth: opts.ownerAuth || undefined,
     });
     const items = prepared.distributions.map((text, i) => ({
       id: prepared.distributionIds[i], from: self,
@@ -1990,7 +1991,7 @@ function serve() {
           // closures (each capturing its body) onto the chain.
           const queued = sendChain.enqueue(Buffer.byteLength(body),
             () => isGroup
-              ? doGroupSend(body, { rotate: req.rotate, members: req.members })
+              ? doGroupSend(body, { rotate: req.rotate, members: req.members, ownerAuth: req.ownerAuth })
               : doSend(body, req.to, req.scope));
           if (!queued) return reply({ ok: false, error: 'send queue full' });
           try { return reply(await queued.run); }

@@ -188,6 +188,88 @@ function checkRoom(room) {
 function aad(room, epoch, from) {
   return Buffer.from(JSON.stringify(['muse-bridge-group-v1', room, epoch, from]));
 }
+
+// S1 owner-signed member change (Bibby 2026-12-21): adding/removing
+// members requires the owner's Ed25519 signature over a plaintext
+// statement naming who is added/removed, the member table before and
+// after, fingerprints and the new epoch -- never a blind hash. The
+// new table must contain owner (wraps then contain owner too, since
+// wraps match the member list exactly). Periodic rotation with an
+// unchanged table needs no owner signature. Enforcement triggers
+// when the current or new table contains 'owner' or the caller
+// supplies ownerEd; ownerless legacy/test rooms keep old semantics.
+const OWNER_NAME = 'owner';
+const sameSet = (a, b) => a.length === b.length &&
+  [...a].sort().join(',') === [...b].sort().join(',');
+function memberChangeStatement(o) {
+  const prev = [...o.prevMembers].sort(), next = [...o.members].sort();
+  return {
+    v: 1, kind: 'member-change', room: o.room, epoch: o.epoch,
+    reason: o.reason, prevMembers: prev, members: next,
+    added: next.filter((n) => !prev.includes(n)),
+    removed: prev.filter((n) => !next.includes(n)),
+    fingerprints: o.fingerprints || {},
+  };
+}
+// Human-readable plaintext the owner reads before signing.
+function formatMemberChangeRequest(stmt) {
+  const fp = (n) => (stmt.fingerprints && stmt.fingerprints[n]) || '未提供';
+  const lines = [
+    '成员变更签名请求（请看清明文再签，不盲签哈希）',
+    '房间: ' + stmt.room + '  新 epoch: ' + stmt.epoch +
+      '  原因: ' + stmt.reason,
+    '变更前成员: ' + stmt.prevMembers.join(', '),
+    '变更后成员: ' + stmt.members.join(', '),
+    '新增: ' + (stmt.added.join(', ') || '无'),
+    '移除: ' + (stmt.removed.join(', ') || '无'),
+  ];
+  for (const n of stmt.added) lines.push('新增成员指纹 ' + n + ': ' + fp(n));
+  for (const n of stmt.removed) lines.push('移除成员指纹 ' + n + ': ' + fp(n));
+  return lines.join('\n');
+}
+function signMemberChange(stmt, ownerEdPrivPem) {
+  const auth = { ...stmt };
+  auth.sig_b64 = c.sign(null,
+    Buffer.from(JSON.stringify(stmt)), ownerEdPrivPem).toString('base64');
+  return auth;
+}
+function verifyMemberChange(auth, expected, ownerEdPubPem) {
+  const fail = () => { throw new Error(
+    'member change requires valid owner signature'); };
+  if (!auth || typeof auth !== 'object' || Array.isArray(auth)) fail();
+  if (!ownerEdPubPem) fail();
+  const stmt = memberChangeStatement(expected);
+  const { sig_b64, ...unsigned } = auth;
+  // Exact statement match: room/epoch/reason/tables/added/removed.
+  for (const k of ['v', 'kind', 'room', 'epoch', 'reason'])
+    if (unsigned[k] !== stmt[k]) fail();
+  for (const k of ['prevMembers', 'members', 'added', 'removed'])
+    if (JSON.stringify(unsigned[k]) !== JSON.stringify(stmt[k])) fail();
+  try { strictB64(sig_b64, 'ownerAuth.sig_b64'); } catch { fail(); }
+  if (Buffer.from(sig_b64, 'base64').length !== 64) fail();
+  let ok = false;
+  try {
+    ok = c.verify(null, Buffer.from(JSON.stringify(unsigned)),
+      ownerEdPubPem, Buffer.from(sig_b64, 'base64'));
+  } catch { ok = false; }
+  if (!ok) fail();
+}
+// Returns true when this rotation changes the member table of an
+// owner room and therefore needs owner authorization.
+function needsOwnerAuth(prev, next, ownerEd) {
+  if (!prev.length || sameSet(prev, next)) return false;
+  return !!ownerEd || prev.includes(OWNER_NAME) ||
+    next.includes(OWNER_NAME);
+}
+function checkOwnerAuth(prev, next, ctx) {
+  if (!needsOwnerAuth(prev, next, ctx.ownerEd)) return;
+  if (!next.includes(OWNER_NAME))
+    throw new Error('member change rejected: new member table must contain owner');
+  verifyMemberChange(ctx.ownerAuth,
+    { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
+      prevMembers: prev, members: next }, ctx.ownerEd);
+}
+
 function sign(obj, selfEdPem) {
   obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem).toString('base64');
   return 'payload=' + JSON.stringify(obj);
@@ -484,7 +566,8 @@ function rotateGroupKey(ring, params) {
   // come from the one snapshot.
   const snap = snapshotRing(ring, 'rotateGroupKey');
   const o = snapshotParams(params,
-    ['from', 'selfEd', 'members', 'reason', 'id', 'now'],
+    ['from', 'selfEd', 'members', 'reason', 'id', 'now',
+      'ownerAuth', 'ownerEd'],
     'rotateGroupKey');
   const from = o.from, selfEd = o.selfEd, id = o.id;
   const reason = o.reason === undefined ? 'periodic' : o.reason;
@@ -517,6 +600,12 @@ function rotateGroupKey(ring, params) {
       readStrict(o.members, name, 'rotateGroupKey params.members'));
   const sorted = [...names].sort();
   const epoch = snap.currentEpoch + 1;
+  // S1: member-table change in an owner room needs owner signature
+  // over the plaintext statement; checked before wrap/sign/install.
+  const prevMembers = Array.isArray(snap.members) ? snap.members : [];
+  checkOwnerAuth(prevMembers, sorted,
+    { room: snap.room, epoch, reason,
+      ownerAuth: o.ownerAuth, ownerEd: o.ownerEd });
   checkEpoch(epoch);
   const key = c.randomBytes(32);
   const wraps = {};
@@ -524,6 +613,7 @@ function rotateGroupKey(ring, params) {
   const payload = sign({
     v: 1, kind: 'group-key', room: snap.room, epoch, from, ...(id ? { mid: id } : {}),
     members: [...sorted], reason, ts: new Date(now).toISOString(), wraps,
+    ...(o.ownerAuth ? { ownerAuth: o.ownerAuth } : {}),
   }, selfEd);
   installInto(ring, snap, epoch, key, sorted, now);
   return payload;
@@ -541,7 +631,7 @@ function applyGroupKey(ring, text, params) {
   const snap = snapshotRing(ring, 'applyGroupKey');
   const o = snapshotParams(params,
     ['selfName', 'selfX', 'senderEd', 'expectFrom', 'expectId',
-      'requireBinding', 'maxAgeMs', 'now'], 'applyGroupKey');
+      'requireBinding', 'maxAgeMs', 'now', 'ownerEd'], 'applyGroupKey');
   checkExpectFrom(o.expectFrom, 'applyGroupKey');
   const now = nowOr(o.now);
   checkName(o.selfName);
@@ -570,6 +660,11 @@ function applyGroupKey(ring, text, params) {
   if (!memberList.includes(o.selfName))
     throw new Error('not a member of this epoch (removed, or distribution not for this member)');
   checkEpoch(p.epoch);
+  // S1: reject member-table changes without a valid owner
+  // signature (fixed wording, no secret echo), before unwrap/install.
+  checkOwnerAuth(Array.isArray(snap.members) ? snap.members : [],
+    sorted, { room: snap.room, epoch: p.epoch, reason: p.reason,
+      ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
   if (p.epoch <= snap.currentEpoch)
     throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + snap.currentEpoch + ')');
   const key = unwrapKey(p.wraps[o.selfName], o.selfX);
@@ -683,6 +778,7 @@ function decryptGroupMessage(ring, text, params = {}) {
 
 module.exports = {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
+  memberChangeStatement, formatMemberChangeRequest, signMemberChange,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
   MAX_EPOCH, MAX_MEMBERS,

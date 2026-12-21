@@ -4,6 +4,7 @@ const c = require('crypto'), fs = require('fs'), os = require('os'), path = requ
 const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   encryptGroupMessage, decryptGroupMessage,
+  memberChangeStatement, formatMemberChangeRequest, signMemberChange,
 } = require('./group');
 
 const members = {}; // name -> {xPub, edPub, xPriv, edPriv}
@@ -752,6 +753,58 @@ test('G57 producer future now/ts refused zero-mutation; within 2min legal', () =
     now: Date.now() + 60 * 1000 });
   assert.equal(rb.currentEpoch, 1);
 });
+
+test('S1 owner signature: member change in owner room needs owner auth, periodic does not', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const init = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'owner'), reason: 'init' });
+  apply(rb, init, 'b');
+  const applyO = (ring, wire, self) => applyGroupKey(ring, wire, {
+    selfName: self, selfX: members[self].xPriv,
+    senderEd: members.a.edPub, expectFrom: 'a',
+    ownerEd: members.owner.edPub });
+  // Unsigned add-member rotation refused on rotate side, ring untouched.
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'join', ownerEd: members.owner.edPub }),
+    /member change requires valid owner signature/);
+  assert.equal(ra.currentEpoch, 1);
+  // Kicking owner refused even before signature check.
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b'),
+    reason: 'leave', ownerEd: members.owner.edPub }),
+    /must contain owner/);
+  // Plaintext request shows added/removed, tables, fingerprint, epoch.
+  const stmt = memberChangeStatement({ room: 'room1', epoch: 2,
+    reason: 'join', prevMembers: ['a', 'b', 'owner'],
+    members: ['a', 'b', 'd', 'owner'],
+    fingerprints: { d: 'ab'.repeat(32) } });
+  const shown = formatMemberChangeRequest(stmt);
+  for (const frag of ['新增: d', '变更前成员: a, b, owner',
+    '变更后成员: a, b, d, owner', 'ab'.repeat(32), '新 epoch: 2'])
+    assert.ok(shown.includes(frag), frag);
+  // Wrong signer (member a) refused; owner signature accepted both sides.
+  const badAuth = signMemberChange(stmt, members.a.edPriv);
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'join', ownerAuth: badAuth, ownerEd: members.owner.edPub }),
+    /member change requires valid owner signature/);
+  const auth = signMemberChange(stmt, members.owner.edPriv);
+  const dist = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'd', 'owner'), reason: 'join',
+    ownerAuth: auth, ownerEd: members.owner.edPub });
+  assert.deepEqual(applyO(rb, dist, 'b').members, ['a', 'b', 'd', 'owner']);
+  // Tampered statement (epoch) refused on apply side.
+  const rc = new GroupKeyRing('room1'); apply(rc, init, 'b');
+  const tampered = dist.replace('"epoch":2', '"epoch":3');
+  assert.throws(() => applyO(rc, tampered, 'b'));
+  // Periodic rotation, unchanged table: no owner signature needed.
+  const per = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'd', 'owner'), reason: 'periodic',
+    ownerEd: members.owner.edPub });
+  assert.equal(applyO(rb, per, 'b').epoch, 3);
+});
+
 
 (async () => {
   let failed = 0;
