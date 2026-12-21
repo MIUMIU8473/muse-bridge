@@ -190,6 +190,16 @@ try {
       path.join(members, 'members.json'), 'utf8'));
     assert.equal(roster.members.length, 1);
     assert.equal(roster.members[0].id, 'g58a');
+    // Stale sub-fingerprint with correct combined one also repairs.
+    roster.members[0].x25519_fingerprint = 'stale';
+    fs.writeFileSync(path.join(members, 'members.json'),
+      JSON.stringify(roster));
+    r = run(['approve', '--request', out, '--dir', members]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /roster entry repaired/);
+    const roster2 = JSON.parse(fs.readFileSync(
+      path.join(members, 'members.json'), 'utf8'));
+    assert.notEqual(roster2.members[0].x25519_fingerprint, 'stale');
     fs.rmSync(d, { recursive: true, force: true });
   });
 } finally {

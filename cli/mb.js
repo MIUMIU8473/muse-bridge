@@ -487,7 +487,9 @@ function cmdApprove(opts) {
       // G58: same-key early return still verifies the roster —
       // a missing/stale entry is repaired, not silently kept.
       const entry = roster.members.find(m => m.id === id);
-      if (!entry || entry.fingerprint !== keys.fingerprint) {
+      if (!entry || entry.fingerprint !== keys.fingerprint ||
+          entry.x25519_fingerprint !== keys.fingerprints.x25519 ||
+          entry.ed25519_fingerprint !== keys.fingerprints.ed25519) {
         writeRoster();
         console.log('"' + id + '" is already approved with these ' +
           'exact keys; roster entry repaired.');
