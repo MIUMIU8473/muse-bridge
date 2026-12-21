@@ -2128,19 +2128,26 @@ function parseSendArgs(args) {
   // never echo the unknown token (it may be a pasted secret).
   if (!Array.isArray(args) || args.length > 256)
     throw new TypeError('args must be an array of at most 256 strings');
-  const out = { autostart: false, group: false, rotate: null };
+  const out = { autostart: false, group: false, rotate: null, to: null };
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (typeof a !== 'string')
       throw new TypeError('args items must be strings');
-    if (a !== '--autostart' && a !== '--group' && a !== '--rotate')
+    if (a !== '--autostart' && a !== '--group' && a !== '--rotate' && a !== '--to')
       throw new TypeError('未知参数');
     if (seen.has(a)) throw new TypeError('重复参数：' + a);
     seen.add(a);
     if (a === '--autostart') out.autostart = true;
     else if (a === '--group') out.group = true;
-    else {
+    else if (a === '--to') {
+      // Pairwise target: without this the CLI silently sent to
+      // the daemon's default MB_PEER regardless of caller intent.
+      const v = args[++i];
+      if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(v))
+        throw new TypeError('--to 需要合法 peer 名');
+      out.to = v;
+    } else {
       const v = args[++i];
       if (typeof v !== 'string' || !ROTATE_REASONS.includes(v))
         throw new TypeError('--rotate 需要 ' + ROTATE_REASONS.join('|'));
@@ -2218,7 +2225,7 @@ async function cli() {
     try { sendOpts = parseSendArgs(process.argv.slice(3)); }
     catch (e) {
       console.error('错误：' + e.message +
-        '。用法: daemon.js send [--autostart] [--group] [--rotate ' +
+        '。用法: daemon.js send [--autostart] [--to <peer>] [--group] [--rotate ' +
         ROTATE_REASONS.join('|') + ']');
       process.exit(1);
     }
@@ -2236,7 +2243,8 @@ async function cli() {
       }
     }
     const r = await request(socketPath, { cmd: 'send', body,
-      group: sendOpts.group, rotate: sendOpts.rotate });
+      group: sendOpts.group, rotate: sendOpts.rotate,
+      to: sendOpts.to || undefined });
     if (!r || !r.ok) {
       console.error('错误：daemon 发送失败：' + (r && r.error)); process.exit(1);
     }

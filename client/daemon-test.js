@@ -309,11 +309,16 @@ const run = (args, env, input) => new Promise((resolve) => {
 
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
-      { autostart: false, group: false, rotate: null });
+      { autostart: false, group: false, rotate: null, to: null });
+    assert.deepStrictEqual(parseSendArgs(['--to', 'mua']),
+      { autostart: false, group: false, rotate: null, to: 'mua' });
+    assert.throws(() => parseSendArgs(['--to']), /--to/);
+    assert.throws(() => parseSendArgs(['--to', 'a b']), /--to/);
+    assert.throws(() => parseSendArgs(['--to', 'mua', '--to', 'miumiu']));
     assert.deepStrictEqual(parseSendArgs(['--autostart', '--group']),
-      { autostart: true, group: true, rotate: null });
+      { autostart: true, group: true, rotate: null, to: null });
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'periodic']),
-      { autostart: false, group: true, rotate: 'periodic' });
+      { autostart: false, group: true, rotate: 'periodic', to: null });
     assert.throws(() => parseSendArgs(['--bogus=pasted-secret']),
       (e) => e instanceof TypeError &&
         !e.message.includes('bogus') &&
