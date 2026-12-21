@@ -1480,8 +1480,9 @@ function serve() {
     fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
     // fsync before the ACK that follows: an ACKed message must
     // survive a crash, or the sender drops it from its queue.
+    const stampBefore = inboxCache.stamp(); // G60① tight pre-write proof
     writeExclusiveDurable(path.join(inbox, name), plain + '\n', 0o600);
-    inboxCache.noteWrite(incoming);
+    inboxCache.noteWrite(incoming, stampBefore);
     received++;
     console.error('[daemon] 收到消息 ' + name);
     return name;

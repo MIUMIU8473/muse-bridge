@@ -49,21 +49,47 @@ function checkDir(dir) {
   if (!st.isDirectory()) throw new Error('paths: not a directory: ' + dir);
   return true;
 }
+// G60②: a fresh dir holding only crash-leftover atomic tmp files
+// must not shadow legacy keys. Bounded scan (64 entries, fixed):
+// skip only strict atomic tmp names (<file>.tmp-<pid>-<12hex>);
+// all-tmp within the bound falls back to legacy, a full 64 of tmp
+// reads conservatively as freshHas (more may follow), tmp files
+// are never deleted here.
+const FRESH_SCAN_CAP = 64;
+const ATOMIC_TMP_RE = /\.tmp-\d+-[0-9a-f]{12}$/;
 function pick(envVal, home, name) {
   // G48③: pin env paths absolute (resolve keeps a relative value
   // pointing where it pointed, just no longer cwd-dependent later).
-  if (typeof envVal === 'string' && envVal) return path.resolve(envVal);
+  // G60③: blank (all-whitespace) env counts as unset; a non-empty
+  // value is resolved untrimmed (spaces are part of the path the
+  // operator wrote) and must pass checkDir — nonexistent is
+  // allowed (created later), a file fails loud, symlink warns.
+  if (typeof envVal === 'string' && envVal.trim() !== '') {
+    const resolved = path.resolve(envVal);
+    // ENOTDIR (an ancestor is currently a file) reads as
+    // not-yet-existing, like ENOENT: the daemon must still start
+    // and fail per-write until the operator fixes the ancestor
+    // (daemon-test ENOTDIR recovery), not die at config time.
+    // Only the path itself being a file fails loud here.
+    try { checkDir(resolved); }
+    catch (e) { if (errCode(e) !== 'ENOTDIR') throw e; }
+    return resolved;
+  }
   home = homeOrDefault(home);
   const fresh = path.join(home, '.muse-bridge', name);
   const legacy = path.join(home, 'workspace', 'muse-bridge-shared', name);
   // An empty fresh dir (e.g. created by install/doctor) must not
   // shadow a legacy dir that actually holds keys/messages.
-  // G48⑤: opendir + read a single entry, never a full readdir.
   let freshHas = false;
   if (checkDir(fresh)) {
     const dh = fs.opendirSync(fresh);
-    try { freshHas = dh.readSync() !== null; }
-    finally { dh.closeSync(); }
+    try {
+      let scanned = 0, ent;
+      while ((ent = dh.readSync()) !== null) {
+        if (!ATOMIC_TMP_RE.test(ent.name)) { freshHas = true; break; }
+        if (++scanned >= FRESH_SCAN_CAP) { freshHas = true; break; }
+      }
+    } finally { dh.closeSync(); }
   }
   if (!freshHas && checkDir(legacy)) return legacy;
   return fresh;
@@ -85,8 +111,18 @@ function isLegacyDir(dir, home = os.homedir()) {
   home = homeOrDefault(home);
   if (typeof dir !== 'string' || !dir) return false;
   const resolved = path.resolve(dir);
-  return resolved === path.join(home, 'workspace', 'muse-bridge-shared', 'keys') ||
-    resolved === path.join(home, 'workspace', 'muse-bridge-shared', 'inbox');
+  const legacy = ['keys', 'inbox'].map((n) =>
+    path.join(home, 'workspace', 'muse-bridge-shared', n));
+  if (legacy.includes(resolved)) return true;
+  // G60③: a symlinked spelling of the legacy dir is still legacy
+  // (doctor's shared-folder warning must not be dodged by a link).
+  // realpath both sides; either side missing falls back to the
+  // string comparison above.
+  let real;
+  try { real = fs.realpathSync(resolved); } catch { return false; }
+  return legacy.some((l) => {
+    try { return fs.realpathSync(l) === real; } catch { return false; }
+  });
 }
 // Inbox quota (batch 4a): one file per message, never auto-deleted
 // (unread mail is not ours to drop), so the bound is refuse-new:
@@ -209,6 +245,10 @@ function makeInboxUsageCache(dir, opts = {}) {
     } catch (e) { return errCode(e) === 'ENOENT' ? null : undefined; }
   };
   return {
+    // G60①: capture immediately before the write and hand the
+    // value to noteWrite as proof no external write landed since
+    // the cached stamp.
+    stamp,
     usage() {
       // Stamp before scanning: an external write during the scan
       // then differs from the stored stamp and rescans next time,
@@ -229,13 +269,25 @@ function makeInboxUsageCache(dir, opts = {}) {
       }
       return { ...cache };
     },
-    noteWrite(bytes) {
+    noteWrite(bytes, stampBefore) {
       // A malformed byte count must not poison the cache with NaN:
       // ignore the count and clear the cache so the next usage()
       // rescans. Never throw — noteWrite runs after a successful
       // write, and throwing would fail a delivered message.
       if (!Number.isFinite(bytes) || bytes < 0) { cache = null; return; }
       if (!cache) return; // next usage() scans and includes it
+      // G60①: restamp only on proof — stampBefore captured tight
+      // before the write and equal to the cached stamp means no
+      // external write landed in between, so the increment is the
+      // whole change. Missing/mismatched proof invalidates instead
+      // of incrementing: unconditional restamp absorbed external
+      // writes into the cache and let the quota be bypassed.
+      // Residual race: an external write between the stampBefore
+      // capture and our write is still absorbed; tight capture
+      // keeps that window minimal and the TTL rescan bounds it.
+      if (stampBefore === undefined || stampBefore !== cacheStamp) {
+        cache = null; return;
+      }
       cache.files++; cache.bytes += bytes;
       cacheStamp = stamp(); // our own write must not force a rescan
     },

@@ -259,5 +259,23 @@ check('G46 cleanup: replaced path kept, own partial removed', () => {
     'own partial tmp removed');
 });
 
+
+check('G60 non-durable close failure cleans tmp, rethrows, one close', () => {
+  const file = path.join(dir, 'nondurable-close.json');
+  const realClose = fs.closeSync;
+  let closes = 0;
+  fs.closeSync = (fd) => { closes++; realClose(fd);
+    throw Object.assign(new Error('simulated close ENOSPC'),
+      { code: 'ENOSPC' }); };
+  try {
+    assert.throws(() => writeTmpExclusive(file, 'DATA', 0o600),
+      (e) => e.code === 'ENOSPC');
+  } finally { fs.closeSync = realClose; }
+  assert.strictEqual(closes, 1, 'exactly one close attempt');
+  const leftovers = fs.readdirSync(dir)
+    .filter((n) => n.startsWith('nondurable-close.json.tmp-'));
+  assert.deepStrictEqual(leftovers, [], 'partial tmp removed');
+});
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`atomic-test: ${passed} passed`);

@@ -14,16 +14,18 @@ const WARNED_CAP = 1024;
 function rememberWarned(key) {
   if (warned.size < WARNED_CAP) warned.add(key);
 }
-// Direct-call opts guard (G25, tightened G43): an absent
+// Direct-call opts guard (G25, tightened G43/G60): an absent
 // (undefined) opts reads as defaults, but a present
 // non-object/array/revoked opts — or any unreadable named
 // field — falls back wholesale (envInt fallback / cliInt
 // null), never degrades to default opts and parses anyway.
-// Non-finite min/max/clamp bounds are ignored back to
-// defaults (max may be Infinity by design for non-timer
-// fields), and min>max is a broken range that reads as
-// defaults, never a silent trap. allowZero counts only when
-// strictly === true (G43).
+// G60④: a present min/max/clampMin/clampMax that is not a
+// non-negative safe integer (decimal, negative, unsafe,
+// non-number, crossed min>max / clampMin>clampMax) also falls
+// back wholesale — the old delete-to-default let clamp bounds
+// return decimals/negatives/past-max values. max=Infinity is
+// the one exception (non-timer fields). allowZero counts only
+// when strictly === true (G43).
 // G32: only a plain identifier is a usable field name; anything
 // else (non-string, empty, whitespace/control) reads as the
 // fallback, and never reaches a warn line.
@@ -59,23 +61,25 @@ function normOpts(opts) {
     o[f] = r.value;
   }
   o.allowZero = o.allowZero === true;
-  const fin = (v) => typeof v === 'number' && Number.isFinite(v);
-  if (o.min !== undefined && !fin(o.min)) delete o.min;
-  if (o.max !== undefined && o.max !== Infinity && !fin(o.max))
-    delete o.max;
-  if (o.clampMin !== undefined && !fin(o.clampMin)) delete o.clampMin;
-  if (o.clampMax !== undefined && !fin(o.clampMax)) delete o.clampMax;
-  if ((o.min ?? 0) > (o.max ?? 2147483647)) { delete o.min; delete o.max; }
+  const bound = (v) => Number.isSafeInteger(v) && v >= 0;
+  if (o.min !== undefined && !bound(o.min)) return null;
+  if (o.max !== undefined && o.max !== Infinity && !bound(o.max))
+    return null;
+  if (o.clampMin !== undefined && !bound(o.clampMin)) return null;
+  if (o.clampMax !== undefined && !bound(o.clampMax)) return null;
+  if ((o.min ?? 0) > (o.max ?? 2147483647)) return null;
   if (o.clampMin !== undefined && o.clampMax !== undefined &&
-      o.clampMin > o.clampMax) { delete o.clampMin; delete o.clampMax; }
+      o.clampMin > o.clampMax) return null;
   return o;
 }
 function envInt(env, name, fallback, opts = {}) {
-  // G43: fallback is caller code, not config — it must be a
-  // finite number, else a fixed TypeError (the value itself
-  // is never spliced into a log line or returned as config).
-  if (typeof fallback !== 'number' || !Number.isFinite(fallback))
-    throw new TypeError('envInt fallback must be a finite number');
+  // G43/G60④: fallback is caller code, not config — it must be
+  // a non-negative safe integer, else a fixed TypeError (the
+  // value itself is never spliced into a log line or returned
+  // as config; a decimal/negative fallback would leak out as
+  // the field value on every unset/malformed read).
+  if (!Number.isSafeInteger(fallback) || fallback < 0)
+    throw new TypeError('envInt fallback must be a non-negative safe integer');
   // G32: malformed name / hostile env getter all read as the
   // fallback; warn names the field only, never the raw value.
   if (!validName(name)) return fallback;

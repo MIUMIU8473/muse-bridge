@@ -72,7 +72,13 @@ ok('MB_TOPIC set and not placeholder',!require('./topic').topicError(process.env
 // keys dir holds exactly one private key, infer self from it instead
 // of guessing mua.
 const {keysDirFromEnv,isLegacyDir}=require('./paths');
-const keysDir=keysDirFromEnv();
+// G60③: env dirs now fail loud when they point at a file; doctor
+// is the diagnostic surface, so it must report that as FAIL/warn
+// below instead of crashing before printing anything.
+const dirFromEnv=(fn,name)=>{try{return fn()}catch(e){
+  const raw=process.env[name];
+  return typeof raw==='string'&&raw.trim()?require('path').resolve(raw):raw}};
+const keysDir=dirFromEnv(keysDirFromEnv,'MB_KEYS_DIR');
 let self=process.env.MB_SELF;
 if(!self){
   let inferred=[],inferErr=null;
@@ -153,7 +159,7 @@ if(peer===self)
   // inbox must exist and be writable, else messages vanish
   {
     const {inboxFromEnv}=require('./paths');
-    const inbox=inboxFromEnv();
+    const inbox=dirFromEnv(inboxFromEnv,'MB_INBOX');
     let writable=false,inboxErr=null,notDir=false;
     try{fs.accessSync(inbox,fs.constants.W_OK);
       notDir=!fs.statSync(inbox).isDirectory();writable=!notDir}
@@ -187,7 +193,7 @@ if(isLegacyDir(keysDir))warn('密钥在旧共享目录 '+safeEcho(keysDir),'建�
 // chmodded for you, and a missing dir is already named by the key /
 // inbox checks below -- do not double-report it here).
 for(const [label,dir] of [['keys 目录',keysDir],
-    ['MB_INBOX 目录',require('./paths').inboxFromEnv()]]){
+    ['MB_INBOX 目录',dirFromEnv(require('./paths').inboxFromEnv,'MB_INBOX')]]){
   let st=null; try{st=fs.statSync(dir)}catch(e){
     // ENOENT already named by key/inbox checks; anything else must
     // not silently skip the permission check.
