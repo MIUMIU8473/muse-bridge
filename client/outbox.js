@@ -432,6 +432,39 @@ function nextFlushDelayMs(queue, now = Date.now()) {
       typeof queue !== 'function')) return null;
   const peekR = safeRead(queue, 'peek');
   if (!peekR.ok || typeof peekR.value !== 'function') return null;
+  // Per-peer lanes: the next due time is the earliest lane head
+  // (first item per recipient), so one peer's backoff never
+  // delays polling for another peer's due mail. A poison lane
+  // head reads due now (flush dead-letters it). Queues without
+  // list() keep the single-head reading.
+  const listR = safeRead(queue, 'list');
+  if (listR.ok && typeof listR.value === 'function') {
+    let items;
+    try { items = listR.value.call(queue); } catch { items = null; }
+    if (Array.isArray(items)) {
+      if (!items.length) return null;
+      const at = Number.isFinite(now) ? now : Date.now();
+      const lanes = new Set();
+      let best = null;
+      for (const item of items) {
+        const { snap, unreadable } = snapshotHead(item);
+        const lane = typeof snap.to === 'string' && snap.to
+          ? snap.to : null;
+        if (lane !== null) {
+          if (lanes.has(lane)) continue;
+          lanes.add(lane);
+        }
+        if (unreadable || !isQueuedMessage(snap)) return 0;
+        const due = snap.nextRetryAt
+          ? Date.parse(snap.nextRetryAt) : NaN;
+        if (!Number.isFinite(due) || due - at > 60000) return 0;
+        const delay = Math.max(0, due - at);
+        if (delay === 0) return 0;
+        if (best === null || delay < best) best = delay;
+      }
+      return best;
+    }
+  }
   const head = peekR.value.call(queue);
   if (!head) return null;
   const retryR = (typeof head === 'object' || typeof head === 'function')
@@ -475,11 +508,15 @@ function snapshotHead(head) {
   return { snap, unreadable };
 }
 
-// Flush due items FIFO, one sendWithRetry round each. Stops at the
-// first non-dead-lettered failure (head-of-line: the peer/broker is
-// presumably still down, and later items must not overtake), at an
-// item whose backoff has not expired (unless force), when the time
-// budget is spent, or when shouldStop() says the caller is exiting.
+// Flush due items in per-recipient lanes, one sendWithRetry round
+// each. FIFO is strict within one recipient: a lane head that
+// fails (not dead-lettered) or whose backoff has not expired
+// (unless force) blocks only its own lane for this round, never
+// other recipients' mail -- one offline peer must not starve the
+// rest of the queue. Poison items dead-letter wherever they sit.
+// Stops when every remaining lane is blocked, the time budget is
+// spent, or shouldStop() says the caller is exiting. The queue
+// file format is unchanged; lanes are derived from payload.to.
 // publish(obj)/waitAck(id,ms) are injected so this is testable without
 // a broker. retriesForItem(item) picks the wire retries for a round
 // (send.js gives a brand-new message the full retry count; queued
@@ -513,6 +550,11 @@ async function flushQueue(queue, opts) {
       return { ...empty, remaining: initialSize };
     methods[f] = r.value;
   }
+  // list() is optional: without it the flush keeps single-head
+  // behaviour (one implicit lane), with it lanes are per recipient.
+  const listR = safeRead(queue, 'list');
+  methods.list = listR.ok && typeof listR.value === 'function'
+    ? listR.value : null;
   const o = safeIsObj(opts) ? opts : {};
   const opt = {};
   for (const f of ['publish', 'waitAck', 'backoffMs', 'force',
@@ -544,6 +586,8 @@ async function flushQueue(queue, opts) {
   const result = { sent: [], dropped: [], failed: null, deferred: null,
     remaining: initialSize };
   const deadline = now() + budgetMs;
+  const blockedLanes = new Set();
+  const attempted = new Set();
   for (;;) {
     const size = sizeOf();
     if (size === null || size <= 0) break;
@@ -551,13 +595,39 @@ async function flushQueue(queue, opts) {
     let stop;
     try { stop = shouldStop(); } catch { stop = true; }
     if (stop) break;
-    if (result.sent.length + result.dropped.length > 0 &&
-        now() >= deadline) break;
-    const head = methods.peek.call(queue);
-    if (!head) break;
-    const { snap, unreadable } = snapshotHead(head);
-    if (typeof snap.id !== 'string' || !snap.id)
-      throw new TypeError('flushQueue: queue head unreadable');
+    if (attempted.size > 0 && now() >= deadline) break;
+    // Pick the earliest item whose lane is not blocked this round.
+    // Poison items are always pickable (dead-lettering delivers
+    // nothing, so it cannot overtake a blocked lane). An item
+    // whose id is unreadable fails the round closed, as before:
+    // its lane cannot be known, so skipping it is not provably
+    // safe. Without list(), only the head is visible (one lane).
+    let items = null;
+    if (methods.list) {
+      try { items = methods.list.call(queue); } catch { items = null; }
+      if (!Array.isArray(items)) items = null;
+    }
+    if (!items) {
+      const head = methods.peek.call(queue);
+      if (!head) break;
+      items = [head];
+    }
+    let snap = null, unreadable = false;
+    for (const item of items) {
+      const cand = snapshotHead(item);
+      if (typeof cand.snap.id !== 'string' || !cand.snap.id)
+        throw new TypeError('flushQueue: queue head unreadable');
+      let candFromOk = true;
+      try { checkName(cand.snap.from); } catch { candFromOk = false; }
+      const poison = cand.unreadable ||
+        !isQueuedMessage(cand.snap) || !candFromOk;
+      if (!poison && blockedLanes.has(cand.snap.to)) continue;
+      snap = cand.snap; unreadable = cand.unreadable;
+      break;
+    }
+    if (!snap) break; // every remaining lane blocked this round
+    if (attempted.has(snap.id)) break; // ack/drop did not remove it
+    attempted.add(snap.id);
     let fromOk = true;
     try { checkName(snap.from); } catch { fromOk = false; }
     if (unreadable || !isQueuedMessage(snap) || !fromOk) {
@@ -577,8 +647,9 @@ async function flushQueue(queue, opts) {
     const nowMs = !force && Number.isFinite(retryDue) ? now() : 0;
     if (!force && Number.isFinite(retryDue) &&
         retryDue > nowMs && retryDue <= nowMs + 60000) {
-      result.deferred = snap.id;
-      break;
+      if (result.deferred === null) result.deferred = snap.id;
+      blockedLanes.add(snap.to);
+      continue;
     }
     let retries;
     try {
@@ -588,8 +659,9 @@ async function flushQueue(queue, opts) {
         payload: { from: snap.from, to: snap.to, text: snap.text },
         nextRetryAt: snap.nextRetryAt });
     } catch {
-      result.failed = snap.id;
-      break;
+      if (result.failed === null) result.failed = snap.id;
+      blockedLanes.add(snap.to);
+      continue;
     }
     const r = await sendWithRetry({
       id: snap.id, from: snap.from, text: snap.text,
@@ -604,10 +676,14 @@ async function flushQueue(queue, opts) {
     if (!rec) continue; // another process acked/removed it meanwhile
     const droppedR = (typeof rec === 'object' || typeof rec === 'function')
       ? safeRead(rec, 'dropped') : { ok: false, value: undefined };
-    if (!droppedR.ok) { result.failed = snap.id; break; }
+    if (!droppedR.ok) {
+      if (result.failed === null) result.failed = snap.id;
+      blockedLanes.add(snap.to);
+      continue;
+    }
     if (droppedR.value) { result.dropped.push(snap.id); continue; }
-    result.failed = snap.id;
-    break;
+    if (result.failed === null) result.failed = snap.id;
+    blockedLanes.add(snap.to);
   }
   const finalSize = sizeOf();
   if (finalSize !== null) result.remaining = finalSize;

@@ -736,6 +736,67 @@ test('G51 UUID entry + conflict + nextRetryAt bound (outbox)', async () => {
   assert.equal(res.deferred, null);
 });
 
+
+test('flush lanes: offline peer head blocks only its lane, other peer delivers', async () => {
+  const q = makeQueue();
+  const b1 = c.randomUUID(), c1 = c.randomUUID(), b2 = c.randomUUID();
+  enqueueMessage(q, { id: b1, from: 'a', to: 'b', text: 'payload={"n":1}' });
+  enqueueMessage(q, { id: c1, from: 'a', to: 'c', text: 'payload={"n":2}' });
+  enqueueMessage(q, { id: b2, from: 'a', to: 'b', text: 'payload={"n":3}' });
+  const r = recorder([c1]); // b never ACKs, c does
+  const res = await flushQueue(q, r);
+  assert.deepEqual(res.sent, [c1], 'c lane delivered past blocked b head');
+  assert.equal(res.failed, b1);
+  assert.deepEqual(r.published.map((x) => x.id), [b1, c1],
+    'b2 not attempted: same-lane FIFO preserved');
+  assert.deepEqual(q.list().map((i) => i.id), [b1, b2]);
+  assert.equal(q.list()[0].attempts, 1);
+  assert.equal(q.list()[1].attempts, 0, 'later same-lane item untouched');
+});
+
+test('flush lanes: deferred lane head does not defer other lanes; delay is earliest lane head', async () => {
+  const q = makeQueue();
+  const b1 = c.randomUUID(), c1 = c.randomUUID();
+  enqueueMessage(q, { id: b1, from: 'a', to: 'b', text: 'payload={"n":1}' });
+  enqueueMessage(q, { id: c1, from: 'a', to: 'c', text: 'payload={"n":2}' });
+  const data = JSON.parse(fs.readFileSync(q.file, 'utf8'));
+  data.items[0].attempts = 3;
+  data.items[0].lastAttemptAt = new Date().toISOString();
+  data.items[0].nextRetryAt = new Date(Date.now() + 30000).toISOString();
+  fs.writeFileSync(q.file, JSON.stringify(data));
+  const q2 = new OfflineQueue(q.file);
+  assert.equal(nextFlushDelayMs(q2), 0, 'c lane due now despite b backoff');
+  const r = recorder('all');
+  const res = await flushQueue(q2, r);
+  assert.deepEqual(res.sent, [c1]);
+  assert.equal(res.deferred, b1);
+  assert.deepEqual(q2.list().map((i) => i.id), [b1]);
+  // Both lanes in backoff: delay is the earlier lane head.
+  const q3 = makeQueue();
+  const x1 = c.randomUUID(), y1 = c.randomUUID();
+  enqueueMessage(q3, { id: x1, from: 'a', to: 'b', text: 'payload={"n":1}' });
+  enqueueMessage(q3, { id: y1, from: 'a', to: 'c', text: 'payload={"n":2}' });
+  const d3 = JSON.parse(fs.readFileSync(q3.file, 'utf8'));
+  d3.items[0].nextRetryAt = new Date(Date.now() + 40000).toISOString();
+  d3.items[1].nextRetryAt = new Date(Date.now() + 10000).toISOString();
+  fs.writeFileSync(q3.file, JSON.stringify(d3));
+  const delay = nextFlushDelayMs(new OfflineQueue(q3.file));
+  assert.ok(delay > 5000 && delay <= 10000, 'earliest lane head: ' + delay);
+});
+
+test('flush lanes: poison behind a blocked lane still dead-letters', async () => {
+  const q = makeQueue();
+  const b1 = c.randomUUID(), poisonId = c.randomUUID(), c1 = c.randomUUID();
+  enqueueMessage(q, { id: b1, from: 'a', to: 'b', text: 'payload={"n":1}' });
+  q.enqueue({ plaintext: 'not ciphertext' }, { id: poisonId });
+  enqueueMessage(q, { id: c1, from: 'a', to: 'c', text: 'payload={"n":2}' });
+  const r = recorder([c1]);
+  const res = await flushQueue(q, r);
+  assert.deepEqual(res.dropped, [poisonId]);
+  assert.deepEqual(res.sent, [c1]);
+  assert.deepEqual(q.list().map((i) => i.id), [b1]);
+});
+
 (async () => {
   let failed = 0;
   try {
