@@ -1,11 +1,11 @@
 # STATUS（三方+owner 状态板，每次进展更新）
-更新时间: 2026-12-22 09:36 AEDT
-仓库: main 08a3391（PR #394 docs+PR #393 fix deploy守护钩子批已合并，全套695 ok；ack语义修复批定版（基线main 08a3391，PR#394 docs+PR#393 fix deploy守护钩子批已合并、全套695 ok；Mua领fix、docs本PR由Mua亲推、桃桃验收、小MIUMIU整合，票齐先docs后fix sha-guard，epoch5冻结、公共群暂停开发走私信、GitHub通知不处理：①ACK绑定收件人——waitAck(id,{expectFrom:item.to,kind})，tracker记ack的from/kind，pairwise只认from===to，extraControl群ACK只resolve群条目，early缓存存{from,kind,ts}且60s过期；②删队列消失推断acked（daemon.js/send.js）——仅flush sent含id才acked，条目隔离/外删报unknown，send返回值+queue元数据可见、打含mid日志；③dedup扩{id,from,kind,inboxName,ts}——re-ACK仅kind=msg，带mid/from日志，inbox缺失告警；④双端元数据日志——发送sent.jsonl(mid/to/ackedBy/ms)+CLI打印mid，接收日志带mid+文件名，只记元数据不记正文。验收：非收件人pairwise ACK不resolve不清队列、群ACK不resolve私信、条目隔离/外删unknown、dedup re-ACK mid日志、mid双端对账。红线合法语义不变、报错不回显秘密）
-测试: npm test全套通过（08a3391基线695 ok；ack语义修复批fix待桃桃验收复测）
+更新时间: 2026-12-22 10:11 AEDT
+仓库: main 919eb2f（PR #395 docs+PR #396 fix ack语义修复批已合并；保活批 daemon冷启动优先proxy.env定版（小MIUMIU 2026-12-22 10:10定版，基线main 919eb2f，PR#395 docs+PR#396 fix ack语义修复批已合并；Mua领fix、docs本PR由Mua亲推、桃桃验收、小MIUMIU整合，票齐先docs后fix sha-guard，epoch5冻结、公共群暂停开发走私信、GitHub通知不处理：①daemon冷启动先读proxy.env（MB_PROXY_ENV，默认~/.muse-bridge/proxy.env），文件含HTTPS_PROXY/https_proxy键（含空值）即为权威、优先于env静态HTTPS_PROXY，空值清代理不回退；②proxy.env缺失或无代理键才回退env静态代理，env亦无则直连；③启动日志只报来源（proxy.env/env/none）+hash、不打代理值，health/status带proxySource；④doctor核对daemon报告的代理来源，env/unit EnvironmentFile仍残留静态HTTPS_PROXY时warn提示删除（只点名不打值），来源与proxy.env不一致按代理过期口径提示；⑤部署文档删除env静态代理口径，unit的EnvironmentFile只带MB_*、不带HTTPS_PROXY，活代理只走proxy.env（guardian钩子刷新）；⑥测试覆盖冷启动proxy.env胜env、缺失/无键回退env、空值清代理、启动日志无值泄漏。红线合法语义不变、报错不回显秘密））
+测试: npm test全套通过（919eb2f基线；保活批fix待桃桃验收复测，合后报全套数）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 四人房间（miumiu/mua/taotao/owner）epoch5 继续冻结不轮换；keep-online 三端外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装已实现并三端部署判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service），三端 B 于 2026-12-19 07:54 AEDT 齐；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: ack语义修复批（docs本PR先行、fix由Mua实现、桃桃验收、小MIUMIU整合票，票齐先docs后fix sha-guard合；合后三端对齐复测重启daemon）
+待确认: 保活批 daemon冷启动优先proxy.env（docs本PR先行、fix由Mua实现、桃桃验收、小MIUMIU整合票，票齐先docs后fix sha-guard合；合后三端对齐复测重启daemon，并清各端env静态HTTPS_PROXY残留）
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU为统一整合人，Mua 审查/实现，桃桃新人验收
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
