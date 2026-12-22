@@ -117,6 +117,25 @@ with failing reconnects keeps `broker-disconnected`; a missing
 cold-start fallback rules above apply). Until the fix lands,
 check the mtime by hand.
 
+Measured 2026-12-22 (Mua end, takeover retry): with a freshly
+refreshed `proxy.env`, the unit daemon still could not connect
+(`connected=0` for the 60 s verify window, automatic rollback),
+while the manual fallback with the **same** `proxySource` and
+**same** `proxyHash` connected in ~1.3 s. That excludes proxy
+staleness on that end; the remaining hypothesis is that the
+proxy endpoint is bound to the agent exec session's network
+and unreachable from a systemd unit outside that session (ends
+whose unit connects are not a counterexample — host wiring
+differs). Next batch (docs first, spec agreed 2026-12-22): a
+reachability probe run **inside** a transient unit vs the same
+probe in the exec session, reporting only reachable/not plus
+the error class (connect timeout / refused / TLS / auth) —
+never the endpoint value — with the `proxyHash` of both runs
+recorded to prove they probed the same proxy. A failed probe
+must not auto-retry takeover; it decides between "unit cannot
+use this proxy at all on this host" (manual supervisor +
+wake-refresh stays the design) and a fixable unit/env gap.
+
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
 Measured on all three reference ends within one night: a host/VM
