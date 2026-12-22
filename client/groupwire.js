@@ -39,6 +39,7 @@
 // distinct members who read a message (群已读人数).
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { envBool } = require('./env-int');
+const { parseRooms } = require('./rooms');
 const { UUID_RE, innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
   requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
@@ -819,9 +820,47 @@ function handleGroupEnvelope(ctx, d) {
   return { kind: 'msg', from: env.from, plain };
 }
 
+// Multi-room (spec v1 batch 2): one independent group context per
+// configured room — own ring file/epoch/members, so rotating or
+// changing membership in one room cannot touch another. Legacy
+// MB_ROOM fallback keeps MB_MEMBERS/MB_GROUP_FILE semantics;
+// MB_ROOMS mode takes membership from each ring only and rejects
+// a single MB_GROUP_FILE (it would alias every room to one ring).
+// Returns { source, rooms: [ids], groups: Map(id->ctx),
+// primary: first ctx or null } for legacy single-room callers.
+function openGroups(env, opts) {
+  if (!isObj(env)) throw new TypeError('openGroups env 必须是对象');
+  if (!isObj(opts)) throw new TypeError('openGroups 第二参必须是对象');
+  const { source, rooms } = parseRooms(env);
+  if (source === 'MB_ROOMS' && typeof env.MB_GROUP_FILE === 'string' &&
+      env.MB_GROUP_FILE)
+    throw new Error('MB_ROOMS 多房间不能用单个 MB_GROUP_FILE（每房独立 ring 文件）');
+  const groups = new Map();
+  for (const room of rooms) {
+    const roomEnv = { ...env, MB_ROOM: room };
+    delete roomEnv.MB_ROOMS;
+    if (source === 'MB_ROOMS') {
+      delete roomEnv.MB_MEMBERS;
+      delete roomEnv.MB_GROUP_FILE;
+      delete roomEnv.MB_GROUP_ROTATE;
+    }
+    groups.set(room, openGroup(roomEnv, opts));
+  }
+  return { source, rooms, groups,
+    primary: rooms.length ? groups.get(rooms[0]) : null };
+}
+
+// Exact room routing: unknown room -> null (caller placeholders /
+// errors, never falls back to another room — anti cross-room).
+function groupForRoom(opened, room) {
+  if (!opened || !(opened.groups instanceof Map) ||
+      typeof room !== 'string') return null;
+  return opened.groups.get(room) || null;
+}
+
 module.exports = {
   parseMembers, loadSelfKeys, loadPublicKeys, groupFileFromEnv,
-  openGroup, approvedMembers, isApproved, refresh, save,
+  openGroup, openGroups, groupForRoom, approvedMembers, isApproved, refresh, save,
   prepareGroupSend, peekGroupPayload, groupAckText, groupAckId,
   groupReadText, groupReadId, groupControl, groupControlText,
   handleGroupEnvelope,
