@@ -90,8 +90,29 @@ if ! bash "$REPO/deploy/proxy-env-refresh.sh" >/dev/null 2>&1; then
   log "proxy-env-refresh failed (old proxy.env kept)"
 fi
 
+# Session-bound flag wiring (2026-12-22): guardian-check reads
+# MB_SESSION_BOUND from its environment only, and hook callers do
+# not source the env file, so a flag set only in ENV_FILE never
+# landed on the automatic chain. Whitelist-parse that single key
+# from ENV_FILE as data (never source/execute the file; only the
+# exact value 1 is trusted, last occurrence wins like systemd
+# EnvironmentFile). An explicitly set caller env wins over the
+# file, including an explicit non-1 opt-out.
+SESSION_BOUND="${MB_SESSION_BOUND-}"
+if [ -z "${MB_SESSION_BOUND+x}" ] && [ -f "$ENV_FILE" ]; then
+  # Strict shape only (桃桃验收意见): the last MB_SESSION_BOUND
+  # line must be exactly MB_SESSION_BOUND=1 (optional CR); quoted,
+  # spaced or other values are untrusted and parse as unset.
+  SESSION_BOUND="$(grep '^MB_SESSION_BOUND=' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d '\r')"
+  if [ "$SESSION_BOUND" = "MB_SESSION_BOUND=1" ]; then
+    SESSION_BOUND=1
+  else
+    SESSION_BOUND=
+  fi
+fi
 check_out="$(MB_UNIT_FILE="$UNIT_FILE" MB_UNIT_NAME="$UNIT_NAME" MB_SYSTEMCTL="$SYSTEMCTL" \
   MB_DAEMON_PING="$PING_CMD" MB_DAEMON_STATUS_CMD="$STATUS_CMD" \
+  MB_SESSION_BOUND="$SESSION_BOUND" \
   bash "$REPO/deploy/guardian-check.sh" 2>&1)"; check_code=$?
 echo "$check_out"
 takeover=0; queue_before=-; guardian_source_before=-
@@ -112,6 +133,11 @@ case "$check_code" in
     [ -n "$queue_before" ] || queue_before=-
     [ -n "$guardian_source_before" ] || guardian_source_before=-
     log "takeover: unit_missing=1 manual_supervisor=1 guardian_source_before=$guardian_source_before queue_before=$queue_before reason=unit-missing-manual-supervisor" ;;
+  40)
+    # Session-bound: explicitly do not reinstall/takeover. Not a
+    # failure — no failed marker, caller falls back to manual.
+    log "guardian-check session-bound, no reinstall attempted: $check_out"
+    echo "verdict=session-bound"; exit 40 ;;
   2)
     # Config/env error: no marker burned, fix config and retry.
     echo "verdict=env-error"; exit 2 ;;
