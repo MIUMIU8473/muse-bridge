@@ -147,6 +147,19 @@ daemon's earlier connect failure is a fixable unit/env or
 above-TCP (proxy handshake/broker) gap, not endpoint
 unreachability. The probe is TCP-only by design; it never
 retries takeover.
+The next batch is a CONNECT handshake probe: the same probe
+in exec vs transient unit issues an HTTP CONNECT through the same-`proxyHash` proxy
+toward the broker, reporting only reachable/not plus the error
+class (timeout / refused / auth-407 / TLS / other) and the
+hash — never the broker, endpoint, or credential values — with
+the same target class and timeout on both sides, and the unit
+result labelled transient vs runtime-fallback unit so an
+environment difference is not misread as a proxy difference.
+A failed probe must not auto-retry takeover. Unit CONNECT
+failing while exec succeeds points at proxy session binding;
+both succeeding points at the unit daemon's env (CA paths,
+HOME, `NODE_USE_ENV_PROXY`) or the broker WSS layer above
+CONNECT.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
