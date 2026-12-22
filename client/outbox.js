@@ -334,7 +334,7 @@ class AckTracker {
       ? self.extraControl : null;
     const extraAck = typeof self.extraAck === 'function'
       ? self.extraAck : null;
-    let ackId = null, readId = null, readFrom = null;
+    let ackId = null, readId = null, readFrom = null, readRoom = null;
     let ackFrom = null, ackKind = null;
     if ((extraControl || extraAck) &&
         !validateEnvelope(env, { maxAgeMs: maxAgeFromEnv() })) {
@@ -349,6 +349,7 @@ class AckTracker {
             const kind = safeRead(ctl, 'kind');
             const id = safeRead(ctl, 'id');
             const from = safeRead(ctl, 'from');
+            const room = safeRead(ctl, 'room');
             if (kind.ok && id.ok && from.ok &&
                 typeof id.value === 'string' && UUID_RE.test(id.value) &&
                 typeof from.value === 'string' && from.value) {
@@ -357,6 +358,8 @@ class AckTracker {
                 ackKind = 'group';
               } else if (kind.value === 'read') {
                 readId = id.value; readFrom = from.value;
+                readRoom = room.ok && typeof room.value === 'string'
+                  ? room.value : null;
               }
             }
           }
@@ -404,7 +407,7 @@ class AckTracker {
       // Callback faults are isolated (批G7): a throwing onRead must
       // not un-consume the receipt.
       if (typeof self.onRead === 'function') {
-        try { self.onRead(readId, readFrom); } catch (e) {}
+        try { self.onRead(readId, readFrom, { room: readRoom }); } catch (e) {}
       }
       return true; // consumed; never ACK a read receipt
     }
