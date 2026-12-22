@@ -946,6 +946,51 @@ check('E3 unverified merge: category key, 60s anchored window, caps', () => {
     (m) => m.decrypt === 'failed').length, 10);
 });
 
+check('multi-room: room/epoch labels, per-room epoch, room filter', () => {
+  const v = MBView.createViewModel({ rooms: ['muc-3', 'muc-chat-1'],
+    members: ['mua', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'k1', ts: T('01'),
+    status: 'group-key', room: 'muc-3', epoch: 7, members: ['mua', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'g1', ts: T('02'), status: 'ok',
+    room: 'muc-3', epoch: 7, inner: { type: 'msg', body: '一房' } });
+  MBView.ingest(v, { from: 'mua', id: 'g2', ts: T('03'), status: 'ok',
+    room: 'muc-chat-1', epoch: 2, inner: { type: 'msg', body: '二房' } });
+  MBView.ingest(v, { from: 'mua', id: 'p1', ts: T('04'), status: 'ok',
+    inner: { type: 'msg', body: '私聊' } });
+  MBView.ingest(v, { from: 'mua', id: 'u1', ts: T('05'),
+    status: 'group-unconfigured', room: 'secret-room', epoch: 3 });
+  const snap = MBView.snapshot(v);
+  assert.deepStrictEqual([...snap.rooms], ['muc-3', 'muc-chat-1']);
+  assert.strictEqual(snap.roomEpochs['muc-3'], 7);
+  assert.strictEqual(snap.roomEpochs['muc-chat-1'], 2);
+  const g1 = v.messages.find((x) => x.mid === 'g1');
+  assert.strictEqual(g1.room, 'muc-3'); assert.strictEqual(g1.epoch, 7);
+  assert.match(v.messages.find((x) => x.mid === 'k1').body,
+    /房间 muc-3 群密钥 epoch 7/);
+  assert.match(v.messages.find((x) => x.mid === 'u1').body,
+    /房间 secret-room 未配置/);
+  assert.deepStrictEqual(
+    [...MBView.filterMessages(v, { room: 'muc-chat-1' }).map((x) => x.mid)],
+    ['g2']);
+  assert.deepStrictEqual(
+    [...MBView.filterMessages(v, { room: '__pairwise__' }).map((x) => x.mid)],
+    ['p1']);
+  assert.strictEqual(MBView.filterMessages(v, { room: 'all' }).length, 5);
+});
+
+check('presence tracker isolates rooms for same member', () => {
+  const tr = MBView.createPresenceTracker({});
+  const now = Date.now();
+  const rec = (room, seq) => ({ from: 'mua', room, bootId: 'b1', seq,
+    state: 'ready', ts: new Date(now).toISOString(), epoch: 1 });
+  assert.strictEqual(tr.apply(rec('muc-3', 5), now), true);
+  // Lower seq in another room is not a replay of the first room.
+  assert.strictEqual(tr.apply(rec('muc-chat-1', 1), now), true);
+  assert.strictEqual(tr.evaluate('mua', now, 'muc-3').presence, 'ready');
+  assert.strictEqual(tr.evaluate('mua', now, 'muc-chat-1').presence, 'ready');
+  assert.strictEqual(tr.evaluate('mua', now, 'other').presence, 'unknown');
+});
+
 (async () => {
   // Serial order despite out-of-order completion; count/byte caps
   // drop the new arrival and count it; a throwing task does not

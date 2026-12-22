@@ -103,9 +103,9 @@
   <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
   <label for="ownerName">你的成员名（owner name，默认 owner）</label>
   <input type="text" id="ownerName" autocomplete="off" value="owner">
-  <label for="room">群房间名（可选，如 <code>muc-3</code>；填了才解群消息明文）</label>
-  <input type="text" id="room" autocomplete="off" placeholder="muc-3">
-  <label for="roomMembers">群成员名单（可选，逗号分隔含你，如 <code>miumiu,mua,taotao,owner</code>）</label>
+  <label for="room">群房间名（可选，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>；填了才解对应房间群消息明文）</label>
+  <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
+  <label for="roomMembers">群成员名单（可选，逗号分隔含你，如 <code>miumiu,mua,taotao,owner</code>；多房间共用此名单，各房间成员以其群密钥分发为准）</label>
   <input type="text" id="roomMembers" autocomplete="off" placeholder="miumiu,mua,taotao,owner">
   <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
 </fieldset>
@@ -133,6 +133,8 @@
 <div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
 <h2 style="font-size:16px">聚合（阻塞与待办一眼看）</h2>
 <div id="aggregate" aria-label="聚合状态"><span class="note">暂无成员数据（连接后显示在线/疑似/离线、队列、blocked/degraded/supervisor 异常、待审批、未ack/未读；无数据不误报在线）。</span></div>
+<h2 style="font-size:16px">房间</h2>
+<div id="rooms"><span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span></div>
 <h2 style="font-size:16px">成员</h2>
 <div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，常驻端 180 秒离线、移动端超时标 degraded/未知，LWT 只标疑似不标离线）。</span></div>
 <h2 style="font-size:16px">新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
@@ -141,6 +143,9 @@
 <div id="filters">
   <label for="memberFilter">按成员筛选
     <select id="memberFilter"><option value="all">全部成员</option></select>
+  </label>
+  <label for="roomFilter">按房间筛选
+    <select id="roomFilter"><option value="all">全部房间</option></select>
   </label>
   <label for="kindFilter">按类型筛选
     <select id="kindFilter">
@@ -246,6 +251,33 @@ const MB = (() => {
       if (!NAME_RE.test(n)) throw new Error('成员名不合法：' + n);
     return { room, approved, keys: new Map(), currentEpoch: 0, members: [] };
   }
+  const MAX_ROOMS = 16; // mirrors client/rooms.js
+  // Room list input mirrors MB_ROOMS parsing: comma-separated,
+  // duplicates/empty entries/over-limit are config errors, never
+  // silently dropped (a dropped room looks like an empty room).
+  function parseRoomList(text) {
+    if (text === undefined || text === null || String(text).trim() === '')
+      return [];
+    const parts = String(text).split(',');
+    if (parts.length > MAX_ROOMS)
+      throw new Error('房间数超过上限 ' + MAX_ROOMS);
+    const rooms = [];
+    for (const part of parts) {
+      const id = part.trim();
+      if (!id) throw new Error('房间名单含空房间名');
+      if (id === '-' || !NAME_RE.test(id))
+        throw new Error('房间名不合法：' + id);
+      if (rooms.includes(id)) throw new Error('房间名单含重复房间：' + id);
+      rooms.push(id);
+    }
+    return rooms;
+  }
+  function createGroupStates(rooms, approvedMembers) {
+    const states = new Map();
+    for (const room of rooms || [])
+      states.set(room, createGroupState(room, approvedMembers));
+    return states;
+  }
   async function unwrapGroupKey(wrap, ownerPriv) {
     const kek = await hkdfAesKey(
       await sharedSecret(ownerPriv, wrap.ephemeral_public_pem), 'muse-bridge-v1-wrap');
@@ -311,7 +343,8 @@ const MB = (() => {
       ['muse-bridge-group-v1', payload.room, payload.epoch, payload.from]));
     const plain = await aesGcmDecrypt(
       key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64, aad);
-    return { status: 'ok', inner: decodeInner(dec.decode(plain)) };
+    return { status: 'ok', epoch: payload.epoch,
+             inner: decodeInner(dec.decode(plain)) };
   }
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const uuidOrNull = (v) => (typeof v === 'string' && UUID_RE.test(v) ? v : null);
@@ -341,13 +374,20 @@ const MB = (() => {
     try {
       await verifySignature(payload, sender.ed25519);
       if (payload.kind === 'group-key' || payload.kind === 'group-msg') {
-        if (!group) {
+        // Multi-room: route by exact payload.room to that room's
+        // own ring state. A room the owner did not configure is a
+        // visible placeholder (pending), never a decrypt failure
+        // and never decrypted with another room's key.
+        const state = !group ? null
+          : group instanceof Map ? group.get(payload.room) || null
+          : group.room === payload.room ? group : null;
+        if (!state) {
           return { ...base, status: 'group-unconfigured',
                    room: payload.room || null, epoch: payload.epoch || null };
         }
         const r = payload.kind === 'group-key'
-          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, group)
-          : await decryptGroupMsg(payload, envelope, group);
+          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, state)
+          : await decryptGroupMsg(payload, envelope, state);
         return { ...base, room: payload.room, ...r };
       }
       if (payload.wraps && typeof payload.wraps === 'object') {
@@ -443,7 +483,8 @@ const MB = (() => {
     return false;
   }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
-           decryptForOwner, decodeInner, createGroupState,
+           decryptForOwner, decodeInner, createGroupState, createGroupStates,
+           parseRoomList,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
 })();
 /* MB-CRYPTO-END */
@@ -540,7 +581,9 @@ const MBView = (() => {
   }
   function createViewModel(opts) {
     const o = opts || {};
-    const vm = { room: o.room || null, epoch: o.epoch || null,
+    const vm = { room: o.room || (o.rooms && o.rooms[0]) || null,
+                 rooms: [...(o.rooms || (o.room ? [o.room] : []))],
+                 roomEpochs: {}, epoch: o.epoch || null,
                  members: [], messages: [], audit: [], joinRequests: [],
                  auditRetentionDays: o.auditRetentionDays === undefined
                    ? 30 : o.auditRetentionDays,
@@ -680,6 +723,7 @@ const MBView = (() => {
       if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
     }
     const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
+                   room: ev.room || null, epoch: ev.epoch ?? null,
                    body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [],
                    failureCategory: null, count: 1,
                    lastTs: ev.ts || null };
@@ -705,10 +749,12 @@ const MBView = (() => {
           target.readBy.length < MAX_VIEW_ACKERS &&
           !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
     } else if (ev.status === 'group-key' || ev.status === 'group-key-stale') {
-      if (ev.epoch) vm.epoch = ev.epoch;
+      if (ev.epoch) { vm.epoch = ev.epoch;
+        if (ev.room) vm.roomEpochs[ev.room] = ev.epoch; }
       for (const id of ev.members || []) ensureMember(vm, id);
       msg = { ...base, kind: 'system',
-              body: '群密钥 epoch ' + (ev.epoch ?? '?') +
+              body: '房间 ' + (ev.room || '?') + ' 群密钥 epoch ' +
+                (ev.epoch ?? '?') +
                 (ev.status === 'group-key' ? ' 已应用' : ' 已持有') +
                 (ev.members ? '，成员 ' + ev.members.join(',') : '') };
     } else if (ev.status === 'ok' && ev.inner &&
@@ -839,6 +885,7 @@ const MBView = (() => {
                 ' project-private ownerVisible（仅元数据，无正文）｜' +
                 visibilityLabel(ev.inner.scope, ev.inner.ownerVisible) };
     } else if (ev.status === 'ok') {
+      if (ev.room && ev.epoch) vm.roomEpochs[ev.room] = ev.epoch;
       if (ev.inner && ev.inner.type === 'msg')
         vm.audit = pruneAudit([...vm.audit,
           { ts: ev.ts || new Date().toISOString(), type: 'owner-view',
@@ -854,8 +901,10 @@ const MBView = (() => {
               failureCategory: ev.status === 'group-unknown-epoch'
                 ? 'unknown-epoch' : 'group-unconfigured',
               body: ev.status === 'group-unknown-epoch'
-                ? '[群消息 epoch ' + (ev.epoch ?? '?') + ' 无密钥，错过分发，请 agent 轮换一次]'
-                : '[群消息未配置房间，填房间名后重连可解明文]' };
+                ? '[房间 ' + (ev.room || '?') + ' 群消息 epoch ' +
+                  (ev.epoch ?? '?') + ' 无密钥，错过分发，请 agent 轮换一次]'
+                : '[房间 ' + (ev.room || '?') +
+                  ' 未配置，填入房间名单后重连可解明文]' };
     } else if (ev.status === 'not-for-owner') {
       msg = { ...base, kind: 'system', decrypt: 'failed',
               failureCategory: 'not-for-owner',
@@ -924,7 +973,8 @@ const MBView = (() => {
   }
   function snapshot(vm) {
     return JSON.parse(JSON.stringify({
-      room: vm.room, epoch: vm.epoch, visibility: vm.visibility,
+      room: vm.room, rooms: vm.rooms, roomEpochs: vm.roomEpochs,
+      epoch: vm.epoch, visibility: vm.visibility,
       auditRetentionDays: vm.auditRetentionDays, audit: vm.audit,
       members: vm.members, messages: vm.messages,
       joinRequests: vm.joinRequests,
@@ -943,7 +993,8 @@ const MBView = (() => {
     const records = new Map();
     function apply(p, now) {
       now = now || Date.now();
-      const prev = records.get(p.from), ts = Date.parse(p.ts);
+      const key = p.from + '|' + (p.room || '');
+      const prev = records.get(key), ts = Date.parse(p.ts);
       if (!Number.isFinite(ts)) return false;
       if (p.lwt) {
         // LWT only marks suspect/degraded, never offline. The will is
@@ -960,7 +1011,7 @@ const MBView = (() => {
         } else if (prev && ts < prev.ts) return false;
         if (prev && prev.lwtAt && ts <= prev.lwtAt) return false;
         if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-        records.set(p.from, { ...prev, from: p.from, bootId: p.bootId,
+        records.set(key, { ...prev, from: p.from, room: p.room || null, bootId: p.bootId,
           connId: prev ? prev.connId || null : p.connId || null,
           seq: prev ? prev.seq : 0,
           state: prev ? prev.state : 'unknown',
@@ -983,7 +1034,7 @@ const MBView = (() => {
       if (prev && prev.bootId === p.bootId && ts < prev.ts) return false;
       if (prev && prev.bootId !== p.bootId && ts <= prev.ts) return false;
       if (prev && (p.epoch || 0) < (prev.epoch || 0)) return false;
-      records.set(p.from, { from: p.from, bootId: p.bootId,
+      records.set(key, { from: p.from, room: p.room || null, bootId: p.bootId,
         connId: p.connId || null, seq: p.seq,
         state: p.state, ts, lastSeen: ts, epoch: p.epoch || 0,
         ttlMs: p.ttlMs || 0,
@@ -996,9 +1047,9 @@ const MBView = (() => {
         health: p.health || null, lwtAt: null });
       return true;
     }
-    function evaluate(member, now) {
+    function evaluate(member, now, room) {
       now = now || Date.now();
-      const r = records.get(member);
+      const r = records.get(member + '|' + (room || ''));
       if (!r) return { id: member, presence: 'unknown', suspect: false,
         degraded: false, degradedReason: null, endpoint: 'resident',
         health: null, lastSeen: null, queuePending: null, blockedReason: null,
@@ -1322,9 +1373,11 @@ const MBView = (() => {
     const f = filter || {};
     const member = f.member && f.member !== 'all' ? f.member : null;
     const kind = f.kind && f.kind !== 'all' ? f.kind : null;
+    const room = f.room && f.room !== 'all' ? f.room : null;
     if (kind && kind !== 'undecryptable' && !MESSAGE_KINDS.includes(kind))
       throw new Error('invalid message kind filter: ' + kind);
     return vm.messages.filter((m) =>
+      (!room || (room === '__pairwise__' ? !m.room : m.room === room)) &&
       (!member || m.from === member) &&
       (!kind || (kind === 'undecryptable' ? m.decrypt !== 'ok'
                                          : m.kind === kind)));
@@ -1474,7 +1527,7 @@ const seenIds = new Set();
 const inFlightIds = new Set();
 let client = null;
 let connectGen = 0, presenceTimer = null;
-let groupState = null; // survives reconnects in this page; reload clears it
+const groupStates = new Map(); // per-room ring state; survives reconnects/room edits in this page, reload clears it
 
 function setStatus(text, cls) {
   const el = $('status');
@@ -1567,7 +1620,41 @@ function syncMemberFilter() {
   }
   sel.value = ids.includes(current) ? current : 'all';
 }
+let roomFilterSig = '';
+function syncRoomFilter() {
+  const seen = [...new Set([...(viewModel.rooms || []),
+    ...viewModel.messages.map((m) => m.room).filter(Boolean)])];
+  const sig = seen.join(',');
+  if (sig === roomFilterSig) return;
+  roomFilterSig = sig;
+  const sel = $('roomFilter'), cur = sel.value;
+  sel.innerHTML = '';
+  const add = (v, t) => { const o = document.createElement('option');
+    o.value = v; o.textContent = t; sel.appendChild(o); };
+  add('all', '全部房间');
+  for (const r of seen) add(r, '房间 ' + r +
+    ((viewModel.rooms || []).includes(r) ? '' : '（未配置）'));
+  add('__pairwise__', '非群聊（私聊/系统）');
+  sel.value = [...sel.options].some((o) => o.value === cur) ? cur : 'all';
+}
+function renderRooms() {
+  const bar = $('rooms'); bar.innerHTML = '';
+  const rooms = viewModel.rooms || [];
+  if (!rooms.length) {
+    bar.innerHTML = '<span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span>';
+    return;
+  }
+  for (const r of rooms) {
+    const chip = document.createElement('span');
+    chip.className = 'member';
+    const epoch = viewModel.roomEpochs[r];
+    chip.textContent = '房间 ' + r + ' · epoch ' +
+      (epoch ? epoch : '未知（等群密钥分发，请 agent 轮换一次）');
+    bar.appendChild(chip);
+  }
+}
 function renderShell() {
+  syncRoomFilter(); renderRooms();
   renderAggregate();
   syncMemberFilter();
   $('visibility').textContent =
@@ -1632,6 +1719,7 @@ function renderShell() {
   const log = $('log');
   log.innerHTML = '';
   const filter = { member: $('memberFilter').value,
+                   room: $('roomFilter').value,
                    kind: $('kindFilter').value };
   const visible = MBView.filterMessages(viewModel, filter);
   $('filterCount').textContent = '显示 ' + visible.length + ' / ' +
@@ -1668,7 +1756,9 @@ function renderShell() {
       badge.className = 'badge'; badge.textContent = '★重要';
       meta.appendChild(badge);
     }
-    meta.appendChild(document.createTextNode(fmtTs(msg.ts) + ' · ' + msg.from));
+    meta.appendChild(document.createTextNode(fmtTs(msg.ts) + ' · ' + msg.from +
+      (msg.room ? ' · 房间 ' + msg.room +
+        (msg.epoch ? ' · epoch ' + msg.epoch : '') : '')));
     const body = document.createElement('div');
     if (msg.decrypt !== 'ok') body.className = msg.decrypt === 'pending' ? 'warn' : 'err';
     // Merged unverified row: [未验 ×N·类别·首–末时间]; plaintext
@@ -1691,18 +1781,23 @@ function renderShell() {
     log.appendChild(div);
   }
   if (!viewModel.messages.length)
-    log.innerHTML = '<div class="note">连接后，agent 之间的消息会解密显示在这里。</div>';
+    log.innerHTML = '<div class="note">' + ((viewModel.rooms || []).length
+      ? '暂无消息。已配置房间 ' + viewModel.rooms.join('、') +
+        '；群明文需等各房间群密钥分发到达（epoch 未知时请 agent 轮换一次），离线期间错过的分发无法补解。'
+      : '连接后，agent 之间的消息会解密显示在这里。') + '</div>';
   else if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'note';
-    empty.textContent = '当前筛选下无消息（成员 ' + filter.member +
-      ' · 类型 ' + filter.kind + '），改回「全部」可看全部 ' +
+    empty.textContent = '当前筛选下无消息（房间 ' + filter.room + ' · 成员 ' +
+      filter.member + ' · 类型 ' + filter.kind +
+      '），改回「全部」可看全部 ' +
       viewModel.messages.length + ' 条。';
     log.appendChild(empty);
   }
   log.scrollTop = log.scrollHeight;
 }
 $('memberFilter').addEventListener('change', renderShell);
+$('roomFilter').addEventListener('change', renderShell);
 $('kindFilter').addEventListener('change', renderShell);
 async function readFileText(file) { return file.text(); }
 
@@ -1732,22 +1827,28 @@ async function collectInputs() {
   if ($('memberText').value.trim()) addMember($('memberText').value.trim(), 'pasted');
   if (!members.size) throw new Error('请至少导入一个 agent 的公钥 JSON（用于验签）');
   const ownerPriv = await MB.importOwnerPrivate(privPem);
-  const room = $('room').value.trim();
+  const rooms = MB.parseRoomList($('room').value);
   let group = null;
-  if (room) {
+  if (rooms.length) {
     const approved = $('roomMembers').value.split(',')
       .map((x) => x.trim()).filter(Boolean);
     if (approved.length && !approved.includes(ownerName))
       throw new Error('群成员名单必须包含你自己（' + ownerName + '）');
-    if (!groupState || groupState.room !== room)
-      groupState = MB.createGroupState(room, approved);
-    else if (approved.length) groupState.approved = approved;
-    group = groupState;
+    // Reuse each room's ring state: adding/switching rooms or
+    // reconnecting must not drop keys already received for a room.
+    group = new Map();
+    for (const room of rooms) {
+      let state = groupStates.get(room);
+      if (!state) { state = MB.createGroupState(room, approved);
+        groupStates.set(room, state); }
+      else if (approved.length) state.approved = approved;
+      group.set(room, state);
+    }
   }
   const roomMembers = $('roomMembers').value.split(',')
     .map((x) => x.trim()).filter(Boolean);
   return { broker, topic, ownerName, ownerPriv, members, group,
-           room: room || null,
+           rooms, room: rooms[0] || null,
            shellMembers: roomMembers.length ? roomMembers
              : [...members.keys(), ownerName] };
 }
@@ -1790,7 +1891,7 @@ $('connectBtn').addEventListener('click', async () => {
     if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
     const ctx = await collectInputs();
     viewModel = MBView.createViewModel(
-      { room: ctx.room, members: ctx.shellMembers });
+      { rooms: ctx.rooms, members: ctx.shellMembers });
     renderShell();
     $('connectBtn').disabled = true;
     $('disconnectBtn').disabled = false;
@@ -1798,27 +1899,37 @@ $('connectBtn').addEventListener('click', async () => {
     $('dropNotice').textContent = '';
     const tracker = MBView.createPresenceTracker({});
     const presenceByTopic = new Map();
-    let presenceEpoch = -1;
+    let presenceSig = '';
     const refreshPresence = async () => {
-      const epoch = ctx.group ? ctx.group.currentEpoch : 0;
-      if (epoch === presenceEpoch) return;
-      presenceEpoch = epoch;
+      const roomEpochs = ctx.rooms.length
+        ? ctx.rooms.map((r) => [r, ctx.group.get(r).currentEpoch])
+        : [[null, 0]];
+      const sig = roomEpochs.map(([r, e]) => r + ':' + e).join(',');
+      if (sig === presenceSig) return;
+      presenceSig = sig;
       presenceByTopic.clear();
       const topics = [];
-      for (const m of ctx.shellMembers) {
-        if (m === ctx.ownerName || !ctx.members.get(m)) continue;
-        for (const e of (epoch > 1 ? [epoch, epoch - 1] : [epoch])) {
-          const t = await MB.presenceTopic(ctx.topic, ctx.room, e, m);
-          presenceByTopic.set(t, m); topics.push(t);
+      for (const [room, epoch] of roomEpochs)
+        for (const m of ctx.shellMembers) {
+          if (m === ctx.ownerName || !ctx.members.get(m)) continue;
+          for (const e of (epoch > 1 ? [epoch, epoch - 1] : [epoch])) {
+            const t = await MB.presenceTopic(ctx.topic, room, e, m);
+            presenceByTopic.set(t, { member: m, room }); topics.push(t);
+          }
         }
-      }
       if (client) client.subscribe([ctx.topic, ...topics]);
     };
     const applyPresence = () => {
       for (const m of ctx.shellMembers) {
-        const ev = tracker.evaluate(m);
-        if (ev.presence !== 'unknown' || ev.degraded)
-          MBView.setPresence(viewModel, m, ev.presence, ev);
+        // Member chip is one row: show the freshest room's record.
+        let best = null;
+        for (const room of (ctx.rooms.length ? ctx.rooms : [null])) {
+          const ev = tracker.evaluate(m, Date.now(), room);
+          if ((ev.presence !== 'unknown' || ev.degraded) &&
+              (!best || String(ev.lastSeen || '') >
+                        String(best.lastSeen || ''))) best = ev;
+        }
+        if (best) MBView.setPresence(viewModel, m, best.presence, best);
       }
       renderShell();
     };
@@ -1838,10 +1949,10 @@ $('connectBtn').addEventListener('click', async () => {
         inbound.push(new TextEncoder().encode(raw).length, async () => {
           if (gen !== connectGen) return; // stale connection queue
           if (presenceByTopic.has(topicName)) {
-            const member = presenceByTopic.get(topicName);
+            const { member, room } = presenceByTopic.get(topicName);
             try {
               const rec = await MB.verifyPresence(raw,
-                ctx.members.get(member).ed25519, member, ctx.room);
+                ctx.members.get(member).ed25519, member, room);
               if (tracker.apply(rec)) applyPresence();
             } catch { /* unverified presence never counts */ }
             return;

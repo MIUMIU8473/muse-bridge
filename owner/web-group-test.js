@@ -105,11 +105,51 @@ const r = await MB.decryptForOwner(
 ownerPriv, 'owner', members, group);
 assert.strictEqual(r.status, 'error');
 });
-await check('wrong room distribution rejected', async () => {
+await check('unconfigured room is placeholder, not decrypt failure', async () => {
 const other = MB.createGroupState('other-room', ['mua', 'owner']);
 const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, other);
-assert.strictEqual(r.status, 'error');
-assert.match(r.error, /room mismatch/);
+assert.strictEqual(r.status, 'group-unconfigured');
+assert.strictEqual(r.room, 'muc-3');
+assert.strictEqual(other.currentEpoch, 0); // never applied to wrong room
+});
+await check('parseRoomList mirrors MB_ROOMS rules', async () => {
+assert.deepStrictEqual([...MB.parseRoomList('')], []);
+assert.deepStrictEqual([...MB.parseRoomList(' muc-3 , muc-chat-1 ')],
+  ['muc-3', 'muc-chat-1']);
+assert.throws(() => MB.parseRoomList('muc-3,,muc-4'), /空房间名/);
+assert.throws(() => MB.parseRoomList('muc-3,muc-3'), /重复房间/);
+assert.throws(() => MB.parseRoomList('-'), /不合法/);
+assert.throws(() => MB.parseRoomList(
+  Array.from({length: 17}, (_, i) => 'r' + i).join(',')), /超过上限/);
+});
+await check('multi-room: per-room ring isolation, exact routing', async () => {
+const mua2 = groupwire.openGroup(
+{ MB_ROOM: 'muc-chat-1', MB_MEMBERS: 'mua,owner'}, { keysDir: muaDir, self: 'mua'});
+const prep2 = groupwire.prepareGroupSend(mua2,
+JSON.stringify({ type: 'msg', body: '第二房间明文'}),
+{ rotate: 'init', members: ['mua', 'owner']});
+const states = MB.createGroupStates(['muc-3', 'muc-chat-1'], ['mua', 'owner']);
+const env = (from, id, text) => ({ from, id, ts: new Date().toISOString(), text });
+// Second room msg before its distribution: unknown epoch, room named.
+let r = await MB.decryptForOwner(env('mua', prep2.id, prep2.text),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-unknown-epoch');
+assert.strictEqual(r.room, 'muc-chat-1');
+// Apply both distributions; each lands only in its own state.
+r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-key'); assert.strictEqual(r.room, 'muc-3');
+r = await MB.decryptForOwner(
+  env('mua', prep2.distributionIds[0], prep2.distributions[0]),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-key'); assert.strictEqual(r.room, 'muc-chat-1');
+// Both rooms decrypt plaintext with room+epoch attached.
+r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, states);
+assert.strictEqual(r.inner.body, '网页端群明文');
+assert.strictEqual(r.room, 'muc-3'); assert.strictEqual(r.epoch, 1);
+r = await MB.decryptForOwner(env('mua', prep2.id, prep2.text),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.inner.body, '第二房间明文');
+assert.strictEqual(r.room, 'muc-chat-1'); assert.strictEqual(r.epoch, 1);
 });
 await check('web addMember invalid JSON fixed wording, no excerpt', async () => {
 assert.match(html, /label \+ ' 不是合法 JSON'/);
