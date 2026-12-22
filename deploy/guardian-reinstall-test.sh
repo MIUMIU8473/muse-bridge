@@ -320,5 +320,45 @@ if [ "$code" = 0 ] && [ -f "$TMP/fallback-env.json" ] \
 else bad "manual fallback starter" "code=$code out=$out rec=$(cat "$TMP/fallback-env.json" 2>/dev/null)"; fi
 rm -rf "$TMP"
 
+# 17. Session-bound flag only in ENV_FILE (hook caller does not
+# source it): whitelist-parsed as data, daemon dead + unit missing
+# -> exit 40 verdict=session-bound, no unit, no failed marker.
+# Malicious env lines are never executed.
+setup
+printf 'MB_TOPIC=fake\nMB_SESSION_BOUND=1\nEVIL=$(touch %s/pwned)\n' "$TMP" > "$TMP/env"
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 40 ] && printf '%s' "$out" | grep -q 'verdict=session-bound' \
+   && printf '%s' "$out" | grep -q 'session_bound=1' \
+   && [ ! -f "$TMP/unitdir/muse-bridge.service" ] \
+   && [ ! -f "$TMP/state/guardian-reinstall-failed.txt" ] \
+   && [ ! -f "$TMP/pwned" ]; then
+  ok "env-file MB_SESSION_BOUND=1 -> exit40 session-bound, not executed"
+else bad "env-file session-bound" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 18. Untrusted flag value in ENV_FILE is ignored: reinstall runs.
+setup; printf 'MB_TOPIC=fake\nMB_SESSION_BOUND=yes\n' > "$TMP/env"
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=reinstalled'; then
+  ok "env-file MB_SESSION_BOUND=yes untrusted, reinstall proceeds"
+else bad "env-file flag yes" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 19. Explicit caller env wins over ENV_FILE (opt-out), and a
+# healthy stock connection with flag=1 in file stays ok.
+setup; printf 'MB_TOPIC=fake\nMB_SESSION_BOUND=1\n' > "$TMP/env"
+out="$(MB_SESSION_BOUND=0 run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=reinstalled'; then
+  ok "explicit MB_SESSION_BOUND=0 overrides env file"
+else bad "explicit flag override" "code=$code out=$out"; fi
+rm -rf "$TMP"
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+printf 'MB_TOPIC=fake\nMB_SESSION_BOUND=1\n' > "$TMP/env"
+out="$(run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=ok'; then
+  ok "healthy stock + env-file flag=1 stays ok"
+else bad "healthy stock flag" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
 echo "guardian-reinstall-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
