@@ -208,6 +208,19 @@ use this proxy. Any other value is ignored, a healthy stock
 connection still verdicts `ok`, and manual supervisor +
 wake-refresh recovery is not blocked. A hash mismatch alone
 never sets the flag: refresh and re-probe first.
+Per-end landing record (2026-12-22): the Mua end set
+`MB_SESSION_BOUND=1` and read it back with a live
+`verdict=session-bound` (exit 40); the Taotao end re-probed
+exec and unit both reachable under the same proxy hash, so it
+correctly leaves the flag unset and its guardian-check verdicts
+`ok` (exit 0), including with the flag forced on a healthy
+stock connection; the integrator end's flag read-back was
+still pending when this record was written. Landing pitfall:
+`guardian-check.sh` does not read any env file, so setting the
+flag in an env file alone lands nothing — it must be present
+in the environment of the guardian invocation path itself
+(the Mua end passes it explicitly in the guardian call env),
+and the landing evidence is the exit-40 verdict, not the file.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
