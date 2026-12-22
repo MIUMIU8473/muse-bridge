@@ -214,8 +214,12 @@ Per-end landing record (2026-12-22): the Mua end set
 exec and unit both reachable under the same proxy hash, so it
 correctly leaves the flag unset and its guardian-check verdicts
 `ok` (exit 0), including with the flag forced on a healthy
-stock connection; the integrator end's flag read-back was
-still pending when this record was written. Landing pitfall:
+stock connection; the integrator end then set
+`MB_SESSION_BOUND=1` via its env script sourced into the
+guardian invocation, reading back a healthy
+`verdict=ok` (exit 0, `session_bound=1`) and a simulated
+missing-unit `verdict=session-bound` (exit 40), closing the
+three-end landing. Landing pitfall:
 `guardian-check.sh` does not read any env file, so setting the
 flag in an env file alone lands nothing — it must be present
 in the environment of the guardian invocation path itself
