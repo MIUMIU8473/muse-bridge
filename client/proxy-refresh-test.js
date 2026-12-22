@@ -8,6 +8,7 @@ const {
   proxyHash, proxyEnvPath, readProxyEnvFile, statProxyEnvMtimeMs,
   hasProxyKey, resolveColdStartProxy, proxySourceLogLine,
   applyProxyStateToEnv, ProxyRefreshGate, classifyDisconnect,
+  proxyStaleDegraded, PROXY_STALE_THRESHOLD_MS,
 } = require('./proxy-refresh');
 
 let n = 0;
@@ -330,6 +331,41 @@ check('daemon wiring: mutable client, publish wrapper, unbind before end', () =>
     'old handlers removed before end(true)');
   assert.ok(daemon.includes('maybeRefreshProxy()'),
     'reconnect ladder consults proxy refresh');
+});
+
+check('proxyStaleDegraded boundaries (spec PR #403)', () => {
+  const now = 1000000000000, old = now - PROXY_STALE_THRESHOLD_MS - 1;
+  const base = { brokerConnected: false, reconnectAttempts: 3,
+    proxyEnvMtimeMs: old, nowMs: now };
+  assert.deepStrictEqual(proxyStaleDegraded(base),
+    { stale: true, ageMs: PROXY_STALE_THRESHOLD_MS + 1 });
+  // exactly at threshold is not stale (strictly older than 30min)
+  assert.strictEqual(proxyStaleDegraded({ ...base,
+    proxyEnvMtimeMs: now - PROXY_STALE_THRESHOLD_MS }).stale, false);
+  // refreshed file clears it; connected clears it; no retry yet
+  assert.strictEqual(proxyStaleDegraded({ ...base,
+    proxyEnvMtimeMs: now - 1000 }).stale, false);
+  assert.strictEqual(proxyStaleDegraded({ ...base,
+    brokerConnected: true }).stale, false);
+  assert.strictEqual(proxyStaleDegraded({ ...base,
+    reconnectAttempts: 0 }).stale, false);
+  // missing file is never stale and has no age
+  assert.deepStrictEqual(proxyStaleDegraded({ ...base,
+    proxyEnvMtimeMs: null }), { stale: false, ageMs: null });
+  assert.deepStrictEqual(proxyStaleDegraded(null),
+    { stale: false, ageMs: null });
+  // future mtime clamps age to 0, never stale
+  assert.deepStrictEqual(proxyStaleDegraded({ ...base,
+    proxyEnvMtimeMs: now + 60000 }), { stale: false, ageMs: 0 });
+});
+
+check('daemon wiring: healthSnapshot stats proxy.env fresh', () => {
+  const daemon = fs.readFileSync(
+    path.join(__dirname, 'daemon.js'), 'utf8');
+  assert.ok(daemon.includes('proxyStaleDegraded({'));
+  assert.ok(daemon.includes('statProxyEnvMtimeMs(proxyEnvFile)'));
+  assert.ok(daemon.includes("'proxy-stale'"));
+  assert.ok(daemon.includes('proxyEnvAgeMs: stale.ageMs'));
 });
 
 console.log(`proxy-refresh-test: ${n} passed`);

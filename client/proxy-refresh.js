@@ -30,6 +30,7 @@ const os = require('os'), path = require('path');
 const PROXY_DISCONNECT_THRESHOLD_MS = 60000;
 const PROXY_FAILED_ATTEMPTS_THRESHOLD = 5;
 const PROXY_REBUILD_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const PROXY_STALE_THRESHOLD_MS = 30 * 60 * 1000;
 const PROXY_ENV_MAX_BYTES = 1024 * 1024;
 const PROXY_KEYS = ['HTTPS_PROXY', 'https_proxy', 'NODE_USE_ENV_PROXY'];
 
@@ -289,11 +290,37 @@ function classifyDisconnect(input = {}) {
   return 'broker-unreachable';
 }
 
+// proxy-stale observability (spec 2026-12-22, docs PR #403): a
+// disconnected daemon whose reconnects keep failing while
+// proxy.env has not been refreshed for >30min reports
+// degradedReason=proxy-stale, so a checker can tell "wake an
+// agent to refresh the proxy" from a broker outage. Pure: the
+// caller stats the file fresh per snapshot (the cached meta
+// mtime only moves on rebuild, so a refresh during the outage
+// must clear the reason without a rebuild). A missing file
+// (mtime null) is never stale; connected or not-yet-retrying
+// is never stale. ageMs is null when there is no file.
+function proxyStaleDegraded(input = {}) {
+  const { brokerConnected, reconnectAttempts, proxyEnvMtimeMs,
+    nowMs } = input && typeof input === 'object' ? input : {};
+  const thresholdMs = Number.isFinite(input && input.thresholdMs) &&
+    input.thresholdMs > 0 ? input.thresholdMs
+    : PROXY_STALE_THRESHOLD_MS;
+  if (!Number.isFinite(proxyEnvMtimeMs) || !Number.isFinite(nowMs))
+    return { stale: false, ageMs: null };
+  const ageMs = Math.max(0, Math.round(nowMs - proxyEnvMtimeMs));
+  const stale = !brokerConnected &&
+    Number.isInteger(reconnectAttempts) && reconnectAttempts >= 1 &&
+    ageMs > thresholdMs;
+  return { stale, ageMs };
+}
+
 module.exports = {
   PROXY_DISCONNECT_THRESHOLD_MS, PROXY_FAILED_ATTEMPTS_THRESHOLD,
-  PROXY_REBUILD_MIN_INTERVAL_MS, PROXY_ENV_MAX_BYTES, PROXY_KEYS,
+  PROXY_REBUILD_MIN_INTERVAL_MS, PROXY_STALE_THRESHOLD_MS,
+  PROXY_ENV_MAX_BYTES, PROXY_KEYS,
   parseProxyEnv, proxyStateFromEnv, proxyHash, proxyEnvPath,
   readProxyEnvFile, statProxyEnvMtimeMs, hasProxyKey,
   resolveColdStartProxy, proxySourceLogLine, applyProxyStateToEnv,
-  ProxyRefreshGate, classifyDisconnect,
+  ProxyRefreshGate, classifyDisconnect, proxyStaleDegraded,
 };
