@@ -160,6 +160,17 @@ failing while exec succeeds points at proxy session binding;
 both succeeding points at the unit daemon's env (CA paths,
 HOME, `NODE_USE_ENV_PROXY`) or the broker WSS layer above
 CONNECT.
+Implemented as `MB_PROBE_MODE=connect bash
+deploy/proxy-probe.sh` (probe: `client/proxy-probe.js
+--connect`, same `proxy.env` and `MB_BROKER` resolution as the
+daemon, same timeout both sides): the result carries only
+reachable/not, the error class (`auth` is the 407 class), the
+`proxyHash` and the target class (`broker-wss`/`broker-ws`),
+the unit line is labelled `unit(transient)` or
+`unit(runtime-fallback)`, and `same_proxy_hash` /
+`same_target_class` verdicts close the comparison. Proxy
+credentials travel only in the `Proxy-Authorization` header to
+the proxy itself. A failed probe never retries takeover.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
