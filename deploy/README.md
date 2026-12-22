@@ -171,6 +171,21 @@ the unit line is labelled `unit(transient)` or
 `same_target_class` verdicts close the comparison. Proxy
 credentials travel only in the `Proxy-Authorization` header to
 the proxy itself. A failed probe never retries takeover.
+First CONNECT measurements 2026-12-22 (same `proxyHash` and
+target class on both sides of each end): Mua end exec reachable,
+unit (runtime-fallback) `auth` (407) — the proxy endpoint is
+TCP-reachable from the unit but the CONNECT credential is
+session-bound on that host, so manual supervisor + wake-refresh
+stays the design there and takeover must not auto-retry. Taotao
+end exec and unit (runtime-fallback) both reachable with the
+unit's `EnvironmentFiles` pointing at the same `proxy.env` —
+no session binding on that host, the unit guardian design
+stands. The integrator end's `auth` came with a mismatched
+`proxyHash` (stale `proxy.env` token), which is exactly the
+false reading the same-hash verdict exists to exclude: refresh
+`proxy.env` and re-probe before concluding session binding.
+Per-end conclusion, not a global one: probe first, then pick
+the guardian design that host supports.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
