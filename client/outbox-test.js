@@ -345,6 +345,24 @@ test('early ACK set bounded at 1024, oldest evicted, hit still works', async () 
   assert.equal(tracker.early.size, 1023, 'hit deletes');
 });
 
+test('group ACK room isolation: same mid other room never wakes waiter', async () => {
+  const c = require('crypto');
+  const id = c.randomUUID();
+  const tracker = new AckTracker({ keys: null, self: 'a', peer: 'b',
+    extraControl: (d) => { const [mid, room] = d.text.split('|');
+      return { kind: 'ack', id: mid, from: 'b', room }; } });
+  const feed = (room) => tracker.handle({ from: 'b',
+    id: c.randomUUID(), ts: new Date().toISOString(),
+    text: id + '|' + room });
+  const w = tracker.waitAck(id, 1000, { kind: 'group', room: 'room-a' });
+  feed('room-b');
+  assert.equal(await tracker.waitAck(id, 20,
+    { kind: 'group', room: 'room-a' }), false,
+    'other-room early ACK does not resolve room-a waiter');
+  feed('room-a');
+  assert.equal(await w, true, 'same-room ACK resolves');
+});
+
 test('AckTracker direct construction guards (G7)', async () => {
   const c = require('crypto');
   const env = (id) => ({ from: 'b', id: c.randomUUID(),

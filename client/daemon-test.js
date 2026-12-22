@@ -1846,8 +1846,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     // group + pairwise: every writeInbox call precedes its dedup.check,
     // and no dedup.check gates delivery via !dedup.check anymore.
     assert.ok(!daemon.includes('if (!dedup.check(d.id))'), 'daemon pairwise dedup-first gone');
-    const gw = daemon.indexOf('writeInbox(r.from, r.plain, group.room, d.id)');
-    const gc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', gw);
+    const gw = daemon.indexOf('writeInbox(r.from, r.plain, ctx.room, d.id)');
+    const gc = daemon.indexOf('dedup.check(dedupKey, { from: d.from, kind: \'msg\'', gw);
     assert.ok(gw >= 0 && gc > gw, 'daemon group write before dedup');
     const pw = daemon.indexOf('writeInbox(d.from, plain, null, d.id)');
     const pc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', pw);
