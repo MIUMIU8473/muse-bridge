@@ -7,7 +7,7 @@ const assert = require('assert/strict');
 const c = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const { spawnSync } = require('child_process');
 const {
-  openGroup, prepareGroupSend, handleGroupEnvelope, refresh, save,
+  openGroup, openGroups, groupForRoom, prepareGroupSend, handleGroupEnvelope, refresh, save,
   groupAckText, groupAckId, peekGroupPayload, groupControl,
   parseMembers, loadSelfKeys, loadPublicKeys, groupFileFromEnv,
   approvedMembers, isApproved, groupReadText, groupReadId,
@@ -881,6 +881,44 @@ test('G52 same-epoch fork: save refuses overwrite, refresh adopts disk; peek cap
     'payload=' + 'x'.repeat(1024 * 1024)), null);
   assert.equal(peekGroupPayload('payload={"kind":"group-msg"}').kind,
     'group-msg');
+});
+
+test('multi-room: openGroups isolates rings, exact routing only', () => {
+  // Seed two rooms for a+b via single-room init, then open both.
+  const seedA = openGroup({ MB_ROOM: 'mr-work', MB_MEMBERS: 'a,b',
+    MB_GROUP_ROTATE: 'init' }, { keysDir: keysDirs.a, self: 'a' });
+  prepareGroupSend(seedA, 'seed work', { autoRotate: false });
+  const seedB = openGroup({ MB_ROOM: 'mr-chat', MB_MEMBERS: 'a,b',
+    MB_GROUP_ROTATE: 'init' }, { keysDir: keysDirs.a, self: 'a' });
+  prepareGroupSend(seedB, 'seed chat', { autoRotate: false });
+  const opened = openGroups({ MB_ROOMS: 'mr-work,mr-chat' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.equal(opened.source, 'MB_ROOMS');
+  assert.deepEqual(opened.rooms, ['mr-work', 'mr-chat']);
+  assert.equal(opened.primary.room, 'mr-work');
+  assert.notEqual(opened.groups.get('mr-work').file,
+    opened.groups.get('mr-chat').file);
+  assert.equal(groupForRoom(opened, 'mr-chat').room, 'mr-chat');
+  assert.equal(groupForRoom(opened, 'mr-nope'), null,
+    'unknown room never falls back');
+  assert.equal(groupForRoom(opened, undefined), null);
+  // Rotating work room leaves chat ring untouched.
+  const chatEpoch = opened.groups.get('mr-chat').ring.currentEpoch;
+  const work = opened.groups.get('mr-work');
+  work.rotate = 'periodic';
+  prepareGroupSend(work, 'rotate work', { autoRotate: false });
+  assert.equal(opened.groups.get('mr-chat').ring.currentEpoch, chatEpoch);
+  // Legacy fallback + conflict + single group-file guard.
+  const legacy = openGroups({ MB_ROOM: 'mr-work', MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.equal(legacy.source, 'MB_ROOM');
+  assert.throws(() => openGroups(
+    { MB_ROOMS: 'mr-work', MB_ROOM: 'mr-chat' },
+    { keysDir: keysDirs.a, self: 'a' }), /不能同时设置/);
+  assert.throws(() => openGroups(
+    { MB_ROOMS: 'mr-work,mr-chat', MB_GROUP_FILE: '/tmp/x.json' },
+    { keysDir: keysDirs.a, self: 'a' }), /MB_GROUP_FILE/);
+  assert.deepEqual(openGroups({}, { keysDir: keysDirs.a, self: 'a' }).rooms, []);
 });
 
 (async () => {
