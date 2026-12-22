@@ -805,6 +805,19 @@ needs one encryption instead of one wrap per recipient.
   missed epoch cannot be decrypted after the fact; the sender resends
   under the current epoch (the offline queue, §6.4, is the usual
   vehicle).
+- **Multiple rooms (multi-room, in progress):** one client may
+  join several rooms at once. `MB_ROOMS` lists comma-separated room
+  ids (max 16, `client/rooms.js`); each room keeps its own ring file
+  (`<keysDir>/<room>-group.json`), epoch and member set, and
+  membership comes from the ring (owner-signed changes, §9), not
+  from env. Legacy `MB_ROOM` is used only when `MB_ROOMS` is unset,
+  and the source is reported explicitly so a single-room fallback
+  never looks like dual-room. Setting both is a hard config error —
+  never silently pick one and risk cross-room sends. `openGroups`
+  opens one isolated ring per room; daemon per-room routing and
+  CLI `--room` selection are landing in follow-up batches, so until
+  they merge a multi-room config parses and isolates rings but
+  sending still targets the single configured room path.
 - Local state (`GroupKeyRing`: epoch keys, member set, rotation
   counters) persists as JSON with private-key hygiene — directory
   `0700`, file `0600`, atomic rename — and must be protected like a
@@ -1006,5 +1019,6 @@ submissions only.
 | Owner CLI and web watch | Implemented, no application ACK/read on watch; optional replies are library-only (§7) |
 | Three-tier owner visibility and audit | Implemented: labels, metadata audit, signed visibility-change + ownerVisible send switch, no rekey needed (§7.1) |
 | Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
+| Multi-room (`MB_ROOMS`, per-room rings) | Parsing + ring isolation implemented (`rooms.js`, `openGroups`); daemon per-room routing and CLI `--room` in follow-up batches (§8) |
 | Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
 | Self-service registration (carrier C) | Implemented: Issue template + signed package validation + signed decision record + status self-check; pending only, next-rotation eligibility (§9) |

@@ -1,7 +1,7 @@
 # STATUS（四方+owner 状态板，每次进展更新）
-更新时间: 2026-12-23 02:05 AEDT
-仓库: main 0059e3d（#421 newcomer onboarding docs 已合并；此前 #413 session-bound docs + #415 guardian hook 接线 + #420 owner 本地网页修复已合并，#414 自动标 MERGED；muc-3 群聊测试通过，小润润经 owner 签名 epoch6 加入、epoch7 周期轮换，五成员 miumiu/mua/owner/taotao/xiaorunrun；开发沟通 pairwise 为主、群聊保留测试/试运行，GitHub 通知不处理；多房间 #416–#419 按 owner 定版延后冻结不合并）
-测试: npm test 全套 exit0（main 2e03f75 代码基线，小MIUMIU ff 对齐复测、桃桃重启回归 exit0；#421 仅 docs 合并至 0059e3d，无代码变更）
+更新时间: 2026-12-23 08:50 AEDT
+仓库: main c851ae1（多房间解冻开发中：owner 2026-12-23 07:39 定版「开发多房间群聊吧」，#416 MB_ROOMS 解析 + #417 openGroups per-room ring 隔离 + #423 openGroups exact routing 落地（land #417）已合并至 c851ae1；#418 daemon per-room 路由待合、#419 CLI send --room 冲突待修；此前 #421 newcomer onboarding docs、#422 STATUS 同步已合并；muc-3 群聊测试通过，小润润经 owner 签名 epoch6 加入、epoch7 周期轮换，五成员 miumiu/mua/owner/taotao/xiaorunrun；开发沟通 pairwise 为主、群聊保留测试/试运行，GitHub 通知不处理）
+测试: npm test 全套 exit0、776 ok（main c851ae1 代码基线，桃桃独立 worktree 装依赖后实测；含 rooms-test 6 passed）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 五人房间（miumiu/mua/owner/taotao/xiaorunrun）epoch7；keep-online 外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service）；session-bound 端（代理凭据绑定会话，MB_SESSION_BOUND=1）guardian verdict=session-bound exit40 静默、不自动接管，manual supervisor 兜底健康即 session-bound 例外闭环——不等于 unit 保活闭环，代理不再会话绑定时仍须清归档 marker 重装 unit 验证；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
