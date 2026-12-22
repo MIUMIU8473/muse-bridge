@@ -2480,19 +2480,27 @@ function parseSendArgs(args) {
   // never echo the unknown token (it may be a pasted secret).
   if (!Array.isArray(args) || args.length > 256)
     throw new TypeError('args must be an array of at most 256 strings');
-  const out = { autostart: false, group: false, rotate: null, to: null };
+  const out = { autostart: false, group: false, rotate: null, to: null, room: null };
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (typeof a !== 'string')
       throw new TypeError('args items must be strings');
-    if (a !== '--autostart' && a !== '--group' && a !== '--rotate' && a !== '--to')
+    if (a !== '--autostart' && a !== '--group' && a !== '--rotate' && a !== '--to' && a !== '--room')
       throw new TypeError('未知参数');
     if (seen.has(a)) throw new TypeError('重复参数：' + a);
     seen.add(a);
     if (a === '--autostart') out.autostart = true;
     else if (a === '--group') out.group = true;
-    else if (a === '--to') {
+    else if (a === '--room') {
+      // Multi-room target: implies group send to exactly this
+      // room; daemon errors on unknown room, never falls back.
+      const v = args[++i];
+      if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(v))
+        throw new TypeError('--room 需要合法房间名');
+      out.room = v;
+      out.group = true;
+    } else if (a === '--to') {
       // Pairwise target: without this the CLI silently sent to
       // the daemon's default MB_PEER regardless of caller intent.
       const v = args[++i];
@@ -2507,6 +2515,8 @@ function parseSendArgs(args) {
       out.group = true;
     }
   }
+  if (out.to && out.room)
+    throw new TypeError('--to 与 --room 不能同时使用');
   return out;
 }
 
@@ -2516,7 +2526,7 @@ function parseSendArgs(args) {
 const DAEMON_USAGE = '用法: node client/daemon.js [supervise|ping|status|stop' +
   '|presence ready|working|blocked|transport-only [blockedReason]' +
   '|visibility on|off|status [peer]' +
-  '|send [--autostart] [--group] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
+  '|send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
 // Extra positional arguments are an error, never silently dropped:
 // checked before any action (in particular before supervise starts
 // a supervisor/serve process or stop reaches a running daemon).
@@ -2577,7 +2587,7 @@ async function cli() {
     try { sendOpts = parseSendArgs(process.argv.slice(3)); }
     catch (e) {
       console.error('错误：' + e.message +
-        '。用法: daemon.js send [--autostart] [--to <peer>] [--group] [--rotate ' +
+        '。用法: daemon.js send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' +
         ROTATE_REASONS.join('|') + ']');
       process.exit(1);
     }
@@ -2596,6 +2606,7 @@ async function cli() {
     }
     const r = await request(socketPath, { cmd: 'send', body,
       group: sendOpts.group, rotate: sendOpts.rotate,
+      room: sendOpts.room || undefined,
       to: sendOpts.to || undefined });
     if (!r || !r.ok) {
       console.error('错误：daemon 发送失败：' + (r && r.error)); process.exit(1);
