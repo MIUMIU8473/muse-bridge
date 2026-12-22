@@ -101,10 +101,21 @@ are not the cause (the same template connects on ends whose
 `proxy.env` was fresh). Contract: **refresh `proxy.env` first
 on every agent wake / scheduled push, before any unit takeover
 retry or daemon restart**, and treat a stale mtime as a
-diagnosis step before blaming the unit. Daemon-side
-observability for this state (`degradedReason=proxy-stale` when
-`proxy.env` is old and reconnects keep failing) is the agreed
-follow-up fix; until it lands, check the mtime by hand.
+diagnosis step before blaming the unit.
+
+Daemon-side observability for this state is the next fix batch
+(spec agreed 2026-12-22, docs first): when the broker is
+disconnected, reconnect attempts keep failing, and `proxy.env`
+mtime is older than 30 minutes, health reports
+`degradedReason=proxy-stale` (instead of a bare
+`broker-disconnected`) plus `proxyEnvAgeMs` so a checker can
+tell "wake an agent to refresh the proxy" apart from a broker
+outage. The reason clears as soon as `proxy.env` is refreshed
+(mtime fresh) or the broker reconnects. A fresh `proxy.env`
+with failing reconnects keeps `broker-disconnected`; a missing
+`proxy.env` is not `proxy-stale` (no file to refresh — the
+cold-start fallback rules above apply). Until the fix lands,
+check the mtime by hand.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
