@@ -4,6 +4,7 @@ const assert = require('assert');
 const net = require('net');
 const {
   classifyProbeError, proxyEndpoint, probeProxy,
+  targetFromBroker, probeConnect,
 } = require('./proxy-probe');
 const { proxyHash } = require('./proxy-refresh');
 
@@ -105,6 +106,99 @@ check('no-proxy and invalid never attempt a connect', async () => {
   assert.strictEqual(
     (await probeProxy({ proxy: '::bad::', connectImpl })).errorClass, 'invalid');
   assert.strictEqual(calls, 0);
+});
+
+check('connect target: broker URL to host/port/class only', () => {
+  assert.deepStrictEqual(targetFromBroker('wss://broker.example/mqtt'),
+    { host: 'broker.example', port: 443, targetClass: 'broker-wss' });
+  assert.deepStrictEqual(
+    targetFromBroker('wss://user:pw@broker.example:8084/mqtt'),
+    { host: 'broker.example', port: 8084, targetClass: 'broker-wss' });
+  assert.strictEqual(targetFromBroker('https://broker.example'), null);
+  assert.strictEqual(targetFromBroker(''), null);
+  assert.strictEqual(targetFromBroker(null), null);
+});
+
+const fakeProxy = (statusLine) => new Promise((resolve) => {
+  const seen = [];
+  const srv = net.createServer((sock) => {
+    let buf = '';
+    sock.on('data', (c) => {
+      buf += c.toString('latin1');
+      if (buf.includes('\r\n\r\n')) {
+        seen.push(buf);
+        sock.end(statusLine + '\r\nContent-Length: 0\r\n\r\n');
+      }
+    });
+  });
+  srv.listen(0, '127.0.0.1', () => resolve({ srv, seen }));
+});
+
+check('connect 200: reachable, auth sent, nothing echoed', async () => {
+  const { srv, seen } = await fakeProxy('HTTP/1.1 200 Connection Established');
+  try {
+    const r = await probeConnect({
+      proxy: 'http://user:secretpw@127.0.0.1:' + srv.address().port,
+      broker: 'wss://broker-secret.example:8084/mqtt',
+      timeoutMs: 2000,
+    });
+    assert.strictEqual(r.reachable, true);
+    assert.strictEqual(r.errorClass, null);
+    assert.strictEqual(r.targetClass, 'broker-wss');
+    assert.match(seen[0], /^CONNECT broker-secret\.example:8084 HTTP\/1\.1/);
+    assert.match(seen[0], /Proxy-Authorization: Basic /);
+    const out = JSON.stringify(r);
+    for (const leak of ['127.0.0.1', 'secretpw', 'broker-secret',
+        String(srv.address().port), '8084'])
+      assert.ok(!out.includes(leak), 'no leak: ' + leak);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+check('connect 407 auth / 403 other / refused', async () => {
+  for (const [line, cls] of [
+      ['HTTP/1.1 407 Proxy Authentication Required', 'auth'],
+      ['HTTP/1.1 403 Forbidden', 'other']]) {
+    const { srv } = await fakeProxy(line);
+    try {
+      const r = await probeConnect({
+        proxy: 'http://127.0.0.1:' + srv.address().port,
+        broker: 'wss://broker.example/mqtt', timeoutMs: 2000,
+      });
+      assert.strictEqual(r.reachable, false);
+      assert.strictEqual(r.errorClass, cls);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  }
+  const srv = net.createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  await new Promise((r) => srv.close(r));
+  const r = await probeConnect({
+    proxy: 'http://127.0.0.1:' + port,
+    broker: 'wss://broker.example/mqtt', timeoutMs: 2000,
+  });
+  assert.strictEqual(r.errorClass, 'refused');
+});
+
+check('connect timeout/tls via injected handshake; bad inputs idle', async () => {
+  let calls = 0;
+  const thrower = (code) => async () => { calls++; throw errWith(code); };
+  const base = { proxy: 'http://127.0.0.1:9',
+    broker: 'wss://broker.example/mqtt' };
+  assert.strictEqual((await probeConnect({ ...base,
+    handshakeImpl: thrower('MB_PROBE_TIMEOUT') })).errorClass, 'timeout');
+  assert.strictEqual((await probeConnect({ ...base,
+    handshakeImpl: thrower('ERR_TLS_CERT_ALTNAME_INVALID') }))
+    .errorClass, 'tls');
+  assert.strictEqual((await probeConnect({ proxy: null,
+    broker: base.broker, handshakeImpl: thrower('X') }))
+    .errorClass, 'no-proxy');
+  assert.strictEqual((await probeConnect({ ...base, broker: '::bad::',
+    handshakeImpl: thrower('X') })).errorClass, 'invalid');
+  assert.strictEqual(calls, 2);
 });
 
 (async () => {
