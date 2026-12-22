@@ -10,7 +10,14 @@
 #       safely take over — prepare unit, stop manual, enable --now;
 #       an older reinstall script sees an unknown exit and safely
 #       degrades to report-human)
-# Overrides for tests: MB_UNIT_FILE, MB_UNIT_NAME (default: unit
+#       40 session-bound (MB_SESSION_BOUND=1, set only after a
+#       CONNECT probe proved exec reachable + unit auth under the
+#       same proxy hash and target class: never auto-takeover or
+#       reinstall a unit that cannot use this proxy; manual
+#       supervisor + wake-refresh stays the design. An older
+#       reinstall script sees an unknown exit and safely degrades
+#       to report-human)
+# Overrides for tests: MB_SESSION_BOUND, MB_UNIT_FILE, MB_UNIT_NAME (default: unit
 # file basename; ends differ, e.g. muc-daemon.service), MB_SYSTEMCTL,
 # MB_DAEMON_PING, MB_DAEMON_STATUS_CMD,
 # MB_HEARTBEAT_AGE_S (seconds; default: age of supervisor state file).
@@ -116,7 +123,8 @@ if [ "$unit_present" = 0 ] && [ "$unit_active" = 0 ] \
     queue_remaining="${4:--}"
   fi
 fi
-echo "$fields manual_supervisor=$manual_supervisor guardian_source=$guardian_source queue_remaining=$queue_remaining"
+session_bound=0; [ "${MB_SESSION_BOUND:-}" = 1 ] && session_bound=1
+echo "$fields manual_supervisor=$manual_supervisor guardian_source=$guardian_source queue_remaining=$queue_remaining session_bound=$session_bound"
 if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ] && [ "$hb_age" -ge 120 ]; then
   echo "verdict=report-human"; exit 20
 fi
@@ -124,12 +132,18 @@ if [ "$unit_active" = 1 ] && [ "$daemon_ok" = 1 ]; then
   echo "verdict=ok"; exit 0
 fi
 if [ "$unit_active" = 0 ] && [ "$daemon_ok" = 0 ]; then
+  if [ "$session_bound" = 1 ]; then
+    echo "verdict=session-bound"; exit 40
+  fi
   echo "verdict=reinstall-needed"; exit 10
 fi
 if [ "$unit_present" = 0 ] && [ "$daemon_ok" = 1 ] \
    && [ "$manual_supervisor" = 1 ]; then
   case "$guardian_source" in
     manual|unknown|-|systemd-system)
+      if [ "$session_bound" = 1 ]; then
+        echo "verdict=session-bound"; exit 40
+      fi
       echo "verdict=takeover-needed"; exit 30 ;;
   esac
 fi
