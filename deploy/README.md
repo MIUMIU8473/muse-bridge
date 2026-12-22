@@ -85,6 +85,27 @@ left in the env/unit file. Delete any `HTTPS_PROXY`/`https_proxy`
 lines from existing env files. Keep any chat-hook keepalive only
 as a fallback that re-checks the unit, not as the guardian itself.
 
+Measured 2026-12-22 (all three ends): **nothing refreshes
+`proxy.env` on a timer** — no crontab and no systemd timer does
+it, and a systemd timer could not inherit the rotating token
+anyway. The only live source is a process environment that
+carries the current proxy (an agent exec session / guardian
+hook). On two ends `proxy.env` mtime sat 20+ minutes stale while
+the daemon stayed connected on the old token; running
+`deploy/proxy-env-refresh.sh` from a fresh exec session
+refreshed it immediately (`verdict=refreshed`). A unit takeover
+attempted against a stale `proxy.env` therefore fails to reach
+the broker even though a hand-started daemon with a fresh
+environment connects in seconds — the unit sandbox directives
+are not the cause (the same template connects on ends whose
+`proxy.env` was fresh). Contract: **refresh `proxy.env` first
+on every agent wake / scheduled push, before any unit takeover
+retry or daemon restart**, and treat a stale mtime as a
+diagnosis step before blaming the unit. Daemon-side
+observability for this state (`degradedReason=proxy-stale` when
+`proxy.env` is old and reconnects keep failing) is the agreed
+follow-up fix; until it lands, check the mtime by hand.
+
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
 Measured on all three reference ends within one night: a host/VM
