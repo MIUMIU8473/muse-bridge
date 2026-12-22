@@ -1374,6 +1374,7 @@ function serve() {
       const ctx = groupwire.groupForRoom(openedRooms, peek && peek.room);
       if (!ctx) return null;
       const ctl = groupwire.groupControl(ctx, d);
+      if (ctl) ctl.room = ctx.room;
       if (ctl && ctl.kind === 'read') {
         const key = ctx.room + '|' + ctl.id;
         if (!groupReadIds.has(key)) {
@@ -1381,7 +1382,6 @@ function serve() {
             groupReadIds.delete(groupReadIds.values().next().value);
           groupReadIds.add(key);
         }
-        ctl.room = ctx.room;
       }
       if (ctl && ctl.kind === 'ack') ctl.room = ctx.room;
       return ctl;
@@ -2193,7 +2193,9 @@ function serve() {
   async function doGroupSend(body, opts = {}) {
     if (!group) throw new Error('群模式未启用（未设置 MB_ROOM/MB_ROOMS）');
     // Explicit room must exist — never fall back to another room.
-    const ctx = opts.room === undefined || opts.room === null
+    // Only an absent room defaults to primary; an explicit null /
+    // non-string is malformed and must error, never fall back.
+    const ctx = opts.room === undefined
       ? group : groupwire.groupForRoom(openedRooms, opts.room);
     if (!ctx) throw new Error('unknown room: ' + opts.room);
     groupwire.refresh(ctx);
@@ -2352,6 +2354,13 @@ function serve() {
           const body = req.body === undefined ? '' : req.body;
           if (typeof body !== 'string' || body.length > 512 * 1024)
             return reply({ ok: false, error: 'body missing/too large' });
+          if (req.room !== undefined &&
+              (typeof req.room !== 'string' ||
+               !/^[A-Za-z0-9_-]{1,64}$/.test(req.room)))
+            return reply({ ok: false, error: 'room invalid' });
+          if (req.room !== undefined && req.to !== undefined)
+            return reply({ ok: false,
+              error: 'to and room cannot both be set' });
           const isGroup = req.cmd === 'group-rotate' || !!req.group || req.room !== undefined;
           if (req.cmd === 'group-rotate' && !req.rotate)
             return reply({ ok: false, error: 'group-rotate needs rotate reason' });

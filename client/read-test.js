@@ -139,11 +139,11 @@ test('group: read receipts + 已读人数 (distinct members, owner excluded by d
   // Recognised as read, not as ACK.
   assert.equal(groupReadId(a, bRead), msg.id);
   assert.equal(groupAckId(a, bRead), null);
-  assert.deepEqual(groupControl(a, bRead), { kind: 'read', id: msg.id, from: 'b' });
+  assert.deepEqual(groupControl(a, bRead), { kind: 'read', id: msg.id, from: 'b', room: 'rr1' });
   assert.deepEqual(handleGroupEnvelope(a, bRead), { kind: 'read', from: 'b', read_id: msg.id });
   // ACK still recognised as ACK.
   const bAck = envelope('b', groupAckText(b, msg));
-  assert.deepEqual(groupControl(a, bAck), { kind: 'ack', id: msg.id, from: 'b' });
+  assert.deepEqual(groupControl(a, bAck), { kind: 'ack', id: msg.id, from: 'b', room: 'rr1' });
 
   // Default count: owner excluded from required.
   const tracker = new ReadTracker(['a', 'b', 'owner'], { self: 'a' });
@@ -218,7 +218,7 @@ test('owner: watch silent by default, MB_OWNER_READ=1 receipts, global off wins'
   assert.ok(r.readText);
   assert.equal(r.ackText, null, 'read receipt is not an ACK');
   assert.deepEqual(groupControl(a, envelope('owner', r.readText)),
-    { kind: 'read', id: msg.id, from: 'owner' });
+    { kind: 'read', id: msg.id, from: 'owner', room: 'rr2' });
   // Inbound read receipt: owner never ACKs/reads it back.
   const b = openGroup({ MB_ROOM: 'rr2', MB_MEMBERS: 'a,b,owner' },
     { keysDir: keysDirs.b, self: 'b' });

@@ -623,7 +623,7 @@ test('G41 approved/isApproved/groupControl judgment getters fail closed, copy is
     self: ['a', 'b'], room: [room, 'elsewhere'],
     file: [a.file, path.join(dir, 'bogus-ring.json')] });
   assert.deepEqual(groupControl(ctxC.o, dC.o),
-    { kind: 'ack', id: msg.id, from: 'b' });
+    { kind: 'ack', id: msg.id, from: 'b', room });
   for (const k of Object.keys(dC.counts))
     assert.equal(dC.counts[k], 1, 'd.' + k + ' read once');
   for (const k of Object.keys(ctxC.counts))
@@ -636,7 +636,7 @@ test('G41 approved/isApproved/groupControl judgment getters fail closed, copy is
     assert.equal(groupControl(throwing(a, field), ack), null, field);
   // selfX is never used by groupControl: not read, ack still counts.
   assert.deepEqual(groupControl(throwing(a, 'selfX'), ack),
-    { kind: 'ack', id: msg.id, from: 'b' });
+    { kind: 'ack', id: msg.id, from: 'b', room });
   for (const field of ['from', 'text', 'id'])
     assert.equal(groupControl(a, throwing(ack, field)), null, field);
   assert.equal(groupControl(revoked.proxy, ack), null);
