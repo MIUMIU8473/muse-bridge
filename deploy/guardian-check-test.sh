@@ -45,6 +45,19 @@ mkstatus true '"manual"'
 run "no takeover: unit present inactive + daemon alive" "$TMP/unit.service" "$TMP/systemctl-bad" "true" 20 report-human
 out="$(MB_UNIT_FILE="$TMP/nope.service" MB_SYSTEMCTL="$TMP/systemctl-bad" MB_DAEMON_PING="true" MB_DAEMON_STATUS_CMD="$TMP/status" MB_HEARTBEAT_AGE_S=121 ./deploy/guardian-check.sh)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q "verdict=report-human"; then echo "ok - no takeover: stale heartbeat false-alive"; pass=$((pass+1)); else echo "FAIL - stale hb takeover code=$code out=$out"; fail=$((fail+1)); fi
+# Session-bound (CONNECT probe: exec reachable + unit auth, same
+# hash + target class): MB_SESSION_BOUND=1 blocks auto-takeover
+# and unit reinstall with exit 40; any other value is untrusted
+# and changes nothing; a healthy stock connection stays ok.
+mkstatus true '"manual"'
+out="$(MB_SESSION_BOUND=1 MB_UNIT_FILE="$TMP/nope.service" MB_SYSTEMCTL="$TMP/systemctl-bad" MB_DAEMON_PING="true" MB_DAEMON_STATUS_CMD="$TMP/status" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+if [ "$code" = 40 ] && printf '%s' "$out" | grep -q "verdict=session-bound"; then echo "ok - session-bound blocks takeover"; pass=$((pass+1)); else echo "FAIL - session-bound takeover code=$code out=$out"; fail=$((fail+1)); fi
+out="$(MB_SESSION_BOUND=1 MB_UNIT_FILE="$TMP/nope.service" MB_SYSTEMCTL="$TMP/systemctl-bad" MB_DAEMON_PING="false" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+if [ "$code" = 40 ] && printf '%s' "$out" | grep -q "verdict=session-bound"; then echo "ok - session-bound blocks reinstall"; pass=$((pass+1)); else echo "FAIL - session-bound reinstall code=$code out=$out"; fail=$((fail+1)); fi
+out="$(MB_SESSION_BOUND=yes MB_UNIT_FILE="$TMP/nope.service" MB_SYSTEMCTL="$TMP/systemctl-bad" MB_DAEMON_PING="true" MB_DAEMON_STATUS_CMD="$TMP/status" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+if [ "$code" = 30 ] && printf '%s' "$out" | grep -q "verdict=takeover-needed"; then echo "ok - session-bound untrusted value ignored"; pass=$((pass+1)); else echo "FAIL - session-bound untrusted code=$code out=$out"; fail=$((fail+1)); fi
+out="$(MB_SESSION_BOUND=1 MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q "verdict=ok"; then echo "ok - session-bound healthy stays ok"; pass=$((pass+1)); else echo "FAIL - session-bound healthy code=$code out=$out"; fail=$((fail+1)); fi
 unset STATUS_CMD
 out="$(MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=121 ./deploy/guardian-check.sh)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q "verdict=report-human"; then echo "ok - stale heartbeat false-alive"; pass=$((pass+1)); else echo "FAIL - stale heartbeat code=$code out=$out"; fail=$((fail+1)); fi

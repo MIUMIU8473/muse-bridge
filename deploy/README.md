@@ -199,6 +199,15 @@ disconnect/reconnect is expected to fail `auth` — keep-online
 is not closed-loop on that end until that path is proven.
 This does not change the Taotao end, where exec and unit both
 reach CONNECT and the unit guardian design stands.
+Guardian landing: once that double condition (same proxy hash
+and target class, exec reachable, unit `auth`) is proven, set
+`MB_SESSION_BOUND=1` for `guardian-check.sh`; it then verdicts
+`session-bound` (exit 40) instead of `takeover-needed` or
+`reinstall-needed`, so no automation retries a unit that cannot
+use this proxy. Any other value is ignored, a healthy stock
+connection still verdicts `ok`, and manual supervisor +
+wake-refresh recovery is not blocked. A hash mismatch alone
+never sets the flag: refresh and re-probe first.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
