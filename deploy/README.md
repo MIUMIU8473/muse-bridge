@@ -186,6 +186,19 @@ false reading the same-hash verdict exists to exclude: refresh
 `proxy.env` and re-probe before concluding session binding.
 Per-end conclusion, not a global one: probe first, then pick
 the guardian design that host supports.
+Integrator retest 2026-12-22 (after `proxy-env-refresh`
+reported `refreshed`): exec reachable, unit
+(runtime-fallback) `auth`, with `same_proxy_hash=1` and
+`same_target_class=1` (`broker-wss`) — the integrator end is
+session-bound like the Mua end, not a stale-token false
+reading, so manual supervisor + wake-refresh is the design
+there and takeover must not auto-retry. Caution recorded with
+that retest: the integrator unit daemon's live connection
+predates the refresh (an old-hash stock connection), so a
+disconnect/reconnect is expected to fail `auth` — keep-online
+is not closed-loop on that end until that path is proven.
+This does not change the Taotao end, where exec and unit both
+reach CONNECT and the unit guardian design stands.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
