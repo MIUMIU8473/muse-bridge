@@ -274,6 +274,9 @@ class AckTracker {
   // binding (legacy waitAck(id, ms)) matches any verified ACK.
   static ackMatches(waiter, ack) {
     if (waiter.kind && waiter.kind !== ack.kind) return false;
+    // Multi-room: a group ACK only resolves a waiter bound to the
+    // same room; same mid in another room never wakes it.
+    if (waiter.room && ack.room !== waiter.room) return false;
     if (ack.kind === 'pairwise' && waiter.expectFrom &&
         ack.from !== waiter.expectFrom) return false;
     return true;
@@ -292,7 +295,7 @@ class AckTracker {
     if (!r.ok || !r.value || typeof r.value.get !== 'function')
       return null;
     const info = r.value.get(id);
-    return info ? { from: info.from, kind: info.kind, ts: info.ts } : null;
+    return info ? { from: info.from, kind: info.kind, room: info.room || null, ts: info.ts } : null;
   }
   // Feed a parsed outer envelope. Returns true when it was an ACK or
   // read receipt for us (consumed; never delivered, never re-ACKed),
@@ -335,7 +338,7 @@ class AckTracker {
     const extraAck = typeof self.extraAck === 'function'
       ? self.extraAck : null;
     let ackId = null, readId = null, readFrom = null, readRoom = null;
-    let ackFrom = null, ackKind = null;
+    let ackFrom = null, ackKind = null, ackRoom = null;
     if ((extraControl || extraAck) &&
         !validateEnvelope(env, { maxAgeMs: maxAgeFromEnv() })) {
       try {
@@ -356,6 +359,8 @@ class AckTracker {
               if (kind.value === 'ack') {
                 ackId = id.value; ackFrom = from.value;
                 ackKind = 'group';
+                ackRoom = room.ok && typeof room.value === 'string'
+                  ? room.value : null;
               } else if (kind.value === 'read') {
                 readId = id.value; readFrom = from.value;
                 readRoom = room.ok && typeof room.value === 'string'
@@ -412,9 +417,9 @@ class AckTracker {
       return true; // consumed; never ACK a read receipt
     }
     if (!ackId) return false;
-    const ack = { from: ackFrom, kind: ackKind, ts: nowMs };
+    const ack = { from: ackFrom, kind: ackKind, room: ackRoom, ts: nowMs };
     if (typeof self.onAck === 'function') {
-      try { self.onAck(ackId, { from: ackFrom, kind: ackKind }); }
+      try { self.onAck(ackId, { from: ackFrom, kind: ackKind, room: ackRoom }); }
       catch (e) {}
     }
     const waiters = self.waiters, early = self.early;
@@ -455,7 +460,7 @@ class AckTracker {
       this._pruneEarly(nowMs);
       const entries = early.get(ackId) || [];
       const dup = entries.find(
-        (e) => e.from === ackFrom && e.kind === ackKind);
+        (e) => e.from === ackFrom && e.kind === ackKind && e.room === ackRoom);
       if (dup) dup.ts = nowMs;
       else entries.push(ack);
       if (!early.has(ackId)) {
@@ -488,6 +493,7 @@ class AckTracker {
     };
     const rawFrom = bindField('expectFrom');
     const rawKind = bindField('kind');
+    const rawRoom = bindField('room');
     const waiter = {
       resolve: null,
       expectFrom: rawFrom === undefined || rawFrom === null ? null
@@ -495,6 +501,9 @@ class AckTracker {
           : '\0invalid'),
       kind: rawKind === undefined || rawKind === null ? null
         : (rawKind === 'pairwise' || rawKind === 'group' ? rawKind
+          : '\0invalid'),
+      room: rawRoom === undefined || rawRoom === null ? null
+        : (typeof rawRoom === 'string' && rawRoom ? rawRoom
           : '\0invalid'),
     };
     const earlyR = safeRead(this, 'early');
@@ -802,6 +811,7 @@ async function flushQueue(queue, opts) {
       // ACK bound to this item's recipient: a pairwise ACK from any
       // other peer, or a group ACK, must not clear this queue item.
       expectFrom: snap.to, kind, ackInfoFor,
+      room: kind === 'group' ? snap.to.slice(5) : null,
     });
     if (r.acked) {
       methods.ack.call(queue, snap.id);

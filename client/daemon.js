@@ -1383,6 +1383,7 @@ function serve() {
         }
         ctl.room = ctx.room;
       }
+      if (ctl && ctl.kind === 'ack') ctl.room = ctx.room;
       return ctl;
     }) : null,
     onRead: (readId, from, ctl) => {
@@ -1921,6 +1922,9 @@ function serve() {
     const groupCtx = groupwire.groupForRoom(openedRooms,
       peek && peek.room);
     const isGroup = !!groupCtx;
+    // Unknown-room group payload: drop silently, never fall through
+    // to the pairwise decrypt/noise path.
+    if (peek && peek.room && !groupCtx) return;
     // Group senders (e.g. owner) need not be pairwise peers; the
     // signed payload + approved-member check in groupwire decide.
     const allowed = isGroup
@@ -2131,6 +2135,7 @@ function serve() {
         from: self, timeoutMs: ackTimeoutMs, publish, waitAck,
         expectFrom: item.to,
         kind: item.to.startsWith('room:') ? 'group' : 'pairwise',
+        room: item.to.startsWith('room:') ? item.to.slice(5) : null,
         ackInfoFor });
       attempts = r.attempts;
       if (!r.acked) acked = false;
