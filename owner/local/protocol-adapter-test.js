@@ -69,7 +69,10 @@ class Fake extends EventEmitter {
    const old=process.env.MB_REQUIRE_INNER_BINDING;
    try {
      process.env.MB_REQUIRE_INNER_BINDING='1';assert.equal(observe(a,x).kind,'placeholder');
-     delete process.env.MB_REQUIRE_INNER_BINDING;const r=observe(a,x);
+     delete process.env.MB_REQUIRE_INNER_BINDING;
+     assert.equal(observe(a,x).kind,'placeholder',
+       'unset env defaults to requireBinding');
+     process.env.MB_REQUIRE_INNER_BINDING='0';const r=observe(a,x);
      assert.equal(r.kind,'msg');assert.equal(r.body,'legacy');assert.equal(r.mid,undefined);assert.equal(r.ts,undefined);
    } finally {if(old===undefined)delete process.env.MB_REQUIRE_INNER_BINDING;else process.env.MB_REQUIRE_INNER_BINDING=old;}
  });

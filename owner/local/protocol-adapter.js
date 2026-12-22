@@ -53,7 +53,7 @@ function createOwnerProtocolAdapter({config, repoRoot=path.resolve(__dirname,'..
       const p=cls.payload;
       const hasMid = p && p.mid !== undefined;
       if (hasMid && (!env.id || p.mid !== env.id)) return placeholder('decrypt-or-verify-failed');
-      const opts = {expectFrom:env.from,expectTo:cfg.ownerName,requireBinding:process.env.MB_REQUIRE_INNER_BINDING===undefined?false:envTools.requireBindingFromEnv(),maxAgeMs:envTools.innerMaxAgeFromEnv(),now:Date.parse(timestamp()),...(env.id?{expectId:env.id}:{})};
+      const opts = {expectFrom:env.from,expectTo:cfg.ownerName,requireBinding:envTools.requireBindingFromEnv() /* default true; explicit MB_REQUIRE_INNER_BINDING=0 opts out */,maxAgeMs:envTools.innerMaxAgeFromEnv(),now:Date.parse(timestamp()),...(env.id?{expectId:env.id}:{})};
       const cryptoForObservation={
         decryptAsRecipient(text,k,name,ed){plain=crypto.decryptAsRecipient(text,k,name,ed,opts);return plain;},
         decryptText(text,k){plain=crypto.decryptText(text,k,opts);return plain;}
