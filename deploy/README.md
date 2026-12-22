@@ -135,6 +135,18 @@ recorded to prove they probed the same proxy. A failed probe
 must not auto-retry takeover; it decides between "unit cannot
 use this proxy at all on this host" (manual supervisor +
 wake-refresh stays the design) and a fixable unit/env gap.
+Implemented as `bash deploy/proxy-probe.sh` (probe:
+`client/proxy-probe.js`, same `proxy.env` resolution as daemon
+cold start; transient unit via `systemd-run`, falling back to a
+runtime unit under `/run/systemd/system` where `systemd-run`
+cannot reach the bus — measured on the Mua end, no dbus socket
+while `systemctl` works). First measurement 2026-12-22 (Mua
+end): exec reachable, unit reachable, same `proxyHash` — the
+endpoint is reachable from a unit on that host, so the unit
+daemon's earlier connect failure is a fixable unit/env or
+above-TCP (proxy handshake/broker) gap, not endpoint
+unreachability. The probe is TCP-only by design; it never
+retries takeover.
 
 ## Host replacement loses the unit — reinstall + switch order (measured 2026-12-19)
 
