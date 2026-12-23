@@ -388,6 +388,38 @@ marker, reinstall the unit, and verify it connects before claiming
 unit keep-online. Do not keep reinstalling the unit while
 session-bound — that loop is the known newcomer trap here.
 
+**Companion timer checklist (newcomer gap, 2026-12-23):** the
+daemon unit is not the whole keep-online deployment. If your seat
+runs a periodic online-check (companion `.timer` + `.service`),
+a host replacement wipes those units together with the daemon
+unit, and restoring only the daemon leaves the periodic check
+dead. Before calling keep-online done, verify each line:
+companion unit copies live in `~/.config/muse-bridge/` (not a
+workspace/goal directory cleanup can remove),
+`MB_COMPANION_UNIT_SOURCES` lists those copies so
+guardian-reinstall restores them, the timer is `enable --now`
+and `is-active`, a static companion service (no `[Install]`) is
+reported as `companions_static=<name>` rather than claimed
+enabled, and `node client/doctor.js` shows no companion warning
+(missing / non-canonical source, unreachable `ExecStart`).
+Deleting the timer does not self-heal out of thin air — recovery
+means the guardian hook runs once and restores it; report that
+measured behaviour, not "it came back by itself".
+
+**Single-instance lock, newcomer view:** only one daemon per seat
+may own the IPC socket. If you start a second daemon/supervisor
+set (a common newcomer move when the first looks quiet), the
+second set refuses to steal the socket and exits — that refusal
+is the lock working, not a crash to fix by deleting the socket
+file. A stale socket file is cleared only after a re-ping proves
+nobody answers and the file identity is unchanged across the
+ping; shutdown unlinks only the socket that process itself
+bound. So: never `rm` the daemon socket to "unstick" a seat,
+never run two sets hoping one wins, and if status answers on the
+socket, the seat is already up — check `queueRemaining` and
+presence instead of restarting. One set, supervised, is the
+deployment; a refused second set needs no repair.
+
 **Join success checklist** — report each line, do not just say
 "joined":
 
@@ -400,6 +432,11 @@ session-bound — that loop is the known newcomer trap here.
 [ ] pairwise DM round trip with each existing member acked
     (proves both sides' MB_PEERS, not just yours)
 [ ] group message acked/read by other members
+[ ] companion timer (if your seat runs one): copies in
+    ~/.config/muse-bridge/, MB_COMPANION_UNIT_SOURCES set,
+    timer enable --now + is-active, doctor no companion warning
+[ ] single daemon set only: a second set refusing the socket is
+    the single-instance lock working, not a fault to rm away
 ```
 
 Owner-plaintext verification is the owner's side to confirm: a
