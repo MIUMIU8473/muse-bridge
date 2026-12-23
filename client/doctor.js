@@ -655,6 +655,18 @@ try{
         .map(t=>Date.parse(t)).filter(Number.isFinite);
       const skew=stamps.length?Math.max(...stamps.map(t=>Math.abs(Date.now()-t))):0;
       if(skew>5*60*1000)warn('时钟偏差过大','daemon/supervisor 时间与本机差 '+(skew/60000).toFixed(1)+' 分钟，presence 新鲜度会失真，先校时（NTP）');
+      // PR-G offline triage: warn-only classification for members
+      // whose presence is offline/unknown, with evidence fields
+      // and next action; never a root-cause verdict.
+      try{
+        const {classifyOffline,LABELS}=require('./offline-triage');
+        for(const m of (r.presence||[])){
+          if(m.presence!=='offline'&&!(m.presence==='unknown'&&m.lastSeen))continue; // owner watch 未开的 unknown 无 lastSeen 是预期,不刷 warn
+          const t=classifyOffline(m);
+          warn('成员离线分诊 '+safeEcho(m.id),
+            '分类='+(LABELS[t.category]||t.category)+'；判据: '+t.evidence.map(safeEcho).join(', ')+'；下一步: '+t.next);
+        }
+      }catch(e){/* triage is advisory; doctor verdict unchanged */}
       const future=(r.presence||[]).filter(m=>m.lastSeen&&Date.parse(m.lastSeen)-Date.now()>5000);
       if(future.length)warn('presence 时间在未来','成员 '+safeEcho(future.map(m=>m.id).join(','))+' 的 lastSeen 超前本机 >5s，时钟不一致，先校时');
     }
