@@ -8,6 +8,7 @@ const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning, autostart,
   supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, rotateLogFile, codeVersion,
+  modulesVersion,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES,
   IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
   createPresenceLedger, subackRefused, createSendChain,
@@ -1057,6 +1058,9 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.supervisorStartedAt, '2026-12-16T03:00:00.000Z');
     assert.strictEqual(st.supervisorCodeVersion, 'abc123def456');
     assert.match(codeVersion(), /^[0-9a-f]{12}$/);
+    assert.match(modulesVersion(), /^[0-9a-f]{12}$/);
+    assert.strictEqual(modulesVersion(),
+      require('./code-version').modulesVersion());
     assert.strictEqual(st.heartbeatMs, 15000);
     // Negative/non-integer state-file heartbeat -> null (unknown),
     // never passed through to throw in signPresence; positive

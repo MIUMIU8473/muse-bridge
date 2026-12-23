@@ -1076,6 +1076,12 @@ async function supervise(env = process.env) {
 // Code version marker: sha256 prefix of this file as loaded, so
 // status shows which code a long-lived supervisor/daemon actually
 // runs (a repo sync alone does not update a running supervisor).
+// Frozen at load: hashing the files again per status call would
+// read an already-synced repo and hide module-level drift.
+let _modulesVersion = null;
+try { _modulesVersion = require('./code-version').modulesVersion(); }
+catch (e) { _modulesVersion = 'unknown'; }
+function modulesVersion() { return _modulesVersion; }
 let _codeVersion = null;
 function codeVersion() {
   if (_codeVersion === null) {
@@ -2470,6 +2476,7 @@ function serve() {
           queueRemaining: queue ? queue.size : null,
           queueByRecipient: queue ? queue.summaryByRecipient() : null,
           codeVersion: codeVersion(),
+          modulesVersion: modulesVersion(),
           inbox: (() => { try {
             const u = inboxCache.usage(), lim = inboxLimits();
             const pct = Math.max(u.files / lim.maxFiles,
@@ -2869,6 +2876,7 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
   armFirstLineTimeout, createIpcDecoder,
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths, codeVersion,
+  modulesVersion,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
   acquireDaemonLock, releaseDaemonLock, pidIsDaemon,

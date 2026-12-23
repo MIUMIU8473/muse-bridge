@@ -629,18 +629,28 @@ try{
       warn('daemon 状态异常','socket 有响应但 status 形状不识别（字段类型不对），不按在跑/未跑判断；查 daemon 版本与日志，响应原文不回显');
     else if(r.ok){
       ok('daemon 在跑（connected='+r.connected+' queue='+(r.queueRemaining??'?')+(r.group?' epoch='+r.group.epoch:'')+(r.health&&r.health.disconnectCount?' disconnectCount='+r.health.disconnectCount:'')+'）',true);
-      // Deployed drift: status.codeVersion is the sha256 prefix of
-      // daemon.js as loaded; compare with the repo copy beside this
-      // doctor. A repo sync alone does not update a running daemon,
-      // and patrols could not see the lag. Warn only, never FAIL;
-      // an old daemon without codeVersion skips the verdict.
-      if(typeof r.codeVersion==='string'&&/^[0-9a-f]{12}$/.test(r.codeVersion)){
+      // Deployed drift: status.modulesVersion is the aggregate
+      // hash of all non-test client modules frozen at daemon load;
+      // compare with the repo copy beside this doctor. A repo sync
+      // alone does not update a running daemon, and patrols could
+      // not see the lag. Warn only, never FAIL. An old daemon
+      // without modulesVersion falls back to codeVersion
+      // (daemon.js only); with neither, no verdict.
+      const driftField=(typeof r.modulesVersion==='string'&&
+          /^[0-9a-f]{12}$/.test(r.modulesVersion))?'modules'
+        :(typeof r.codeVersion==='string'&&
+          /^[0-9a-f]{12}$/.test(r.codeVersion))?'daemon':null;
+      if(driftField){
         try{
-          const repoVer=require('crypto').createHash('sha256')
-            .update(fs.readFileSync(path.join(__dirname,'daemon.js')))
-            .digest('hex').slice(0,12);
-          if(repoVer!==r.codeVersion)
-            warn('deployed-stale','daemon 运行代码与仓库 client/daemon.js 不一致（部署落后或仓库未同步）；同步后重启 daemon 生效，只报不一致不打 hash');
+          const repoVer=driftField==='modules'
+            ?require('./code-version').modulesVersion()
+            :require('crypto').createHash('sha256')
+              .update(fs.readFileSync(path.join(__dirname,'daemon.js')))
+              .digest('hex').slice(0,12);
+          const daemonVer=driftField==='modules'
+            ?r.modulesVersion:r.codeVersion;
+          if(repoVer!==daemonVer)
+            warn('deployed-stale','daemon 运行代码与仓库 client/ 模块不一致（部署落后或仓库未同步）；同步后重启 daemon 生效，只报不一致不打 hash');
           else ok('daemon 代码与仓库一致',true);
         }catch(e){/* unreadable repo copy: advisory only */}
       }
