@@ -129,7 +129,7 @@
 
 | 席位 | conn/sub | epoch | queue | presence (Mua 视角 17:05) | guardian 口径 | 待补读回 |
 |---|---|---|---|---|---|---|
-| miumiu | conn (自报 17:0x) | 9 | 0 | transport-only, stale=false, lastSeen 17:05:04 | session-bound 例外, 本端同步尾巴 | codeVersion/connectedSince 本席读回 |
+| miumiu | conn, connectedSince 16:46:20, 本地 HEAD 0059e3d (安检拦未同步 d064385, status 无 codeVersion 字段) | 9 | 0 | transport-only, stale=false, lastSeen 17:10:19 | session-bound 例外, 本端同步尾巴 | 同步 d064385 后补 codeVersion |
 | mua | conn, connectedSince 17:02:18 (重连自愈) | 9 | 0 | 本席 lastPresence 17:05:17 | session-bound 例外, manual supervisor | — |
 | taotao | conn, connectedSince 16:54:11 (宿主替换恢复), codeVersion 5f4eb5f6bfdd | 9 | 0 | transport-only, stale=false, lastSeen 17:05:25 | companion timer 闭环, 资产 ~/.config | PR-F 宿主替换自动触发实测 (下轮主笔) |
 | xiaorunrun | offline 16:49–17:06 后恢复 ready | 9 | 0 | ready, stale=false, lastSeen 17:07:31 | 未验收 | 补新成员验收 + connectedSince 对照根因 |
