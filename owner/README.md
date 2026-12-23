@@ -45,11 +45,20 @@ category), not a summary. Messages can be filtered by member and
 by kind (`msg`/`ack`/`read`/`system`/`undecryptable`), with explicit
 empty states; the layout wraps on narrow phone screens.
 
-Group rooms (groupwire, PROTOCOL §8): set `MB_ROOM` + `MB_MEMBERS`
-(including `owner`) and watch also applies group-key distributions
-(ring persisted in the keys dir, `0600`) and decrypts room messages;
-watch still never ACKs. `send --group "instruction"` posts a
-group-encrypted instruction. If watch starts after the current epoch
+Group rooms (groupwire, PROTOCOL §8): set `MB_ROOMS=muc-3,muc-chat-1`
+(or `"rooms": ["muc-3", "muc-chat-1"]` in `owner.config.json`) and
+watch decrypts every configured room, each with its own ring file
+(`<keysDir>/<room>-group.json`, `0600`), epoch and member set;
+messages are labelled with their room, and group messages for rooms
+that are not configured are skipped silently instead of flooding the
+terminal with room-mismatch failures. Membership in multi-room mode
+comes from each room's ring (a new room bootstraps from its
+owner-signed init distribution), so `MB_MEMBERS` is ignored there.
+The legacy single room still works: `MB_ROOM` + `MB_MEMBERS`
+(including `owner`); setting both `MB_ROOM` and `MB_ROOMS` is a hard
+error. Watch applies group-key distributions and still never ACKs.
+`send --group "instruction"` posts a group-encrypted instruction to
+the single configured room. If watch starts after the current epoch
 was distributed, ask a member to rotate once so the distribution
 reaches watch.
 
