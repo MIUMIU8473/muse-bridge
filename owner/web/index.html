@@ -305,7 +305,7 @@
         <input type="file" id="memberFiles" accept=".json" multiple>
         <label for="memberText">…或粘贴一个公钥 JSON（<code>{"from":…,"x25519":…,"ed25519":…}</code>）</label>
         <textarea id="memberText" autocomplete="off" spellcheck="false"></textarea>
-        <p class="note" id="memberKeyStatus">私钥只用于在本页加解密与签名；可在同目录放置 <code>config.local.json</code> 实现自动登录。</p>
+        <p class="note" id="memberKeyStatus">私钥只用于在本页内存加解密与签名，不会保存到浏览器或配置文件；<code>config.local.json</code> 不含私钥，打开页面后需导入或粘贴私钥。旧版 config.local 若含私钥，请删除后重新生成。</p>
       </fieldset>
     </div>
   </div>
@@ -3060,6 +3060,20 @@ $('scrollBottomBtn').addEventListener('click', () => {
       el.innerHTML = '<span class="err">此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。</span>';
     }
   }
+
+  // Purge private keys persisted by older versions unconditionally, even
+  // when config.local exists, so no private key stays in localStorage.
+  try {
+    const savedRaw = localStorage.getItem(CONFIG_STORAGE_KEY);
+    if (savedRaw) {
+      const parsedSaved = JSON.parse(savedRaw);
+      let hadPriv = false;
+      for (const k of ['privPem','edPrivPem','privKey','privateKey','privText','ed25519PrivatePem','edPrivKey']) {
+        if (k in parsedSaved) { delete parsedSaved[k]; hadPriv = true; }
+      }
+      if (hadPriv) localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(parsedSaved));
+    }
+  } catch {}
 
   let loaded = null;
   const fetched = await tryFetchLocalConfig();
