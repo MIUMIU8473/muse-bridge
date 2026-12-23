@@ -689,4 +689,44 @@ check('companion hook-not-triggered: no timer / not installed warn, installed ok
   assert.doesNotMatch(r.out, /companion 已安装/, r.out);
 });
 
+check('doctor: deployed drift warn when daemon codeVersion lags repo', () => {
+  const f = fixture();
+  const repoVer = c.createHash('sha256')
+    .update(fs.readFileSync(path.join(__dirname, 'daemon.js')))
+    .digest('hex').slice(0, 12);
+  const { spawn } = require('child_process');
+  const runWithDaemon = (codeVersion, tag) => {
+    const sock = path.join(f.dir, 'fake-drift-' + tag + '.sock');
+    const srv = path.join(f.dir, 'fake-daemon.js');
+    fs.writeFileSync(srv, "const net=require('net');" +
+      'net.createServer((c)=>{c.on("data",()=>c.end(' +
+      'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+    const reply = JSON.stringify({ ok: true, connected: true,
+      queueRemaining: 0, group: null, codeVersion,
+      health: { brokerConnected: true, subscribed: true,
+        disconnectCount: 0 },
+      proxy: null, supervisor: null, presence: null });
+    const child = spawn(process.execPath, [srv],
+      { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+        stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(sock) && Date.now() < deadline)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return run({ ...base(f), MB_DAEMON_SOCKET: sock });
+    } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+  };
+  let r = runWithDaemon('000000000000', 'stale');
+  assert.strictEqual(r.status, 0, r.out); // warn, never FAIL
+  assert.match(r.out, /warn deployed-stale/, r.out);
+  assert.ok(!r.out.includes(repoVer), r.out); // hash never echoed
+  r = runWithDaemon(repoVer, 'fresh');
+  assert.strictEqual(r.status, 0, r.out);
+  assert.doesNotMatch(r.out, /deployed-stale/, r.out);
+  assert.match(r.out, /ok\s+daemon 代码与仓库一致/, r.out);
+  // old daemon without codeVersion: no verdict either way
+  r = runWithDaemon(undefined, 'old');
+  assert.doesNotMatch(r.out, /deployed-stale|daemon 代码与仓库一致/, r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
