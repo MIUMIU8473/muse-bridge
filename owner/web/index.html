@@ -267,7 +267,7 @@
       <button id="exportConfigBtn" type="button" class="secondary small">导出当前配置 JSON</button>
       <button id="clearSavedBtn" type="button" class="secondary small">清除本机保存</button>
       <label class="check-label">
-        <input type="checkbox" id="rememberConfig"> 记住配置到本机浏览器（仅限个人设备）
+        <input type="checkbox" id="rememberConfig"> 记住配置到本机浏览器（不保存私钥；仅限个人设备）
       </label>
       <label class="check-label">
         <input type="checkbox" id="autoConnectOpt" checked> 打开页面时自动登录
@@ -2510,10 +2510,8 @@ function applyConfigObject(cfg, sourceLabel) {
   return { complete, autoConnect: cfg.autoConnect !== false };
 }
 async function buildExportConfig() {
-  let privPem = $('privText').value.trim();
-  if (!privPem && $('privFile').files[0]) privPem = (await readFileText($('privFile').files[0])).trim();
-  let edPrivPem = $('edPrivText').value.trim();
-  if (!edPrivPem && $('edPrivFile').files[0]) edPrivPem = (await readFileText($('edPrivFile').files[0])).trim();
+  // Private keys are never persisted or exported: they stay in memory for
+  // this session only and must be re-selected/pasted on each page load.
   const membersMap = new Map(configMemberKeys);
   const addFromText = (jsonText, label) => {
     let d;
@@ -2533,8 +2531,6 @@ async function buildExportConfig() {
     ownerName: $('ownerName').value.trim() || 'owner',
     ...(rooms.length > 1 ? { rooms } : { room: rooms[0] || '' }),
     roomMembers: $('roomMembers').value.trim(),
-    privPem,
-    edPrivPem,
     ...(configOwnerPub ? { ownerPub: configOwnerPub } : {}),
     memberKeys: [...membersMap.entries()].map(([from, k]) => ({ from, x25519: k.x25519, ed25519: k.ed25519 })),
     autoConnect: $('autoConnectOpt').checked,
@@ -2961,7 +2957,7 @@ $('exportConfigBtn').addEventListener('click', async () => {
     const a = document.createElement('a');
     a.href = url; a.download = 'config.local.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setConfigNotice('已导出 config.local.json（含敏感信息，请妥善保管，切勿提交到仓库）', 'ok');
+    setConfigNotice('已导出 config.local.json（不含私钥；仍含私密 topic，请妥善保管，切勿提交到仓库）', 'ok');
   } catch (e) {
     setConfigNotice('导出失败：' + e.message, 'err');
   }
@@ -2977,7 +2973,7 @@ $('rememberConfig').addEventListener('change', () => {
     setConfigNotice('已取消记住配置并清除本机缓存。');
   } else {
     maybePersistConfig();
-    setConfigNotice('将在连接或修改时保存配置到本机浏览器。');
+    setConfigNotice('将在连接或修改时保存配置到本机浏览器（不保存私钥，刷新后需重新选择私钥文件）。');
   }
 });
 
@@ -3076,6 +3072,14 @@ $('scrollBottomBtn').addEventListener('click', () => {
       const saved = localStorage.getItem(CONFIG_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
+        // Purge private keys persisted by older versions: strip and rewrite.
+        let hadPriv = false;
+        for (const k of ['privPem','edPrivPem','privKey','privateKey','privText','ed25519PrivatePem','edPrivKey']) {
+          if (k in parsed) { delete parsed[k]; hadPriv = true; }
+        }
+        if (hadPriv) {
+          try { localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(parsed)); } catch {}
+        }
         $('rememberConfig').checked = true;
         loaded = applyConfigObject(parsed, '本机浏览器缓存');
         loadedFromStorage = true;

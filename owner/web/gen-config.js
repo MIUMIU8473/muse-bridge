@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Generate git-ignored owner/web/config.local.json and owner/web/config.local.js
 // from existing owner.config.json / MB_* env vars and ~/.muse-bridge/keys.
-// Never prints secrets to stdout.
+// Private keys are never read or written: the owner re-selects the private
+// key file in the page each session (in-memory only). Never prints secrets.
 'use strict';
 
 const fs = require('fs');
@@ -61,10 +62,6 @@ if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) 
   roomMembers = rooms.length > 1 ? '' : list;
 }
 
-const privPath = path.join(keysDir, ownerName + '-x25519-private.pem');
-const privPem = fs.existsSync(privPath) ? fs.readFileSync(privPath, 'utf8').trim() : '';
-const edPrivPath = path.join(keysDir, ownerName + '-ed25519-private.pem');
-const edPrivPem = fs.existsSync(edPrivPath) ? fs.readFileSync(edPrivPath, 'utf8').trim() : '';
 const ownerPubPath = path.join(keysDir, ownerName + '-public-keys.json');
 let ownerPub = null;
 if (fs.existsSync(ownerPubPath)) {
@@ -101,11 +98,9 @@ const out = {
   roomMembers: (Array.isArray(roomMembers) && !roomMembers.length && rooms.length <= 1)
     ? [...memberKeys.map((m) => m.from), ownerName]
     : roomMembers,
-  privPem,
-  edPrivPem,
   ...(ownerPub ? { ownerPub } : {}),
   memberKeys,
-  autoConnect: true,
+  autoConnect: false,
 };
 
 const jsonPath = path.join(webDir, 'config.local.json');
@@ -120,6 +115,5 @@ console.log('Summary: config=' + (usedConfigPath || '(env/default)') +
   ', keysDir=' + keysDir +
   ', broker=' + (broker ? 'set' : 'MISSING') +
   ', topic=' + (topic ? 'set' : 'MISSING') +
-  ', privPem=' + (privPem ? 'loaded' : 'MISSING') +
-  ', edPrivPem=' + (edPrivPem ? 'loaded' : 'MISSING') +
+  ', privPem=not-written' +
   ', memberKeys=' + memberKeys.length + ' (' + memberKeys.map((m) => m.from).join(', ') + ')');

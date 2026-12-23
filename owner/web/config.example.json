@@ -7,8 +7,6 @@
     "muc-3": ["miumiu", "mua", "owner"],
     "muc-chat-1": ["taotao", "owner"]
   },
-  "privPem": "-----BEGIN PRIVATE KEY-----\nREPLACE_WITH_OWNER_X25519_PRIVATE_KEY\n-----END PRIVATE KEY-----",
-  "edPrivPem": "-----BEGIN PRIVATE KEY-----\nREPLACE_WITH_OWNER_ED25519_PRIVATE_KEY_FOR_SENDING\n-----END PRIVATE KEY-----",
   "memberKeys": [
     {
       "from": "mua",
@@ -16,5 +14,5 @@
       "ed25519": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
     }
   ],
-  "autoConnect": true
+  "autoConnect": false
 }
