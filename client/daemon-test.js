@@ -16,6 +16,7 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
   armFirstLineTimeout, createIpcDecoder,
   releaseSupervisorLock, acquireDaemonLock,
+  clearStaleSocket, unlinkOwnSocket,
   releaseDaemonLock } = require('./daemon');
 
 function genKeys(dir, name) {
@@ -574,6 +575,81 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(socketPathFromEnv({ MB_KEYS_DIR: '/tmp/a/keys' })
       .endsWith(path.join('a', 'daemon.sock')));
   });
+
+  // PR-D stale-socket race: a successor binding between the
+  // liveness ping and the unlink must never lose its socket.
+  {
+    const enoent = () => { const e = new Error('no'); e.code = 'ENOENT'; return e; };
+    // Absent: nothing to clear, ping not even needed.
+    assert.strictEqual(await clearStaleSocket('/tmp/x.sock', {
+      statSync: () => { throw enoent(); },
+      ping: async () => { throw new Error('must not ping'); },
+      unlinkSync: () => { throw new Error('must not unlink'); },
+    }), 'absent');
+    // Successor answers the re-ping: alive, no unlink.
+    let unlinks = 0;
+    assert.strictEqual(await clearStaleSocket('/tmp/x.sock', {
+      statSync: () => ({ dev: 1, ino: 2 }),
+      ping: async () => true,
+      unlinkSync: () => { unlinks++; },
+    }), 'alive');
+    assert.strictEqual(unlinks, 0);
+    // Ino changed across the ping (successor bound meanwhile,
+    // ping raced its listen): changed, no unlink.
+    const inos = [2, 3];
+    assert.strictEqual(await clearStaleSocket('/tmp/x.sock', {
+      statSync: () => ({ dev: 1, ino: inos.shift() }),
+      ping: async () => false,
+      unlinkSync: () => { unlinks++; },
+    }), 'changed');
+    assert.strictEqual(unlinks, 0);
+    // Vanished across the ping: absent, path free to bind.
+    let calls = 0;
+    assert.strictEqual(await clearStaleSocket('/tmp/x.sock', {
+      statSync: () => { if (++calls === 1) return { dev: 1, ino: 2 }; throw enoent(); },
+      ping: async () => false,
+      unlinkSync: () => { unlinks++; },
+    }), 'absent');
+    assert.strictEqual(unlinks, 0);
+    // Genuinely stale: same ino, silent ping -> cleared once.
+    assert.strictEqual(await clearStaleSocket('/tmp/x.sock', {
+      statSync: () => ({ dev: 1, ino: 2 }),
+      ping: async () => false,
+      unlinkSync: () => { unlinks++; },
+    }), 'cleared');
+    assert.strictEqual(unlinks, 1);
+    passed++;
+    console.log('ok - clearStaleSocket race: alive/changed never unlinked');
+  }
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sock-own-'));
+    try {
+      const sock = path.join(dir, 'daemon.sock');
+      // No identity: never listened, file untouched.
+      fs.writeFileSync(sock, 'successor');
+      assert.strictEqual(unlinkOwnSocket(sock, null), 'not-ours');
+      assert.strictEqual(fs.readFileSync(sock, 'utf8'), 'successor');
+      // Mismatch ino: renamed back intact, content preserved.
+      const other = path.join(dir, 'other');
+      fs.writeFileSync(other, 'mine');
+      const mine = fs.statSync(other);
+      assert.strictEqual(
+        unlinkOwnSocket(sock, { dev: mine.dev, ino: mine.ino }), 'restored');
+      assert.strictEqual(fs.readFileSync(sock, 'utf8'), 'successor');
+      // Match: unlinked, no quarantine left behind.
+      const st = fs.statSync(sock);
+      assert.strictEqual(
+        unlinkOwnSocket(sock, { dev: st.dev, ino: st.ino }), 'unlinked');
+      assert.ok(!fs.existsSync(sock));
+      assert.deepStrictEqual(
+        fs.readdirSync(dir).filter(f => f.includes('.stale-')), []);
+      // Already gone: absent.
+      assert.strictEqual(
+        unlinkOwnSocket(sock, { dev: st.dev, ino: st.ino }), 'absent');
+      passed++;
+      console.log('ok - unlinkOwnSocket rename isolation: mismatch restored');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
 
   check('readSupervisorStateFile: ENOENT silent, corrupt warns path-only, throttled, resets', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-state-'));
