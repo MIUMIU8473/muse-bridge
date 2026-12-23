@@ -747,7 +747,7 @@ try{
       try{
         const {classifyOffline,LABELS}=require('./offline-triage');
         for(const m of (r.presence||[])){
-          if(m.presence!=='offline'&&!(m.presence==='unknown'&&m.lastSeen))continue; // owner watch 未开的 unknown 无 lastSeen 是预期,不刷 warn
+          if(m.presence!=='offline'&&!(m.presence==='unknown'&&(m.lastSeen||m.degradedReason==='lwt-received')))continue; // owner watch 未开的 unknown 无 lastSeen/degradedReason 是预期,不刷 warn;LWT-only unknown lastSeen=null 照样分诊
           const t=classifyOffline(m);
           warn('成员离线分诊 '+safeEcho(m.id),
             '分类='+(LABELS[t.category]||t.category)+'；判据: '+t.evidence.map(s=>safeEcho(s)).join(', ')+'；下一步: '+t.next);

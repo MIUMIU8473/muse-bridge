@@ -843,7 +843,13 @@ check('offline triage evidence line is not truncated by map index', () => {
     queueRemaining: 0, group: null, health: null, supervisor: null,
     presence: [{ id: 'taotao', presence: 'offline', stale: true,
       lastSeen, lastSeenAgeMs: 12 * 60000,
-      supervisorStale: true, guardianSource: 'systemd-system' }] });
+      supervisorStale: true, guardianSource: 'systemd-system' },
+      { id: 'xiaorunrun', presence: 'unknown', stale: true,
+        degradedReason: 'lwt-received', lastSeen: null,
+        lastSeenAgeMs: null, lwtReceivedAt: lastSeen,
+        supervisorStale: false, guardianSource: 'manual' },
+      { id: 'owner', presence: 'unknown', stale: true,
+        lastSeen: null, lastSeenAgeMs: null }] });
   const child = spawn(process.execPath, [srv],
     { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
       stdio: 'ignore' });
@@ -857,6 +863,10 @@ check('offline triage evidence line is not truncated by map index', () => {
     assert.match(r.out, /判据: presence=offline, stale=true, lastSeen=/, r.out);
     assert.match(r.out, /supervisorStale=true, guardianSource=systemd-system/, r.out);
     assert.ok(!r.out.includes('判据: …'), r.out);
+    // LWT-only unknown (lastSeen=null) still triaged; owner unknown skipped.
+    assert.match(r.out, /warn 成员离线分诊 xiaorunrun/, r.out);
+    assert.match(r.out, /lastSeen未知/, r.out);
+    assert.ok(!r.out.includes('成员离线分诊 owner'), r.out);
   } finally { child.kill(); fs.rmSync(sock, { force: true }); }
 });
 
