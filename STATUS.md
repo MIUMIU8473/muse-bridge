@@ -125,14 +125,14 @@
 - Proxy recovery (PR #391, head 0ef46cd): after 60s/5 reconnect failures the daemon re-reads proxy.env, compares hash (never logs values), and rebuilds the client single-flight, at most once per 5 minutes; old client handlers are detached before end. proxy.env needs a live source: the deploy guardian hook (PR #393) refreshes it atomically (0600) from the current runtime proxy every 3 minutes, validating URL+agent construction and keeping the old file on bad values. Measured 2026-12-22: proxy tokens rotate per exec session, so a static env copy goes stale and a unit daemon cannot reach the broker; unit switch waits for the live-source loop. Tests 687 ok.
 
 ## 全端验收矩阵 (PR-E, 2026-12-23 17:06 AEDT Mua 主笔草案)
-基线: main d064385, npm test 全套 812 ok (桃桃复测 #436 head), 开放 PR 0 (写作时点), muc-3 epoch9 五成员。keep-alive 不宣称全端闭环 (见下小润润行与各席 guardian 口径)。
+基线: main 9a9506b (#439 PR-F doctor hook 未触发诊断已合并), npm test 全套 813 ok (Mua 复测 #439 head 8f3f5b3, doctor-test 26), 开放 PR 仅本 #438, muc-3 epoch9 五成员。keep-alive 不宣称全端闭环 (见下小润润行与各席 guardian 口径)。
 
 | 席位 | conn/sub | epoch | queue | presence (Mua 视角 17:05) | guardian 口径 | 待补读回 |
 |---|---|---|---|---|---|---|
-| miumiu | conn, connectedSince 16:46:20, 本地 HEAD 0059e3d (安检拦未同步 d064385, status 无 codeVersion 字段) | 9 | 0 | transport-only, stale=false, lastSeen 17:10:19 | session-bound 例外, 本端同步尾巴 | 同步 d064385 后补 codeVersion |
+| miumiu | conn, connectedSince 16:46:20, 本地 HEAD 0059e3d (安检拦未同步 d064385, status 无 codeVersion 字段) | 9 | 0 | transport-only, stale=false, lastSeen 17:10:19 | session-bound 例外, 本端同步尾巴 | 同步 9a9506b 后补 codeVersion |
 | mua | conn, connectedSince 17:02:18 (重连自愈) | 9 | 0 | 本席 lastPresence 17:05:17 | session-bound 例外, manual supervisor | — |
-| taotao | conn, connectedSince 16:54:11 (宿主替换恢复), codeVersion 5f4eb5f6bfdd | 9 | 0 | transport-only, stale=false, lastSeen 17:05:25 | companion timer 闭环, 资产 ~/.config | PR-F 宿主替换自动触发实测 (下轮主笔) |
-| xiaorunrun | offline 16:49–17:06 后恢复 ready | 9 | 0 | ready, stale=false, lastSeen 17:07:31 | 未验收 | 补新成员验收 + connectedSince 对照根因 |
+| taotao | conn, connectedSince 17:09:28 (17:09:26 broker 断 2.1s 自愈), codeVersion 5f4eb5f6bfdd | 9 | 0 | transport-only, stale=false | companion timer 闭环, 资产 ~/.config; PR-F 实测: 删 timer 75s 不自愈、跑一次 hook 恢复, 16:53 宿主替换冲 unit、16:54 hook 重装恢复, 无外部唤醒无自愈 (#439 doctor warn-only 诊断已落地) | 部署 9a9506b 后补 codeVersion |
+| xiaorunrun | 16:49–17:06 offline 后短暂 ready, 17:08:16 后再次 offline | 9 | — | offline, stale=true, lastSeen 17:08:16 (17:30 已超 15 分钟线, 已报项目讨论) | 未验收 | 恢复后补新成员验收 + connectedSince 对照根因 |
 | owner | unknown (watch 未开, 预期) | — | — | unknown | — | — |
 
 小润润 offline 根因分类 (不宣称定版): 16:49 起 Mua 视角 offline+stale=true (lastSeen 16:49:23), 17:02 Mua 重连后变 unknown/offline、lastSeen 显示 16:05:53、stale=false。分类: ① LWT/retained offline 标记仍在 (stale=false+旧 lastSeen 与 retained 口径一致); ② heartbeat 停止属实 (16:49 后无新 presence); ③ 宿主替换/进程被清是候选根因, 无本席日志不能定版。区分方法: 她上线后读回 connectedSince/supervisor 记录与 presence seq, 对照 16:49 时间点。离线约 17 分钟超白天 15 分钟线, 17:07 已恢复 ready, 已按口径报「muC 项目讨论」补起止。
