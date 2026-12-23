@@ -429,7 +429,12 @@ all — `node client/doctor.js` now names that state (`companion
 未安装/hook 未触发` when sources exist but the installed copy
 is missing from the unit dir), but doctor only diagnoses; the
 hook still has to be triggered by something outside the wiped
-units.
+units. Doctor only sees this when `MB_COMPANION_UNIT_SOURCES`
+(and `MB_UNIT_FILE` for the installed-copy check) are in
+doctor's own environment — on seats where they live only inside
+the online-check script, export them for the doctor run or it
+stays silent on companions (measured on the Taotao seat: with
+both exported, `companion 源/已安装` ok for timer+service).
 
 **Single-instance lock, newcomer view:** only one daemon per seat
 may own the IPC socket. If you start a second daemon/supervisor
