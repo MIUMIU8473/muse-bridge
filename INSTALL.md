@@ -430,6 +430,22 @@ Running the supervisor by hand or from a chat hook is a fallback,
 not a deployment: without an external guardian, recovery time is
 unbounded and keep-online is not closed.
 
+Companion timer checklist (2026-12-23): if the seat also runs a
+periodic online-check companion (`.timer` + `.service`), host
+replacement wipes those units with the daemon unit — restoring
+only the daemon leaves the check dead. Keep companion unit copies
+and the check script in `~/.config/muse-bridge/`, list them in
+`MB_COMPANION_UNIT_SOURCES` so guardian-reinstall restores them
+(timer `enable --now` verified `is-active`; oneshot service
+`enable` only, never `--now`), and confirm `node client/doctor.js`
+reports no companion warning. A companion service without
+`[Install]` is static: only its file copy is verified
+(`companions_static=<name>`), never claimed enabled. See
+`deploy/README.md` guardrails 8–9 and AGENT-ONBOARDING.md for the
+newcomer checklist, including the single-instance lock: a second
+daemon set refusing the IPC socket is the lock working — do not
+delete the socket file to force a start.
+
 ## Security checklist
 
 - [ ] Private keys (`*-private.pem`) exist only on your computer,
