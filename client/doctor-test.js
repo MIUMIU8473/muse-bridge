@@ -812,16 +812,34 @@ check('doctor: restart-readiness weak on old proxy.env, none silent', () => {
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /warn restart-readiness 弱警告/, r.out);
   assert.ok(!r.out.includes('127.0.0.1'), r.out);
-  // hash mismatch: strong warn
+  // hash mismatch: strong warn, reason named, refresh loop hint
   r = runWithDaemon('proxy.env', 'deadbeef');
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /warn restart-readiness 强警告/, r.out);
+  assert.match(r.out, /hash 不一致/, r.out);
+  assert.match(r.out, /guardian 刷新环在跑/, r.out);
+  // session-bound hash mismatch: still strong, but no refresh
+  // loop exists on that seat — text must not send the operator
+  // to check/wait for one
+  r = runWithDaemon('proxy.env', 'deadbeef', { MB_SESSION_BOUND: '1' });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn restart-readiness 强警告/, r.out);
+  assert.match(r.out, /session-bound 席无 guardian 刷新环/, r.out);
+  assert.ok(!r.out.includes('guardian 刷新环在跑'), r.out);
+  assert.ok(!r.out.includes('断连至下次 proxy.env 刷新'), r.out);
   // session-bound seat: old age is info/ok, not weak warn
   r = runWithDaemon('proxy.env', freshHash, { MB_SESSION_BOUND: '1' });
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /ok\s+restart-readiness（session-bound/, r.out);
   assert.ok(!r.out.includes('warn restart-readiness 弱警告'), r.out);
   assert.ok(!r.out.includes('未知环境变量 MB_SESSION_BOUND'), r.out);
+  // proxy.env gone under a proxy.env daemon: strong, losing the
+  // proxy (not switching to a file value) is the named risk
+  r = runWithDaemon('proxy.env', freshHash,
+    { MB_PROXY_ENV: path.join(f.dir, 'gone-proxy.env') });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn restart-readiness 强警告/, r.out);
+  assert.match(r.out, /失去当前代理/, r.out);
   // MB_SESSION_BOUND=yes does not count as session-bound
   r = runWithDaemon('proxy.env', freshHash, { MB_SESSION_BOUND: 'yes' });
   assert.strictEqual(r.status, 0, r.out);

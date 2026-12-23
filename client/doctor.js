@@ -708,8 +708,20 @@ try{
           fileMtimeMs:proxyFileCand?proxyFileCand.mtimeMs:null,
           sessionBound:process.env.MB_SESSION_BOUND==='1',
           nowMs:Date.now()});
-        if(rr.level==='strong')
-          warn('restart-readiness 强警告','重启 daemon 将切换/失去当前代理，可能断连至下次 proxy.env 刷新；先确认 guardian 刷新环在跑、proxy.env 为活值再重启（只警告不拦）');
+        if(rr.level==='strong'){
+          // Strong text splits by reason and seat: session-bound
+          // seats have no guardian refresh loop to check or wait
+          // for, and file-missing loses the proxy outright rather
+          // than switching to the file's value.
+          const sb=process.env.MB_SESSION_BOUND==='1';
+          const what=rr.reason==='file-missing'
+            ?'proxy.env 已缺失/无代理键，重启 daemon 将失去当前代理、回退 env/none'
+            :'proxy.env 与 daemon 记录 hash 不一致，重启 daemon 将切换到 proxy.env 的代理';
+          const next=sb
+            ?'session-bound 席无 guardian 刷新环：先确认 proxy.env 为当前会话活值（或等下次 hook 刷新）再重启'
+            :'先确认 guardian 刷新环在跑、proxy.env 为活值再重启，可能断连至下次 proxy.env 刷新';
+          warn('restart-readiness 强警告',what+'；'+next+'（只警告不拦）');
+        }
         else if(rr.level==='info')
           ok('restart-readiness（session-bound 席 proxy.env age='+Math.round(rr.ageMs/60000)+' 分钟，age=距上次 hook 刷新、session-bound 席不预期3分钟刷新，hash 一致重启不切换代理）',true);
         else if(rr.level==='weak')
