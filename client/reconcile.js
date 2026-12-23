@@ -78,8 +78,12 @@ function parseLanded(text) {
   return { landed, malformed };
 }
 
-// Reconcile. The last sent row per mid wins (a retry that finally
-// acked supersedes an earlier no-ack for the same mid).
+// Reconcile. Per mid, an acked row is the strongest evidence and
+// wins over any other row for that mid: a send can report
+// 'unknown' to the caller while the sent-log still records the
+// ACK that arrived meanwhile (observed 2026-12-23), and that
+// mid must reconcile as acked, not unknown. With no acked row,
+// the last row wins (a retry supersedes an earlier no-ack).
 // Buckets: landed / ackedPending (acked, not landed yet, within
 // threshold) / ackedNotLanded (acked, not landed, over threshold
 // -> alert) / noAck / unknown. A row with an unparseable ts is
@@ -90,7 +94,12 @@ function reconcile(sentRows, landed, opts = {}) {
   const maxAgeMs = Number.isFinite(opts.maxAgeMs) && opts.maxAgeMs >= 0
     ? opts.maxAgeMs : 15 * 60 * 1000;
   const lastByMid = new Map();
-  for (const row of sentRows) lastByMid.set(row.mid, row);
+  for (const row of sentRows) {
+    const prev = lastByMid.get(row.mid);
+    if (prev && prev.status === 'acked' && row.status !== 'acked')
+      continue; // acked evidence stands (see header)
+    lastByMid.set(row.mid, row);
+  }
   const out = {
     total: lastByMid.size, landed: [], ackedPending: [],
     ackedNotLanded: [], noAck: [], unknown: [],

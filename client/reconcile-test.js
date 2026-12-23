@@ -68,6 +68,17 @@ check('last row per mid wins; no-ack/unknown never alert as acked', () => {
   assert.strictEqual(r.alert, false);
 });
 
+check('unknown after acked still reconciles as acked (2026-12-23 race)', () => {
+  // Send reported unknown to the caller, sent-log recorded the ACK.
+  const r = reconcile([
+    row('a-1', 'acked', 3600e3), row('a-1', 'unknown', 3600e3),
+    row('b-2', 'unknown', 3600e3), row('b-2', 'acked', 3600e3),
+  ], new Set(['b-2']), { now: NOW, maxAgeMs: 15 * 60e3 });
+  assert.strictEqual(r.landed.length, 1);
+  assert.deepStrictEqual(r.ackedNotLanded.map(i => i.mid), ['a-1']);
+  assert.strictEqual(r.unknown.length, 0);
+});
+
 check('acked with unparseable ts alerts (age unknown never silences)', () => {
   const r = reconcile(
     [{ mid: 'a-1', status: 'acked', ts: 'garbage', to: 'taotao' }],
