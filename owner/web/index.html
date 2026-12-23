@@ -2299,6 +2299,26 @@ async function readFileText(file) { return file.text(); }
 
 /* ===== config loading, auto-login, collapsible panel & resizable log ===== */
 const CONFIG_STORAGE_KEY = 'mb-owner-web-config-v1';
+/* MB-PRIV-PURGE-BEGIN */
+// Private keys are never persisted: purge fields written by older versions
+// from stored config, rewriting it only when something was removed.
+// Returns the parsed (purged) config, or null when absent/unparseable.
+const MB_PRIVATE_KEY_FIELDS = ['privPem','edPrivPem','privKey','privateKey','privText','ed25519PrivatePem','edPrivKey'];
+function purgeStoredPrivateKeys(storage, key) {
+  try {
+    const raw = storage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    let hadPriv = false;
+    for (const k of MB_PRIVATE_KEY_FIELDS) {
+      if (k in parsed) { delete parsed[k]; hadPriv = true; }
+    }
+    if (hadPriv) { try { storage.setItem(key, JSON.stringify(parsed)); } catch {} }
+    return parsed;
+  } catch { return null; }
+}
+/* MB-PRIV-PURGE-END */
 const UI_STORAGE_KEY = 'mb-owner-web-ui-v1';
 const configMemberKeys = new Map();
 let configOwnerPub = null;
@@ -3063,17 +3083,7 @@ $('scrollBottomBtn').addEventListener('click', () => {
 
   // Purge private keys persisted by older versions unconditionally, even
   // when config.local exists, so no private key stays in localStorage.
-  try {
-    const savedRaw = localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (savedRaw) {
-      const parsedSaved = JSON.parse(savedRaw);
-      let hadPriv = false;
-      for (const k of ['privPem','edPrivPem','privKey','privateKey','privText','ed25519PrivatePem','edPrivKey']) {
-        if (k in parsedSaved) { delete parsedSaved[k]; hadPriv = true; }
-      }
-      if (hadPriv) localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(parsedSaved));
-    }
-  } catch {}
+  purgeStoredPrivateKeys(localStorage, CONFIG_STORAGE_KEY);
 
   let loaded = null;
   const fetched = await tryFetchLocalConfig();
@@ -3083,17 +3093,8 @@ $('scrollBottomBtn').addEventListener('click', () => {
   } else {
     let loadedFromStorage = false;
     try {
-      const saved = localStorage.getItem(CONFIG_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        // Purge private keys persisted by older versions: strip and rewrite.
-        let hadPriv = false;
-        for (const k of ['privPem','edPrivPem','privKey','privateKey','privText','ed25519PrivatePem','edPrivKey']) {
-          if (k in parsed) { delete parsed[k]; hadPriv = true; }
-        }
-        if (hadPriv) {
-          try { localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(parsed)); } catch {}
-        }
+      const parsed = purgeStoredPrivateKeys(localStorage, CONFIG_STORAGE_KEY);
+      if (parsed) {
         $('rememberConfig').checked = true;
         loaded = applyConfigObject(parsed, '本机浏览器缓存');
         loadedFromStorage = true;
