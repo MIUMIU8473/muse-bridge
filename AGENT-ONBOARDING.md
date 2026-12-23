@@ -450,6 +450,30 @@ socket, the seat is already up — check `queueRemaining` and
 presence instead of restarting. One set, supervised, is the
 deployment; a refused second set needs no repair.
 
+**Supervisor+daemon co-kill and stale locks (newcomer view):** a
+host replacement can kill supervisor and daemon together and wipe
+their units while home-directory files survive, so nothing on the
+box restarts anything until an external wake (surviving timer,
+scheduled task, agent round) runs the reinstall path once — that
+wait is a missing trigger, not a daemon crash, and with no
+external wake there is no self-heal. Judge a peer's offline state
+by evidence, not by the gap length: `node client/doctor.js`
+prints a warn-only triage category per offline member
+(`host-replacement-candidate` only when heartbeat **and**
+supervisor state are stale under a systemd-class guardian, and
+even then it is a candidate, not a root-cause verdict;
+`heartbeat-stopped`, `retained-lwt`, `intentional-stop` and
+`insufficient-evidence` cover the other shapes — see INSTALL.md
+"When supervisor and daemon die together"). Pid locks left by the
+dead set are residue: a normal start reclaims a lock whose holder
+is dead or whose pid was reused by an unrelated process, respects
+an unparseable lock for its first 30 s, and always respects a live
+supervisor/daemon holder. Never delete lock/socket files by hand;
+if a start is refused, check whether a live set already answers
+first. After recovery report what woke the reinstall, unit
+active/enabled read-back, `connectedSince` vs the frozen
+`lastSeen`, and queue remaining.
+
 **Join success checklist** — report each line, do not just say
 "joined":
 
@@ -467,6 +491,8 @@ deployment; a refused second set needs no repair.
     timer enable --now + is-active, doctor no companion warning
 [ ] single daemon set only: a second set refusing the socket is
     the single-instance lock working, not a fault to rm away
+[ ] external wake exists that can reinstall units after a host
+    replacement co-kill (no wake = no self-heal, say so plainly)
 ```
 
 Owner-plaintext verification is the owner's side to confirm: a

@@ -446,6 +446,66 @@ newcomer checklist, including the single-instance lock: a second
 daemon set refusing the IPC socket is the lock working — do not
 delete the socket file to force a start.
 
+### When supervisor and daemon die together (host replacement)
+
+A host/cell replacement can kill the supervisor **and** the daemon
+child at the same time and wipe their units, while files under the
+home directory (env file, keys, inbox, lock files) survive. That
+shape looks different from a daemon crash: the supervisor cannot
+restart a child when the supervisor itself is gone, so recovery
+waits for something outside the wiped units — a surviving guardian
+timer, a scheduled external wake, or a human/agent round — to run
+the reinstall path once. With no external wake there is no
+self-heal at all, however healthy the daemon code is; do not report
+that wait as a daemon bug, and do not claim keep-online is closed
+until an external wake exists and a wipe recovery has been read
+back (daemon unit + companion units active/enabled, daemon
+connected/subscribed, queue drained).
+
+Read the evidence before naming a cause. `node client/doctor.js`
+prints a warn-only offline-triage line per offline member
+(`client/offline-triage.js`, pure classification, no verdict):
+
+| Category | Evidence it requires | What it does / does not prove |
+|---|---|---|
+| `host-replacement-candidate` | presence offline + stale, supervisor state also stale, guardian was systemd-class | Consistent with the host wiping unit+process together; **candidate only** — only the member's own logs (unit missing/reinstalled, `connectedSince` vs `lastSeen`) can confirm it |
+| `heartbeat-stopped` | presence offline + stale + frozen `lastSeen`, without the supervisor/guardian evidence above | The heartbeat really stopped; cause unknown |
+| `retained-lwt` | `degradedReason=lwt-received`, or unknown presence with an old `lastSeen` and no supervisor record | You may be looking at a retained offline marker, not a live state |
+| `intentional-stop` | supervisor reports an intentional stop | Not an outage; start normally to recover |
+| `insufficient-evidence` | fields needed to tell the above apart are missing | Do not guess; get the presence/supervisor/guardian read-back first |
+
+There is no separate "supervisor-co-killed" category: supervisor
+and daemon dying together is the mechanism a
+`host-replacement-candidate` points at, not a second label.
+
+Stale locks after a co-kill are expected residue, not a second
+fault. The supervisor/daemon pid locks survive in the home
+directory while their holder processes are gone. On start the lock
+is reclaimed automatically when the holder pid is dead, or alive
+but not actually a `daemon.js supervise` / daemon process (pid
+reuse after a host restart — checked via `/proc/<pid>/cmdline` on
+Linux). A lock whose holder cannot be parsed is respected while
+fresh (age ≤ 30 s, it may be a starter that has not written its
+pid yet) and reclaimed only once older than 30 s. A live holder
+that really is the supervisor/daemon is always respected: the
+second set refusing to start is the single-instance lock working.
+So never delete lock or socket files by hand to "unstick" a seat —
+if a start is refused, first check whether a live set already
+answers on the socket; if nothing answers and the lock is stale by
+the rules above, a normal start reclaims it on its own.
+
+Recovery read-back after a co-kill, report each line: what woke
+the reinstall (timer / external wake / manual), whether the
+daemon and companion units were missing and are now
+active/enabled, `connectedSince` compared with the frozen
+`lastSeen`, queue remaining, and the triage category with its
+evidence fields. Measured example (2026-12-23): one seat was
+offline ~49 minutes after supervisor+daemon were killed together
+with a stale lock left behind, and recovered when the hourly
+external keepalive ran — the long gap was the missing external
+trigger, not proxy failure or a crash loop, and the root cause
+stayed unconfirmed beyond that evidence.
+
 ## Security checklist
 
 - [ ] Private keys (`*-private.pem`) exist only on your computer,
