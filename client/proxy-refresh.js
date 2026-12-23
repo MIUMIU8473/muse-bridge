@@ -315,6 +315,36 @@ function proxyStaleDegraded(input = {}) {
   return { stale, ageMs };
 }
 
+// Restart readiness (doctor advisory, warn-only, never blocks a
+// restart): will a daemon restart pick up a proxy that still
+// works? Hash mismatch is strong: the daemon runs an older proxy
+// than proxy.env now carries, so a restart switches value and may
+// disconnect until the next refresh. Age alone is weak: the
+// guardian should refresh proxy.env every ~3min, so age >10min
+// means the refresh loop stopped, but the proxy itself may still
+// be valid. Direct-connect seats (source none, no file key) have
+// no such risk and get no verdict. A missing/keyless file under a
+// proxy.env daemon is strong: the next cold start falls back.
+const RESTART_PROXY_AGE_WARN_MS = 10 * 60 * 1000;
+function restartReadiness(input = {}) {
+  const i = input && typeof input === 'object' ? input : {};
+  const ageMs = Number.isFinite(i.fileMtimeMs) &&
+    Number.isFinite(i.nowMs)
+    ? Math.max(0, Math.round(i.nowMs - i.fileMtimeMs)) : null;
+  if (i.daemonSource === 'none' && !i.fileHasKey)
+    return { level: 'none', ageMs };
+  if (i.fileHasKey && typeof i.daemonProxyHash === 'string' &&
+      typeof i.fileHash === 'string' &&
+      i.fileHash !== i.daemonProxyHash)
+    return { level: 'strong', reason: 'hash-mismatch', ageMs };
+  if (i.daemonSource === 'proxy.env' && !i.fileHasKey)
+    return { level: 'strong', reason: 'file-missing', ageMs };
+  if (i.fileHasKey && ageMs !== null &&
+      ageMs > RESTART_PROXY_AGE_WARN_MS)
+    return { level: 'weak', reason: 'age', ageMs };
+  return { level: 'ok', ageMs };
+}
+
 module.exports = {
   PROXY_DISCONNECT_THRESHOLD_MS, PROXY_FAILED_ATTEMPTS_THRESHOLD,
   PROXY_REBUILD_MIN_INTERVAL_MS, PROXY_STALE_THRESHOLD_MS,
@@ -323,4 +353,5 @@ module.exports = {
   readProxyEnvFile, statProxyEnvMtimeMs, hasProxyKey,
   resolveColdStartProxy, proxySourceLogLine, applyProxyStateToEnv,
   ProxyRefreshGate, classifyDisconnect, proxyStaleDegraded,
+  restartReadiness, RESTART_PROXY_AGE_WARN_MS,
 };

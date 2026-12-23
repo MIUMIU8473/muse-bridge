@@ -773,4 +773,50 @@ check('doctor: module drift warns, fresh ok, hash not echoed', () => {
   assert.doesNotMatch(r.out, /daemon 状态异常|deployed-stale/, r.out);
 });
 
+check('doctor: restart-readiness weak on old proxy.env, none silent', () => {
+  const f = fixture();
+  const pr = require('./proxy-refresh');
+  const proxyFile = path.join(f.dir, 'proxy.env');
+  fs.writeFileSync(proxyFile,
+    'HTTPS_PROXY=http://127.0.0.1:2222\nNODE_USE_ENV_PROXY=1\n',
+    { mode: 0o600 });
+  const old = new Date(Date.now() - 11 * 60000);
+  fs.utimesSync(proxyFile, old, old);
+  const freshHash = pr.readProxyEnvFile(proxyFile).hash;
+  const { spawn } = require('child_process');
+  const runWithDaemon = (source, hash) => {
+    const sock = path.join(f.dir, 'fake-rr-' + source + '.sock');
+    const srv = path.join(f.dir, 'fake-daemon.js');
+    fs.writeFileSync(srv, "const net=require('net');" +
+      'net.createServer((c)=>{c.on("data",()=>c.end(' +
+      'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+    const reply = JSON.stringify({ ok: true, connected: true,
+      queueRemaining: 0, group: null,
+      health: { brokerConnected: true, subscribed: true,
+        disconnectCount: 0, proxyHash: hash, proxySource: source },
+      proxy: { hash, mtimeMs: 123, source },
+      supervisor: null, presence: null });
+    const child = spawn(process.execPath, [srv],
+      { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+        stdio: 'ignore' });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(sock) && Date.now() < deadline)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      return run({ ...base(f), MB_DAEMON_SOCKET: sock,
+        MB_PROXY_ENV: proxyFile });
+    } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+  };
+  // hash matches but file 11min old: weak warn, never FAIL
+  let r = runWithDaemon('proxy.env', freshHash);
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn restart-readiness 弱警告/, r.out);
+  assert.ok(!r.out.includes('127.0.0.1'), r.out);
+  // hash mismatch: strong warn
+  r = runWithDaemon('proxy.env', 'deadbeef');
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn restart-readiness 强警告/, r.out);
+});
+
+
 console.log(`doctor-test: ${n} passed`);
