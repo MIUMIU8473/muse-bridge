@@ -284,7 +284,7 @@
         <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
         <label for="ownerName">你的成员名（owner name，默认 owner）</label>
         <input type="text" id="ownerName" autocomplete="off" value="owner">
-        <label for="room">群房间名（可选，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>；填了才解对应房间群消息明文）</label>
+        <label for="room">群房间名（导入配置后自动从配置套用并持久化到本机、不含私钥；下栏仅作手动覆盖，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>）</label>
         <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
         <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
         <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
@@ -2319,6 +2319,83 @@ function purgeStoredPrivateKeys(storage, key) {
   } catch { return null; }
 }
 /* MB-PRIV-PURGE-END */
+/* MB-CONFIG-BEGIN */
+// Imported config is the source of truth for rooms/members: applying a
+// config always overwrites both fields (absent = cleared, never stale),
+// and the persisted copy is whitelist-built so no private-key field can
+// ride along at top level or inside memberKeys/ownerPub entries.
+function configRoomList(cfg) {
+  const raw = cfg && cfg.rooms !== undefined ? cfg.rooms : (cfg ? cfg.room : undefined);
+  if (Array.isArray(raw)) return raw.map((x) => String(x).trim()).filter(Boolean);
+  if (typeof raw === 'string') return raw.split(',').map((x) => x.trim()).filter(Boolean);
+  return [];
+}
+function configRoomMembersRaw(cfg) {
+  if (!cfg) return undefined;
+  if (cfg.roomMembers !== undefined) return cfg.roomMembers;
+  if (Array.isArray(cfg.members) && cfg.members.every((x) => typeof x === 'string'))
+    return cfg.members;
+  if (typeof cfg.members === 'string') return cfg.members;
+  return undefined;
+}
+function formatRoomMembersInput(rm, rooms) {
+  if (!rm) return '';
+  if (typeof rm === 'string') return rm.trim();
+  if (Array.isArray(rm)) {
+    if (rooms.length > 1) return ''; // multi-room refuses shared list
+    return rm.map((x) => String(x).trim()).filter(Boolean).join(',');
+  }
+  if (typeof rm === 'object') {
+    return Object.entries(rm)
+      .filter(([r, list]) => r && (Array.isArray(list) ? list.length : String(list || '').trim()))
+      .map(([r, list]) => r + '=' + (Array.isArray(list)
+        ? list.map((x) => String(x).trim()).filter(Boolean).join(',')
+        : String(list).trim()))
+      .join(';');
+  }
+  return '';
+}
+function roomsMembersFromConfig(cfg) {
+  const rooms = configRoomList(cfg);
+  return { rooms, roomMembersText: formatRoomMembersInput(configRoomMembersRaw(cfg), rooms) };
+}
+function normalizePersistedConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return null;
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
+  const out = { broker: str(cfg.broker), topic: str(cfg.topic),
+    ownerName: str(cfg.ownerName) || 'owner', rooms: configRoomList(cfg) };
+  const rm = configRoomMembersRaw(cfg);
+  if (typeof rm === 'string') out.roomMembers = rm.trim();
+  else if (Array.isArray(rm))
+    out.roomMembers = rm.map((x) => String(x).trim()).filter(Boolean);
+  else if (rm && typeof rm === 'object') {
+    out.roomMembers = {};
+    for (const [r, list] of Object.entries(rm)) {
+      if (Array.isArray(list))
+        out.roomMembers[r] = list.map((x) => String(x).trim()).filter(Boolean);
+      else if (typeof list === 'string') out.roomMembers[r] = list.trim();
+    }
+  }
+  if (cfg.ownerPub && typeof cfg.ownerPub.x25519 === 'string' &&
+      typeof cfg.ownerPub.ed25519 === 'string')
+    out.ownerPub = { x25519: cfg.ownerPub.x25519, ed25519: cfg.ownerPub.ed25519 };
+  const rawKeys = cfg.memberKeys || cfg.publicKeys ||
+    (Array.isArray(cfg.members) ? cfg.members : null);
+  const keys = [];
+  const pushKey = (from, item) => {
+    if (item && typeof item.x25519 === 'string' && typeof item.ed25519 === 'string' &&
+        typeof from === 'string' && from.trim())
+      keys.push({ from: from.trim(), x25519: item.x25519, ed25519: item.ed25519 });
+  };
+  if (Array.isArray(rawKeys)) for (const item of rawKeys) pushKey(item && item.from, item);
+  else if (rawKeys && typeof rawKeys === 'object')
+    for (const [name, item] of Object.entries(rawKeys))
+      pushKey(item && typeof item.from === 'string' && item.from.trim() ? item.from : name, item);
+  out.memberKeys = keys;
+  out.autoConnect = cfg.autoConnect !== false;
+  return out;
+}
+/* MB-CONFIG-END */
 const UI_STORAGE_KEY = 'mb-owner-web-ui-v1';
 const configMemberKeys = new Map();
 let configOwnerPub = null;
@@ -2465,23 +2542,6 @@ function parseMemberKeysInto(map, rawKeys) {
     }
   }
 }
-function formatRoomMembersInput(rm, rooms) {
-  if (!rm) return '';
-  if (typeof rm === 'string') return rm.trim();
-  if (Array.isArray(rm)) {
-    if (rooms.length > 1) return ''; // multi-room refuses shared list
-    return rm.map((x) => String(x).trim()).filter(Boolean).join(',');
-  }
-  if (typeof rm === 'object') {
-    return Object.entries(rm)
-      .filter(([r, list]) => r && (Array.isArray(list) ? list.length : String(list || '').trim()))
-      .map(([r, list]) => r + '=' + (Array.isArray(list)
-        ? list.map((x) => String(x).trim()).filter(Boolean).join(',')
-        : String(list).trim()))
-      .join(';');
-  }
-  return '';
-}
 function applyConfigObject(cfg, sourceLabel) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     throw new Error('配置文件必须是 JSON 对象');
@@ -2490,18 +2550,13 @@ function applyConfigObject(cfg, sourceLabel) {
   if (typeof cfg.topic === 'string') $('topic').value = cfg.topic.trim();
   if (typeof cfg.ownerName === 'string' && cfg.ownerName.trim())
     $('ownerName').value = cfg.ownerName.trim();
-  const rawRooms = cfg.rooms !== undefined ? cfg.rooms : cfg.room;
-  const roomList = Array.isArray(rawRooms)
-    ? rawRooms.map((x) => String(x).trim()).filter(Boolean)
-    : typeof rawRooms === 'string'
-      ? rawRooms.split(',').map((x) => x.trim()).filter(Boolean)
-      : [];
-  if (rawRooms !== undefined) $('room').value = roomList.join(',');
-  const rm = cfg.roomMembers !== undefined ? cfg.roomMembers
-    : (Array.isArray(cfg.members) && cfg.members.every((x) => typeof x === 'string')
-        ? cfg.members
-        : (typeof cfg.members === 'string' ? cfg.members : undefined));
-  if (rm !== undefined) $('roomMembers').value = formatRoomMembersInput(rm, roomList);
+  // Rooms/members come from the config, not manual typing: a (re)import
+  // overwrites both fields wholesale, clearing them when the config
+  // omits them so a stale room never lingers. Manual edits after import
+  // remain as an override until the next import/reconnect refill.
+  const { rooms: roomList, roomMembersText } = roomsMembersFromConfig(cfg);
+  $('room').value = roomList.join(',');
+  $('roomMembers').value = roomMembersText;
   const priv = cfg.privPem || cfg.privKey || cfg.privateKey || cfg.privText;
   if (typeof priv === 'string' && priv.trim()) $('privText').value = priv.trim();
   const edPriv = cfg.edPrivPem || cfg.ed25519PrivatePem || cfg.edPrivKey;
@@ -2526,6 +2581,7 @@ function applyConfigObject(cfg, sourceLabel) {
     !!topic && !MB.isPlaceholderTopic(topic) && !!privVal &&
     !privVal.includes('REPLACE_WITH_') && configMemberKeys.size > 0;
   setConfigNotice('已加载配置（' + sourceLabel + '）' +
+    (roomList.length ? '，房间/成员已从配置自动套用（' + roomList.join('、') + '）' : '，配置未含房间') +
     (complete ? '，信息完整' : '，仍有必填项未填或为占位值'), complete ? 'ok' : 'warn');
   return { complete, autoConnect: cfg.autoConnect !== false };
 }
@@ -2559,10 +2615,36 @@ async function buildExportConfig() {
 async function maybePersistConfig() {
   try {
     if ($('rememberConfig').checked) {
-      const cfg = await buildExportConfig();
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+      const cfg = normalizePersistedConfig(await buildExportConfig());
+      if (cfg) localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
     }
   } catch {}
+}
+// Importing a config persists its whitelist-normalized copy (never a
+// private key) so page open/reconnect re-apply rooms+members without
+// re-typing; the checkbox reflects it and clearing stays one click.
+function persistImportedConfig(cfg) {
+  try {
+    const normalized = normalizePersistedConfig(cfg);
+    if (!normalized) return false;
+    // A placeholder/example config must not overwrite a saved real one.
+    if (MB.isPlaceholderBroker(normalized.broker) ||
+        MB.isPlaceholderTopic(normalized.topic)) return false;
+    localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(normalized));
+    $('rememberConfig').checked = true;
+    return true;
+  } catch { return false; }
+}
+// Reconnect refill: empty room/member fields take the persisted
+// config's values; a non-empty manual edit is an override and stays.
+function refillRoomsFromPersistedConfig() {
+  if ($('room').value.trim() && $('roomMembers').value.trim()) return;
+  const stored = purgeStoredPrivateKeys(localStorage, CONFIG_STORAGE_KEY);
+  if (!stored) return;
+  const { rooms, roomMembersText } = roomsMembersFromConfig(stored);
+  if (!$('room').value.trim() && rooms.length) $('room').value = rooms.join(',');
+  if (!$('roomMembers').value.trim() && roomMembersText)
+    $('roomMembers').value = roomMembersText;
 }
 function saveUiPrefs(patch) {
   try {
@@ -2714,6 +2796,7 @@ async function onRawMessage(raw, ctx) {
 async function startConnect() {
   try {
     if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
+    refillRoomsFromPersistedConfig();
     const ctx = await collectInputs();
     activeCtx = ctx;
     renderRecipients([...ctx.members.keys()]);
@@ -2950,7 +3033,7 @@ $('configFile').addEventListener('change', async (ev) => {
     let parsed;
     try { parsed = JSON.parse(text); } catch { throw new Error('配置文件不是合法 JSON'); }
     const res = applyConfigObject(parsed, f.name);
-    if ($('rememberConfig').checked) await maybePersistConfig();
+    persistImportedConfig(parsed);
     if (res.complete && res.autoConnect && $('autoConnectOpt').checked) await startConnect();
   } catch (e) {
     setConfigNotice('导入配置失败：' + e.message, 'err');
@@ -2964,6 +3047,7 @@ $('reloadConfigBtn').addEventListener('click', async () => {
   }
   try {
     const res = applyConfigObject(fetched.data, fetched.source);
+    persistImportedConfig(fetched.data);
     if (res.complete && res.autoConnect && $('autoConnectOpt').checked) await startConnect();
   } catch (e) {
     setConfigNotice('解析 ' + fetched.source + ' 失败：' + e.message, 'err');
