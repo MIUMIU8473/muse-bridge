@@ -171,6 +171,37 @@ if(peer===self)
             '持久副本建议放 ~/.config/muse-bridge/，放在 goal/临时目录会被清理静默断保活');
         else ok('companion 源 '+safeEcho(path.basename(src)),true);
       }
+      // Hook-not-triggered diagnosis (PR-F, measured 2026-12-23):
+      // the companion timer is itself the periodic trigger. A host
+      // replacement wipes timer+service+daemon unit together, so
+      // nothing remains to run the guardian hook until an external
+      // wake (scheduled task / agent) runs it once -- deleting the
+      // timer did not self-heal in 75s; one hook run restored it.
+      // Doctor names that state instead of letting "sources exist"
+      // read as keep-online closed: no .timer in the list = no
+      // periodic trigger at all; source present but installed copy
+      // absent from the unit dir (dirname of MB_UNIT_FILE, same dir
+      // guardian-reinstall copies into) = hook has not run since
+      // the wipe (or never installed). Stat only, warn-only; when
+      // MB_UNIT_FILE is unset/placeholder the installed state is
+      // unknowable here and is not guessed.
+      const srcs=comp.split(':').map(x=>x.trim()).filter(Boolean);
+      if(!srcs.some(x=>x.endsWith('.timer')))
+        warn('companion 无 timer 触发源',
+          'MB_COMPANION_UNIT_SOURCES 里没有 .timer，周期检查没有触发源，guardian hook 不会自己醒；把 online-check 的 .timer+.service 副本都列入清单并 enable --now timer');
+      const unitFile=(process.env.MB_UNIT_FILE||'').trim();
+      if(unitFile&&!/^<[^>]+>$|__[A-Z_]+__/.test(unitFile)){
+        const unitDir=path.dirname(unitFile);
+        for(const src of srcs){
+          const name=path.basename(src);
+          let installed=false;
+          try{installed=fs.statSync(path.join(unitDir,name)).isFile()}catch(e){}
+          if(!installed)
+            warn('companion 未安装/hook 未触发 ('+safeEcho(name)+')',
+              '持久副本在但 unit 目录里没有已安装副本：宿主替换冲掉后 guardian hook 还没被触发过（或从未安装），不会凭空自愈；跑一次 guardian-reinstall（或等外部定时唤醒触发）后读回 is-active/is-enabled 再宣称保活');
+          else ok('companion 已安装 '+safeEcho(name),true);
+        }
+      }
       // ExecStart reachability of companion .service copies: the
       // script it runs must exist or the timer fires into void.
       for(const src of comp.split(':').map(x=>x.trim()).filter(x=>x.endsWith('.service'))){

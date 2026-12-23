@@ -648,4 +648,45 @@ check('companion sources: missing/non-canonical/ExecStart warn, canonical ok', (
   assert.doesNotMatch(r.out, /未知环境变量 MB_COMPANION_UNIT_SOURCES/, r.out);
 });
 
+check('companion hook-not-triggered: no timer / not installed warn, installed ok', () => {
+  const f = fixture();
+  const persist = path.join(f.dir, 'persist'); fs.mkdirSync(persist);
+  const unitDir = path.join(f.dir, 'units'); fs.mkdirSync(unitDir);
+  const timer = path.join(persist, 'muc-online-check.timer');
+  const svc = path.join(persist, 'muc-online-check.service');
+  fs.writeFileSync(timer, '[Timer]\nOnUnitActiveSec=30s\n');
+  fs.writeFileSync(svc, '[Service]\nType=oneshot\nExecStart=/bin/true\n');
+  const unitFile = path.join(unitDir, 'muc-daemon.service');
+  // service-only list: no periodic trigger source at all
+  let r = run({ ...base(f), MB_COMPANION_UNIT_SOURCES: svc,
+    MB_UNIT_FILE: unitFile });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn companion 无 timer 触发源/, r.out);
+  // sources exist, installed copies absent (host replacement wiped
+  // them, hook not yet triggered): named, warn-only, no self-heal claim
+  r = run({ ...base(f),
+    MB_COMPANION_UNIT_SOURCES: timer + ':' + svc,
+    MB_UNIT_FILE: unitFile });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out,
+    /warn companion 未安装\/hook 未触发 \(muc-online-check\.timer\)/, r.out);
+  assert.match(r.out,
+    /warn companion 未安装\/hook 未触发 \(muc-online-check\.service\)/, r.out);
+  assert.doesNotMatch(r.out, /companion 无 timer 触发源/, r.out);
+  // installed copies present: ok lines, no hook warn
+  fs.copyFileSync(timer, path.join(unitDir, 'muc-online-check.timer'));
+  fs.copyFileSync(svc, path.join(unitDir, 'muc-online-check.service'));
+  r = run({ ...base(f),
+    MB_COMPANION_UNIT_SOURCES: timer + ':' + svc,
+    MB_UNIT_FILE: unitFile });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /ok\s+companion 已安装 muc-online-check\.timer/, r.out);
+  assert.doesNotMatch(r.out, /hook 未触发/, r.out);
+  // MB_UNIT_FILE unset: installed state unknowable, not guessed
+  r = run({ ...base(f),
+    MB_COMPANION_UNIT_SOURCES: timer + ':' + svc, MB_UNIT_FILE: '' });
+  assert.doesNotMatch(r.out, /hook 未触发/, r.out);
+  assert.doesNotMatch(r.out, /companion 已安装/, r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);
