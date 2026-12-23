@@ -85,7 +85,8 @@ const { StringDecoder } = require('string_decoder');
 const { spawn } = require('child_process');
 const keepalive = require('./keepalive');
 const { envBool } = require('./env-int');
-const { writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
+const { writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink,
+  sweepStaleTmp } =
   require('./atomic');
 
 // Direct-call guards (batch G28): exported helpers validate shape
@@ -805,6 +806,15 @@ async function supervise(env = process.env) {
     console.error('[supervisor] 已有 supervisor 在运行，不重复启动');
     return 0;
   }
+  // Crash-leftover atomic tmp sweep (counts only, never names):
+  // only the lock holder sweeps, best-effort, startup never blocked.
+  try {
+    const swept = sweepStaleTmp(path.dirname(socketPath));
+    if (swept.removed > 0 || swept.errors > 0)
+      console.error('[supervisor] 陈旧 atomic tmp 清扫 removed=' +
+        swept.removed + ' kept=' + swept.kept +
+        ' errors=' + swept.errors);
+  } catch {}
   // Cumulative restart count survives supervisor restarts so the
   // on-disk record stays an honest history, not a per-run reset.
   let totalRestarts = 0, watchdogRestarts = 0;

@@ -3,7 +3,8 @@
 const assert = require('assert'), fs = require('fs'),
   os = require('os'), path = require('path');
 const { writeTmpExclusive, openTmpExclusive,
-  writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink } =
+  writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink,
+  sweepStaleTmp } =
   require('./atomic');
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -275,6 +276,38 @@ check('G60 non-durable close failure cleans tmp, rethrows, one close', () => {
   const leftovers = fs.readdirSync(dir)
     .filter((n) => n.startsWith('nondurable-close.json.tmp-'));
   assert.deepStrictEqual(leftovers, [], 'partial tmp removed');
+});
+
+check('sweepStaleTmp: dead-pid and old removed, fresh-alive/own/symlink/other kept', () => {
+  const sd = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sweep-'));
+  const now = Date.now();
+  const mk = (name, ageMs) => {
+    const f = path.join(sd, name);
+    fs.writeFileSync(f, 'x');
+    const t = new Date(now - ageMs);
+    fs.utimesSync(f, t, t);
+    return f;
+  };
+  const dead = mk('a.json.tmp-999999-abcdef012345', 1000);
+  const old = mk('b.json.tmp-424242-abcdef012345', 2 * 3600e3);
+  const fresh = mk('c.json.tmp-424242-012345abcdef', 1000);
+  const own = mk('d.json.tmp-' + process.pid + '-abcdef012345', 2 * 3600e3);
+  const other = mk('keep.txt', 2 * 3600e3);
+  const loose = mk('e.json.tmp-424242-short', 2 * 3600e3);
+  const victim = mk('victim.txt', 0);
+  const link = path.join(sd, 'f.json.tmp-999999-012345abcdef');
+  fs.symlinkSync(victim, link);
+  const r = sweepStaleTmp(sd, { now, isAlive: (pid) => pid === 424242 });
+  assert.strictEqual(r.removed, 2, JSON.stringify(r));
+  assert.strictEqual(r.errors, 0);
+  for (const f of [dead, old]) assert.ok(!fs.existsSync(f), f);
+  for (const f of [fresh, own, other, loose, victim, link])
+    assert.ok(fs.existsSync(f), f);
+  assert.deepStrictEqual(sweepStaleTmp(path.join(sd, 'nope')),
+    { scanned: 0, removed: 0, kept: 0, errors: 0 });
+  assert.deepStrictEqual(sweepStaleTmp(''),
+    { scanned: 0, removed: 0, kept: 0, errors: 0 });
+  fs.rmSync(sd, { recursive: true, force: true });
 });
 
 fs.rmSync(dir, { recursive: true, force: true });
