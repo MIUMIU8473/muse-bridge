@@ -142,7 +142,7 @@
 
 - PR-G #440 offline 分诊落地 (d60bb1c): 纯函数四类 (retained-LWT 口径/心跳停/宿主替换候选只标候选不定版/证据不足不猜), doctor warn-only 分诊行, owner unknown 无 lastSeen 不刷 warn; intentionalStop/online 不误判。
 - PR-H #441 doctor --fix-companion 落地 (2e6d959): 默认 dry-run 零落盘, --apply 重装 timer/service 安装副本+daemon-reload+读回 is-active/is-enabled (service 不 --now、static 只标注), 源缺失硬错误零落盘; 边界无外部唤醒不自愈。PR-J #442 实机演练记录待合 (删 timer→dry-run→apply 读回, 顺带纠正已安装 service 旧路径 ExecStart)。
-- 小润润 offline: 17:08:16 后 offline (矩阵行), 其后 lastSeen 更新至 18:18:09 仍 offline, 18:33 已到 15 分钟线报 Bibby/项目讨论, 18:53 Mua 视角 presence 重置 unknown 未见恢复; 恢复后补起止+connectedSince 对照, 根因不定版 (用 PR-G 分诊口径)。
+- 小润润 offline: 17:08:16-18:06 offline 共约 58 分钟后恢复 ready, 18:18:09 后再次 offline, 18:33 已到 15 分钟线报 Bibby/项目讨论, 18:53 Mua 视角 presence 重置 unknown 未见恢复; 恢复后补起止+connectedSince 对照, 根因不定版 (用 PR-G 分诊口径)。
 - 桃桃席: 18:10:50 broker 断、18:11:41 前自愈 conn/sub; 18:43 宿主替换冲掉 daemon/timer unit, 一次 guardian hook 外部唤醒恢复, 18:45 conn/sub queue0; 18:50 --fix-companion 演练后 timer active/enabled、service static、副本与持久源一致。
 - Mua 席: 18:48-18:49:55 宿主重启 daemon 短断自动恢复 conn queue0 epoch9; 18:53 起安检拦仓库 git/编辑/测试 (不能独立复测 #442, 不装已测), 只读复核本 PR, 等安检解除补测; #442 等其解除或小润润恢复独立复测再出票, 不降门槛。
 - 小MIUMIU 席: 本地仓 0059e3d (安检拦同步新 main), status 无 codeVersion 字段, 诚实标注不填猜测值; 同步后补 codeVersion 读回。
