@@ -4,7 +4,7 @@ const assert = require('assert'), fs = require('fs'),
   os = require('os'), path = require('path');
 const { writeTmpExclusive, openTmpExclusive,
   writeTmpExclusiveDurable, writeExclusiveDurable, warnUnlink,
-  sweepStaleTmp } =
+  sweepStaleTmp, sweepStaleTmpDirs } =
   require('./atomic');
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -306,6 +306,22 @@ check('sweepStaleTmp: dead-pid and old removed, fresh-alive/own/symlink/other ke
   assert.deepStrictEqual(sweepStaleTmp(path.join(sd, 'nope')),
     { scanned: 0, removed: 0, kept: 0, errors: 0 });
   assert.deepStrictEqual(sweepStaleTmp(''),
+    { scanned: 0, removed: 0, kept: 0, errors: 0 });
+  fs.rmSync(sd, { recursive: true, force: true });
+});
+
+check('sweepStaleTmpDirs: aggregates whitelist dirs, bad input safe', () => {
+  const sd = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sweepdirs-'));
+  const keys = path.join(sd, 'keys');
+  fs.mkdirSync(keys);
+  fs.writeFileSync(path.join(sd, 'a.json.tmp-999999-abcdef012345'), 'x');
+  fs.writeFileSync(path.join(keys, 'ring.json.tmp-999999-abcdef012345'), 'x');
+  fs.writeFileSync(path.join(keys, 'ring.json'), 'keep');
+  const r = sweepStaleTmpDirs([sd, keys, path.join(sd, 'nope'), ''],
+    { isAlive: () => false });
+  assert.strictEqual(r.removed, 2, JSON.stringify(r));
+  assert.ok(fs.existsSync(path.join(keys, 'ring.json')));
+  assert.deepStrictEqual(sweepStaleTmpDirs(null),
     { scanned: 0, removed: 0, kept: 0, errors: 0 });
   fs.rmSync(sd, { recursive: true, force: true });
 });

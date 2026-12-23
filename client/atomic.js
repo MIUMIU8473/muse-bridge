@@ -230,8 +230,23 @@ function sweepStaleTmp(dir, opts = {}) {
   return out;
 }
 
+
+// Sweep several known state dirs (whitelist, non-recursive): the
+// top state dir plus subdirs like keys/ where ring/pub atomic tmp
+// land. Same guards per dir; counts aggregated, never names.
+function sweepStaleTmpDirs(dirs, opts = {}) {
+  const out = { scanned: 0, removed: 0, kept: 0, errors: 0 };
+  if (!Array.isArray(dirs)) return out;
+  for (const dir of dirs) {
+    const r = sweepStaleTmp(dir, opts);
+    out.scanned += r.scanned; out.removed += r.removed;
+    out.kept += r.kept; out.errors += r.errors;
+  }
+  return out;
+}
+
 module.exports = {
   MAX_STATE_FILE_BYTES,
   writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
-  writeExclusiveDurable, warnUnlink, sweepStaleTmp,
+  writeExclusiveDurable, warnUnlink, sweepStaleTmp, sweepStaleTmpDirs,
 };
