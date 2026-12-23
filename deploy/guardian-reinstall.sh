@@ -26,6 +26,20 @@
 # MB_DAEMON_PING,
 # MB_DAEMON_STATUS_CMD, MB_DAEMON_STOP_CMD,
 # MB_FALLBACK_START_CMD, MB_ENV_FILE, MB_STATE_DIR, MB_NODE_BIN,
+# MB_COMPANION_UNIT_SOURCES (colon-separated absolute paths to this
+# seat's own persistent copies of companion .timer/.service units,
+# e.g. the online-check timer+service that triggers this script;
+# a host replacement wipes them together with the daemon unit, and
+# restoring only the daemon leaves the periodic check dead —
+# measured 2026-12-23 14:49, timer restored by hand. Companions are
+# restored on the ok and reinstalled paths: missing/changed file
+# copied atomically into the unit dir + daemon-reload, timers
+# enable --now and verified is-active, oneshot services enable
+# (never --now: that would run the check re-entrantly) and verified
+# is-enabled. Only sources the seat itself configured here are
+# used, never peer-supplied unit content. Companion failure is
+# report-human without burning the daemon failed marker, so the
+# next trigger retries companions while the daemon stays up),
 # MB_VERIFY_POLL_S (default 5), MB_VERIFY_TIMEOUT_S (default 60),
 # MB_TAKEOVER_STOP_TIMEOUT_S (default 15),
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
@@ -70,11 +84,99 @@ fi
 if [ -d "$UNIT_FILE" ]; then
   echo "错误：MB_UNIT_FILE 是目录，不是 unit 文件" >&2; exit 2
 fi
+# Companion unit config shape (same exit-2-before-state rule):
+# absolute source paths, .timer/.service basenames only, never the
+# daemon unit itself, no duplicates.
+COMPANION_SOURCES=()
+if [ -n "${MB_COMPANION_UNIT_SOURCES:-}" ]; then
+  IFS=: read -ra COMPANION_SOURCES <<< "$MB_COMPANION_UNIT_SOURCES"
+  _seen=" "
+  for _src in "${COMPANION_SOURCES[@]}"; do
+    _name="$(basename "$_src")"
+    case "$_src" in /*) ;; *)
+      echo "错误：MB_COMPANION_UNIT_SOURCES 须为绝对路径清单" >&2; exit 2 ;;
+    esac
+    if ! [[ "$_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?\.(timer|service)$ ]] \
+       || [ "$_name" = "$UNIT_NAME" ]; then
+      echo "错误：companion unit 名非法或与 daemon unit 重名: $_name" >&2; exit 2
+    fi
+    case "$_seen" in *" $_name "*)
+      echo "错误：companion unit 重复: $_name" >&2; exit 2 ;;
+    esac
+    _seen="$_seen$_name "
+  done
+fi
 mkdir -p "$STATE_DIR" || { echo "错误：无法创建状态目录 $STATE_DIR" >&2; exit 2; }
 LOG_FILE="$STATE_DIR/guardian-reinstall.log"
 PENDING_FILE="$STATE_DIR/guardian-reinstall-pending-report.txt"
 FAILED_FILE="$STATE_DIR/guardian-reinstall-failed.txt"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"; }
+
+# Restore companion units (see header). Echoes companions=none|ok|
+# restored:<names>; returns non-zero on any failure (caller maps to
+# report-human, no daemon failed marker).
+ensure_companions() {
+  if [ "${#COMPANION_SOURCES[@]}" = 0 ]; then
+    echo "companions=none"; return 0
+  fi
+  _unit_dir="$(dirname "$UNIT_FILE")"
+  mkdir -p "$_unit_dir" || { log "companions: cannot create unit dir $_unit_dir"; return 1; }
+  _restored=""; _changed=0
+  for _src in "${COMPANION_SOURCES[@]}"; do
+    _name="$(basename "$_src")"; _dest="$_unit_dir/$_name"
+    if [ -L "$_src" ] || [ ! -f "$_src" ]; then
+      log "companions: persistent source missing or symlink: $_src"; return 1
+    fi
+    if [ -d "$_dest" ] || [ -L "$_dest" ]; then
+      log "companions: dest is dir/symlink, refusing: $_dest"; return 1
+    fi
+    if ! cmp -s "$_src" "$_dest" 2>/dev/null; then
+      _ctmp="$(mktemp "$_unit_dir/.$_name.XXXXXX")" || return 1
+      if ! cat "$_src" > "$_ctmp" || ! chmod 644 "$_ctmp" \
+         || ! mv "$_ctmp" "$_dest"; then
+        rm -f "$_ctmp"; log "companions: copy failed $_src -> $_dest"; return 1
+      fi
+      _changed=1; _restored="${_restored:+$_restored,}$_name"
+      log "companions: restored $_name from persistent source"
+    fi
+  done
+  if [ "$_changed" = 1 ]; then
+    "$SYSTEMCTL" daemon-reload >>"$LOG_FILE" 2>&1 \
+      || { log "companions: daemon-reload failed"; return 1; }
+  fi
+  for _src in "${COMPANION_SOURCES[@]}"; do
+    _name="$(basename "$_src")"
+    case "$_name" in
+      *.timer)
+        if ! "$SYSTEMCTL" is-active --quiet "$_name" 2>/dev/null; then
+          "$SYSTEMCTL" enable --now "$_name" >>"$LOG_FILE" 2>&1 \
+            || { log "companions: enable --now $_name failed"; return 1; }
+          _restored="${_restored:+$_restored,}$_name"
+        fi
+        "$SYSTEMCTL" is-active --quiet "$_name" 2>/dev/null \
+          || { log "companions: $_name not active after enable (read-back)"; return 1; }
+        ;;
+      *.service)
+        if ! "$SYSTEMCTL" is-enabled --quiet "$_name" 2>/dev/null; then
+          "$SYSTEMCTL" enable "$_name" >>"$LOG_FILE" 2>&1 \
+            || { log "companions: enable $_name failed"; return 1; }
+          _restored="${_restored:+$_restored,}$_name"
+        fi
+        "$SYSTEMCTL" is-enabled --quiet "$_name" 2>/dev/null \
+          || { log "companions: $_name not enabled after enable (read-back)"; return 1; }
+        ;;
+    esac
+  done
+  if [ -n "$_restored" ]; then
+    # De-duplicate names restored by both copy and enable.
+    _restored="$(printf '%s' "$_restored" | tr ',' '\n' | awk '!seen[$0]++' | paste -sd, -)"
+    log "companions restored+verified: $_restored"
+    echo "companions=restored:$_restored"
+  else
+    echo "companions=ok"
+  fi
+  return 0
+}
 
 # Single-instance lock (guardrail 2): a concurrent trigger is a no-op.
 exec 9>"$STATE_DIR/guardian-reinstall.lock"
@@ -118,8 +220,14 @@ echo "$check_out"
 takeover=0; queue_before=-; guardian_source_before=-
 case "$check_code" in
   0)
-    rm -f "$FAILED_FILE"
-    echo "verdict=ok"; exit 0 ;;
+    # Daemon healthy is not the whole loop: a wiped companion
+    # timer stays dead unless restored here (2026-12-23 14:49).
+    if ensure_companions; then
+      rm -f "$FAILED_FILE"
+      echo "verdict=ok"; exit 0
+    fi
+    log "daemon ok but companion restore failed: $check_out"
+    echo "verdict=report-human"; exit 20 ;;
   20)
     log "guardian-check report-human, no reinstall attempted: $check_out"
     echo "verdict=report-human"; exit 20 ;;
@@ -339,6 +447,11 @@ while :; do
        && [ $((now - cs_epoch)) -lt 120 ] && [ "$cs_epoch" -le "$now" ]; then
       gap_s=-
       [ "$takeover" = 1 ] && gap_s=$(( now - gap_start ))
+      if ! ensure_companions; then
+        log "daemon reinstall verified but companion restore failed: $last"
+        echo "$last"
+        echo "verdict=report-human"; exit 20
+      fi
       log "reinstall verified: $last takeover=$takeover queue_before=$queue_before gap_s=$gap_s"
       printf '%s host replacement recovered, guardian reinstalled and verified: %s takeover=%s queue_before=%s gap_s=%s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$last" "$takeover" \
