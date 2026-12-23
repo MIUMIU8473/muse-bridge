@@ -321,7 +321,15 @@ its own `<room>-group.json` ring/epoch/member set, and membership
 comes from the owner-signed ring, not from env. Send to a specific
 room with the CLI `--room <room>` flag (validated against the
 configured rooms). If the owner gave you one room, keep the single
-`MB_ROOM` form above.
+`MB_ROOM` form above. In `MB_ROOMS` mode do **not** rely on
+`MB_MEMBERS`: it is ignored there (each room's membership comes from
+its own owner-signed ring, not env), while `MB_PEERS` is still set
+exactly as above for pairwise. Your public-keys set then widens to
+the union across **every** room's ring members plus `MB_PEER` /
+`MB_PEERS`, minus yourself, deduplicated — one
+`<id>-public-keys.json` per person no matter how many rooms or lists
+they appear in, and a missing file for a member of any one room
+breaks that room even if the others work.
 
 Then start the daemon (below) and **wait for the epoch key
 distribution**: an existing member rotates with the new member set

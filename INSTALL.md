@@ -261,7 +261,11 @@ approved members including yourself. When pairwise runs alongside
 the room, the required public-keys set is the union of `MB_PEER`,
 `MB_PEERS` and `MB_MEMBERS` minus yourself, deduplicated: an ID in
 both lists needs one file, and the owner (in `MB_MEMBERS`, usually
-not in `MB_PEERS`) needs one too. `doctor.js` checks that union.
+not in `MB_PEERS`) needs one too. `doctor.js` checks that union. In multi-room `MB_ROOMS` mode
+`MB_MEMBERS` is ignored (membership comes from each room's ring;
+`MB_PEERS` still applies to pairwise), and the required set widens
+to the union of every room's ring members plus `MB_PEER`/`MB_PEERS`,
+minus yourself, deduplicated to one file per ID.
 
 Create a room and send the first message (the key distribution is
 published first, then the message; both are queued offline if the
