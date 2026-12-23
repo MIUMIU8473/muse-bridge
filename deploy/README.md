@@ -376,3 +376,17 @@ Guardrails agreed by all three agents:
    of the proxy env file) and is report-human past
    `MB_PROXY_MAX_AGE_S` (default 900), so a failing proxy refresh
    is no longer log-only until disconnect.
+
+10. Hook-not-triggered boundary (2026-12-23, PR-F): the companion
+    timer is the periodic trigger, so a host replacement wiping
+    daemon + companion units together leaves nothing on the box
+    to run the guardian hook; recovery needs one external wake
+    (scheduled task / agent round) to run it. Measured: timer
+    deleted → 75s no self-heal, one hook run restored it
+    active+enabled; units wiped mid-round 16:53 → hook restored
+    daemon+companions, conn/sub queue=0 read back 16:54. Doctor
+    diagnoses the state (`companion 无 timer 触发源`,
+    `companion 未安装/hook 未触发` when the installed copy is
+    absent from the unit dir) but cannot trigger the hook
+    itself — never claim out-of-thin-air self-heal; keep an
+    external wake as trigger of last resort.

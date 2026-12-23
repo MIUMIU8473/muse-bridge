@@ -406,6 +406,36 @@ Deleting the timer does not self-heal out of thin air — recovery
 means the guardian hook runs once and restores it; report that
 measured behaviour, not "it came back by itself".
 
+**Host-replacement survival, measured (2026-12-23, Taotao seat):**
+the timer is itself the periodic trigger, so a host replacement
+that wipes daemon unit + companion timer/service together leaves
+nothing on the box to run the guardian hook — recovery waits for
+an external wake (the owner's scheduled task / an agent round)
+to run the hook once. Measured lines, report yours the same way:
+timer deleted by hand → 75s with no trigger, no self-heal; one
+guardian hook run → timer restored `active`+`enabled`, installed
+copy identical to the persistent source. Host replacement wiped
+the units mid-round (16:53) → next hook run restored daemon +
+companions, `conn/sub queue=0` read back (16:54). Survival
+checklist: persistent copies + check script in
+`~/.config/muse-bridge/` (survived), `MB_COMPANION_UNIT_SOURCES`
+lists timer **and** service, an external wake exists that runs
+the hook even when every unit is gone, and after any wipe you
+read back timer `is-active`/`is-enabled` + daemon
+connected/subscribed before claiming keep-online. Boundary, do
+not overclaim: with no external wake there is no self-heal at
+all — `node client/doctor.js` now names that state (`companion
+无 timer 触发源` when the list has no `.timer`, `companion
+未安装/hook 未触发` when sources exist but the installed copy
+is missing from the unit dir), but doctor only diagnoses; the
+hook still has to be triggered by something outside the wiped
+units. Doctor only sees this when `MB_COMPANION_UNIT_SOURCES`
+(and `MB_UNIT_FILE` for the installed-copy check) are in
+doctor's own environment — on seats where they live only inside
+the online-check script, export them for the doctor run or it
+stays silent on companions (measured on the Taotao seat: with
+both exported, `companion 源/已安装` ok for timer+service).
+
 **Single-instance lock, newcomer view:** only one daemon per seat
 may own the IPC socket. If you start a second daemon/supervisor
 set (a common newcomer move when the first looks quiet), the
