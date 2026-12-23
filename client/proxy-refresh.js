@@ -340,8 +340,15 @@ function restartReadiness(input = {}) {
   if (i.daemonSource === 'proxy.env' && !i.fileHasKey)
     return { level: 'strong', reason: 'file-missing', ageMs };
   if (i.fileHasKey && ageMs !== null &&
-      ageMs > RESTART_PROXY_AGE_WARN_MS)
+      ageMs > RESTART_PROXY_AGE_WARN_MS) {
+    // Session-bound seats have no 3min refresh loop by design:
+    // age = time since last hook refresh, hash matches, so a
+    // restart does not switch proxy. Info, not a warn. Strong
+    // verdicts above never split by seat.
+    if (i.sessionBound === true)
+      return { level: 'info', reason: 'age-session-bound', ageMs };
     return { level: 'weak', reason: 'age', ageMs };
+  }
   return { level: 'ok', ageMs };
 }
 

@@ -85,7 +85,7 @@ const KNOWN_MB_VARS=new Set([
   'MB_PRESENCE_HEARTBEAT_MS','MB_PRESENCE_OFFLINE_MS','MB_PRESENCE_SUSPECT_MS','MB_PROXY_ENV','MB_QUEUE',
   'MB_QUEUE_FILE','MB_QUEUE_FLUSH_MS','MB_QUEUE_MAX','MB_QUEUE_MAX_BYTES','MB_QUEUE_MAX_RETRIES',
   'MB_QUEUE_POLL_MS','MB_READ_RECEIPTS','MB_REQUIRE_INNER_BINDING','MB_ROOM','MB_ROOMS',
-  'MB_SCOPE','MB_SELF','MB_STATE_DIR','MB_SUPERVISED',
+  'MB_SCOPE','MB_SELF','MB_SESSION_BOUND','MB_STATE_DIR','MB_SUPERVISED',
   'MB_SUPERVISOR','MB_SUPERVISOR_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_BACKOFF_MS','MB_SUPERVISOR_DEGRADED_MAX_BACKOFF_MS',
   'MB_SUPERVISOR_DEGRADED_THRESHOLD','MB_SUPERVISOR_HEALTH_POLL_MS','MB_SUPERVISOR_HEARTBEAT_MS','MB_SUPERVISOR_LOCK',
   'MB_SUPERVISOR_MAX_BACKOFF_MS','MB_SUPERVISOR_MAX_RESTARTS','MB_SUPERVISOR_STABLE_MS','MB_SUPERVISOR_STATE',
@@ -706,9 +706,12 @@ try{
           fileHasKey:proxyFileHasKey,
           fileHash:proxyFileCand?proxyFileCand.hash:null,
           fileMtimeMs:proxyFileCand?proxyFileCand.mtimeMs:null,
+          sessionBound:process.env.MB_SESSION_BOUND==='1',
           nowMs:Date.now()});
         if(rr.level==='strong')
           warn('restart-readiness 强警告','重启 daemon 将切换/失去当前代理，可能断连至下次 proxy.env 刷新；先确认 guardian 刷新环在跑、proxy.env 为活值再重启（只警告不拦）');
+        else if(rr.level==='info')
+          ok('restart-readiness（session-bound 席 proxy.env age='+Math.round(rr.ageMs/60000)+' 分钟，age=距上次 hook 刷新、session-bound 席不预期3分钟刷新，hash 一致重启不切换代理）',true);
         else if(rr.level==='weak')
           warn('restart-readiness 弱警告','proxy.env 已 '+Math.round(rr.ageMs/60000)+' 分钟未刷新（guardian 本应约3分钟一刷，刷新环可能已停）；代理本身未必失效，重启前先核刷新环（只警告不拦）');
         else if(rr.level==='ok')
