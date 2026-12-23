@@ -15,7 +15,8 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
   armFirstLineTimeout, createIpcDecoder,
-  releaseSupervisorLock } = require('./daemon');
+  releaseSupervisorLock, acquireDaemonLock,
+  releaseDaemonLock } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -649,6 +650,26 @@ const run = (args, env, input) => new Promise((resolve) => {
     check('daemon starts and answers ping', () => {
       assert.ok(daemonErr.includes('[daemon]'), daemonErr);
     });
+    // Single-instance acceptance (keep-alive 2026-12-23): a second
+    // daemon on the same socket refuses (exit 0, no restart loop),
+    // and the first daemon's socket/ping survive its exit.
+    {
+      const sockBefore = fs.statSync(env.MB_DAEMON_SOCKET);
+      const second = await run([], env);
+      assert.strictEqual(second.code, 0, second.stderr);
+      assert.ok(second.stderr.includes('单实例锁'), second.stderr);
+      const sockAfter = fs.statSync(env.MB_DAEMON_SOCKET);
+      assert.strictEqual(sockAfter.ino, sockBefore.ino,
+        'second daemon exit must not unlink first socket');
+      assert.strictEqual(await daemonRunning(env.MB_DAEMON_SOCKET),
+        true, 'first daemon still answers after second refused');
+      assert.strictEqual(
+        fs.readFileSync(env.MB_DAEMON_SOCKET + '.lock', 'utf8'),
+        String(daemon.pid), 'lock holder is the first daemon');
+      passed++;
+      console.log('ok - daemon single-instance: second refuses, ' +
+        'first socket intact');
+    }
     for (let i = 0; i < 30 &&
       !daemonErr.includes('health 种子'); i++)
       await new Promise(r => setTimeout(r, 100));
@@ -2169,5 +2190,22 @@ const run = (args, env, input) => new Promise((resolve) => {
     passed++;
     console.log('ok - request/autostart/daemonRunning guards (G30)');
   }
+  check('daemon lock: stale reclaim, release only own', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-daemon-lock-'));
+    try {
+      const lock = path.join(dir, 'daemon.sock.lock');
+      fs.writeFileSync(lock, '999999999'); // dead holder: reclaim
+      assert.strictEqual(acquireDaemonLock(lock), true);
+      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
+        String(process.pid));
+      // Holder is this test process (not a daemon): a second
+      // acquire reclaims rather than wedging forever.
+      releaseDaemonLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      fs.writeFileSync(lock, '12345');
+      releaseDaemonLock(lock); // not ours: must survive
+      assert.ok(fs.existsSync(lock));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   console.log(`daemon-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

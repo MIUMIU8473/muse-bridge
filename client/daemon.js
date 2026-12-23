@@ -580,12 +580,30 @@ function pidIsSupervisor(pid) {
     args.includes('supervise');
 }
 
+// True only if pid is alive AND a daemon proper (daemon.js without
+// the supervise verb). The daemon-layer single-instance lock uses
+// this so a hand-started second daemon, or a second supervisor's
+// child racing autostart, refuses instead of stealing the socket
+// (observed 2026-12-23: manual relaunch + host autostart produced
+// two daemon sets; the loser's exit unlinked the winner's socket).
+function pidIsDaemon(pid) {
+  if (!pidAlive(pid)) return false;
+  if (!fs.existsSync('/proc/self/cmdline')) return true;
+  let args;
+  try {
+    args = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8')
+      .split('\0').filter(Boolean);
+  } catch (e) { return false; }
+  return args.some(a => path.basename(a) === 'daemon.js') &&
+    !args.includes('supervise');
+}
+
 // A lock that cannot be unlinked stays behind and blocks the next
 // start; ENOENT just means someone else already cleaned it, anything
 // else must be diagnosable (path + error code, never lock contents).
-function warnLockUnlink(lockPath, err) {
+function warnLockUnlink(lockPath, err, label = 'supervisor') {
   if (err && err.code !== 'ENOENT')
-    console.error('[supervisor] 锁文件 unlink 失败 (' + lockPath +
+    console.error('[' + label + '] 锁文件 unlink 失败 (' + lockPath +
       ')：' + require('./broker').brokerErrLabel(err));
 }
 
@@ -593,7 +611,7 @@ function warnLockUnlink(lockPath, err) {
 // by a dead supervisor (or a reused pid) is reclaimed; a live
 // supervisor is respected so two --autostart races cannot spawn two
 // daemons fighting over the socket.
-function acquireSupervisorLock(lockPath) {
+function acquirePidLock(lockPath, isHolder, label) {
   if (!isNonEmptyStr(lockPath))
     throw new TypeError('lockPath must be a non-empty string');
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -614,7 +632,7 @@ function acquireSupervisorLock(lockPath) {
           if (!Number.isInteger(n) || n <= 0 ||
               n > pidBuf.length - written)
             throw Object.assign(
-              new Error('supervisor lock pid write incomplete'),
+              new Error(label + ' lock pid write incomplete'),
               { code: 'EIO' });
           written += n;
         }
@@ -622,7 +640,7 @@ function acquireSupervisorLock(lockPath) {
       catch (e) { // no pid-less lock left behind
         try { fs.closeSync(fd); } catch {}
         try { fs.unlinkSync(lockPath); }
-        catch (err) { warnLockUnlink(lockPath, err); }
+        catch (err) { warnLockUnlink(lockPath, err, label); }
         throw e;
       }
       // pid is in: close failure must not throw and strand the lock.
@@ -649,34 +667,34 @@ function acquireSupervisorLock(lockPath) {
         try { ageMs = Date.now() - fs.statSync(lockPath).mtimeMs; }
         catch (err) {
           if (err && err.code === 'ENOENT') continue;
-          console.error('[supervisor] 锁 stat 失败 (' + lockPath +
+          console.error('[' + label + '] 锁 stat 失败 (' + lockPath +
             ')：' + require('./broker').brokerErrLabel(err) +
             '，按有人持有不回收');
           return false;
         }
         if (!(ageMs > 30000)) {
-          console.error('[supervisor] 锁 holder 不可判读 (' + lockPath +
+          console.error('[' + label + '] 锁 holder 不可判读 (' + lockPath +
             ')：' + cause + '，锁龄未超 30s 不回收');
           return false;
         }
-        console.error('[supervisor] 锁 holder 不可判读 (' + lockPath +
+        console.error('[' + label + '] 锁 holder 不可判读 (' + lockPath +
           ')：' + cause + '，锁龄超 30s 回收陈旧锁');
         try { fs.unlinkSync(lockPath); }
-        catch (err) { warnLockUnlink(lockPath, err); return false; }
+        catch (err) { warnLockUnlink(lockPath, err, label); return false; }
         continue;
       }
       if (holder === process.pid) return true;
-      if (pidIsSupervisor(holder)) return false;
+      if (isHolder(holder)) return false;
       // Stale reclaim: warn, then keep the bounded retry (attempt 2
       // re-checks; a lock that still cannot go returns false).
       try { fs.unlinkSync(lockPath); }
-      catch (err) { warnLockUnlink(lockPath, err); }
+      catch (err) { warnLockUnlink(lockPath, err, label); }
     }
   }
   return false;
 }
 
-function releaseSupervisorLock(lockPath) {
+function releasePidLock(lockPath, label) {
   if (!isNonEmptyStr(lockPath))
     throw new TypeError('lockPath must be a non-empty string');
   let holder;
@@ -684,13 +702,26 @@ function releaseSupervisorLock(lockPath) {
   catch (e) { // ENOENT already gone; anything else leaves a lock behind
     // whose origin acquire-side age reclaim cannot explain: warn.
     if (e && e.code !== 'ENOENT')
-      console.error('[supervisor] 释放锁时 holder 读取失败 (' + lockPath +
+      console.error('[' + label + '] 释放锁时 holder 读取失败 (' + lockPath +
         ')：' + require('./broker').brokerErrLabel(e) + '，锁可能残留');
     return;
   }
   if (holder !== process.pid) return;
   try { fs.unlinkSync(lockPath); }
-  catch (e) { warnLockUnlink(lockPath, e); } // never throw on release
+  catch (e) { warnLockUnlink(lockPath, e, label); } // never throw on release
+}
+
+function acquireSupervisorLock(lockPath) {
+  return acquirePidLock(lockPath, pidIsSupervisor, 'supervisor');
+}
+function acquireDaemonLock(lockPath) {
+  return acquirePidLock(lockPath, pidIsDaemon, 'daemon');
+}
+function releaseSupervisorLock(lockPath) {
+  return releasePidLock(lockPath, 'supervisor');
+}
+function releaseDaemonLock(lockPath) {
+  return releasePidLock(lockPath, 'daemon');
 }
 
 async function supervise(env = process.env) {
@@ -1146,6 +1177,22 @@ function serve() {
       what + '（' + label + '）');
   };
   const socketPath = socketPathFromEnv();
+  // Daemon-layer single instance (keep-alive fix 2026-12-23): the
+  // supervisor lock alone did not stop a manual relaunch racing
+  // host autostart into two daemon sets, and the loser's shutdown
+  // unlinked the winner's socket. Acquire before any broker work;
+  // a live holder means refuse with exit 0 (a supervisor treats
+  // child exit 0 as intentional and does not restart-loop us).
+  const daemonLockPath = socketPath + '.lock';
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  if (!acquireDaemonLock(daemonLockPath)) {
+    console.error('[daemon] 已有 daemon 在运行（单实例锁 ' +
+      daemonLockPath + '），本进程退出、不抢 socket');
+    process.exit(0);
+  }
+  // Socket ownership: record dev+ino after listen; shutdown only
+  // unlinks a socket file that is still the one we created.
+  let socketIdentity = null;
   const startedAt = new Date().toISOString();
   let connected = false, flushing = null, flushAgain = false;
   // Mutable client reference (proxy recovery): every closure below
@@ -2415,8 +2462,21 @@ function serve() {
       new Date().toISOString());
     // Stop taking IPC first: no new work races the exit wait.
     try { server.close(); } catch (e) {}
-    try { fs.unlinkSync(socketPath); }
-    catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
+    // Only unlink our own socket: if another daemon has since
+    // taken the path (dev+ino differ), its socket must survive
+    // our exit. No identity recorded = we never listened = the
+    // file at the path is not ours to delete.
+    try {
+      const st = fs.statSync(socketPath);
+      if (socketIdentity && st.dev === socketIdentity.dev &&
+          st.ino === socketIdentity.ino) fs.unlinkSync(socketPath);
+      else console.error('[daemon] socket 已非本进程所有，不 unlink (' +
+        socketPath + ')');
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT')
+        warnUnlink(socketPath, e, '[daemon] socket 文件');
+    }
+    releaseDaemonLock(daemonLockPath);
     const finish = () => {
       try { if (client) client.end(true); } catch (e) {}
       process.exit(code);
@@ -2467,17 +2527,44 @@ function serve() {
 
   server.maxConnections = IPC_MAX_CONNECTIONS;
   fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-  // Stale socket: warn on failure, keep starting (listen error below
-  // is the hard failure if the path is still occupied).
-  try { fs.unlinkSync(socketPath); }
-  catch (e) { warnUnlink(socketPath, e, '[daemon] socket 文件'); }
-  server.listen(socketPath, () => {
-    try { fs.chmodSync(socketPath, 0o600); }
-    catch (e) {
-      console.error('[daemon] 警告：socket chmod 0600 失败 (' +
-        socketPath + ')：' + require('./broker').brokerErrLabel(e));
+  // Belt over the lock: an old-version daemon (no lock) may still
+  // answer on the socket. Ping first; a live answer means refuse
+  // (exit 0, no restart loop) instead of unlinking its socket.
+  // Only a non-answering socket file is stale and cleared, with
+  // its identity re-checked right before unlink.
+  (async () => {
+    if (await daemonRunning(socketPath)) {
+      console.error('[daemon] socket 已有 daemon 应答（' + socketPath +
+        '），本进程退出、不抢 socket');
+      releaseDaemonLock(daemonLockPath);
+      process.exit(0);
     }
-    console.error('[daemon] 监听 ' + socketPath);
+    try {
+      const before = fs.statSync(socketPath);
+      const again = fs.statSync(socketPath);
+      if (before.dev === again.dev && before.ino === again.ino)
+        fs.unlinkSync(socketPath);
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT')
+        warnUnlink(socketPath, e, '[daemon] socket 文件');
+    }
+    server.listen(socketPath, () => {
+      try {
+        const st = fs.statSync(socketPath);
+        socketIdentity = { dev: st.dev, ino: st.ino };
+      } catch (e) { socketIdentity = null; }
+      try { fs.chmodSync(socketPath, 0o600); }
+      catch (e) {
+        console.error('[daemon] 警告：socket chmod 0600 失败 (' +
+          socketPath + ')：' + require('./broker').brokerErrLabel(e));
+      }
+      console.error('[daemon] 监听 ' + socketPath);
+    });
+  })().catch((e) => {
+    console.error('错误：daemon socket 启动失败：' +
+      require('./broker').brokerErrLabel(e));
+    releaseDaemonLock(daemonLockPath);
+    process.exit(1);
   });
   server.on('error', (e) => {
     console.error('错误：daemon socket 失败：' + e.message); process.exit(1);
@@ -2657,4 +2744,5 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
+  acquireDaemonLock, releaseDaemonLock, pidIsDaemon,
   parseSendArgs, DAEMON_USAGE };
