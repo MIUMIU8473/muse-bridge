@@ -747,7 +747,7 @@ try{
           if(m.presence!=='offline'&&!(m.presence==='unknown'&&m.lastSeen))continue; // owner watch 未开的 unknown 无 lastSeen 是预期,不刷 warn
           const t=classifyOffline(m);
           warn('成员离线分诊 '+safeEcho(m.id),
-            '分类='+(LABELS[t.category]||t.category)+'；判据: '+t.evidence.map(safeEcho).join(', ')+'；下一步: '+t.next);
+            '分类='+(LABELS[t.category]||t.category)+'；判据: '+t.evidence.map(s=>safeEcho(s)).join(', ')+'；下一步: '+t.next);
         }
       }catch(e){/* triage is advisory; doctor verdict unchanged */}
       const future=(r.presence||[]).filter(m=>m.lastSeen&&Date.parse(m.lastSeen)-Date.now()>5000);
