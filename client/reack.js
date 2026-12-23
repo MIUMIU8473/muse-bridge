@@ -47,7 +47,12 @@ const REACK_MAX_ENTRIES = 1024;
 const FAILURE_LOG_WINDOW_MS = 60000;
 
 function normId(id) {
-  return typeof id === 'string' && UUID_RE.test(id) ? id.toLowerCase() : null;
+  if (typeof id !== 'string') return null;
+  if (UUID_RE.test(id)) return id.toLowerCase();
+  // Multi-room composite key room|uuid (same mid in two rooms is
+  // two messages); room shape mirrors checkName.
+  const m = /^([A-Za-z0-9_-]{1,64})\|(.+)$/.exec(id);
+  return m && UUID_RE.test(m[2]) ? m[1] + '|' + m[2].toLowerCase() : null;
 }
 function digestText(text) {
   return typeof text === 'string'

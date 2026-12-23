@@ -96,7 +96,8 @@ test('group ACK never resolves pairwise, pairwise never resolves group',
     const tracker = new AckTracker({ keys: ka, self: 'a', peer: 'b',
       peers: ['b', 'c'],
       extraControl: (d) => d.text.startsWith('group-ack:')
-        ? { kind: 'ack', id: d.text.slice(10), from: 'b' } : null });
+        ? { kind: 'ack', id: d.text.slice(10), from: 'b',
+            room: 'r1' } : null });
     const id = c.randomUUID();
     const pairwiseWait = tracker.waitAck(id, 40,
       { expectFrom: 'b', kind: 'pairwise' });
@@ -111,6 +112,31 @@ test('group ACK never resolves pairwise, pairwise never resolves group',
       { expectFrom: 'room:r1', kind: 'group' });
     tracker.handle(ackEnv('b', id2));
     assert.equal(await groupWait, false, 'pairwise ACK != group');
+  });
+
+test('group ACK from another room never resolves this room waiter',
+  async () => {
+    const tracker = new AckTracker({ keys: ka, self: 'a', peer: 'b',
+      peers: ['b', 'c'],
+      extraControl: (d) => {
+        const m = /^group-ack:([^:]+):(.+)$/.exec(d.text);
+        return m ? { kind: 'ack', room: m[1], id: m[2], from: 'b' }
+          : null;
+      } });
+    const id = c.randomUUID();
+    const wait = tracker.waitAck(id, 40,
+      { expectFrom: 'room:r1', kind: 'group' });
+    tracker.handle({ from: 'b', id: c.randomUUID(),
+      ts: new Date().toISOString(), text: 'group-ack:r2:' + id });
+    assert.equal(await wait, false, 'r2 ACK != r1 waiter');
+    assert.equal(await tracker.waitAck(id, 10,
+      { expectFrom: 'room:r1', kind: 'group' }), false,
+      'r2 ACK in early cache != r1 waiter');
+    tracker.handle({ from: 'b', id: c.randomUUID(),
+      ts: new Date().toISOString(), text: 'group-ack:r1:' + id });
+    assert.equal(await tracker.waitAck(id, 10,
+      { expectFrom: 'room:r1', kind: 'group' }), true,
+      'r1 ACK resolves r1 waiter');
   });
 
 test('early ACK cache expires after 60s', async () => {
