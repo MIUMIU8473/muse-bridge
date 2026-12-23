@@ -315,5 +315,129 @@ try {
       JSON.stringify({ broker: 'x'.repeat(1024 * 1024) }));
     assert.throws(() => owner.loadConfig({}, big), /exceeds 1MB/);
   });
+
+  check('loadConfig MB_ROOMS / config rooms array / conflicts', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-rooms-'));
+    const write = obj => fs.writeFileSync(
+      path.join(dir, 'owner.config.json'), JSON.stringify(obj));
+    let cfg = owner.loadConfig({ MB_ROOMS: 'muc-3, muc-chat-1' }, dir);
+    assert.deepStrictEqual(cfg.rooms, ['muc-3', 'muc-chat-1']);
+    assert.strictEqual(cfg.room, 'muc-3');
+    assert.strictEqual(cfg.roomsSource, 'MB_ROOMS');
+    assert.throws(() => owner.loadConfig(
+      { MB_ROOMS: 'muc-3', MB_ROOM: 'muc-chat-1' }, dir), /不能同时设置/);
+    assert.throws(() => owner.loadConfig({ MB_ROOMS: 'muc-3,muc-3' }, dir),
+      /重复/);
+    cfg = owner.loadConfig({ MB_ROOM: 'room1' }, dir);
+    assert.deepStrictEqual(cfg.rooms, ['room1']);
+    assert.strictEqual(cfg.roomsSource, 'MB_ROOM');
+    write({ rooms: ['muc-3', 'muc-chat-1'] });
+    cfg = owner.loadConfig({}, dir);
+    assert.deepStrictEqual(cfg.rooms, ['muc-3', 'muc-chat-1']);
+    assert.strictEqual(cfg.roomsSource, 'config-rooms');
+    // Env wins over the file as a whole.
+    cfg = owner.loadConfig({ MB_ROOM: 'room1' }, dir);
+    assert.deepStrictEqual(cfg.rooms, ['room1']);
+    write({ room: 'room1', rooms: ['muc-3'] });
+    assert.throws(() => owner.loadConfig({}, dir), /cannot both be set/);
+    for (const bad of [{ rooms: 42 }, { rooms: [] }, { rooms: [' '] },
+        { rooms: ['muc-3,muc-chat-1'] }, { rooms: ['muc-3', 42] }]) {
+      write(bad);
+      assert.throws(() => owner.loadConfig({}, dir), /"rooms" must be/);
+    }
+    write({ topci: 'x', rooms: ['muc-3'] });
+    const warns = []; const origWarn = console.warn;
+    console.warn = m => warns.push(m);
+    try { owner.loadConfig({}, dir); } finally { console.warn = origWarn; }
+    assert.strictEqual(warns.length, 1);
+    assert.ok(warns[0].includes('ignored: topci '), warns[0]);
+  });
+  // Multi-room watch: two rooms on one topic, independent rings,
+  // room-labelled output; a third unconfigured room is skipped
+  // silently instead of erroring as a room mismatch.
+  const { memberChangeStatement, signMemberChange } =
+    require('../client/group');
+  const ownerEdPriv = fs.readFileSync(
+    path.join(keysDir, 'owner-ed25519-private.pem'), 'utf8');
+  const muaRoom = (room, body) => {
+    const g = groupwire.openGroup(
+      { MB_ROOM: room, MB_MEMBERS: 'mua,owner' },
+      { keysDir: muaDir, self: 'mua' });
+    const auth = signMemberChange(memberChangeStatement(
+      { room, epoch: 1, reason: 'init', prevMembers: [],
+        members: ['mua', 'owner'] }), ownerEdPriv);
+    const prep = groupwire.prepareGroupSend(g, body,
+      { rotate: 'init', members: ['mua', 'owner'], ownerAuth: auth });
+    return {
+      dist: { from: 'mua', id: prep.distributionIds[0],
+        ts: new Date().toISOString(), text: prep.distributions[0] },
+      msg: { from: 'mua', id: prep.id,
+        ts: new Date().toISOString(), text: prep.text } };
+  };
+  const roomA = muaRoom('muc-3', 'work room hello');
+  const roomB = muaRoom('muc-chat-1', 'chat room hello');
+  const roomC = muaRoom('muc-other', 'other room hello');
+  const multiCtx = { ownerName: 'owner',
+    ownerKeys: owner.loadOwnerKeys(keysDir, 'owner'), members };
+  const warns2 = []; const origWarn2 = console.warn;
+  console.warn = m => warns2.push(m);
+  try {
+    multiCtx.groups = owner.openOwnerGroups(
+      { rooms: ['muc-3', 'muc-chat-1'], roomsSource: 'MB_ROOMS',
+        members: 'mua,owner', keysDir, ownerName: 'owner' },
+      members).groups;
+  } finally { console.warn = origWarn2; }
+  check('multi-room: shared members list ignored with warning', () => {
+    assert.strictEqual(warns2.length, 1);
+    assert.ok(warns2[0].includes('ignored in multi-room'));
+  });
+  check('multi-room: each room decrypts with its own ring, labelled', () => {
+    for (const [room, envs, body] of [
+        ['muc-3', roomA, 'work room hello'],
+        ['muc-chat-1', roomB, 'chat room hello']]) {
+      const d = owner.decryptForOwner(envs.dist, multiCtx,
+        require('../client/crypto'));
+      assert.strictEqual(d.status, 'group-key', JSON.stringify(d));
+      assert.strictEqual(d.room, room);
+      assert.ok(owner.formatResult(d).includes('[' + room + ']'),
+        owner.formatResult(d));
+      const r = owner.decryptForOwner(envs.msg, multiCtx,
+        require('../client/crypto'));
+      assert.strictEqual(r.status, 'ok', JSON.stringify(r));
+      assert.strictEqual(r.room, room);
+      assert.strictEqual(r.inner.body, body);
+      assert.ok(owner.formatResult(r).includes(
+        'mua [' + room + ']: ' + body), owner.formatResult(r));
+      const ring = JSON.parse(fs.readFileSync(
+        path.join(keysDir, room + '-group.json'), 'utf8'));
+      assert.strictEqual(ring.room, room);
+      assert.strictEqual(ring.currentEpoch, 1);
+    }
+    assert.notStrictEqual(
+      fs.readFileSync(path.join(keysDir, 'muc-3-group.json'), 'utf8'),
+      fs.readFileSync(path.join(keysDir, 'muc-chat-1-group.json'), 'utf8'));
+  });
+  check('unconfigured room skipped silently, not a mismatch error', () => {
+    for (const env of [roomC.dist, roomC.msg]) {
+      const r = owner.decryptForOwner(env, multiCtx,
+        require('../client/crypto'));
+      assert.strictEqual(r.status, 'group-other-room');
+      assert.strictEqual(r.room, 'muc-other');
+    }
+    // Legacy single-room watch: the other room is skipped too
+    // (this was the terminal flood), own room still decrypts.
+    const single = owner.decryptForOwner(roomB.msg, ctx,
+      require('../client/crypto'));
+    assert.strictEqual(single.status, 'group-other-room');
+    const own = owner.decryptForOwner(msgEnv, ctx,
+      require('../client/crypto'));
+    assert.strictEqual(own.status, 'ok');
+    assert.strictEqual(own.room, 'room1');
+    // watch() prints nothing for the skip status.
+    const src = fs.readFileSync(path.join(__dirname, 'owner.js'), 'utf8');
+    assert.ok(src.includes(
+      "if (result.status === 'group-other-room') return;"));
+    assert.ok(!owner.shouldRecordDedup('group-other-room'));
+  });
   console.log(`owner-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

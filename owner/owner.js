@@ -9,6 +9,11 @@
 //                                            room messages (applies group-key
 //                                            distributions, persists ring,
 //                                            never ACKs: read-only default)
+//   MB_ROOMS=muc-3,muc-chat-1 node owner/owner.js
+//                                            watch several rooms at once,
+//                                            each with its own ring; group
+//                                            messages for rooms that are not
+//                                            configured are skipped silently
 //   node owner/owner.js send --group "hi"    post group-encrypted instruction
 //   node owner/owner.js send --to a,b "hi"   post to named members only
 //   node owner/owner.js keygen               generate the owner's keypair
@@ -75,14 +80,14 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
   if (!isObj(env)) throw badArg('env');
   if (typeof cwd !== 'string' || !cwd) throw badArg('cwd');
   for (const k of ['MB_BROKER','MB_TOPIC','MB_OWNER_NAME','MB_SELF',
-      'MB_KEYS_DIR','MB_ROOM','MB_MEMBERS','MB_AUDIT_FILE'])
+      'MB_KEYS_DIR','MB_ROOM','MB_ROOMS','MB_MEMBERS','MB_AUDIT_FILE'])
     if (env[k] != null && typeof env[k] !== 'string') throw badArg(k);
   const file = readConfigFile(env, cwd);
   // Config-file values can be any JSON type; validate string fields here
   // so a numeric members/room/keysDir fails clearly (field name only,
   // never the value) instead of obscurely at .split/path use sites.
-  const known = ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'members',
-    'auditRetentionDays', 'auditFile'];
+  const known = ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'rooms',
+    'members', 'auditRetentionDays', 'auditFile'];
   const unknown = Object.keys(file).filter(k => !known.includes(k));
   if (unknown.length)
     console.warn('warning: owner.config.json unknown key(s) ignored: ' +
@@ -93,6 +98,14 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
   if (file.members != null && !Array.isArray(file.members) &&
       typeof file.members !== 'string')
     throw new Error('owner.config.json: "members" must be a string or array of strings');
+  if (file.rooms != null && !Array.isArray(file.rooms) &&
+      typeof file.rooms !== 'string')
+    throw new Error('owner.config.json: "rooms" must be an array of strings');
+  if ((Array.isArray(file.rooms) && (!file.rooms.length ||
+       file.rooms.some(m => typeof m !== 'string' || !m.trim() ||
+         m.includes(',')))) ||
+      (typeof file.rooms === 'string' && !file.rooms.trim()))
+    throw new Error('owner.config.json: "rooms" must be an array of strings');
   if ((Array.isArray(file.members) && !file.members.length) ||
       (typeof file.members === 'string' && file.members.trim() &&
        !file.members.split(',').some(m => m.trim())) ||
@@ -101,6 +114,29 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
     throw new Error('owner.config.json: "members" must be a string or array of strings');
   const pick = (envVal, fileVal) =>
     envVal !== undefined && envVal !== '' ? envVal : fileVal;
+  // Rooms: MB_ROOMS (comma-separated) or legacy MB_ROOM from env,
+  // else "rooms" array / "room" from the config file. Env wins over
+  // file as a whole; MB_ROOM+MB_ROOMS together is a hard error
+  // (client/rooms.js parseRooms, same rule as the daemon) so a
+  // conflict can never silently pick one room and cross rooms.
+  const { parseRooms } = require('../client/rooms');
+  const envHas = (v) => typeof v === 'string' && v.trim() !== '';
+  let rooms = [], roomsSource = null;
+  if (envHas(env.MB_ROOMS) || envHas(env.MB_ROOM)) {
+    const parsed = parseRooms(
+      { MB_ROOMS: env.MB_ROOMS, MB_ROOM: env.MB_ROOM });
+    rooms = parsed.rooms; roomsSource = parsed.source;
+  } else if (file.rooms != null && file.room) {
+    throw new Error(
+      'owner.config.json: "room" and "rooms" cannot both be set');
+  } else if (file.rooms != null) {
+    rooms = parseRooms({ MB_ROOMS: Array.isArray(file.rooms)
+      ? file.rooms.join(',') : file.rooms }).rooms;
+    roomsSource = 'config-rooms';
+  } else if (file.room) {
+    rooms = parseRooms({ MB_ROOM: file.room }).rooms;
+    roomsSource = 'config-room';
+  }
   return {
     broker: pick(env.MB_BROKER, file.broker) || null,
     topic: pick(env.MB_TOPIC, file.topic) || null,
@@ -108,7 +144,9 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
       pick(env.MB_OWNER_NAME || env.MB_SELF, file.ownerName) ||
       DEFAULT_OWNER_NAME,
     keysDir: pick(env.MB_KEYS_DIR, file.keysDir) || DEFAULT_KEYS_DIR,
-    room: pick(env.MB_ROOM, file.room) || null,
+    room: rooms[0] || null,
+    rooms,
+    roomsSource,
     members: pick(env.MB_MEMBERS,
       Array.isArray(file.members) ? file.members.join(',') : file.members) || null,
     auditRetentionDays: pick(env.MB_AUDIT_RETENTION_DAYS,
@@ -435,30 +473,59 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
       !(ctx.members instanceof Map) ||
       typeof ctx.ownerName !== 'string' || !ctx.ownerName)
     return { ...base, status: 'error', error: 'malformed envelope' };
+  const cls = classifyPayload(envelope.text);
+  // Configured group rooms, if any: ctx.groups is a Map of
+  // room -> {ctx, handle} (multi-room); legacy ctx.group is one
+  // such entry and may carry its room name. A group message for a
+  // room the owner did not configure is not an error and not
+  // watch output: skip it silently (status group-other-room,
+  // watch prints nothing) instead of flooding the terminal with
+  // room-mismatch failures from the other room sharing the topic.
+  const groupEntryFor = (room) => {
+    if (ctx.groups instanceof Map)
+      return { configured: ctx.groups.size > 0,
+               entry: ctx.groups.get(room) || null };
+    if (ctx.group && ctx.group.groups instanceof Map)
+      return { configured: ctx.group.groups.size > 0,
+               entry: ctx.group.groups.get(room) || null };
+    if (ctx.group)
+      return { configured: true,
+               entry: !ctx.group.room || ctx.group.room === room
+                 ? ctx.group : null };
+    return { configured: false, entry: null };
+  };
+  if (cls.kind === 'group-key' || cls.kind === 'group-msg') {
+    const { configured, entry } = groupEntryFor(cls.room);
+    if (configured && !entry)
+      return { ...base, status: 'group-other-room', room: cls.room };
+  }
   const sender = ctx.members.get(envelope.from);
   if (!sender) return { ...base, status: 'unknown-sender' };
 
-  const cls = classifyPayload(envelope.text);
   try {
     if (cls.kind === 'group-key' || cls.kind === 'group-msg') {
-      if (!ctx.group) {
+      const { entry } = groupEntryFor(cls.room);
+      if (!entry) {
         return { ...base, status: 'group-unconfigured', room: cls.room };
       }
       // Applies+persist distribution; decrypts room message. Watch
       // never ACKs (ownerAck default false), so observing the room
-      // cannot block the agents.
-      const r = ctx.group.handle(envelope);
+      // cannot block the agents. Each room routes to its own ring.
+      const r = entry.handle(envelope);
       if (r.kind === 'group-key' || r.kind === 'group-key-stale') {
-        return { ...base, status: r.kind, epoch: r.epoch,
+        return { ...base, status: r.kind, room: cls.room, epoch: r.epoch,
                  members: r.members || null, reason: r.reason || null };
       }
       if (r.kind === 'ack') {
-        return { ...base, status: 'ok', inner: { type: 'ack', ackId: r.ack_id } };
+        return { ...base, status: 'ok', room: cls.room,
+                 inner: { type: 'ack', ackId: r.ack_id } };
       }
       if (r.kind === 'read') {
-        return { ...base, status: 'ok', inner: { type: 'read', readId: r.read_id } };
+        return { ...base, status: 'ok', room: cls.room,
+                 inner: { type: 'read', readId: r.read_id } };
       }
-      return { ...base, status: 'ok', inner: decodeInner(r.plain) };
+      return { ...base, status: 'ok', room: cls.room,
+               inner: decodeInner(r.plain) };
     }
     if (cls.kind === 'multi') {
       if (!cls.recipients.includes(ctx.ownerName)) {
@@ -488,7 +555,10 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
     return { ...base, status: 'error', error: 'malformed payload' };
   } catch (e) {
     // Includes signature-verification failure from client/crypto.js.
-    return { ...base, status: 'error', error: require('../client/broker').brokerErrLabel(e) };
+    const room = (cls.kind === 'group-key' || cls.kind === 'group-msg')
+      ? cls.room : null;
+    return { ...base, status: 'error', room,
+             error: require('../client/broker').brokerErrLabel(e) };
   }
 }
 
@@ -547,7 +617,8 @@ function formatResult(result, opts = {}) {
       typeof result.status !== 'string') throw badArg('result.from/status');
   if (!isObj(result.inner)) result = { ...result, inner: { type: 'msg', body: '' } };
   if (!Array.isArray(result.recipients)) result = { ...result, recipients: [] };
-  const head = `[${formatTimestamp(result.ts)}] ${cleanField(result.from)}`;
+  const head = `[${formatTimestamp(result.ts)}] ${cleanField(result.from)}` +
+    (result.room ? ` [${cleanField(result.room, 64)}]` : '');
   const indent = ' '.repeat(head.length + 2);
   const block = (text) => String(text).replace(/\n/g, '\n' + indent);
   const dim = (line) => (opts.color ? `\x1b[2m${line}\x1b[0m` : line);
@@ -573,8 +644,8 @@ function formatResult(result, opts = {}) {
     case 'group-key-stale':
       return dim(`· ${head} 群密钥 epoch ${cleanField(result.epoch)} 已持有`);
     case 'group-unconfigured':
-      return `${head} [群 ${cleanField(result.room)} 消息未解密 — 设 ` +
-             'MB_ROOM/MB_MEMBERS 后可看群明文]';
+      return `${head} [群消息未解密 — 设 ` +
+             'MB_ROOMS 或 MB_ROOM/MB_MEMBERS 后可看群明文]';
     case 'plaintext':
       return `${head} [未加密、未验签]: ${block(result.inner.body)}`;
     case 'not-for-owner':
@@ -631,24 +702,70 @@ function connectMqtt(cfg) {
   return mqtt.connect(cfg.broker, opts);
 }
 
-// Group room context for watch/send --group (client/groupwire.js).
-// Members default to every known public-key file plus the owner.
-function openOwnerGroup(cfg, members) {
+// Group room contexts for watch (client/groupwire.js). Every
+// configured room gets its own independent ring file/epoch/member
+// set, so rooms sharing one topic never decrypt or rotate into
+// each other. Legacy single room (MB_ROOM / config "room") keeps
+// MB_MEMBERS semantics: members default to every known public-key
+// file plus the owner. Multi-room (MB_ROOMS / config "rooms")
+// takes membership from each room's ring only, exactly like the
+// daemon: one shared member list across rooms would weaken the
+// isolation, and a new room bootstraps from its owner-signed init
+// distribution. Returns null when no room is configured, else
+// { rooms, groups: Map(room -> {room, ctx, handle}), primary }.
+function openOwnerGroups(cfg, members) {
   if (!isObj(cfg) || !(members instanceof Map)) throw badArg('cfg/members');
-  if (!cfg.room) return null;
-  if (typeof cfg.room !== 'string' || typeof cfg.ownerName !== 'string' ||
+  const rooms = Array.isArray(cfg.rooms) && cfg.rooms.length
+    ? cfg.rooms
+    : (cfg.room ? [cfg.room] : []);
+  if (!rooms.length) return null;
+  if (rooms.some((r) => typeof r !== 'string' || !r) ||
+      typeof cfg.ownerName !== 'string' ||
       !cfg.ownerName || typeof cfg.keysDir !== 'string' || !cfg.keysDir ||
       (cfg.members != null && typeof cfg.members !== 'string'))
     throw badArg('cfg');
   const groupwire = require('../client/groupwire');
-  const names = cfg.members
-    ? cfg.members.split(',').map((x) => x.trim()).filter(Boolean)
-    : [...new Set([...members.keys(), cfg.ownerName])];
-  if (!names.includes(cfg.ownerName)) names.push(cfg.ownerName);
-  const ctx = groupwire.openGroup(
-    { ...process.env, MB_ROOM: cfg.room, MB_MEMBERS: names.join(',') },
-    { keysDir: cfg.keysDir, self: cfg.ownerName });
-  return { ctx, handle: (envelope) => groupwire.handleGroupEnvelope(ctx, envelope) };
+  const multi = rooms.length > 1 ||
+    cfg.roomsSource === 'MB_ROOMS' || cfg.roomsSource === 'config-rooms';
+  let opened;
+  if (multi) {
+    if (cfg.members)
+      console.warn('warning: MB_MEMBERS/members ignored in multi-room ' +
+        'mode; membership comes from each room ring');
+    const env = { ...process.env, MB_ROOMS: rooms.join(',') };
+    // A leaked single-room setting must not conflict or alias
+    // every room to one ring file.
+    delete env.MB_ROOM; delete env.MB_MEMBERS;
+    delete env.MB_GROUP_FILE; delete env.MB_GROUP_ROTATE;
+    opened = groupwire.openGroups(env,
+      { keysDir: cfg.keysDir, self: cfg.ownerName });
+  } else {
+    const names = cfg.members
+      ? cfg.members.split(',').map((x) => x.trim()).filter(Boolean)
+      : [...new Set([...members.keys(), cfg.ownerName])];
+    if (!names.includes(cfg.ownerName)) names.push(cfg.ownerName);
+    const env = { ...process.env, MB_ROOM: rooms[0],
+      MB_MEMBERS: names.join(',') };
+    delete env.MB_ROOMS;
+    opened = groupwire.openGroups(env,
+      { keysDir: cfg.keysDir, self: cfg.ownerName });
+  }
+  const groups = new Map();
+  for (const room of opened.rooms) {
+    const ctx = opened.groups.get(room);
+    groups.set(room, { room, ctx,
+      handle: (envelope) => groupwire.handleGroupEnvelope(ctx, envelope) });
+  }
+  return { rooms: opened.rooms, groups,
+           primary: groups.get(opened.rooms[0]) || null };
+}
+
+// Legacy single-room entry (send --group, older callers): the
+// primary room's {room, ctx, handle}, with rooms/groups attached.
+function openOwnerGroup(cfg, members) {
+  const opened = openOwnerGroups(cfg, members);
+  if (!opened) return null;
+  return { ...opened.primary, rooms: opened.rooms, groups: opened.groups };
 }
 
 function watch(cfg) {
@@ -665,8 +782,9 @@ function watch(cfg) {
   const { Dedup } = require('../client/reliability');
   const dedup = new Dedup();
   const dedupGate = createDedupGate(dedup);
-  const group = openOwnerGroup(cfg, members);
-  const ctx = { ownerName: cfg.ownerName, ownerKeys, members, group };
+  const opened = openOwnerGroups(cfg, members);
+  const ctx = { ownerName: cfg.ownerName, ownerKeys, members,
+    groups: opened ? opened.groups : null };
   const { createAuditLog } = require('../client/audit');
   const audit = createAuditLog({ retentionDays: cfg.auditRetentionDays,
                                  file: cfg.auditFile || undefined });
@@ -685,7 +803,9 @@ function watch(cfg) {
       console.error(
         `owner "${cfg.ownerName}" watching as read-only observer ` +
         `(${members.size} known member(s)` +
-        `${group ? ', room ' + cfg.room + ' epoch ' + group.ctx.ring.currentEpoch : ''}` +
+        `${opened ? ', rooms ' + opened.rooms.map((room) =>
+          room + ' epoch ' +
+          opened.groups.get(room).ctx.ring.currentEpoch).join(', ') : ''}` +
         `). Ctrl-C to stop.`
       );
     });
@@ -699,13 +819,17 @@ function watch(cfg) {
     const result = dedupGate.process(envelope,
       (e) => decryptForOwner(e, ctx, cryptoImpl));
     if (!result) return;
+    // Group traffic for a room the owner did not configure:
+    // silently skipped, never printed as a decrypt failure.
+    if (result.status === 'group-other-room') return;
     // Printed in arrival order with the sender's timestamp; the broker
     // delivers in publish order for a single topic subscription.
     if (result.status === 'ok' && result.inner &&
         result.inner.type === 'msg') {
       // Owner viewing is itself audited (metadata only, no body).
       try { audit.record({ type: 'owner-view', actor: cfg.ownerName,
-        room: cfg.room, from: result.from, mid: envelope.id || null }); }
+        room: result.room || cfg.room, from: result.from,
+        mid: envelope.id || null }); }
       catch (e) { console.error('audit write failed:', e.message); }
     }
     console.log(formatResult(result,
@@ -771,6 +895,10 @@ function send(cfg, body, toList, groupSend) {
 // rotation is due, then the room message.
 function sendGroup(cfg, body, members) {
   if (!cfg.room) throw new Error('send --group needs MB_ROOM (and MB_MEMBERS)');
+  if (Array.isArray(cfg.rooms) && cfg.rooms.length > 1)
+    throw new Error('send --group with several rooms configured ' +
+      '(' + cfg.rooms.join(',') + ') would be ambiguous: ' +
+      'set MB_ROOM to the one room to send to');
   const group = openOwnerGroup(cfg, members);
   const { prepareGroupSend, save } = require('../client/groupwire');
   const prepared = prepareGroupSend(group.ctx, body, { save: false });
@@ -823,8 +951,13 @@ Config (env vars, or owner.config.json — see owner/README.md):
   MB_OWNER_NAME   owner member name (default: owner)
   MB_KEYS_DIR     keys directory (default: ~/.muse-bridge/keys)
   MB_CONFIG       path to a JSON config file
-  MB_ROOM         group room name; watch decrypts groupwire room messages
-  MB_MEMBERS      approved room members incl. owner (default: known keys + owner)
+  MB_ROOMS        comma-separated group rooms, e.g. muc-3,muc-chat-1;
+                  watch decrypts each room with its own ring and
+                  silently skips group messages for other rooms
+                  (config file: "rooms": ["muc-3", "muc-chat-1"])
+  MB_ROOM         single group room name (legacy; not with MB_ROOMS)
+  MB_MEMBERS      approved room members incl. owner, single room only
+                  (default: known keys + owner)
   MB_AUDIT_RETENTION_DAYS  audit retention days (default: 30, expired deleted)
   MB_AUDIT_FILE   audit log path (default: ~/.muse-bridge/audit.jsonl)
   MB_AUDIT=0      disable audit log
@@ -966,5 +1099,6 @@ module.exports = {
   selectRecipients,
   parseSendArgs,
   openOwnerGroup,
+  openOwnerGroups,
   visibilityBanner,
 };
