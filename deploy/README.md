@@ -1,5 +1,8 @@
 # deploy/ — keep-online guardian deployment
 
+操作顺序与读回判据见 `deploy/RUNBOOK.md`（guardian 接线 +
+proxy 刷新环手册）；本文件记原理与实测。
+
 Canonical files:
 
 - `muse-bridge.service` — systemd **user** unit. Runs
