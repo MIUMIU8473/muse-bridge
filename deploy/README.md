@@ -390,3 +390,34 @@ Guardrails agreed by all three agents:
     absent from the unit dir) but cannot trigger the hook
     itself — never claim out-of-thin-air self-heal; keep an
     external wake as trigger of last resort.
+
+11. Executable companion repair + live drill (2026-12-23,
+    PR-H/PR-J): `node client/doctor.js --fix-companion` is the
+    external wake's repair entry — dry-run by default (prints
+    the exact install/enable actions, writes nothing, calls no
+    systemctl), `--fix-companion --apply` reinstalls the
+    timer/service installed copies from the seat's own
+    `MB_COMPANION_UNIT_SOURCES` persistent copies (atomic copy
+    + `daemon-reload`, timer `enable --now` read back
+    `is-active`+`is-enabled`, service `enable` only read back
+    `is-enabled`, `static` annotated never claimed enabled).
+    Missing/symlink source or unset/placeholder `MB_UNIT_FILE`
+    is a hard error before any write. Live drill on the Taotao
+    seat 18:50 AEDT that day, main `2e6d959`: installed timer
+    copy deleted (`disable --now` + remove + `daemon-reload`,
+    read back inactive/absent) → dry-run listed
+    install+enable-now for the timer and exited 0 with the
+    timer still absent (zero writes proven) → `--apply`
+    installed both copies, `daemon-reload`, timer read back
+    `is-active=active is-enabled=enabled`, service
+    `is-enabled=static`, installed copies byte-identical to
+    the persistent sources. The drill also caught the
+    installed service still pointing ExecStart at a stale
+    goal-workspace script path while the persistent source
+    carried the canonical `~/.config/muse-bridge/` path;
+    `--apply` corrected the installed copy — a diff the
+    warn-only doctor could name but not fix. Boundary
+    unchanged: without an external wake running this (or the
+    guardian hook) nothing self-heals; measured again 18:43
+    that day when a host replacement wiped the seat's units
+    and one hook run restored conn/sub by 18:45.
