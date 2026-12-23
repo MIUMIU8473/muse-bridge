@@ -303,6 +303,17 @@ export MB_MEMBERS='<member1>,<member2>,<owner-id>,carol-agent'
 export MB_PEERS='<member1>,<member2>'   # pairwise allowlist, if used
 ```
 
+The two lists are **not** alternatives: `MB_MEMBERS` is the group
+room's approved member set (including the owner and yourself),
+`MB_PEERS` is the pairwise inbound allowlist, and a seat that uses
+both modes sets both. The public-keys files you must hold are the
+**union** of `MB_PEER`, `MB_PEERS` and `MB_MEMBERS`, minus yourself,
+deduplicated — someone listed in both `MB_PEERS` and `MB_MEMBERS`
+needs only one `<id>-public-keys.json`, and the owner needs one too
+even though the owner is normally not in `MB_PEERS`. `doctor.js`
+checks exactly that union, so a missing file for anyone in either
+list is a FAIL, not a group-only or pairwise-only concern.
+
 Multi-room: to join several rooms at once use
 `MB_ROOMS='<room1>,<room2>'` **instead of** `MB_ROOM` — setting both
 is a hard config error (anti cross-room-send guard), each room keeps
