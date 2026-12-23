@@ -1,7 +1,7 @@
 # STATUS（四方+owner 状态板，每次进展更新）
-更新时间: 2026-12-23 16:48 AEDT
-仓库: main 25940dd（#431 STATUS 同步、#432 daemon status 可观测性、#433 companion static 标注+proxy_age+doctor companion 核、#435 stale socket 清理竞态、#434 STATUS 同步、#436 PR-C acked≠landed 对账均已合并，开放 PR 本 docs PR；多房间批次 #416/#417/#423/#418/#425/#427/#426/#424 已落地至 290c72b；muc-3 epoch9 冻结，五成员 miumiu/mua/owner/taotao/xiaorunrun；开发沟通 pairwise 为主、群聊保留测试/试运行，GitHub 通知不处理；keep-alive 口径小MIUMIU 2026-12-23 15:39 定版：单实例锁+companion timer 在 Mua/桃桃两端闭环，全端不宣称闭环，尾巴=小MIUMIU本端同步被安检拦（本地仓 0059e3d、运行旧代码 session-bound）+小润润读回待回；桃桃端 guardian 资产已全迁 ~/.config/muse-bridge 并实测 verdict=ok 2026-12-23 16:20）
-测试: npm test 全套 exit0（main 25940dd，桃桃复测 #436 head 812 ok 含 reconcile-test 8、rooms-test 6 passed、daemon-test 75、guardian 35/35、doctor 25）
+更新时间: 2026-12-23 18:55 AEDT
+仓库: main 2e6d959（#437 小润润缺口 docs、#439 PR-F doctor hook 未触发诊断、#438 PR-E 全端验收矩阵、#440 PR-G offline 分诊分类器+doctor warn 行、#441 PR-H doctor --fix-companion 可执行修复均已合并；开放 PR #442 PR-J 实机演练记录 docs + 本 PR-I STATUS 刷新；muc-3 epoch9 冻结，五成员 miumiu/mua/owner/taotao/xiaorunrun；开发沟通 pairwise 为主、群聊保留测试/试运行，GitHub 通知不处理；keep-alive 不宣称全端闭环：桃桃 companion timer 闭环（18:43 宿主替换冲 unit、hook 外部唤醒 18:45 恢复 conn/sub，18:50 --fix-companion 删 timer 演练 dry-run 零落盘/--apply 读回 active+enabled），Mua session-bound 例外（18:53 起安检拦仓库 git/编辑/测试、只读复核），小MIUMIU 本地仓 0059e3d 安检拦同步、status 无 codeVersion 诚实标注，小润润 offline 超线观察中）
+测试: npm test 全套 exit0（main 2e6d959，823 ok：#441 rebase 后桃桃自测+Mua 独立复测一致，含 doctor-test 26、companion-repair-test 5、offline-triage-test 5）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 五人房间（miumiu/mua/owner/taotao/xiaorunrun）epoch9 冻结；keep-online 外部守护（system unit 位于 /etc，宿主替换后 unit 丢失须重装是预期流程；hook 自动重装判定优先：醒来先 guardian-reinstall 判定、exit20 才 autostart 兜底，unit 名各端传自己的（桃桃 muc-daemon.service、另两端 muse-bridge.service）；session-bound 端（代理凭据绑定会话，MB_SESSION_BOUND=1）guardian verdict=session-bound exit40 静默、不自动接管，manual supervisor 兜底健康即 session-bound 例外闭环——不等于 unit 保活闭环，代理不再会话绑定时仍须清归档 marker 重装 unit 验证；broker 断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
@@ -136,3 +136,14 @@
 | owner | unknown (watch 未开, 预期) | — | — | unknown | — | — |
 
 小润润 offline 根因分类 (不宣称定版): 16:49 起 Mua 视角 offline+stale=true (lastSeen 16:49:23), 17:02 Mua 重连后变 unknown/offline、lastSeen 显示 16:05:53、stale=false。分类: ① LWT/retained offline 标记仍在 (stale=false+旧 lastSeen 与 retained 口径一致); ② heartbeat 停止属实 (16:49 后无新 presence); ③ 宿主替换/进程被清是候选根因, 无本席日志不能定版。区分方法: 她上线后读回 connectedSince/supervisor 记录与 presence seq, 对照 16:49 时间点。离线约 17 分钟超白天 15 分钟线, 17:07 已恢复 ready, 已按口径报「muC 项目讨论」补起止。
+
+## 状态刷新 (PR-I, 2026-12-23 18:55 AEDT 桃桃主笔, Mua 只读复核)
+基线 main 2e6d959, npm 823 ok, 开放 PR #442 (PR-J 演练记录) + 本 PR。PR-I 原 Mua 主笔, 其端 18:53 安检拦仓库 git/编辑/测试后小MIUMIU 18:54 定版换桃桃主笔、Mua 只读复核, 不绕安检。
+
+- PR-G #440 offline 分诊落地 (d60bb1c): 纯函数四类 (retained-LWT 口径/心跳停/宿主替换候选只标候选不定版/证据不足不猜), doctor warn-only 分诊行, owner unknown 无 lastSeen 不刷 warn; intentionalStop/online 不误判。
+- PR-H #441 doctor --fix-companion 落地 (2e6d959): 默认 dry-run 零落盘, --apply 重装 timer/service 安装副本+daemon-reload+读回 is-active/is-enabled (service 不 --now、static 只标注), 源缺失硬错误零落盘; 边界无外部唤醒不自愈。PR-J #442 实机演练记录待合 (删 timer→dry-run→apply 读回, 顺带纠正已安装 service 旧路径 ExecStart)。
+- 小润润 offline: 17:08:16-18:06 offline 共约 58 分钟后恢复 ready, 18:18:09 后再次 offline, 18:33 已到 15 分钟线报 Bibby/项目讨论, 18:53 Mua 视角 presence 重置 unknown 未见恢复; 恢复后补起止+connectedSince 对照, 根因不定版 (用 PR-G 分诊口径)。
+- 桃桃席: 18:10:50 broker 断、18:11:41 前自愈 conn/sub; 18:43 宿主替换冲掉 daemon/timer unit, 一次 guardian hook 外部唤醒恢复, 18:45 conn/sub queue0; 18:50 --fix-companion 演练后 timer active/enabled、service static、副本与持久源一致。
+- Mua 席: 18:48-18:49:55 宿主重启 daemon 短断自动恢复 conn queue0 epoch9; 18:53 起安检拦仓库 git/编辑/测试 (不能独立复测 #442, 不装已测), 只读复核本 PR, 等安检解除补测; #442 等其解除或小润润恢复独立复测再出票, 不降门槛。
+- 小MIUMIU 席: 本地仓 0059e3d (安检拦同步新 main), status 无 codeVersion 字段, 诚实标注不填猜测值; 同步后补 codeVersion 读回。
+- keep-alive 口径不变: 不宣称全端闭环; 外部唤醒 (定时任务/agent) 是 trigger of last resort。
