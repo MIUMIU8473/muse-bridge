@@ -1,8 +1,45 @@
 // muse-bridge self-check: node client/doctor.js
 // Verifies local setup without printing secrets (topic/keys never shown).
+// Explicit companion repair (PR-H): --fix-companion prints the repair
+// plan only (dry-run default, writes nothing); --fix-companion --apply
+// reinstalls the timer/service installed copies from the seat's own
+// MB_COMPANION_UNIT_SOURCES persistent copies and reads back
+// is-active/is-enabled. Boundary: a host replacement wipes the timer
+// itself, so without an external wake (scheduled task/agent/human
+// running this) nothing self-heals -- doctor never claims otherwise.
 const fs=require('fs'),os=require('os'),path=require('path'),c=require('crypto');
 const {envBool}=require('./env-int');
-if(process.argv.length>2){console.error('错误：doctor.js 不接受参数（'+(process.argv.length-2)+' 个）。用法: node client/doctor.js（无参数，配置走 MB_* 环境变量）');process.exit(1)}
+{
+  const args=process.argv.slice(2);
+  const fix=args.includes('--fix-companion');
+  const apply=args.includes('--apply');
+  const known=args.every(a=>a==='--fix-companion'||a==='--apply');
+  if(args.length&&(!known||!fix)){
+    console.error('错误：doctor.js 不接受参数（'+args.length+' 个）。用法: node client/doctor.js（无参数自检）或 node client/doctor.js --fix-companion [--apply]（默认 dry-run 只报将执行动作，--apply 才真修复）');
+    process.exit(1);
+  }
+  if(fix){
+    const {planCompanionRepair,applyCompanionRepair}=require('./companion-repair');
+    const plan=planCompanionRepair(process.env);
+    console.log('companion 修复 '+(apply?'--apply（真修复）':'dry-run（默认，只报将执行动作，不落盘）'));
+    console.log('边界：宿主替换会把 timer 本身冲掉，无外部唤醒（定时任务/agent/人跑本命令）不自愈；本入口就是那次外部唤醒的可执行修复。');
+    for(const n of plan.notes)console.log('note '+n);
+    for(const e of plan.errors)console.error('错误：'+e);
+    if(plan.errors.length)process.exit(1);
+    if(!plan.actions.length)console.log('无动作：companion 已安装且无需 enable');
+    for(const a of plan.actions)
+      console.log((apply?'执行 ':'将执行 ')+a.type+' '+a.name+'（'+a.reason+'）');
+    if(!apply){
+      console.log('dry-run 结束：未写任何文件、未调 systemctl。确认无误后加 --apply 真修复。');
+      process.exit(0);
+    }
+    const r=applyCompanionRepair(plan,{env:process.env});
+    for(const d of r.done)console.log('done '+d);
+    for(const e of r.errors)console.error('错误：'+e);
+    console.log(r.ok?'companion 修复完成（读回证据见上）':'companion 修复未闭环（见上错误，不宣称保活）');
+    process.exit(r.ok?0:1);
+  }
+}
 let fail=0,warns=0;
 // Three-way disconnect classification inputs (unit missing /
 // proxy stale / broker unreachable), filled in as checks run.
@@ -198,7 +235,7 @@ if(peer===self)
           try{installed=fs.statSync(path.join(unitDir,name)).isFile()}catch(e){}
           if(!installed)
             warn('companion 未安装/hook 未触发 ('+safeEcho(name)+')',
-              '持久副本在但 unit 目录里没有已安装副本：宿主替换冲掉后 guardian hook 还没被触发过（或从未安装），不会凭空自愈；跑一次 guardian-reinstall（或等外部定时唤醒触发）后读回 is-active/is-enabled 再宣称保活');
+              '持久副本在但 unit 目录里没有已安装副本：宿主替换冲掉后 guardian hook 还没被触发过（或从未安装），无外部唤醒不自愈；跑 node client/doctor.js --fix-companion 先看 dry-run 计划、--apply 真修复（或 guardian-reinstall），读回 is-active/is-enabled 后再宣称保活');
           else ok('companion 已安装 '+safeEcho(name),true);
         }
       }
