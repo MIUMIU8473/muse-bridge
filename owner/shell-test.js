@@ -991,6 +991,59 @@ check('presence tracker isolates rooms for same member', () => {
   assert.strictEqual(tr.evaluate('mua', now, 'other').presence, 'unknown');
 });
 
+check('ack/read bind room: cross-room same ackId never attaches', () => {
+  const v = MBView.createViewModel({ rooms: ['muc-3', 'muc-chat-1'],
+    members: ['mua', 'taotao', 'owner'] });
+  // Cross-room ack/read first (backfill path), then target in muc-3.
+  MBView.ingest(v, { from: 'taotao', id: 'xa', ts: T('01'), status: 'ok',
+    room: 'muc-chat-1', inner: { type: 'ack', ackId: 't1' } });
+  MBView.ingest(v, { from: 'taotao', id: 'xr', ts: T('02'), status: 'ok',
+    room: 'muc-chat-1', inner: { type: 'read', readId: 't1' } });
+  const target = MBView.ingest(v, { from: 'mua', id: 't1', ts: T('03'),
+    status: 'ok', room: 'muc-3', inner: { type: 'msg', body: '一房' } });
+  assert.deepStrictEqual([...target.ackBy], []);
+  assert.deepStrictEqual([...target.readBy], []);
+  // Same-room ack attaches; cross-room ack after target does not.
+  MBView.ingest(v, { from: 'taotao', id: 'sa', ts: T('04'), status: 'ok',
+    room: 'muc-3', inner: { type: 'ack', ackId: 't1' } });
+  MBView.ingest(v, { from: 'miumiu', id: 'xb', ts: T('05'), status: 'ok',
+    room: 'muc-chat-1', inner: { type: 'ack', ackId: 't1' } });
+  assert.deepStrictEqual([...target.ackBy], ['taotao']);
+});
+
+check('filter room x member x kind combo; per-room presence chip', () => {
+  const v = MBView.createViewModel({ rooms: ['muc-3', 'muc-chat-1'],
+    members: ['mua', 'taotao', 'owner'] });
+  MBView.ingest(v, { from: 'mua', id: 'c1', ts: T('01'), status: 'ok',
+    room: 'muc-3', inner: { type: 'msg', body: 'a' } });
+  MBView.ingest(v, { from: 'mua', id: 'c2', ts: T('02'), status: 'ok',
+    room: 'muc-chat-1', inner: { type: 'msg', body: 'b' } });
+  MBView.ingest(v, { from: 'taotao', id: 'c3', ts: T('03'), status: 'ok',
+    room: 'muc-3', inner: { type: 'msg', body: 'c' } });
+  MBView.ingest(v, { from: 'mua', id: 'c4', ts: T('04'), status: 'ok',
+    room: 'muc-3', inner: { type: 'ack', ackId: 'c3' } });
+  const ids = (f) => [...MBView.filterMessages(v, f).map((x) => x.mid)];
+  assert.deepStrictEqual(
+    ids({ room: 'muc-3', member: 'mua', kind: 'msg' }), ['c1']);
+  assert.deepStrictEqual(
+    ids({ room: 'muc-3', member: 'mua', kind: 'ack' }), ['c4']);
+  assert.deepStrictEqual(
+    ids({ room: 'muc-chat-1', member: 'taotao', kind: 'msg' }), []);
+  assert.deepStrictEqual(
+    ids({ room: '__pairwise__', member: 'mua', kind: 'msg' }), []);
+  // Per-room presence: fresh room cannot mask offline room.
+  MBView.setPresence(v, 'mua', 'ready', { room: 'muc-3' });
+  MBView.setPresence(v, 'mua', 'offline', { room: 'muc-chat-1' });
+  const label = MBView.presenceLabel(
+    v.members.find((m) => m.id === 'mua'));
+  assert.match(label, /分房 muc-3:就绪 \/ muc-chat-1:离线/);
+  // clearRoomPlaintext removes only that room; no-arg clears group rows.
+  MBView.clearRoomPlaintext(v, 'muc-3');
+  assert.deepStrictEqual([...v.messages.map((m) => m.mid)], ['c2']);
+  MBView.clearRoomPlaintext(v);
+  assert.strictEqual(v.messages.length, 0);
+});
+
 (async () => {
   // Serial order despite out-of-order completion; count/byte caps
   // drop the new arrival and count it; a throwing task does not

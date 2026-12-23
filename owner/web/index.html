@@ -105,8 +105,8 @@
   <input type="text" id="ownerName" autocomplete="off" value="owner">
   <label for="room">群房间名（可选，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>；填了才解对应房间群消息明文）</label>
   <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
-  <label for="roomMembers">群成员名单（可选，逗号分隔含你，如 <code>miumiu,mua,taotao,owner</code>；多房间共用此名单，各房间成员以其群密钥分发为准）</label>
-  <input type="text" id="roomMembers" autocomplete="off" placeholder="miumiu,mua,taotao,owner">
+  <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
+  <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
   <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
 </fieldset>
 
@@ -272,11 +272,65 @@ const MB = (() => {
     }
     return rooms;
   }
+  // Approved members are per-room: one shared list across rooms
+  // would let a member of room A pass room B's approved check
+  // (union weakening), so a plain array is only accepted for a
+  // single room; multi-room callers pass a Map/object keyed by room.
+  function parseRoomMembers(text, rooms, ownerName) {
+    const list = rooms || [];
+    const out = new Map(list.map((r) => [r, null]));
+    const raw = String(text || '').trim();
+    if (!raw) return out;
+    const parseNames = (part, room) => {
+      const names = part.split(',').map((x) => x.trim()).filter(Boolean);
+      if (!names.length) throw new Error('房间 ' + room + ' 成员名单为空');
+      for (const n of names)
+        if (!NAME_RE.test(n)) throw new Error('成员名不合法：' + n);
+      if (ownerName && !names.includes(ownerName))
+        throw new Error('房间 ' + room + ' 成员名单必须包含你自己（' +
+          ownerName + '）');
+      return [...new Set(names)];
+    };
+    if (!raw.includes('=') && !raw.includes(';')) {
+      if (list.length > 1)
+        throw new Error('多房间必须按房填写成员名单（如 ' + list[0] +
+          '=miumiu,owner;' + list[1] + '=taotao,owner）；' +
+          '共用一份名单会弱化各房隔离');
+      if (list.length === 1) out.set(list[0], parseNames(raw, list[0]));
+      return out;
+    }
+    for (const section of raw.split(';')) {
+      const eq = section.indexOf('=');
+      if (eq < 0) throw new Error('成员名单须按房填写（room=成员,成员）');
+      const room = section.slice(0, eq).trim();
+      if (!out.has(room))
+        throw new Error('成员名单含未配置房间：' + room);
+      if (out.get(room)) throw new Error('成员名单重复房间：' + room);
+      out.set(room, parseNames(section.slice(eq + 1), room));
+    }
+    return out;
+  }
   function createGroupStates(rooms, approvedMembers) {
+    const list = rooms || [];
+    if (Array.isArray(approvedMembers) && list.length > 1)
+      throw new Error('多房间 approved 名单必须按房提供，共用名单会弱化隔离');
     const states = new Map();
-    for (const room of rooms || [])
-      states.set(room, createGroupState(room, approvedMembers));
+    for (const room of list) {
+      const approved = approvedMembers instanceof Map
+        ? approvedMembers.get(room)
+        : approvedMembers && !Array.isArray(approvedMembers)
+          ? approvedMembers[room] : approvedMembers;
+      states.set(room, createGroupState(room, approved));
+    }
     return states;
+  }
+  // Disconnect / room removal: drop that room's ring keys, epoch and
+  // member list so decrypted state does not linger in page memory.
+  function clearGroupStates(states, room) {
+    const clearOne = (st) => { if (!st) return;
+      st.keys.clear(); st.currentEpoch = 0; st.members = []; };
+    if (room) { clearOne(states.get(room)); states.delete(room); }
+    else for (const st of states.values()) clearOne(st);
   }
   async function unwrapGroupKey(wrap, ownerPriv) {
     const kek = await hkdfAesKey(
@@ -483,8 +537,8 @@ const MB = (() => {
     return false;
   }
   return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
-           decryptForOwner, decodeInner, createGroupState, createGroupStates,
-           parseRoomList,
+           decryptForOwner, decodeInner, createGroupState, createGroupStates, parseRoomMembers,
+           clearGroupStates, parseRoomList,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
 })();
 /* MB-CRYPTO-END */
@@ -734,6 +788,7 @@ const MBView = (() => {
       // ack/read never attach to a failed (merged) row: skip it so a
       // same-mid verified row later in the list still gets them.
       const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        (m.room || null) === (msg.room || null) &&
         midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.ackBy.length < MAX_VIEW_ACKERS &&
@@ -744,6 +799,7 @@ const MBView = (() => {
       // ack/read never attach to a failed (merged) row: skip it so a
       // same-mid verified row later in the list still gets them.
       const target = vm.messages.find((m) => m.mid && m.decrypt !== 'failed' &&
+        (m.room || null) === (msg.room || null) &&
         midKey(m.mid) === midKey(msg.ackFor));
       if (target && target.from !== ev.from &&
           target.readBy.length < MAX_VIEW_ACKERS &&
@@ -931,7 +987,8 @@ const MBView = (() => {
     // a placeholder) backfill onto it now that it exists/upgraded.
     if (msg.mid && msg.kind === 'msg' && msg.decrypt !== 'failed') {
       for (const m of vm.messages) {
-        if (!m.ackFor || midKey(m.ackFor) !== midKey(msg.mid)) continue;
+        if (!m.ackFor || (m.room || null) !== (msg.room || null) ||
+            midKey(m.ackFor) !== midKey(msg.mid)) continue;
         const list = m.kind === 'ack' ? msg.ackBy
           : m.kind === 'read' ? msg.readBy : null;
         if (list && m.from !== msg.from &&
@@ -950,6 +1007,11 @@ const MBView = (() => {
       throw new Error('blocked presence requires blockedReason');
     const m = ensureMember(vm, id);
     m.presence = presence;
+    if (o.room) {
+      if (!m.presenceByRoom) m.presenceByRoom = {};
+      m.presenceByRoom[o.room] = { presence, suspect: !!o.suspect,
+        lastSeen: o.lastSeen || null };
+    }
     m.blockedReason = presence === 'blocked' ? String(o.blockedReason) : null;
     m.suspect = !!o.suspect;
     if (o.degraded !== undefined) m.degraded = !!o.degraded;
@@ -1129,6 +1191,14 @@ const MBView = (() => {
     // Cumulative disconnects only; totalOutageMs stays in chip title.
     if (member.health && member.health.disconnectCount)
       text += ' · 断连 ' + member.health.disconnectCount;
+    // Per-room presence: a fresh room must not mask another room
+    // being offline, so each room's state is named on the chip.
+    const byRoom = member.presenceByRoom &&
+      Object.entries(member.presenceByRoom);
+    if (byRoom && byRoom.length > 1)
+      text += ' · 分房 ' + byRoom.sort().map(([room, r]) =>
+        room + ':' + (r.suspect ? '疑似离线'
+          : (PRESENCE_LABEL[r.presence] || r.presence))).join(' / ');
     return text;
   }
   // Peer-binding tri-state text (daemon lastPeerBinding via signed
@@ -1382,7 +1452,16 @@ const MBView = (() => {
       (!kind || (kind === 'undecryptable' ? m.decrypt !== 'ok'
                                          : m.kind === kind)));
   }
+  // Disconnect / room removal clears decrypted rows for that room
+  // (all rooms when room is omitted) and its epoch label.
+  function clearRoomPlaintext(vm, room) {
+    vm.messages = vm.messages.filter(
+      (m) => room ? (m.room || null) !== room : !m.room);
+    if (room) delete vm.roomEpochs[room];
+    else vm.roomEpochs = {};
+  }
   return { PRESENCE_STATES, MESSAGE_KINDS, createViewModel, ingest,
+           clearRoomPlaintext,
            createInboundQueue,
            setPresence, snapshot, createPresenceTracker,
            visibilityLabel, pruneAudit, supervisorLabel, presenceLabel,
@@ -1527,7 +1606,7 @@ const seenIds = new Set();
 const inFlightIds = new Set();
 let client = null;
 let connectGen = 0, presenceTimer = null;
-const groupStates = new Map(); // per-room ring state; survives reconnects/room edits in this page, reload clears it
+const groupStates = new Map(); // per-room ring state; disconnect or removing a room clears it, reload clears it
 
 function setStatus(text, cls) {
   const el = $('status');
@@ -1829,24 +1908,29 @@ async function collectInputs() {
   const ownerPriv = await MB.importOwnerPrivate(privPem);
   const rooms = MB.parseRoomList($('room').value);
   let group = null;
+  const approvedByRoom = MB.parseRoomMembers(
+    $('roomMembers').value, rooms, ownerName);
   if (rooms.length) {
-    const approved = $('roomMembers').value.split(',')
-      .map((x) => x.trim()).filter(Boolean);
-    if (approved.length && !approved.includes(ownerName))
-      throw new Error('群成员名单必须包含你自己（' + ownerName + '）');
-    // Reuse each room's ring state: adding/switching rooms or
-    // reconnecting must not drop keys already received for a room.
+    // Rooms dropped from the config lose their ring state and
+    // decrypted rows at once (removal clears, never lingers).
+    for (const room of [...groupStates.keys()])
+      if (!rooms.includes(room)) {
+        MB.clearGroupStates(groupStates, room);
+        MBView.clearRoomPlaintext(viewModel, room);
+      }
     group = new Map();
     for (const room of rooms) {
       let state = groupStates.get(room);
-      if (!state) { state = MB.createGroupState(room, approved);
-        groupStates.set(room, state); }
-      else if (approved.length) state.approved = approved;
+      if (!state) {
+        state = MB.createGroupState(room, approvedByRoom.get(room));
+        groupStates.set(room, state);
+      } else if (approvedByRoom.get(room))
+        state.approved = approvedByRoom.get(room);
       group.set(room, state);
     }
   }
-  const roomMembers = $('roomMembers').value.split(',')
-    .map((x) => x.trim()).filter(Boolean);
+  const roomMembers = [...new Set(
+    [...approvedByRoom.values()].flatMap((v) => v || []))];
   return { broker, topic, ownerName, ownerPriv, members, group,
            rooms, room: rooms[0] || null,
            shellMembers: roomMembers.length ? roomMembers
@@ -1921,10 +2005,14 @@ $('connectBtn').addEventListener('click', async () => {
     };
     const applyPresence = () => {
       for (const m of ctx.shellMembers) {
-        // Member chip is one row: show the freshest room's record.
+        // Record every room separately (chip names each room, a
+        // fresh room cannot mask an offline one); the headline
+        // presence is the freshest room's record.
         let best = null;
         for (const room of (ctx.rooms.length ? ctx.rooms : [null])) {
           const ev = tracker.evaluate(m, Date.now(), room);
+          if (room) MBView.setPresence(viewModel, m, ev.presence,
+            { ...ev, room });
           if ((ev.presence !== 'unknown' || ev.degraded) &&
               (!best || String(ev.lastSeen || '') >
                         String(best.lastSeen || ''))) best = ev;
@@ -1981,6 +2069,11 @@ $('disconnectBtn').addEventListener('click', () => {
   connectGen++; // invalidate queued inbound from this connection
   if (presenceTimer) clearInterval(presenceTimer);
   if (client) client.disconnect();
+  // Disconnect clears ring keys and decrypted group rows from page
+  // memory; reconnecting needs a fresh key distribution.
+  MB.clearGroupStates(groupStates);
+  MBView.clearRoomPlaintext(viewModel);
+  renderShell();
   $('connectBtn').disabled = false;
   $('disconnectBtn').disabled = true;
 });

@@ -128,7 +128,9 @@ const mua2 = groupwire.openGroup(
 const prep2 = groupwire.prepareGroupSend(mua2,
 JSON.stringify({ type: 'msg', body: '第二房间明文'}),
 { rotate: 'init', members: ['mua', 'owner']});
-const states = MB.createGroupStates(['muc-3', 'muc-chat-1'], ['mua', 'owner']);
+const states = MB.createGroupStates(['muc-3', 'muc-chat-1'],
+  MB.parseRoomMembers('muc-3=mua,owner;muc-chat-1=mua,owner',
+    ['muc-3', 'muc-chat-1'], 'owner'));
 const env = (from, id, text) => ({ from, id, ts: new Date().toISOString(), text });
 // Second room msg before its distribution: unknown epoch, room named.
 let r = await MB.decryptForOwner(env('mua', prep2.id, prep2.text),
@@ -226,6 +228,36 @@ await check('G56 reserved room name rejected (group + presence)', async () => {
   await assert.rejects(() => MB.presenceTopic('s', '-', 5, 'mua'),
     /reserved/);
   assert.ok(await MB.presenceTopic('s', null, 5, 'mua'));
+});
+await check('per-room approved: shared list rejected, rooms isolated', async () => {
+assert.throws(() => MB.parseRoomMembers('mua,owner',
+  ['muc-3', 'muc-chat-1'], 'owner'), /按房填写/);
+assert.throws(() => MB.createGroupStates(['a', 'b'], ['mua', 'owner']),
+  /按房提供/);
+assert.throws(() => MB.parseRoomMembers('muc-3=mua;muc-chat-1=taotao,owner',
+  ['muc-3', 'muc-chat-1'], 'owner'), /必须包含你自己/);
+assert.throws(() => MB.parseRoomMembers('nope=mua,owner',
+  ['muc-3'], 'owner'), /未配置房间/);
+const byRoom = MB.parseRoomMembers(
+  'muc-3=mua,owner;muc-chat-1=taotao,owner',
+  ['muc-3', 'muc-chat-1'], 'owner');
+const st = MB.createGroupStates(['muc-3', 'muc-chat-1'], byRoom);
+assert.deepStrictEqual([...st.get('muc-3').approved], ['mua', 'owner']);
+assert.deepStrictEqual([...st.get('muc-chat-1').approved],
+  ['taotao', 'owner']); // mua not approved in room 2, taotao not in 1
+// Single-room plain list still works.
+assert.deepStrictEqual(
+  [...MB.parseRoomMembers('mua,owner', ['muc-3'], 'owner').get('muc-3')],
+  ['mua', 'owner']);
+// clearGroupStates drops keys/epoch/members; room removal deletes.
+st.get('muc-3').currentEpoch = 9; st.get('muc-3').members = ['mua'];
+st.get('muc-3').keys.set(9, {});
+MB.clearGroupStates(st, 'muc-3');
+assert.strictEqual(st.has('muc-3'), false);
+st.get('muc-chat-1').currentEpoch = 2;
+MB.clearGroupStates(st);
+assert.strictEqual(st.get('muc-chat-1').currentEpoch, 0);
+assert.deepStrictEqual([...st.get('muc-chat-1').members], []);
 });
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
