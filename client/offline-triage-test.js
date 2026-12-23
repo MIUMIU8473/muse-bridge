@@ -49,4 +49,15 @@ check('intentional stop and online are not misjudged as offline', () => {
     lastSeenAgeMs: 5000 }).category, 'online');
 });
 
+check('retained-lwt LWT-only: lastSeen unknown, lwtReceivedAt evidence', () => {
+  const r = classifyOffline({ ...base, presence: 'unknown', stale: true,
+    degradedReason: 'lwt-received', lastSeen: null, lastSeenAgeMs: null,
+    lwtReceivedAt: '2026-12-23T21:28:00Z',
+    supervisorStale: false, supervisor: null, guardianSource: 'manual' });
+  assert.strictEqual(r.category, 'retained-lwt');
+  assert.ok(r.evidence.some(e => e.includes('lastSeen未知')), r.evidence.join(','));
+  assert.ok(r.evidence.some(e => e.includes('lwtReceivedAt=')), r.evidence.join(','));
+  assert.ok(!r.evidence.some(e => /约 \d+ 分钟/.test(e)), r.evidence.join(','));
+});
+
 console.log(`offline-triage-test: ${n} passed`);

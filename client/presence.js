@@ -732,7 +732,11 @@ class PresenceTracker {
         seq: prev ? prev.seq : 0,
         state: prev ? prev.state : 'unknown',
         ts: prev ? prev.ts : ts,
-        lastSeen: prev ? prev.lastSeen : ts, epoch,
+        // LWT-only (no prior heartbeat, e.g. retained will replay
+        // after a restart): lastSeen stays null — the will ts is
+        // the connect/signing time, not the last heartbeat, and
+        // presenting it as lastSeen inflates the offline age.
+        lastSeen: prev ? prev.lastSeen : null, epoch,
         ttlMs: prev ? prev.ttlMs || 0 : 0,
         blockedReason: prev ? prev.blockedReason : null,
         queuePending: prev ? prev.queuePending : null,
@@ -786,8 +790,8 @@ class PresenceTracker {
       health: null, lastSeen: null, lastSeenAgeMs: null, stale: true,
       queuePending: null, blockedReason: null,
       supervisor: null, supervisorStale: false, supervisorClockSkew: false,
-        peerBinding: null, guardianSource: null };
-    const age = now - r.lastSeen;
+        peerBinding: null, guardianSource: null, lwtReceivedAt: null };
+    const age = Number.isFinite(r.lastSeen) ? now - r.lastSeen : Infinity;
     const endpoint = r.endpoint || 'resident';
     let presence = r.state, suspect = false;
     let degraded = false, degradedReason = null;
@@ -870,6 +874,8 @@ class PresenceTracker {
         (clockSkew || !(now - updated <= staleMs)),
       peerBinding: r.peerBinding ?? null,
       guardianSource: r.guardianSource ?? null,
+      lwtReceivedAt: Number.isFinite(r.lwtReceivedAt)
+        ? new Date(r.lwtReceivedAt).toISOString() : null,
       epoch: r.epoch };
   }
   snapshot(members, now = Date.now()) {

@@ -100,6 +100,11 @@ check('LWT marks suspect/degraded only, never offline; old LWT ignored', () => {
   assert.strictEqual(ev.presence, 'unknown');
   assert.strictEqual(ev.suspect, true);
   assert.strictEqual(ev.degradedReason, 'lwt-received');
+  // LWT-only: will ts is connect/signing time, never lastSeen.
+  assert.strictEqual(ev.lastSeen, null);
+  assert.strictEqual(ev.lastSeenAgeMs, null);
+  assert.strictEqual(ev.stale, true);
+  assert.ok(ev.lwtReceivedAt);
 });
 
 check('LWT real order: will signed at connect (ts=T0), heartbeats later, LWT still suspect', () => {

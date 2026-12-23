@@ -34,7 +34,10 @@ function classifyOffline(m) {
   const ageMin = Number.isFinite(m.lastSeenAgeMs)
     ? Math.round(m.lastSeenAgeMs / 60000) : null;
   const seen = m.lastSeen ? 'lastSeen=' + m.lastSeen +
-    (ageMin !== null ? '（约 ' + ageMin + ' 分钟前）' : '') : 'lastSeen 缺失';
+    (ageMin !== null ? '（约 ' + ageMin + ' 分钟前）' : '')
+    : m.degradedReason === 'lwt-received'
+      ? 'lastSeen未知（LWT签名=连接时刻非死亡时刻）'
+      : 'lastSeen 缺失';
   if (sup && sup.intentionalStop)
     return { category: 'intentional-stop',
       evidence: ['supervisor.intentionalStop=true', seen],
@@ -45,7 +48,9 @@ function classifyOffline(m) {
       next: '在线，无需动作' };
   if (m.degradedReason === 'lwt-received')
     return { category: 'retained-lwt',
-      evidence: ['degradedReason=lwt-received', 'presence=' + m.presence, seen],
+      evidence: ['degradedReason=lwt-received', 'presence=' + m.presence, seen,
+        ...(typeof m.lwtReceivedAt === 'string' && m.lwtReceivedAt
+          ? ['lwtReceivedAt=' + m.lwtReceivedAt] : [])],
       next: '看到的是 LWT/retained 离线标记；等成员新心跳覆盖，或请其读回 connectedSince 对照' };
   if (m.presence === 'offline' && m.stale && m.lastSeen) {
     const ev = ['presence=offline', 'stale=true', seen];
