@@ -7,6 +7,7 @@
 // propagate to the caller, which owns the chmod/rename口径
 // (log-and-land vs throw-and-keep-old differs per state file).
 const crypto = require('crypto'), fs = require('fs');
+const path = require('path');
 
 // G53: single-source byte cap for whole-file state reads
 // (visibility state, audit log). Callers stat before reading /
@@ -176,8 +177,61 @@ function writeExclusiveDurable(file, data, mode = 0o600) {
   return file;
 }
 
+// Sweep crash-leftover atomic tmp files in dir (supervisor startup).
+// Only strict own-shape names (<file>.tmp-<pid>-<12hex>) are ever
+// candidates; anything else is untouched. A candidate is removed
+// only when it is a regular file (lstat: symlinks never followed
+// or deleted), not this process's own pid, and either older than
+// maxAgeMs (default 1h) or its pid is no longer alive. Best-effort:
+// never throws, counts only — names/contents are never logged
+// (a tmp may hold key material). opts.now / opts.isAlive injectable
+// for tests.
+const STALE_TMP_RE = /\.tmp-(\d+)-[0-9a-f]{12}$/;
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return !!(e && e.code === 'EPERM'); }
+}
+function sweepStaleTmp(dir, opts = {}) {
+  const out = { scanned: 0, removed: 0, kept: 0, errors: 0 };
+  if (typeof dir !== 'string' || dir === '') return out;
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const now = Number.isFinite(o.now) ? o.now : Date.now();
+  const maxAgeMs = Number.isFinite(o.maxAgeMs) && o.maxAgeMs >= 0
+    ? o.maxAgeMs : 60 * 60 * 1000;
+  const isAlive = typeof o.isAlive === 'function' ? o.isAlive : pidAlive;
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return out; }
+  for (const name of names) {
+    const m = STALE_TMP_RE.exec(name);
+    if (!m) continue;
+    out.scanned++;
+    const pid = Number(m[1]);
+    if (pid === process.pid) { out.kept++; continue; }
+    const full = path.join(dir, name);
+    let st;
+    try { st = fs.lstatSync(full); }
+    catch (e) { if (e && e.code === 'ENOENT') out.kept++; else out.errors++; continue; }
+    if (!st.isFile()) { out.kept++; continue; } // symlink/dir: never touch
+    let alive;
+    try { alive = !!isAlive(pid); } catch { alive = true; }
+    if (alive && now - st.mtimeMs <= maxAgeMs) { out.kept++; continue; }
+    // Re-verify identity right before unlink (replaced path kept).
+    try {
+      const st2 = fs.lstatSync(full);
+      if (!st2.isFile() || st2.dev !== st.dev || st2.ino !== st.ino) {
+        out.kept++; continue;
+      }
+      fs.unlinkSync(full);
+      out.removed++;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') out.kept++; else out.errors++;
+    }
+  }
+  return out;
+}
+
 module.exports = {
   MAX_STATE_FILE_BYTES,
   writeTmpExclusive, openTmpExclusive, writeTmpExclusiveDurable,
-  writeExclusiveDurable, warnUnlink,
+  writeExclusiveDurable, warnUnlink, sweepStaleTmp,
 };
