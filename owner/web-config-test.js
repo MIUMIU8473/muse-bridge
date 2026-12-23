@@ -93,6 +93,8 @@ check('page wiring: import persists, reconnect refills, no switch buttons', () =
     'reconnect refill before collectInputs');
   // Bibby kept the dropdown filter and cancelled room switch buttons.
   assert.ok(!/roomSwitch|switchRoom/.test(html), 'no room switch buttons added');
+  assert.ok(html.includes('!normalized.broker || !normalized.topic'),
+    'incomplete config does not overwrite saved config');
 });
 
 console.log('web-config-test: ' + passed + ' passed');

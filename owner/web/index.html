@@ -2627,8 +2627,10 @@ function persistImportedConfig(cfg) {
   try {
     const normalized = normalizePersistedConfig(cfg);
     if (!normalized) return false;
-    // A placeholder/example config must not overwrite a saved real one.
-    if (MB.isPlaceholderBroker(normalized.broker) ||
+    // A placeholder/example or incomplete config must not overwrite a
+    // saved real one.
+    if (!normalized.broker || !normalized.topic ||
+        MB.isPlaceholderBroker(normalized.broker) ||
         MB.isPlaceholderTopic(normalized.topic)) return false;
     localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(normalized));
     $('rememberConfig').checked = true;
