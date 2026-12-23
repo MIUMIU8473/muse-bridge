@@ -784,7 +784,7 @@ check('doctor: restart-readiness weak on old proxy.env, none silent', () => {
   fs.utimesSync(proxyFile, old, old);
   const freshHash = pr.readProxyEnvFile(proxyFile).hash;
   const { spawn } = require('child_process');
-  const runWithDaemon = (source, hash) => {
+  const runWithDaemon = (source, hash, extra) => {
     const sock = path.join(f.dir, 'fake-rr-' + source + '.sock');
     const srv = path.join(f.dir, 'fake-daemon.js');
     fs.writeFileSync(srv, "const net=require('net');" +
@@ -804,7 +804,7 @@ check('doctor: restart-readiness weak on old proxy.env, none silent', () => {
       while (!fs.existsSync(sock) && Date.now() < deadline)
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       return run({ ...base(f), MB_DAEMON_SOCKET: sock,
-        MB_PROXY_ENV: proxyFile });
+        MB_PROXY_ENV: proxyFile, ...(extra || {}) });
     } finally { child.kill(); fs.rmSync(sock, { force: true }); }
   };
   // hash matches but file 11min old: weak warn, never FAIL
@@ -816,7 +816,48 @@ check('doctor: restart-readiness weak on old proxy.env, none silent', () => {
   r = runWithDaemon('proxy.env', 'deadbeef');
   assert.strictEqual(r.status, 0, r.out);
   assert.match(r.out, /warn restart-readiness 强警告/, r.out);
+  // session-bound seat: old age is info/ok, not weak warn
+  r = runWithDaemon('proxy.env', freshHash, { MB_SESSION_BOUND: '1' });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /ok\s+restart-readiness（session-bound/, r.out);
+  assert.ok(!r.out.includes('warn restart-readiness 弱警告'), r.out);
+  assert.ok(!r.out.includes('未知环境变量 MB_SESSION_BOUND'), r.out);
+  // MB_SESSION_BOUND=yes does not count as session-bound
+  r = runWithDaemon('proxy.env', freshHash, { MB_SESSION_BOUND: 'yes' });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn restart-readiness 弱警告/, r.out);
 });
 
+
+
+check('offline triage evidence line is not truncated by map index', () => {
+  const f = fixture();
+  const { spawn } = require('child_process');
+  const sock = path.join(f.dir, 'fake-triage.sock');
+  const srv = path.join(f.dir, 'fake-daemon.js');
+  fs.writeFileSync(srv, "const net=require('net');" +
+    'net.createServer((c)=>{c.on("data",()=>c.end(' +
+    'process.env.FAKE_REPLY+"\\n"))}).listen(process.env.FAKE_SOCK);');
+  const lastSeen = new Date(Date.now() - 12 * 60000).toISOString();
+  const reply = JSON.stringify({ ok: true, connected: true,
+    queueRemaining: 0, group: null, health: null, supervisor: null,
+    presence: [{ id: 'taotao', presence: 'offline', stale: true,
+      lastSeen, lastSeenAgeMs: 12 * 60000,
+      supervisorStale: true, guardianSource: 'systemd-system' }] });
+  const child = spawn(process.execPath, [srv],
+    { env: { ...process.env, FAKE_SOCK: sock, FAKE_REPLY: reply },
+      stdio: 'ignore' });
+  try {
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(sock) && Date.now() < deadline)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    const r = run({ ...base(f), MB_DAEMON_SOCKET: sock });
+    assert.strictEqual(r.status, 0, r.out); // warn, never FAIL
+    assert.match(r.out, /warn 成员离线分诊 taotao/, r.out);
+    assert.match(r.out, /判据: presence=offline, stale=true, lastSeen=/, r.out);
+    assert.match(r.out, /supervisorStale=true, guardianSource=systemd-system/, r.out);
+    assert.ok(!r.out.includes('判据: …'), r.out);
+  } finally { child.kill(); fs.rmSync(sock, { force: true }); }
+});
 
 console.log(`doctor-test: ${n} passed`);

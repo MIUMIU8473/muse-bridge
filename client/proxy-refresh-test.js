@@ -411,4 +411,25 @@ check('restartReadiness: strong/weak/none/ok quadrants', () => {
 });
 
 
+
+check('restartReadiness: session-bound weak age is info, strong unchanged', () => {
+  const now = 1000000000000;
+  const info = restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'a',
+    fileMtimeMs: now - 60 * 60000, nowMs: now, sessionBound: true });
+  assert.strictEqual(info.level, 'info');
+  assert.strictEqual(info.reason, 'age-session-bound');
+  // strong never splits by seat
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'b',
+    fileMtimeMs: now - 60 * 60000, nowMs: now,
+    sessionBound: true }).level, 'strong');
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: false,
+    fileMtimeMs: null, nowMs: now, sessionBound: true }).level, 'strong');
+  // non-session-bound weak unchanged
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'a',
+    fileMtimeMs: now - 60 * 60000, nowMs: now }).level, 'weak');
+});
 console.log(`proxy-refresh-test: ${n} passed`);
