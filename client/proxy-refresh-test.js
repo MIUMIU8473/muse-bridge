@@ -8,7 +8,7 @@ const {
   proxyHash, proxyEnvPath, readProxyEnvFile, statProxyEnvMtimeMs,
   hasProxyKey, resolveColdStartProxy, proxySourceLogLine,
   applyProxyStateToEnv, ProxyRefreshGate, classifyDisconnect,
-  proxyStaleDegraded, PROXY_STALE_THRESHOLD_MS,
+  proxyStaleDegraded, PROXY_STALE_THRESHOLD_MS, restartReadiness,
 } = require('./proxy-refresh');
 
 let n = 0;
@@ -383,5 +383,32 @@ check('daemon wiring: healthSnapshot stats proxy.env fresh', () => {
     '    proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile);'),
     'freshProxyMtimeMs is the fresh stat alone (null on failure)');
 });
+
+check('restartReadiness: strong/weak/none/ok quadrants', () => {
+  const now = 1000000000000;
+  // hash mismatch = strong, even when the file is fresh
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'b',
+    fileMtimeMs: now, nowMs: now }).level, 'strong');
+  // proxy.env gone under a proxy.env daemon = strong
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: false,
+    fileMtimeMs: null, nowMs: now }).level, 'strong');
+  // age >10min alone (hash matches) = weak
+  const weak = restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'a',
+    fileMtimeMs: now - 11 * 60000, nowMs: now });
+  assert.strictEqual(weak.level, 'weak');
+  assert.strictEqual(weak.ageMs, 11 * 60000);
+  // direct-connect seat: no verdict, no warn
+  assert.strictEqual(restartReadiness({ daemonSource: 'none',
+    daemonProxyHash: null, fileHasKey: false,
+    fileMtimeMs: null, nowMs: now }).level, 'none');
+  // fresh + matching = ok; exactly 10min is not weak
+  assert.strictEqual(restartReadiness({ daemonSource: 'proxy.env',
+    daemonProxyHash: 'a', fileHasKey: true, fileHash: 'a',
+    fileMtimeMs: now - 10 * 60000, nowMs: now }).level, 'ok');
+});
+
 
 console.log(`proxy-refresh-test: ${n} passed`);

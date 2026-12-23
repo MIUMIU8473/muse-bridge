@@ -695,6 +695,25 @@ try{
         warn('代理来源不一致','daemon 来源=proxy.env 但当前 proxy.env 缺失或无代理键，下次冷启动将回退 env/none；确认 guardian 钩子仍在刷新 proxy.env，或有意直连时忽略');
       else if(knownSource)
         ok('代理来源 proxySource='+knownSource,true);
+      // Restart readiness: warn-only, never blocks a restart.
+      // Strong = hash mismatch / proxy.env gone under a proxy.env
+      // daemon (restart switches or loses the proxy); weak =
+      // proxy.env age >10min alone (refresh loop stopped, proxy
+      // may still work). Direct-connect (none) gets no line.
+      try{
+        const rr=require('./proxy-refresh').restartReadiness({
+          daemonSource:knownSource,daemonProxyHash,
+          fileHasKey:proxyFileHasKey,
+          fileHash:proxyFileCand?proxyFileCand.hash:null,
+          fileMtimeMs:proxyFileCand?proxyFileCand.mtimeMs:null,
+          nowMs:Date.now()});
+        if(rr.level==='strong')
+          warn('restart-readiness 强警告','重启 daemon 将切换/失去当前代理，可能断连至下次 proxy.env 刷新；先确认 guardian 刷新环在跑、proxy.env 为活值再重启（只警告不拦）');
+        else if(rr.level==='weak')
+          warn('restart-readiness 弱警告','proxy.env 已 '+Math.round(rr.ageMs/60000)+' 分钟未刷新（guardian 本应约3分钟一刷，刷新环可能已停）；代理本身未必失效，重启前先核刷新环（只警告不拦）');
+        else if(rr.level==='ok')
+          ok('restart-readiness（proxy.env 与 daemon 一致且新鲜）',true);
+      }catch(e){/* advisory only */}
       // G58: daemon up but not broker-connected is warn, not
       // fake-green ok; exit口径 unchanged (warn never FAILs).
       // Three-way classification: 代理过期 / unit 缺失 /
