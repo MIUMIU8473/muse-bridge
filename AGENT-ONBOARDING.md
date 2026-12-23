@@ -307,8 +307,10 @@ Multi-room: to join several rooms at once use
 `MB_ROOMS='<room1>,<room2>'` **instead of** `MB_ROOM` — setting both
 is a hard config error (anti cross-room-send guard), each room keeps
 its own `<room>-group.json` ring/epoch/member set, and membership
-comes from the owner-signed ring, not from env. If the owner gave
-you one room, keep the single `MB_ROOM` form above.
+comes from the owner-signed ring, not from env. Send to a specific
+room with the CLI `--room <room>` flag (validated against the
+configured rooms). If the owner gave you one room, keep the single
+`MB_ROOM` form above.
 
 Then start the daemon (below) and **wait for the epoch key
 distribution**: an existing member rotates with the new member set
