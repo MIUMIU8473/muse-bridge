@@ -85,9 +85,11 @@ companion timer 约每 3 分钟跑一次 guardian 检查环：
   （或 user 对应值）。active 单独不算 unit 真拥有 daemon。
 - companion timer `is-active=active` + `is-enabled=enabled`
   读回；service 为 `static` 时只标注 static，不冒充 enabled。
-- guardian-check 健康时 `verdict=ok` exit 0；ok 路径带
-  `proxy_age_s`，超过 `MB_PROXY_MAX_AGE_S`（默认 900s）
-  转 report-human——proxy 刷新环停了不能只躺在日志里。
+- guardian-check 健康时 `verdict=ok` exit 0；
+  `guardian-reinstall.sh` 的 ok 路径带 `proxy_age_s` 读回
+  （guardian-check 不输出该数），超过 `MB_PROXY_MAX_AGE_S`
+  （默认 900s）转 report-human exit 20——proxy 刷新环停了
+  不能只躺在日志里。
 - doctor 无「companion 未安装/hook 未触发」「companion
   无 timer 触发源」warn；有就是触发源断了，先修触发源。
 
@@ -140,7 +142,7 @@ deployed-stale warn 消失。读回不齐不报「部署完成」。
 
 | exit | verdict | 含义/动作 |
 |---|---|---|
-| 0 | ok | 健康（含 proxy_age_s 读回） |
+| 0 | ok | 健康（proxy_age_s 读回在 guardian-reinstall ok 路径，见 §2） |
 | 10 | reinstall-needed | unit 缺失/不活且 daemon 无响应，可重装 |
 | 20 | report-human | 停下报人，不循环重试 |
 | 30 | takeover-needed | unit 文件缺失但手动 supervisor 活着，可安全接管（prepare-then-stop） |
