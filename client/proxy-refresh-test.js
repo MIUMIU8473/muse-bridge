@@ -366,6 +366,14 @@ check('daemon wiring: healthSnapshot stats proxy.env fresh', () => {
   assert.ok(daemon.includes('statProxyEnvMtimeMs(proxyEnvFile)'));
   assert.ok(daemon.includes("'proxy-stale'"));
   assert.ok(daemon.includes('proxyEnvAgeMs: stale.ageMs'));
+  // proxy age basis unified: health and proxyStatus both read the
+  // fresh stat; the rebuild stamp is exposed separately and never
+  // feeds ageMs (146s vs ~76min disagreement, 2026-12-24).
+  assert.ok(daemon.includes('const freshProxyMtimeMs'));
+  assert.ok(daemon.includes('proxyMtimeMs: mtimeMs'));
+  assert.ok(daemon.includes('rebuildMtimeMs:'));
+  assert.ok(!daemon.includes('Date.now() - proxyMeta.mtimeMs'),
+    'ageMs must not derive from the rebuild stamp');
 });
 
 console.log(`proxy-refresh-test: ${n} passed`);

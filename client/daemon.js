@@ -1478,31 +1478,43 @@ function serve() {
   // IPC health/status carry the proxy source+hash+mtime (never the
   // value) for doctor's source/stale-proxy checks; presence keeps
   // the raw health snapshot, so neither goes on the wire.
+  // One age basis for every status surface: stat proxy.env fresh.
+  // proxyMeta.mtimeMs only moves on a rebuild, so reading age from
+  // it after an external refresh overstates staleness and disagrees
+  // with health.proxyEnvAgeMs (observed 146s vs ~76min). The rebuild
+  // stamp stays available as rebuildMtimeMs, never as age basis.
+  const freshProxyMtimeMs = () =>
+    proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile) ??
+    (Number.isFinite(proxyMeta.mtimeMs) ? proxyMeta.mtimeMs : null);
   const healthSnapshot = () => {
     const snap = health.snapshot();
-    // Stat proxy.env fresh: proxyMeta.mtimeMs only moves on a
-    // rebuild, but a refresh during an outage must clear
-    // proxy-stale at once (spec docs PR #403).
+    // A refresh during an outage must clear proxy-stale at once
+    // (spec docs PR #403).
+    const mtimeMs = freshProxyMtimeMs();
     const stale = proxyRefresh.proxyStaleDegraded({
       brokerConnected: snap.brokerConnected,
       reconnectAttempts: snap.reconnectAttempts,
-      proxyEnvMtimeMs:
-        proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile),
+      proxyEnvMtimeMs: mtimeMs,
       nowMs: Date.now() });
     return { ...snap,
       degradedReason: stale.stale ? 'proxy-stale'
         : snap.degradedReason,
       proxyEnvAgeMs: stale.ageMs,
-      proxyHash: proxyMeta.hash, proxyMtimeMs: proxyMeta.mtimeMs,
+      proxyHash: proxyMeta.hash, proxyMtimeMs: mtimeMs,
       proxySource: proxyMeta.source };
   };
-  const proxyStatus = () => ({ hash: proxyMeta.hash,
-    mtimeMs: proxyMeta.mtimeMs, source: proxyMeta.source,
-    ageMs: Number.isFinite(proxyMeta.mtimeMs)
-      ? Math.max(0, Date.now() - proxyMeta.mtimeMs) : null,
-    present: !!currentProxyState.proxy,
-    lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
-      : new Date(proxyGate.lastRebuildAtMs).toISOString() });
+  const proxyStatus = () => {
+    const mtimeMs = freshProxyMtimeMs();
+    return { hash: proxyMeta.hash,
+      mtimeMs, source: proxyMeta.source,
+      ageMs: Number.isFinite(mtimeMs)
+        ? Math.max(0, Date.now() - mtimeMs) : null,
+      rebuildMtimeMs: Number.isFinite(proxyMeta.mtimeMs)
+        ? proxyMeta.mtimeMs : null,
+      present: !!currentProxyState.proxy,
+      lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
+        : new Date(proxyGate.lastRebuildAtMs).toISOString() };
+  };
   // Composite room|id keys: the same mid in two rooms is two
   // messages (桃桃测试面), never one dedup/read slot.
   const groupReadIds = new Set();
