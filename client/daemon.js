@@ -477,6 +477,78 @@ async function daemonRunning(socketPath) {
   } catch (e) { return false; }
 }
 
+// Stale-socket clear race (PR-D 2026-12-23): ping-then-unlink is
+// not enough — a new daemon can bind between the ping and the
+// unlink, and a stat/stat ino check taken after that bind sees
+// the NEW socket twice and deletes a live one. Order here is
+// stat -> ping again -> stat: the ping must be the last liveness
+// evidence before unlink, and the ino must be unchanged across
+// it. A binder cannot create the path while the stale file
+// exists, so an unchanged ino + silent ping means still stale.
+// Returns 'absent' | 'alive' | 'changed' | 'cleared'; callers
+// refuse to start on alive/changed instead of stealing the path.
+async function clearStaleSocket(socketPath, deps = {}) {
+  const statSync = deps.statSync || fs.statSync;
+  const unlinkSync = deps.unlinkSync || fs.unlinkSync;
+  const ping = deps.ping || daemonRunning;
+  let before;
+  try { before = statSync(socketPath); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return 'absent';
+    throw e;
+  }
+  if (await ping(socketPath)) return 'alive';
+  let again;
+  try { again = statSync(socketPath); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return 'absent';
+    throw e;
+  }
+  if (before.dev !== again.dev || before.ino !== again.ino)
+    return 'changed';
+  unlinkSync(socketPath);
+  return 'cleared';
+}
+
+// Shutdown unlink race: stat-then-unlink can delete a successor's
+// socket if it replaced the path between the two calls. Rename
+// to a unique quarantine first (atomic), verify dev+ino there,
+// and only then unlink the quarantine; a mismatch is renamed
+// back untouched. No recorded identity = never listened = the
+// file at the path is not ours to touch.
+// Returns 'absent' | 'not-ours' | 'unlinked' | 'restored' |
+// 'stranded' (mismatch and the path was reoccupied, so the moved
+// file stays at the quarantine path for a human to inspect).
+function unlinkOwnSocket(socketPath, identity, deps = {}) {
+  if (!identity) return 'not-ours';
+  const statSync = deps.statSync || fs.statSync;
+  const renameSync = deps.renameSync || fs.renameSync;
+  const unlinkSync = deps.unlinkSync || fs.unlinkSync;
+  const existsSync = deps.existsSync || fs.existsSync;
+  const quarantine = socketPath + '.stale-' + process.pid + '-' +
+    Math.random().toString(36).slice(2, 10);
+  try { renameSync(socketPath, quarantine); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return 'absent';
+    throw e;
+  }
+  let st;
+  try { st = statSync(quarantine); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return 'absent';
+    throw e;
+  }
+  if (st.dev === identity.dev && st.ino === identity.ino) {
+    unlinkSync(quarantine);
+    return 'unlinked';
+  }
+  if (!existsSync(socketPath)) {
+    renameSync(quarantine, socketPath);
+    return 'restored';
+  }
+  return 'stranded';
+}
+
 // --- Supervisor (keep-online guardian) ---
 // A detached daemon killed externally stays dead until the next
 // --autostart; the supervisor is the missing parent. It records why
@@ -2498,11 +2570,13 @@ function serve() {
     // our exit. No identity recorded = we never listened = the
     // file at the path is not ours to delete.
     try {
-      const st = fs.statSync(socketPath);
-      if (socketIdentity && st.dev === socketIdentity.dev &&
-          st.ino === socketIdentity.ino) fs.unlinkSync(socketPath);
-      else console.error('[daemon] socket 已非本进程所有，不 unlink (' +
-        socketPath + ')');
+      const r = unlinkOwnSocket(socketPath, socketIdentity);
+      if (r === 'not-ours' || r === 'restored')
+        console.error('[daemon] socket 已非本进程所有，不 unlink (' +
+          socketPath + ')');
+      else if (r === 'stranded')
+        console.error('[daemon] socket 已非本进程所有且路径被占，' +
+          '隔离文件保留待人工核 (' + socketPath + '.stale-*)');
     } catch (e) {
       if (!e || e.code !== 'ENOENT')
         warnUnlink(socketPath, e, '[daemon] socket 文件');
@@ -2564,20 +2638,20 @@ function serve() {
   // Only a non-answering socket file is stale and cleared, with
   // its identity re-checked right before unlink.
   (async () => {
-    if (await daemonRunning(socketPath)) {
-      console.error('[daemon] socket 已有 daemon 应答（' + socketPath +
-        '），本进程退出、不抢 socket');
+    // clearStaleSocket pings again after stat (see its comment):
+    // a live answer or an ino change across the ping means a
+    // successor owns the path now — refuse, never unlink it.
+    let cleared;
+    try { cleared = await clearStaleSocket(socketPath); }
+    catch (e) {
+      warnUnlink(socketPath, e, '[daemon] socket 文件');
+      cleared = 'absent';
+    }
+    if (cleared === 'alive' || cleared === 'changed') {
+      console.error('[daemon] socket 已有 daemon 应答或已被接管（' +
+        socketPath + '），本进程退出、不抢 socket');
       releaseDaemonLock(daemonLockPath);
       process.exit(0);
-    }
-    try {
-      const before = fs.statSync(socketPath);
-      const again = fs.statSync(socketPath);
-      if (before.dev === again.dev && before.ino === again.ino)
-        fs.unlinkSync(socketPath);
-    } catch (e) {
-      if (!e || e.code !== 'ENOENT')
-        warnUnlink(socketPath, e, '[daemon] socket 文件');
     }
     server.listen(socketPath, () => {
       try {
@@ -2776,4 +2850,5 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
   acquireDaemonLock, releaseDaemonLock, pidIsDaemon,
+  clearStaleSocket, unlinkOwnSocket,
   parseSendArgs, DAEMON_USAGE };
