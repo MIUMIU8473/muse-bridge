@@ -623,7 +623,7 @@ test('G41 approved/isApproved/groupControl judgment getters fail closed, copy is
     self: ['a', 'b'], room: [room, 'elsewhere'],
     file: [a.file, path.join(dir, 'bogus-ring.json')] });
   assert.deepEqual(groupControl(ctxC.o, dC.o),
-    { kind: 'ack', id: msg.id, from: 'b' });
+    { kind: 'ack', id: msg.id, from: 'b', room });
   for (const k of Object.keys(dC.counts))
     assert.equal(dC.counts[k], 1, 'd.' + k + ' read once');
   for (const k of Object.keys(ctxC.counts))
@@ -636,7 +636,7 @@ test('G41 approved/isApproved/groupControl judgment getters fail closed, copy is
     assert.equal(groupControl(throwing(a, field), ack), null, field);
   // selfX is never used by groupControl: not read, ack still counts.
   assert.deepEqual(groupControl(throwing(a, 'selfX'), ack),
-    { kind: 'ack', id: msg.id, from: 'b' });
+    { kind: 'ack', id: msg.id, from: 'b', room });
   for (const field of ['from', 'text', 'id'])
     assert.equal(groupControl(a, throwing(ack, field)), null, field);
   assert.equal(groupControl(revoked.proxy, ack), null);
@@ -920,6 +920,56 @@ test('multi-room: openGroups isolates rings, exact routing only', () => {
     { keysDir: keysDirs.a, self: 'a' }), /MB_GROUP_FILE/);
   assert.deepEqual(openGroups({}, { keysDir: keysDirs.a, self: 'a' }).rooms, []);
 });
+
+
+test('multi-room: owner receives member-change distribution (self ownerEd)', () => {
+  const room = 'mr-owner-recv';
+  const a = openGroup({ MB_ROOM: room }, { keysDir: keysDirs.a, self: 'a' });
+  const init = prepareGroupSend(a, 'seed', { rotate: 'init',
+    members: 'a,b,owner',
+    ownerAuth: ownerAuthFor(room, 1, 'init', [], ['a', 'b', 'owner']) });
+  const owner = openGroup({ MB_ROOM: room, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.owner, self: 'owner' });
+  handleGroupEnvelope(owner, envelope('a', init.distributions[0]));
+  const leave = prepareGroupSend(a, 'b out', { rotate: 'leave',
+    members: 'a,owner',
+    ownerAuth: ownerAuthFor(room, 2, 'leave', ['a', 'b', 'owner'],
+      ['a', 'owner']) });
+  const applied = handleGroupEnvelope(owner,
+    envelope('a', leave.distributions[0]));
+  assert.equal(applied.epoch, 2);
+  assert.deepEqual(owner.ring.members, ['a', 'owner']);
+  assert.equal(handleGroupEnvelope(owner,
+    envelope('a', leave.text)).plain, 'b out');
+});
+
+test('multi-room: MB_ROOMS empty ring accepts only owner-signed init', () => {
+  const room = 'mr-bootstrap';
+  const a = openGroup({ MB_ROOM: room }, { keysDir: keysDirs.a, self: 'a' });
+  const signed = prepareGroupSend(a, 'hi new room', { rotate: 'init',
+    members: 'a,b,owner',
+    ownerAuth: ownerAuthFor(room, 1, 'init', [], ['a', 'b', 'owner']) });
+  const openedB = openGroups({ MB_ROOMS: room },
+    { keysDir: keysDirs.b, self: 'b' });
+  const bCtx = openedB.groups.get(room);
+  const applied = handleGroupEnvelope(bCtx,
+    envelope('a', signed.distributions[0]));
+  assert.equal(applied.kind, 'group-key');
+  assert.equal(handleGroupEnvelope(bCtx,
+    envelope('a', signed.text)).plain, 'hi new room');
+  // Unsigned init into another empty MB_ROOMS room is refused,
+  // and a signed init for a different room does not cross over.
+  const room2 = 'mr-bootstrap-unsigned';
+  const a2 = openGroup({ MB_ROOM: room2 }, { keysDir: keysDirs.a, self: 'a' });
+  const unsigned = prepareGroupSend(a2, 'evil', { rotate: 'init',
+    members: 'a,b,owner' });
+  const openedB2 = openGroups({ MB_ROOMS: room2 },
+    { keysDir: keysDirs.b, self: 'b' });
+  assert.throws(() => handleGroupEnvelope(openedB2.groups.get(room2),
+    envelope('a', unsigned.distributions[0])), /批准成员/);
+  assert.equal(openedB2.groups.get(room2).ring.currentEpoch, 0);
+});
+
 
 (async () => {
   let failed = 0;

@@ -307,7 +307,7 @@ async function sendWithRetry(opts){
     text=opt(opts,'text'),from=opt(opts,'from'),
     retries=dflt(opt(opts,'retries'),3),timeoutMs=dflt(opt(opts,'timeoutMs'),6000),
     id=opt(opts,'id'),backoffMs=dflt(opt(opts,'backoffMs'),500),
-    expectFrom=opt(opts,'expectFrom'),kind=opt(opts,'kind'),
+    expectFrom=opt(opts,'expectFrom'),kind=opt(opts,'kind'),room=opt(opts,'room'),
     ackInfoFor=opt(opts,'ackInfoFor');
   if(typeof publish!=='function'||typeof waitAck!=='function')
     throw new TypeError('publish/waitAck must be functions');
@@ -343,7 +343,7 @@ async function sendWithRetry(opts){
       // Ack binding: the tracker only resolves for an ACK from the
       // intended recipient (pairwise) / a group ACK for group items.
       const waitP=Promise.resolve().then(()=>
-        waitAck(id,timeoutMs,{expectFrom,kind}));
+        waitAck(id,timeoutMs,room?{expectFrom,kind,room}:{expectFrom,kind}));
       waitP.catch(()=>{});
       acked=await Promise.race([waitP,
         new Promise(r=>{timer=setTimeout(()=>r(false),timeoutMs);})]);

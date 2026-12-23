@@ -45,7 +45,7 @@ const { UUID_RE, innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
 const { checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
 const {
-  GroupKeyRing, rotateGroupKey, applyGroupKey,
+  GroupKeyRing, rotateGroupKey, applyGroupKey, verifyMemberChange,
   encryptGroupMessage, decryptGroupMessage, MAX_MEMBERS,
 } = require('./group');
 
@@ -626,7 +626,7 @@ function groupReadText(ctx, d, readEnvId) {
 }
 
 // If envelope d is a verified group ACK or read receipt for us,
-// return {kind:'ack'|'read', id, from}, else null. Used by the
+// return {kind:'ack'|'read', id, from, room}, else null. Used by the
 // offline-queue AckTracker (outbox.js extraControl).
 // Unapproved-path fallback (batch 4d): a brand-new member's first
 // message to a process whose in-memory list predates the join is
@@ -686,10 +686,12 @@ function groupControl(ctx, d) {
     if (inner && inner.type === 'ack' && inner.from === env.from &&
         typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
-      return { kind: 'ack', id: inner.ack_id, from: env.from };
+      return { kind: 'ack', id: inner.ack_id, from: env.from,
+        room: snap.room };
     const readId = parseReadInner(inner,
       { from: env.from, maxAgeMs: maxAgeFromEnv() });
-    if (readId) return { kind: 'read', id: readId, from: env.from };
+    if (readId) return { kind: 'read', id: readId, from: env.from,
+      room: snap.room };
   } catch (e) { /* not a verifiable group ACK/read */ }
   return null;
 }
@@ -722,7 +724,7 @@ function handleGroupEnvelope(ctx, d) {
   // G41 action surface: ctx/d snapshot at entry, before refresh /
   // apply / persist; a throwing getter is a fixed TypeError with
   // zero side effects, never the original error.
-  const snap = snapshotCtx(ctx, [...INBOUND_CTX_FIELDS, 'selfX'],
+  const snap = snapshotCtx(ctx, [...INBOUND_CTX_FIELDS, 'selfX', 'selfEd'],
     'handleGroupEnvelope');
   if (!safeIsObj(d)) throw new Error('信封缺少 from');
   const env = snapshotFields(d, ['from', 'text', 'id'],
@@ -739,13 +741,27 @@ function handleGroupEnvelope(ctx, d) {
   // A brand-new member whose join this process has not picked up
   // yet gets the throttled-refresh fallback (see
   // throttledUnapprovedRefresh) so quiet-room retries converge.
+  // Multi-room bootstrap: an empty ring (new MB_ROOMS room) has
+  // no approved list yet, so the first distribution can only be
+  // an owner-signed init naming self+owner+sender. Anything else
+  // from an unapproved sender stays refused; the signature is
+  // verified below before apply (prev table empty).
+  const bootstrapInit = () => peek.kind === 'group-key' &&
+    peek.reason === 'init' && peek.epoch === 1 &&
+    Array.isArray(peek.members) && peek.members.includes(snap.self) &&
+    peek.members.includes('owner') && peek.members.includes(env.from) &&
+    !!peek.ownerAuth && !ringEpoch(snap, 'handleGroupEnvelope');
+  let bootstrap = false;
   if (!isApproved(snap, env.from)) {
     throttledUnapprovedRefresh(ctx, snap);
-    if (!isApproved(snap, env.from))
-      throw new Error('发送者不在批准成员名单内');
+    if (!isApproved(snap, env.from)) {
+      if (!bootstrapInit())
+        throw new Error('发送者不在批准成员名单内');
+      bootstrap = true;
+    }
   }
   refreshSnap(ctx, snap);
-  if (!isApproved(snap, env.from))
+  if (!isApproved(snap, env.from) && !(bootstrap && bootstrapInit()))
     throw new Error('发送者不在批准成员名单内');
   const senderEd = loadPublicKeysSnap(snap, env.from).ed25519;
   if (peek.kind === 'group-key') {
@@ -788,6 +804,10 @@ function handleGroupEnvelope(ctx, d) {
       }
       throw new Error('stale group-key epoch ' + peek.epoch); // unreachable
     }
+    if (bootstrap) verifyMemberChange(peek.ownerAuth,
+      { room: snap.room, epoch: peek.epoch, reason: peek.reason,
+        prevMembers: [], members: peek.members },
+      ownerEdSnap(snap, [peek.members]));
     const applied = applyGroupKey(snap.ring, env.text, {
       selfName: snap.self, selfX: snap.selfX, senderEd,
       expectFrom: env.from, expectId: env.id,

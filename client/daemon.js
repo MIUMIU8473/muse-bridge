@@ -1097,9 +1097,15 @@ function serve() {
   if (!peers.includes(peer)) peers.unshift(peer);
   const _te = require('./topic').topicError(topic); if (_te) { console.error('错误：' + _te); process.exit(1); }
   const keysDir = keysDirFromEnv();
-  let group = null;
-  try { group = groupwire.openGroup(process.env, { keysDir, self }); }
+  // Multi-room (spec v1): one ctx per configured room; `group`
+  // stays the primary (first) room for legacy presence/status/
+  // default-send surfaces, routing uses the full map.
+  let openedRooms = { source: 'none', rooms: [], groups: new Map(),
+    primary: null };
+  try { openedRooms = groupwire.openGroups(process.env,
+    { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
+  const group = openedRooms.primary;
   const inbox = inboxFromEnv();
   const sentLog = require('./sent-log').makeSentLogger(
     process.env, keysDir);
@@ -1175,7 +1181,8 @@ function serve() {
   // join/leave converges without a daemon restart.
   let groupReadTracker = null;
   const currentPresenceMembers = () => [...new Set([...peers,
-    ...(group ? (groupwire.approvedMembers(group) || []) : [])])]
+    ...[...openedRooms.groups.values()].flatMap(g =>
+      groupwire.approvedMembers(g) || [])])]
     .filter(m => m !== self);
   let rosterMembers = currentPresenceMembers();
   const presenceTracker = new presenceLib.PresenceTracker(presenceCfg);
@@ -1356,27 +1363,41 @@ function serve() {
     present: !!currentProxyState.proxy,
     lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
       : new Date(proxyGate.lastRebuildAtMs).toISOString() });
+  // Composite room|id keys: the same mid in two rooms is two
+  // messages (桃桃测试面), never one dedup/read slot.
   const groupReadIds = new Set();
+  const groupReadTrackers = new Map();
   const tracker = new AckTracker({ keys, self, peer, peers,
     onAck: () => health.onAck(),
-    extraControl: group ? (d => {
-      const ctl = groupwire.groupControl(group, d);
-      if (ctl && ctl.kind === 'read' && !groupReadIds.has(ctl.id)) {
-        while (groupReadIds.size >= 1024)
-          groupReadIds.delete(groupReadIds.values().next().value);
-        groupReadIds.add(ctl.id);
+    extraControl: openedRooms.rooms.length ? (d => {
+      const peek = groupwire.peekGroupPayload(d && d.text);
+      const ctx = groupwire.groupForRoom(openedRooms, peek && peek.room);
+      if (!ctx) return null;
+      const ctl = groupwire.groupControl(ctx, d);
+      if (ctl) ctl.room = ctx.room;
+      if (ctl && ctl.kind === 'read') {
+        const key = ctx.room + '|' + ctl.id;
+        if (!groupReadIds.has(key)) {
+          while (groupReadIds.size >= 1024)
+            groupReadIds.delete(groupReadIds.values().next().value);
+          groupReadIds.add(key);
+        }
       }
+      if (ctl && ctl.kind === 'ack') ctl.room = ctx.room;
       return ctl;
     }) : null,
-    onRead: (readId, from) => {
-      if (group && groupReadIds.delete(readId)) {
-        if (!groupReadTracker) groupReadTracker = new ReadTracker(
-          groupwire.approvedMembers(group) || [], { self });
-        else groupReadTracker.setMembers(
-          groupwire.approvedMembers(group) || []);
-        const st = groupReadTracker.record(from, readId);
+    onRead: (readId, from, ctl) => {
+      const room = ctl && ctl.room;
+      const ctx = room ? groupwire.groupForRoom(openedRooms, room) : null;
+      if (ctx && groupReadIds.delete(room + '|' + readId)) {
+        let rt = groupReadTrackers.get(room);
+        if (!rt) { rt = new ReadTracker(
+          groupwire.approvedMembers(ctx) || [], { self });
+          groupReadTrackers.set(room, rt); }
+        else rt.setMembers(groupwire.approvedMembers(ctx) || []);
+        const st = rt.record(from, readId);
         const line = readLogLine(from, readId, {
-          approved: groupwire.approvedMembers(group) || [],
+          approved: groupwire.approvedMembers(ctx) || [],
           count: [st.readCount, st.total] });
         if (line) console.error(line);
       } else {
@@ -1706,15 +1727,15 @@ function serve() {
         peer: d.from, readId: d.id, id, ts }) });
   }
 
-  function groupAckPayload(d) {
+  function groupAckPayload(d, ctx = group) {
     const id = crypto.randomUUID();
     return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
-      text: groupwire.groupAckText(group, d, id) });
+      text: groupwire.groupAckText(ctx, d, id) });
   }
-  function groupReadPayload(d) {
+  function groupReadPayload(d, ctx = group) {
     const id = crypto.randomUUID();
     return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
-      text: groupwire.groupReadText(group, d, id) });
+      text: groupwire.groupReadText(ctx, d, id) });
   }
   // Cached inbox usage (60s TTL + directory-stamp external-write
   // detection, paths.makeInboxUsageCache).
@@ -1747,43 +1768,48 @@ function serve() {
   // hit recorded at delivery; a miss (forged text, unknown id,
   // restart) falls through to full verification and only a
   // verified duplicate is replied to -- forged gets zero publish.
-  function replyGroupDuplicate(d, entry) {
+  function replyGroupDuplicate(d, entry, ctx = group) {
     // Refresh first (stamp-cached) so a rotated-out leaver does
     // not keep earning replies off a stale approved list.
-    groupwire.refresh(group);
-    const approved = groupwire.approvedMembers(group) || [];
+    groupwire.refresh(ctx);
+    const approved = groupwire.approvedMembers(ctx) || [];
     // Construct before consuming the rate slot: a payload-build
     // failure must not burn the window. Ack/read independent.
     if (entry.acked) {
       let payload = null;
-      try { payload = groupAckPayload(d); }
+      try { payload = groupAckPayload(d, ctx); }
       catch (e) { fail('daemon-group', '警告：发送群 ACK 失败 (group ack, duplicate)', e); }
-      if (payload && dupGate.allow('ack', d.id, d.from, approved))
+      if (payload && dupGate.allow('ack', ctx.room + '|' + d.id, d.from, approved))
         try { client.publish(topic, payload, { qos: 1 }); }
         catch (e) { fail('daemon-group', '警告：发送群 ACK 失败 (group ack, duplicate)', e); }
     }
     if (entry.read && readEnabled) {
       let payload = null;
-      try { payload = groupReadPayload(d); }
+      try { payload = groupReadPayload(d, ctx); }
       catch (e) { fail('daemon-group', '警告：发送群已读回执失败 (group read, duplicate)', e); }
-      if (payload && dupGate.allow('read', d.id, d.from, approved))
+      if (payload && dupGate.allow('read', ctx.room + '|' + d.id, d.from, approved))
         try { client.publish(topic, payload, { qos: 1 }); }
         catch (e) { fail('daemon-group', '警告：发送群已读回执失败 (group read, duplicate)', e); }
     }
   }
-  function handleGroup(d) {
-    const wasDuplicate = dedup.has(d.id);
+  function handleGroup(d, ctx = group) {
+    const dedupKey = ctx.room + '|' + d.id;
+    // Legacy plain-id entries (pre-multi-room) still count for the
+    // primary room only; other rooms use the composite key alone.
+    const wasDuplicate = dedup.has(dedupKey) ||
+      (ctx === group && dedup.has(d.id));
     if (wasDuplicate) {
-      const entry = dupGate.lookup(d.id, d.from, d.text);
-      if (entry && entry.kind === 'msg') { replyGroupDuplicate(d, entry); failLog.reset('daemon-group|'); return; }
+      const entry = dupGate.lookup(dedupKey, d.from, d.text) ||
+        (ctx === group ? dupGate.lookup(d.id, d.from, d.text) : null);
+      if (entry && entry.kind === 'msg') { replyGroupDuplicate(d, entry, ctx); failLog.reset('daemon-group|'); return; }
       // Digest miss: verify below; never reply on plaintext id.
     }
     let r;
-    try { r = groupwire.handleGroupEnvelope(group, d); }
+    try { r = groupwire.handleGroupEnvelope(ctx, d); }
     catch (e) { fail('daemon-group', '群消息处理失败，不回 ACK', e); return; }
     // Stale distribution is signature-verified but not unwrapped, so
     // it does not count as decrypted for the binding tri-state.
-    if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true);
+    if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true, ctx);
     if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
     // Dedup is recorded only after the inbox write below succeeds:
     // recording first would turn a crash/write failure into silent
@@ -1793,12 +1819,12 @@ function serve() {
       // verified stale distribution gets a rate-limited ACK only,
       // never a read receipt, never a second inbox notice.
       if (wasDuplicate && r.kind === 'group-key-stale') {
-        dupGate.record(d.id, d.from, d.text, { acked: true, kind: 'group-key' });
-        replyGroupDuplicate(d, { acked: true, read: false });
+        dupGate.record(dedupKey, d.from, d.text, { acked: true, kind: 'group-key' });
+        replyGroupDuplicate(d, { acked: true, read: false }, ctx);
         failLog.reset('daemon-group|');
         return;
       }
-      console.error('[群模式] 房间 ' + group.room + ' ' + (r.kind === 'group-key'
+      console.error('[群模式] 房间 ' + ctx.room + ' ' + (r.kind === 'group-key'
         ? '已应用 epoch ' + r.epoch + ' 群密钥（' + r.reason +
           '，成员 ' + r.members.join(',') + '）'
         : '已持有 epoch ' + r.epoch + ' 群密钥，重复分发'));
@@ -1806,16 +1832,16 @@ function serve() {
       if (r.kind === 'group-key') {
         try {
           keyInboxName = writeInbox(r.from,
-            '[group-key] room=' + group.room + ' epoch=' +
+            '[group-key] room=' + ctx.room + ' epoch=' +
             r.epoch + ' reason=' + r.reason + ' members=' +
-            r.members.join(','), group.room, d.id);
+            r.members.join(','), ctx.room, d.id);
         } catch (e) { fail('daemon-group', '群密钥通知写 inbox 失败，不回 ACK', e); return; }
       }
-      dedup.check(d.id, { from: d.from, kind: 'group-key',
+      dedup.check(dedupKey, { from: d.from, kind: 'group-key',
         inboxName: keyInboxName });
-      dupGate.record(d.id, d.from, d.text,
+      dupGate.record(dedupKey, d.from, d.text,
         { acked: true, kind: 'group-key' });
-      client.publish(topic, groupAckPayload(d), { qos: 1 });
+      client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
       syncPresenceSubscriptions();
       publishPresence();
       failLog.reset('daemon-group|');
@@ -1827,21 +1853,21 @@ function serve() {
       // Backfill ack only: a read receipt the original delivery
       // may never have sent must not be invented here.
       const entry = { acked: true, read: false };
-      dupGate.record(d.id, d.from, d.text, entry);
-      replyGroupDuplicate(d, entry);
+      dupGate.record(dedupKey, d.from, d.text, entry);
+      replyGroupDuplicate(d, entry, ctx);
       failLog.reset('daemon-group|');
       return;
     }
     let groupInboxName;
-    try { groupInboxName = writeInbox(r.from, r.plain, group.room, d.id); }
+    try { groupInboxName = writeInbox(r.from, r.plain, ctx.room, d.id); }
     catch (e) { fail('daemon-group', '群消息写 inbox 失败，不回 ACK', e); return; }
-    dedup.check(d.id, { from: d.from, kind: 'msg',
+    dedup.check(dedupKey, { from: d.from, kind: 'msg',
       inboxName: groupInboxName });
-    dupGate.record(d.id, d.from, d.text,
+    dupGate.record(dedupKey, d.from, d.text,
       { acked: true, read: readEnabled });
-    client.publish(topic, groupAckPayload(d), { qos: 1 });
+    client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
     if (readEnabled)
-      try { client.publish(topic, groupReadPayload(d), { qos: 1 }); }
+      try { client.publish(topic, groupReadPayload(d, ctx), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-group|');
   }
@@ -1852,7 +1878,7 @@ function serve() {
   // arrival (verified downgrade evidence -> false; bound stays
   // pending) and decrypted=true after a successful decrypt/consume
   // (bound -> true). Bad signature / decrypt failure never moves it.
-  function notePeerBinding(d, isGroup, decrypted) {
+  function notePeerBinding(d, isGroup, decrypted, ctx = group) {
     try {
       const p = parsePayload(d.text);
       if (p.from !== d.from) return;
@@ -1860,7 +1886,7 @@ function serve() {
       let senderEd = null;
       try {
         senderEd = isGroup
-          ? groupwire.loadPublicKeys(group, d.from).ed25519
+          ? groupwire.loadPublicKeys(ctx, d.from).ed25519
           : (keys.peers[d.from] && keys.peers[d.from].ed25519);
       } catch (e) { return; }
       const prev = lastPeerBinding;
@@ -1891,12 +1917,19 @@ function serve() {
     if (m.length > 1024 * 1024) return;
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
     if (d && d.from === self) return;
-    const peek = group ? groupwire.peekGroupPayload(d && d.text) : null;
-    const isGroup = !!(peek && peek.room === group.room);
+    const peek = openedRooms.rooms.length
+      ? groupwire.peekGroupPayload(d && d.text) : null;
+    const groupCtx = groupwire.groupForRoom(openedRooms,
+      peek && peek.room);
+    const isGroup = !!groupCtx;
+    // Unknown-room group payload: drop silently, never fall through
+    // to the pairwise decrypt/noise path.
+    if (peek && peek.room && !groupCtx) return;
     // Group senders (e.g. owner) need not be pairwise peers; the
     // signed payload + approved-member check in groupwire decide.
     const allowed = isGroup
-      ? [...new Set([...peers, ...(groupwire.approvedMembers(group) || [])])]
+      ? [...new Set([...peers,
+          ...(groupwire.approvedMembers(groupCtx) || [])])]
       : peers;
     // S5: rate limit before envelope validation/verify/decrypt;
     // only approved names key a per-sender bucket. Over-limit:
@@ -1904,12 +1937,12 @@ function serve() {
     if (!inboundLimiter.allow(
       d && allowed.includes(d.from) ? d.from : null)) return;
     if (validateEnvelope(d, { peers: allowed, maxAgeMs: maxAgeFromEnv() })) return;
-    notePeerBinding(d, isGroup, false);
+    notePeerBinding(d, isGroup, false, groupCtx || group);
     if (tracker.handle(d)) { // ACK/read: verified+decrypted, consumed
-      notePeerBinding(d, isGroup, true);
+      notePeerBinding(d, isGroup, true, groupCtx || group);
       return;
     }
-    if (isGroup) return handleGroup(d);
+    if (isGroup) return handleGroup(d, groupCtx);
     // Pairwise payload addressed to another peer on the shared topic:
     // not ours, ignore silently instead of logging a decrypt failure.
     try {
@@ -2102,6 +2135,7 @@ function serve() {
         from: self, timeoutMs: ackTimeoutMs, publish, waitAck,
         expectFrom: item.to,
         kind: item.to.startsWith('room:') ? 'group' : 'pairwise',
+        room: item.to.startsWith('room:') ? item.to.slice(5) : null,
         ackInfoFor });
       attempts = r.attempts;
       if (!r.acked) acked = false;
@@ -2157,9 +2191,15 @@ function serve() {
   // Room send; rotate = init|join|leave|periodic|compromise with
   // members = NEW member set (empty body + rotate = rotate-only).
   async function doGroupSend(body, opts = {}) {
-    if (!group) throw new Error('群模式未启用（未设置 MB_ROOM）');
-    groupwire.refresh(group);
-    const prepared = groupwire.prepareGroupSend(group, body, {
+    if (!group) throw new Error('群模式未启用（未设置 MB_ROOM/MB_ROOMS）');
+    // Explicit room must exist — never fall back to another room.
+    // Only an absent room defaults to primary; an explicit null /
+    // non-string is malformed and must error, never fall back.
+    const ctx = opts.room === undefined
+      ? group : groupwire.groupForRoom(openedRooms, opts.room);
+    if (!ctx) throw new Error('unknown room: ' + opts.room);
+    groupwire.refresh(ctx);
+    const prepared = groupwire.prepareGroupSend(ctx, body, {
       save: false,
       rotate: opts.rotate || null,
       members: opts.members || undefined,
@@ -2167,24 +2207,24 @@ function serve() {
     });
     const items = prepared.distributions.map((text, i) => ({
       id: prepared.distributionIds[i], from: self,
-      to: 'room:' + group.room, text }));
+      to: 'room:' + ctx.room, text }));
     if (prepared.text !== null)
       items.push({ id: prepared.id, from: self,
-        to: 'room:' + group.room, text: prepared.text });
+        to: 'room:' + ctx.room, text: prepared.text });
     const run = doSendItems(items);
     // Persist the (possibly rotated) ring after write-ahead enqueue
     // inside doSendItems has run synchronously up to its first await;
     // enqueue happens before any publish, so saving now cannot lose
     // the only distribution copy.
-    try { groupwire.save(group); }
+    try { groupwire.save(ctx); }
     catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     const r = await run;
     // Rotation may have changed epoch/members: converge presence
     // subscriptions now instead of waiting for the sync timer.
     syncPresenceSubscriptions();
     publishPresence();
-    return { ...r, group: { room: group.room, epoch: prepared.epoch,
-      members: group.ring.members } };
+    return { ...r, group: { room: ctx.room, epoch: prepared.epoch,
+      members: ctx.ring.members } };
   }
 
   const ipcLimiter = createIpcConnectionLimiter();
@@ -2274,7 +2314,13 @@ function serve() {
           group: group ? { room: group.room,
             epoch: (groupwire.refresh(group), group.ring.currentEpoch),
             members: group.ring.members,
-            approved: groupwire.approvedMembers(group) } : null });
+            approved: groupwire.approvedMembers(group) } : null,
+          roomsSource: openedRooms.source,
+          rooms: [...openedRooms.groups.values()].map(g => ({
+            room: g.room,
+            epoch: (groupwire.refresh(g), g.ring.currentEpoch),
+            members: g.ring.members,
+            approved: groupwire.approvedMembers(g) })) });
         }
         if (req.cmd === 'stop') {
           reply({ ok: true });
@@ -2308,7 +2354,14 @@ function serve() {
           const body = req.body === undefined ? '' : req.body;
           if (typeof body !== 'string' || body.length > 512 * 1024)
             return reply({ ok: false, error: 'body missing/too large' });
-          const isGroup = req.cmd === 'group-rotate' || !!req.group;
+          if (req.room !== undefined &&
+              (typeof req.room !== 'string' ||
+               !/^[A-Za-z0-9_-]{1,64}$/.test(req.room)))
+            return reply({ ok: false, error: 'room invalid' });
+          if (req.room !== undefined && req.to !== undefined)
+            return reply({ ok: false,
+              error: 'to and room cannot both be set' });
+          const isGroup = req.cmd === 'group-rotate' || !!req.group || req.room !== undefined;
           if (req.cmd === 'group-rotate' && !req.rotate)
             return reply({ ok: false, error: 'group-rotate needs rotate reason' });
           if (!isGroup && !body)
@@ -2318,7 +2371,7 @@ function serve() {
           // closures (each capturing its body) onto the chain.
           const queued = sendChain.enqueue(Buffer.byteLength(body),
             () => isGroup
-              ? doGroupSend(body, { rotate: req.rotate, members: req.members, ownerAuth: req.ownerAuth })
+              ? doGroupSend(body, { rotate: req.rotate, members: req.members, ownerAuth: req.ownerAuth, room: req.room })
               : doSend(body, req.to, req.scope));
           if (!queued) return reply({ ok: false, error: 'send queue full' });
           try { return reply(await queued.run); }
@@ -2441,19 +2494,27 @@ function parseSendArgs(args) {
   // never echo the unknown token (it may be a pasted secret).
   if (!Array.isArray(args) || args.length > 256)
     throw new TypeError('args must be an array of at most 256 strings');
-  const out = { autostart: false, group: false, rotate: null, to: null };
+  const out = { autostart: false, group: false, rotate: null, to: null, room: null };
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (typeof a !== 'string')
       throw new TypeError('args items must be strings');
-    if (a !== '--autostart' && a !== '--group' && a !== '--rotate' && a !== '--to')
+    if (a !== '--autostart' && a !== '--group' && a !== '--rotate' && a !== '--to' && a !== '--room')
       throw new TypeError('未知参数');
     if (seen.has(a)) throw new TypeError('重复参数：' + a);
     seen.add(a);
     if (a === '--autostart') out.autostart = true;
     else if (a === '--group') out.group = true;
-    else if (a === '--to') {
+    else if (a === '--room') {
+      // Multi-room target: implies group send to exactly this
+      // room; daemon errors on unknown room, never falls back.
+      const v = args[++i];
+      if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(v))
+        throw new TypeError('--room 需要合法房间名');
+      out.room = v;
+      out.group = true;
+    } else if (a === '--to') {
       // Pairwise target: without this the CLI silently sent to
       // the daemon's default MB_PEER regardless of caller intent.
       const v = args[++i];
@@ -2468,6 +2529,8 @@ function parseSendArgs(args) {
       out.group = true;
     }
   }
+  if (out.to && out.room)
+    throw new TypeError('--to 与 --room 不能同时使用');
   return out;
 }
 
@@ -2477,7 +2540,7 @@ function parseSendArgs(args) {
 const DAEMON_USAGE = '用法: node client/daemon.js [supervise|ping|status|stop' +
   '|presence ready|working|blocked|transport-only [blockedReason]' +
   '|visibility on|off|status [peer]' +
-  '|send [--autostart] [--group] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
+  '|send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
 // Extra positional arguments are an error, never silently dropped:
 // checked before any action (in particular before supervise starts
 // a supervisor/serve process or stop reaches a running daemon).
@@ -2538,7 +2601,7 @@ async function cli() {
     try { sendOpts = parseSendArgs(process.argv.slice(3)); }
     catch (e) {
       console.error('错误：' + e.message +
-        '。用法: daemon.js send [--autostart] [--to <peer>] [--group] [--rotate ' +
+        '。用法: daemon.js send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' +
         ROTATE_REASONS.join('|') + ']');
       process.exit(1);
     }
@@ -2557,6 +2620,7 @@ async function cli() {
     }
     const r = await request(socketPath, { cmd: 'send', body,
       group: sendOpts.group, rotate: sendOpts.rotate,
+      room: sendOpts.room || undefined,
       to: sendOpts.to || undefined });
     if (!r || !r.ok) {
       console.error('错误：daemon 发送失败：' + (r && r.error)); process.exit(1);

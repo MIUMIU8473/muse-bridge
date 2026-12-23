@@ -309,22 +309,29 @@ const run = (args, env, input) => new Promise((resolve) => {
 
   check('CLI send args: --group/--rotate parsed, unknown rejected', () => {
     assert.deepStrictEqual(parseSendArgs([]),
-      { autostart: false, group: false, rotate: null, to: null });
+      { autostart: false, group: false, rotate: null, to: null, room: null });
     assert.deepStrictEqual(parseSendArgs(['--to', 'mua']),
-      { autostart: false, group: false, rotate: null, to: 'mua' });
+      { autostart: false, group: false, rotate: null, to: 'mua', room: null });
     assert.throws(() => parseSendArgs(['--to']), /--to/);
     assert.throws(() => parseSendArgs(['--to', 'a b']), /--to/);
     assert.throws(() => parseSendArgs(['--to', 'mua', '--to', 'miumiu']));
     assert.deepStrictEqual(parseSendArgs(['--autostart', '--group']),
-      { autostart: true, group: true, rotate: null, to: null });
+      { autostart: true, group: true, rotate: null, to: null, room: null });
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'periodic']),
-      { autostart: false, group: true, rotate: 'periodic', to: null });
+      { autostart: false, group: true, rotate: 'periodic', to: null, room: null });
     assert.throws(() => parseSendArgs(['--bogus=pasted-secret']),
       (e) => e instanceof TypeError &&
         !e.message.includes('bogus') &&
         !e.message.includes('pasted-secret'));
     assert.throws(() => parseSendArgs(['--rotate']), /--rotate/);
     assert.throws(() => parseSendArgs(['--rotate', 'bogus']), /--rotate/);
+    assert.deepStrictEqual(parseSendArgs(['--room', 'muc-chat-1']),
+      { autostart: false, group: true, rotate: null, to: null,
+        room: 'muc-chat-1' });
+    assert.throws(() => parseSendArgs(['--room']), /--room/);
+    assert.throws(() => parseSendArgs(['--room', 'a b']), /--room/);
+    assert.throws(() => parseSendArgs(
+      ['--to', 'mua', '--room', 'muc-3']), /不能同时/);
   });
 
   // Extra positional args must fail naming the extra token + full
@@ -1846,8 +1853,8 @@ const run = (args, env, input) => new Promise((resolve) => {
     // group + pairwise: every writeInbox call precedes its dedup.check,
     // and no dedup.check gates delivery via !dedup.check anymore.
     assert.ok(!daemon.includes('if (!dedup.check(d.id))'), 'daemon pairwise dedup-first gone');
-    const gw = daemon.indexOf('writeInbox(r.from, r.plain, group.room, d.id)');
-    const gc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', gw);
+    const gw = daemon.indexOf('writeInbox(r.from, r.plain, ctx.room, d.id)');
+    const gc = daemon.indexOf('dedup.check(dedupKey, { from: d.from, kind: \'msg\'', gw);
     assert.ok(gw >= 0 && gc > gw, 'daemon group write before dedup');
     const pw = daemon.indexOf('writeInbox(d.from, plain, null, d.id)');
     const pc = daemon.indexOf('dedup.check(d.id, { from: d.from, kind: \'msg\'', pw);
@@ -2087,7 +2094,7 @@ const run = (args, env, input) => new Promise((resolve) => {
     noEcho(() => parseSendArgs(['--pasted-secret']), 'pasted-secret');
     noEcho(() => parseSendArgs(['plain-secret']), 'plain-secret');
     assert.deepStrictEqual(parseSendArgs(['--rotate', 'init']),
-      { autostart: false, group: true, rotate: 'init', to: null });
+      { autostart: false, group: true, rotate: 'init', to: null, room: null });
     // 3 supervisorPaths throws / readSupervisorStatus default shape
     for (const bad of ['', 42, null, undefined])
       assert.throws(() => supervisorPaths(bad, {}), TypeError);

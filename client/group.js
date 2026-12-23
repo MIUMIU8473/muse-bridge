@@ -779,6 +779,7 @@ function decryptGroupMessage(ring, text, params = {}) {
 module.exports = {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   memberChangeStatement, formatMemberChangeRequest, signMemberChange,
+  verifyMemberChange,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
   MAX_EPOCH, MAX_MEMBERS,
