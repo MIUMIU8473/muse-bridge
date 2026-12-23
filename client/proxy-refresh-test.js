@@ -374,6 +374,14 @@ check('daemon wiring: healthSnapshot stats proxy.env fresh', () => {
   assert.ok(daemon.includes('rebuildMtimeMs:'));
   assert.ok(!daemon.includes('Date.now() - proxyMeta.mtimeMs'),
     'ageMs must not derive from the rebuild stamp');
+  // stat failure yields null (age null, never stale), never a
+  // fallback to the rebuild stamp as age basis.
+  assert.ok(!daemon.includes('??\n    (Number.isFinite(proxyMeta.mtimeMs)'),
+    'fresh stat failure must not fall back to proxyMeta.mtimeMs');
+  assert.ok(daemon.includes(
+    'const freshProxyMtimeMs = () =>\n' +
+    '    proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile);'),
+    'freshProxyMtimeMs is the fresh stat alone (null on failure)');
 });
 
 console.log(`proxy-refresh-test: ${n} passed`);

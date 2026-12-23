@@ -1501,10 +1501,12 @@ function serve() {
   // proxyMeta.mtimeMs only moves on a rebuild, so reading age from
   // it after an external refresh overstates staleness and disagrees
   // with health.proxyEnvAgeMs (observed 146s vs ~76min). The rebuild
-  // stamp stays available as rebuildMtimeMs, never as age basis.
+  // stamp stays available as rebuildMtimeMs, never as age basis —
+  // not even when the fresh stat fails: that yields null (age null,
+  // never stale, same as a missing file) rather than reviving the
+  // rebuild stamp as the age basis for one snapshot.
   const freshProxyMtimeMs = () =>
-    proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile) ??
-    (Number.isFinite(proxyMeta.mtimeMs) ? proxyMeta.mtimeMs : null);
+    proxyRefresh.statProxyEnvMtimeMs(proxyEnvFile);
   const healthSnapshot = () => {
     const snap = health.snapshot();
     // A refresh during an outage must clear proxy-stale at once
