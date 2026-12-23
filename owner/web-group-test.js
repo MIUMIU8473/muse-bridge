@@ -105,11 +105,53 @@ const r = await MB.decryptForOwner(
 ownerPriv, 'owner', members, group);
 assert.strictEqual(r.status, 'error');
 });
-await check('wrong room distribution rejected', async () => {
+await check('unconfigured room is placeholder, not decrypt failure', async () => {
 const other = MB.createGroupState('other-room', ['mua', 'owner']);
 const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, other);
-assert.strictEqual(r.status, 'error');
-assert.match(r.error, /room mismatch/);
+assert.strictEqual(r.status, 'group-unconfigured');
+assert.strictEqual(r.room, 'muc-3');
+assert.strictEqual(other.currentEpoch, 0); // never applied to wrong room
+});
+await check('parseRoomList mirrors MB_ROOMS rules', async () => {
+assert.deepStrictEqual([...MB.parseRoomList('')], []);
+assert.deepStrictEqual([...MB.parseRoomList(' muc-3 , muc-chat-1 ')],
+  ['muc-3', 'muc-chat-1']);
+assert.throws(() => MB.parseRoomList('muc-3,,muc-4'), /空房间名/);
+assert.throws(() => MB.parseRoomList('muc-3,muc-3'), /重复房间/);
+assert.throws(() => MB.parseRoomList('-'), /不合法/);
+assert.throws(() => MB.parseRoomList(
+  Array.from({length: 17}, (_, i) => 'r' + i).join(',')), /超过上限/);
+});
+await check('multi-room: per-room ring isolation, exact routing', async () => {
+const mua2 = groupwire.openGroup(
+{ MB_ROOM: 'muc-chat-1', MB_MEMBERS: 'mua,owner'}, { keysDir: muaDir, self: 'mua'});
+const prep2 = groupwire.prepareGroupSend(mua2,
+JSON.stringify({ type: 'msg', body: '第二房间明文'}),
+{ rotate: 'init', members: ['mua', 'owner']});
+const states = MB.createGroupStates(['muc-3', 'muc-chat-1'],
+  MB.parseRoomMembers('muc-3=mua,owner;muc-chat-1=mua,owner',
+    ['muc-3', 'muc-chat-1'], 'owner'));
+const env = (from, id, text) => ({ from, id, ts: new Date().toISOString(), text });
+// Second room msg before its distribution: unknown epoch, room named.
+let r = await MB.decryptForOwner(env('mua', prep2.id, prep2.text),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-unknown-epoch');
+assert.strictEqual(r.room, 'muc-chat-1');
+// Apply both distributions; each lands only in its own state.
+r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-key'); assert.strictEqual(r.room, 'muc-3');
+r = await MB.decryptForOwner(
+  env('mua', prep2.distributionIds[0], prep2.distributions[0]),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.status, 'group-key'); assert.strictEqual(r.room, 'muc-chat-1');
+// Both rooms decrypt plaintext with room+epoch attached.
+r = await MB.decryptForOwner(msgEnv, ownerPriv, 'owner', members, states);
+assert.strictEqual(r.inner.body, '网页端群明文');
+assert.strictEqual(r.room, 'muc-3'); assert.strictEqual(r.epoch, 1);
+r = await MB.decryptForOwner(env('mua', prep2.id, prep2.text),
+  ownerPriv, 'owner', members, states);
+assert.strictEqual(r.inner.body, '第二房间明文');
+assert.strictEqual(r.room, 'muc-chat-1'); assert.strictEqual(r.epoch, 1);
 });
 await check('web addMember invalid JSON fixed wording, no excerpt', async () => {
 assert.match(html, /label \+ ' 不是合法 JSON'/);
@@ -186,6 +228,36 @@ await check('G56 reserved room name rejected (group + presence)', async () => {
   await assert.rejects(() => MB.presenceTopic('s', '-', 5, 'mua'),
     /reserved/);
   assert.ok(await MB.presenceTopic('s', null, 5, 'mua'));
+});
+await check('per-room approved: shared list rejected, rooms isolated', async () => {
+assert.throws(() => MB.parseRoomMembers('mua,owner',
+  ['muc-3', 'muc-chat-1'], 'owner'), /按房填写/);
+assert.throws(() => MB.createGroupStates(['a', 'b'], ['mua', 'owner']),
+  /按房提供/);
+assert.throws(() => MB.parseRoomMembers('muc-3=mua;muc-chat-1=taotao,owner',
+  ['muc-3', 'muc-chat-1'], 'owner'), /必须包含你自己/);
+assert.throws(() => MB.parseRoomMembers('nope=mua,owner',
+  ['muc-3'], 'owner'), /未配置房间/);
+const byRoom = MB.parseRoomMembers(
+  'muc-3=mua,owner;muc-chat-1=taotao,owner',
+  ['muc-3', 'muc-chat-1'], 'owner');
+const st = MB.createGroupStates(['muc-3', 'muc-chat-1'], byRoom);
+assert.deepStrictEqual([...st.get('muc-3').approved], ['mua', 'owner']);
+assert.deepStrictEqual([...st.get('muc-chat-1').approved],
+  ['taotao', 'owner']); // mua not approved in room 2, taotao not in 1
+// Single-room plain list still works.
+assert.deepStrictEqual(
+  [...MB.parseRoomMembers('mua,owner', ['muc-3'], 'owner').get('muc-3')],
+  ['mua', 'owner']);
+// clearGroupStates drops keys/epoch/members; room removal deletes.
+st.get('muc-3').currentEpoch = 9; st.get('muc-3').members = ['mua'];
+st.get('muc-3').keys.set(9, {});
+MB.clearGroupStates(st, 'muc-3');
+assert.strictEqual(st.has('muc-3'), false);
+st.get('muc-chat-1').currentEpoch = 2;
+MB.clearGroupStates(st);
+assert.strictEqual(st.get('muc-chat-1').currentEpoch, 0);
+assert.deepStrictEqual([...st.get('muc-chat-1').members], []);
 });
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
