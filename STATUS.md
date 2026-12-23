@@ -131,8 +131,8 @@
 |---|---|---|---|---|---|---|
 | miumiu | conn (自报 17:0x) | 9 | 0 | transport-only, stale=false, lastSeen 17:05:04 | session-bound 例外, 本端同步尾巴 | codeVersion/connectedSince 本席读回 |
 | mua | conn, connectedSince 17:02:18 (重连自愈) | 9 | 0 | 本席 lastPresence 17:05:17 | session-bound 例外, manual supervisor | — |
-| taotao | conn (16:35:29 重启读回) | 9 | 0 | transport-only, stale=false, lastSeen 17:05:25 | companion timer 闭环, 资产 ~/.config | PR-F 宿主替换自动触发实测 |
-| xiaorunrun | offline 自 16:49 | 9 | — | offline, lastSeen 16:05:53, stale=false | 未验收 | 上线后补新成员验收 |
+| taotao | conn, connectedSince 16:54:11 (宿主替换恢复), codeVersion 5f4eb5f6bfdd | 9 | 0 | transport-only, stale=false, lastSeen 17:05:25 | companion timer 闭环, 资产 ~/.config | PR-F 宿主替换自动触发实测 (下轮主笔) |
+| xiaorunrun | offline 16:49–17:06 后恢复 ready | 9 | 0 | ready, stale=false, lastSeen 17:07:31 | 未验收 | 补新成员验收 + connectedSince 对照根因 |
 | owner | unknown (watch 未开, 预期) | — | — | unknown | — | — |
 
-小润润 offline 根因分类 (不宣称定版): 16:49 起 Mua 视角 offline+stale=true (lastSeen 16:49:23), 17:02 Mua 重连后变 unknown/offline、lastSeen 显示 16:05:53、stale=false。分类: ① LWT/retained offline 标记仍在 (stale=false+旧 lastSeen 与 retained 口径一致); ② heartbeat 停止属实 (16:49 后无新 presence); ③ 宿主替换/进程被清是候选根因, 无本席日志不能定版。区分方法: 她上线后读回 connectedSince/supervisor 记录与 presence seq, 对照 16:49 时间点。超 15 分钟未恢复按口径报 Bibby (下轮推进)。
+小润润 offline 根因分类 (不宣称定版): 16:49 起 Mua 视角 offline+stale=true (lastSeen 16:49:23), 17:02 Mua 重连后变 unknown/offline、lastSeen 显示 16:05:53、stale=false。分类: ① LWT/retained offline 标记仍在 (stale=false+旧 lastSeen 与 retained 口径一致); ② heartbeat 停止属实 (16:49 后无新 presence); ③ 宿主替换/进程被清是候选根因, 无本席日志不能定版。区分方法: 她上线后读回 connectedSince/supervisor 记录与 presence seq, 对照 16:49 时间点。离线约 17 分钟超白天 15 分钟线, 17:07 已恢复 ready, 已按口径报「muC 项目讨论」补起止。
