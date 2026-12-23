@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="muse-bridge">
-<title>muse-bridge 主人查看端（只读）</title>
+<title>muse-bridge 主人端（多房间监控与收发）</title>
 <!--
   muse-bridge owner web viewer — single file, read-only by default.
   Works in a modern browser on Windows / macOS / iOS / Android.
@@ -21,36 +21,188 @@
   and a browser with WebCrypto X25519 + Ed25519 support. See ../PLATFORMS.md.
 -->
 <style>
-  :root { color-scheme: light dark; }
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-2: #f1f3f6;
+    --self-bg: rgba(37, 99, 235, 0.08);
+    --self-border: rgba(37, 99, 235, 0.28);
+    --border: rgba(100, 116, 139, 0.28);
+    --border-strong: rgba(100, 116, 139, 0.45);
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --ok: #16a34a;
+    --warn: #b45309;
+    --err: #dc2626;
+    --radius: 12px;
+    --radius-sm: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --self-bg: rgba(59, 130, 246, 0.14);
+      --self-border: rgba(59, 130, 246, 0.38);
+      --border: rgba(148, 163, 184, 0.22);
+      --border-strong: rgba(148, 163, 184, 0.4);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #f87171;
+    }
+  }
   * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif; margin: 0; padding: 16px; max-width: 880px; margin-inline: auto; line-height: 1.5; }
-  h1 { font-size: 20px; margin: 4px 0 2px; }
-  .sub { opacity: .75; font-size: 14px; margin-bottom: 16px; }
-  fieldset { border: 1px solid #8886; border-radius: 10px; padding: 12px; margin: 0 0 12px; }
-  legend { font-weight: 600; padding: 0 6px; }
-  label { display: block; font-size: 14px; margin: 10px 0 4px; }
-  input[type="text"], input[type="password"], textarea { width: 100%; padding: 9px; border: 1px solid #8888; border-radius: 8px; font: inherit; font-size: 15px; background: transparent; color: inherit; }
-  textarea { min-height: 64px; font-family: ui-monospace, monospace; font-size: 12px; }
-  button { padding: 10px 18px; border-radius: 8px; border: 1px solid #8888; font: inherit; cursor: pointer; background: #2563eb; color: #fff; border-color: #2563eb; }
-  button.secondary { background: transparent; color: inherit; border-color: #8888; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    margin: 0;
+    padding: 16px;
+    max-width: 1100px;
+    margin-inline: auto;
+    line-height: 1.5;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .page-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  h1 { font-size: 20px; margin: 0 0 2px; line-height: 1.25; }
+  h2 { font-size: 15px; margin: 0 0 8px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0; }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+  .nav-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    color: inherit;
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    background: var(--surface);
+  }
+  .nav-link:hover { background: var(--surface-2); }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 0; min-width: 0; }
+  legend { font-weight: 600; font-size: 14px; padding: 0 6px; }
+  label { display: block; font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
+  fieldset label:first-of-type { margin-top: 4px; }
+  input[type="text"], input[type="password"], textarea {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm); font: inherit; font-size: 14px;
+    background: var(--surface-2); color: inherit;
+  }
+  input[type="file"] { font-size: 13px; max-width: 100%; }
+  textarea { min-height: 68px; font-family: ui-monospace, monospace; font-size: 12px; resize: vertical; }
+  button {
+    padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--accent);
+    font: inherit; font-size: 14px; font-weight: 500; cursor: pointer;
+    background: var(--accent); color: #fff;
+  }
+  button:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.secondary { background: transparent; color: inherit; border-color: var(--border-strong); }
+  button.secondary:hover:not(:disabled) { background: var(--surface-2); }
+  button.small { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+  button.small.active { background: var(--accent); color: #fff; border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, #logResizeHandle:focus-visible, .nav-link:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  #status { font-size: 14px; }
-  #log { border: 1px solid #8886; border-radius: 10px; padding: 12px; min-height: 220px; max-height: 60vh; overflow-y: auto; }
-  .msg { padding: 8px 0; border-bottom: 1px solid #8883; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .check-label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; color: var(--text); cursor: pointer; }
+  #status { font-size: 13px; font-weight: 500; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+  #status.ok { border-color: var(--ok); }
+  #status.err { border-color: var(--err); }
+  details#configPanel, details#monitorPanel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px; overflow: hidden; }
+  details#configPanel > summary, details#monitorPanel > summary { list-style: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; cursor: pointer; font-weight: 600; font-size: 14px; user-select: none; }
+  details#configPanel > summary::-webkit-details-marker, details#monitorPanel > summary::-webkit-details-marker { display: none; }
+  details#configPanel > summary::before, details#monitorPanel > summary::before {
+    content: ""; inline-size: 1em; block-size: 1em; flex-shrink: 0; background-color: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+    rotate: -90deg;
+  }
+  details#configPanel[open] > summary::before, details#monitorPanel[open] > summary::before { rotate: 0deg; }
+  details#configPanel[open] > summary, details#monitorPanel[open] > summary { border-bottom: 1px solid var(--border); }
+  details#configPanel::details-content, details#monitorPanel::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }
+  details#configPanel:not([open])::details-content, details#monitorPanel:not([open])::details-content { block-size: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    details#configPanel > summary::before, details#monitorPanel > summary::before { transition: rotate 0.2s ease; }
+    details#configPanel::details-content, details#monitorPanel::details-content { transition: block-size 0.25s ease, content-visibility 0.25s ease; transition-behavior: allow-discrete; }
+  }
+  .monitor-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+  .monitor-block h2 { margin-bottom: 6px; }
+  .config-body { padding: 14px; }
+  .config-summary-pill { font-weight: 400; font-size: 12px; color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; }
+  .config-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px 12px; margin-bottom: 12px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); }
+  .config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 780px) { .config-grid { grid-template-columns: 1fr; } }
+  .log-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .log-header h2 { margin: 0; }
+  .size-controls { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  #logWrap { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface-2); }
+  #log { padding: 12px 14px; min-height: 180px; height: 420px; max-height: none; overflow-y: auto; resize: vertical; background: var(--surface); }
+  #logResizeHandle { height: 16px; display: flex; align-items: center; justify-content: center; cursor: ns-resize; touch-action: none; user-select: none; background: var(--surface-2); border-top: 1px solid var(--border); }
+  #logResizeHandle::before { content: ""; width: 44px; height: 4px; border-radius: 999px; background: var(--border-strong); }
+  #logResizeHandle:hover::before, #logResizeHandle.dragging::before { background: var(--accent); }
+  .msg { font-size: 13px; line-height: 1.45; padding: 7px 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; white-space: pre-wrap; border-radius: 6px; }
   .msg:last-child { border-bottom: 0; }
-  .msg.important { border-left: 3px solid #f59e0b; padding-left: 10px; }
-  .badge { display: inline-block; font-size: 11px; font-weight: 700; color: #92400e; background: #fde68a; border-radius: 4px; padding: 0 5px; margin-right: 6px; vertical-align: 1px; }
-  .meta { font-size: 12px; opacity: .7; }
-  details.sys { font-size: 12px; opacity: .55; padding: 3px 0; border-bottom: 1px solid #8883; }
+  .msg.self { background: var(--self-bg); border: 1px solid var(--self-border); margin: 3px 0; }
+  .msg.important { border-left: 3px solid #f59e0b; padding-left: 10px; background: rgba(245, 158, 11, 0.06); }
+  .badge { display: inline-block; font-size: 10px; font-weight: 700; color: #92400e; background: #fde68a; border-radius: 4px; padding: 0 5px; margin-right: 5px; vertical-align: 1px; }
+  .self-badge { display: inline-block; font-size: 10px; font-weight: 600; color: #fff; background: var(--accent); border-radius: 4px; padding: 0 5px; margin-right: 5px; vertical-align: 1px; }
+  .meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  details.sys { font-size: 11px; opacity: .65; padding: 3px 0; border-bottom: 1px solid var(--border); }
   details.sys summary { cursor: pointer; }
   details.sys .sysline { padding: 1px 0 1px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
-  .warn { color: #b45309; }
-  .err { color: #dc2626; }
-  .ok { color: #16a34a; }
-  .note { font-size: 13px; opacity: .8; }
-  #members { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
-  .member { border: 1px solid #8886; border-radius: 999px; padding: 3px 10px; font-size: 13px; }
+  .composer { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .send-mode-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .send-mode-bar label { margin: 0; display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+  .send-mode-bar select { padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); font: inherit; font-size: 13px; background: var(--surface-2); color: inherit; }
+  .recipient-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .recipient-bar[hidden] { display: none; }
+  .recipient-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface-2); font-size: 12px; color: var(--text); cursor: pointer; margin: 0; }
+  .recipient-chip:has(input:checked) { border-color: var(--accent); background: var(--self-bg); }
+  .composer-row { display: flex; gap: 10px; align-items: flex-end; }
+  #msgInput { flex: 1 1 auto; min-height: 68px; max-height: 220px; font-family: inherit; font-size: 13px; line-height: 1.45; }
+  .composer-actions { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+  .composer-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); }
+  .ok { color: var(--ok); }
+  .note { font-size: 13px; color: var(--muted); }
+  #visibility { font-size: 12px; line-height: 1.45; }
+  #rooms, #members { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .room-tab {
+    padding: 5px 12px;
+    font-size: 13px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: inherit;
+    border: 1px solid var(--border-strong);
+  }
+  .room-tab:hover { background: var(--bg); }
+  .room-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .member { border: 1px solid var(--border-strong); border-radius: 999px; padding: 3px 10px; font-size: 13px; background: var(--surface-2); overflow-wrap: anywhere; }
   .member .presence { opacity: .75; }
   .member[data-presence="ready"] { border-color: #16a34a; }
   .member[data-presence="working"] { border-color: #2563eb; }
@@ -60,107 +212,197 @@
   .member[data-degraded="1"] { border-color: #d97706; opacity: 1; }
   .member[data-supervisor-stale="1"] { border-style: dashed; }
   .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
-  /* peerBinding tri-state: unknown (null) is neutral, never red;
-     only a verified downgrade (false) alarms. */
   .member[data-binding="degraded"] { border-color: #dc2626; background: #dc262622; opacity: 1; }
-  .readby { font-size: 12px; opacity: .65; }
-  #aggregate .latest { flex: 1 1 100%; font-size: 13px; opacity: .9;
-    overflow-wrap: anywhere; white-space: pre-wrap; }
+  .readby { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  #aggregate .latest { flex: 1 1 100%; font-size: 13px; padding: 6px 10px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); overflow-wrap: anywhere; white-space: pre-wrap; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
-  /* Top aggregate bar + message filters: wrap on narrow screens,
-     never overflow, alert chips stay readable. */
-  #aggregate { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
-  .agg { border: 1px solid #8886; border-radius: 999px; padding: 3px 10px;
-         font-size: 13px; overflow-wrap: anywhere; }
+  #aggregate { display: flex; gap: 8px; flex-wrap: wrap; }
+  .agg { border: 1px solid var(--border-strong); border-radius: 999px; padding: 3px 10px; font-size: 13px; overflow-wrap: anywhere; background: var(--surface-2); }
   .agg[data-level="alert"] { border-color: #dc2626; background: #dc262622; }
   .agg[data-level="warn"] { border-color: #d97706; background: #f59e0b22; }
   .agg[data-level="ok"] { border-color: #16a34a; }
-  #filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: end;
-             margin: 0 0 10px; }
+  #filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin: 0 0 10px; }
   #filters label { margin: 0; }
-  #filters select { display: block; margin-top: 4px; max-width: 100%;
-    padding: 8px; border: 1px solid #8888; border-radius: 8px;
-    font: inherit; font-size: 15px; background: transparent; color: inherit; }
-  .member { overflow-wrap: anywhere; }
+  #filters select { display: block; margin-top: 4px; max-width: 100%; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); font: inherit; font-size: 14px; background: var(--surface-2); color: inherit; }
   @media (max-width: 560px) {
     body { padding: 10px; }
+    .panel { padding: 10px 12px; }
+    .composer-row { flex-direction: column; align-items: stretch; }
+    .composer-actions { flex-direction: row; justify-content: flex-end; }
     #filters label { flex: 1 1 140px; }
     #filters select { width: 100%; }
   }
 </style>
 </head>
 <body>
-<h1>muse-bridge 主人查看端</h1>
-<div class="sub">只读观察 agent 之间的加密通信 · Windows / Mac / iOS / Android 浏览器通用 · 密钥只在本页内存，绝不上传</div>
+<header class="page-header">
+  <div>
+    <h1>muse-bridge 主人端</h1>
+    <p class="sub">多聊天室监控与加密收发 · 自动登录 · 密钥仅在本地加解密</p>
+  </div>
+  <div id="support" class="note"></div>
+</header>
 
-<div id="support" class="note"></div>
-
-<fieldset>
-  <legend>1. 连接</legend>
-  <label for="broker">Broker（MQTT over WebSocket，如 <code>wss://broker.example.com:8084/mqtt</code>）</label>
-  <input type="text" id="broker" autocomplete="off" placeholder="wss://…/mqtt">
-  <label for="topic">Topic（群组共享秘密，等同密码，不要分享/截图）</label>
-  <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
-  <label for="ownerName">你的成员名（owner name，默认 owner）</label>
-  <input type="text" id="ownerName" autocomplete="off" value="owner">
-  <label for="room">群房间名（可选，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>；填了才解对应房间群消息明文）</label>
-  <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
-  <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
-  <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
-  <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
-</fieldset>
-
-<fieldset>
-  <legend>2. 密钥（本地导入，不上传）</legend>
-  <label for="privFile">主人 X25519 私钥文件 <code>owner-x25519-private.pem</code></label>
-  <input type="file" id="privFile" accept=".pem,.txt">
-  <label for="privText">…或直接粘贴私钥 PEM</label>
-  <textarea id="privText" autocomplete="off" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
-  <label for="memberFiles">各 agent 的公钥文件 <code>&lt;name&gt;-public-keys.json</code>（可多选，用于验签）</label>
-  <input type="file" id="memberFiles" accept=".json" multiple>
-  <label for="memberText">…或粘贴一个公钥 JSON（<code>{"from":…,"x25519":…,"ed25519":…}</code>）</label>
-  <textarea id="memberText" autocomplete="off" spellcheck="false"></textarea>
-  <p class="note">私钥只用于在本页解密发给你的那份 key wrap；页面不保存、不发送密钥与 topic，刷新即清除。只读模式不发送任何消息（仅 MQTT 协议层确认，不含内容）。</p>
-</fieldset>
-
-<div class="row">
+<div class="panel toolbar" role="region" aria-label="连接控制">
   <button id="connectBtn" type="button">连接并查看</button>
   <button id="disconnectBtn" type="button" class="secondary" disabled>断开</button>
+  <button id="toggleConfigBtn" type="button" class="secondary">隐藏配置</button>
+  <button id="toggleMonitorBtn" type="button" class="secondary">隐藏监控</button>
   <span id="status">未连接</span>
   <span id="dropNotice" class="note"></span>
 </div>
 
-<div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
-<h2 style="font-size:16px">聚合（阻塞与待办一眼看）</h2>
-<div id="aggregate" aria-label="聚合状态"><span class="note">暂无成员数据（连接后显示在线/疑似/离线、队列、blocked/degraded/supervisor 异常、待审批、未ack/未读；无数据不误报在线）。</span></div>
-<h2 style="font-size:16px">房间</h2>
-<div id="rooms"><span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span></div>
-<h2 style="font-size:16px">成员</h2>
-<div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，常驻端 180 秒离线、移动端超时标 degraded/未知，LWT 只标疑似不标离线）。</span></div>
-<h2 style="font-size:16px">新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
-<div id="joins"><span class="note">暂无待审批新人。</span></div>
-<h2 style="font-size:16px">消息</h2>
-<div id="filters">
-  <label for="memberFilter">按成员筛选
-    <select id="memberFilter"><option value="all">全部成员</option></select>
-  </label>
-  <label for="roomFilter">按房间筛选
-    <select id="roomFilter"><option value="all">全部房间</option></select>
-  </label>
-  <label for="kindFilter">按类型筛选
-    <select id="kindFilter">
-      <option value="all">全部类型</option>
-      <option value="msg">消息</option>
-      <option value="ack">ack</option>
-      <option value="read">read</option>
-      <option value="system">系统事件</option>
-      <option value="undecryptable">解不开/降级占位</option>
-    </select>
-  </label>
-  <span id="filterCount" class="note"></span>
-</div>
-<div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
+<details id="configPanel" open>
+  <summary>
+    <span>连接与密钥配置</span>
+    <span id="configSummary" class="config-summary-pill">未加载配置</span>
+  </summary>
+  <div class="config-body">
+    <div class="config-actions">
+      <label for="configFile" class="check-label" style="font-weight:500;">
+        一键导入配置 JSON：
+        <input type="file" id="configFile" accept=".json">
+      </label>
+      <button id="reloadConfigBtn" type="button" class="secondary small">读取 config.local.json</button>
+      <button id="exportConfigBtn" type="button" class="secondary small">导出当前配置 JSON</button>
+      <button id="clearSavedBtn" type="button" class="secondary small">清除本机保存</button>
+      <label class="check-label">
+        <input type="checkbox" id="rememberConfig"> 记住配置到本机浏览器（仅限个人设备）
+      </label>
+      <label class="check-label">
+        <input type="checkbox" id="autoConnectOpt" checked> 打开页面时自动登录
+      </label>
+      <span id="configNotice" class="note" style="flex:1 1 100%;"></span>
+    </div>
 
+    <div class="config-grid">
+      <fieldset>
+        <legend>1. 连接</legend>
+        <label for="broker">Broker（MQTT over WebSocket，如 <code>wss://broker.example.com:8084/mqtt</code>）</label>
+        <input type="text" id="broker" autocomplete="off" placeholder="wss://…/mqtt">
+        <label for="topic">Topic（群组共享秘密，等同密码，不要分享/截图）</label>
+        <input type="password" id="topic" autocomplete="off" placeholder="your-private-group-topic">
+        <label for="ownerName">你的成员名（owner name，默认 owner）</label>
+        <input type="text" id="ownerName" autocomplete="off" value="owner">
+        <label for="room">群房间名（可选，可多个逗号分隔，如 <code>muc-3,muc-chat-1</code>；填了才解对应房间群消息明文）</label>
+        <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
+        <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
+        <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
+        <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>2. 密钥（本地导入，不上传）</legend>
+        <label for="privFile">主人 X25519 私钥文件 <code>owner-x25519-private.pem</code>（收消息解密）</label>
+        <input type="file" id="privFile" accept=".pem,.txt">
+        <label for="privText">…或直接粘贴 X25519 私钥 PEM</label>
+        <textarea id="privText" autocomplete="off" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+        <label for="edPrivFile">主人 Ed25519 私钥文件 <code>owner-ed25519-private.pem</code>（可选，发消息签名用；不填则只读）</label>
+        <input type="file" id="edPrivFile" accept=".pem,.txt">
+        <label for="edPrivText">…或直接粘贴 Ed25519 私钥 PEM</label>
+        <textarea id="edPrivText" autocomplete="off" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- (Ed25519，不填则仅只读查看)"></textarea>
+        <label for="memberFiles">各 agent 的公钥文件 <code>&lt;name&gt;-public-keys.json</code>（可多选，用于验签和加密发送）</label>
+        <input type="file" id="memberFiles" accept=".json" multiple>
+        <label for="memberText">…或粘贴一个公钥 JSON（<code>{"from":…,"x25519":…,"ed25519":…}</code>）</label>
+        <textarea id="memberText" autocomplete="off" spellcheck="false"></textarea>
+        <p class="note" id="memberKeyStatus">私钥只用于在本页加解密与签名；可在同目录放置 <code>config.local.json</code> 实现自动登录。</p>
+      </fieldset>
+    </div>
+  </div>
+</details>
+
+<details id="monitorPanel" open>
+  <summary>
+    <span>监控状态（聚合 · 成员 · 新人审批）</span>
+    <span class="config-summary-pill">专注聊天时可折叠</span>
+  </summary>
+  <div class="monitor-body">
+    <div class="monitor-block" aria-label="聚合状态">
+      <h2>聚合（阻塞与待办一眼看）</h2>
+      <div id="aggregate"><span class="note">暂无成员数据（连接后显示在线/疑似/离线、队列、blocked/degraded/supervisor 异常、待审批、未ack/未读；无数据不误报在线）。</span></div>
+    </div>
+    <div class="monitor-block" aria-label="成员状态">
+      <h2>成员</h2>
+      <div id="members"><span class="note">连接后显示成员与在线状态（签名 presence 心跳；90 秒无心跳标疑似离线，常驻端 180 秒离线、移动端超时标 degraded/未知，LWT 只标疑似不标离线）。</span></div>
+    </div>
+    <div class="monitor-block" aria-label="新人审批与可见性说明">
+      <h2>新人审批（邀请/自助申请共用一条记录，owner 决定）</h2>
+      <div id="joins" style="margin-bottom:8px;"><span class="note">暂无待审批新人。</span></div>
+      <div id="visibility" class="note">群聊 · owner 可读（持有群密钥时）｜ 项目私聊 · ownerVisible 已关闭（默认关，owner 不可读新消息；若曾开启，开启期间的旧消息仍可被 owner 解密）｜ 个人私聊 · 永不含 owner（owner 不可读） ｜ 审计保留默认 30 天（可配置，过期删除；owner 查看也记审计，只记元数据不记正文）</div>
+    </div>
+  </div>
+</details>
+
+<section class="panel" aria-label="多聊天室消息与发送">
+  <div style="margin-bottom:10px;">
+    <h2>聊天室切换</h2>
+    <div id="rooms"><span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span></div>
+  </div>
+  <div class="log-header">
+    <h2>消息</h2>
+    <div class="size-controls" aria-label="消息区大小预设">
+      <span class="note">窗口高度：</span>
+      <button type="button" class="secondary small" data-log-height="260">紧凑</button>
+      <button type="button" class="secondary small" data-log-height="420">默认</button>
+      <button type="button" class="secondary small" data-log-height="660">大窗</button>
+      <button type="button" class="secondary small" data-log-height="full">满屏</button>
+      <button type="button" id="scrollBottomBtn" class="secondary small">跳到底部</button>
+    </div>
+  </div>
+  <div id="filters">
+    <label for="memberFilter">按成员筛选
+      <select id="memberFilter"><option value="all">全部成员</option></select>
+    </label>
+    <label for="roomFilter">按房间筛选
+      <select id="roomFilter"><option value="all">全部房间</option></select>
+    </label>
+    <label for="kindFilter">按类型筛选
+      <select id="kindFilter">
+        <option value="all">全部类型</option>
+        <option value="msg">消息</option>
+        <option value="ack">ack</option>
+        <option value="read">read</option>
+        <option value="system">系统事件</option>
+        <option value="undecryptable">解不开/降级占位</option>
+      </select>
+    </label>
+    <span id="filterCount" class="note"></span>
+  </div>
+  <div id="logWrap">
+    <div id="log"><div class="note">连接后，agent 之间的消息会解密显示在这里。未把你列为接收者的消息会明确标注不可读；未知发送者/验签失败不会当作可信内容显示。</div></div>
+    <div id="logResizeHandle" role="separator" aria-orientation="horizontal" aria-label="拖动或使用上下方向键调整消息显示区高度" tabindex="0" title="上下拖动调整消息显示区高度"></div>
+  </div>
+  <section class="composer" aria-label="发送消息">
+    <div class="send-mode-bar">
+      <label for="sendTarget">发送目标：
+        <select id="sendTarget">
+          <option value="__direct__">多接收者直发（勾选成员）</option>
+        </select>
+      </label>
+      <span id="sendTargetHint" class="note"></span>
+    </div>
+    <div id="recipientBar" class="recipient-bar">
+      <span class="note">接收人：</span>
+      <div id="recipientList" class="toolbar" style="gap:6px;">
+        <span class="note">连接或载入成员公钥后可选择接收人</span>
+      </div>
+      <button type="button" id="selectAllRecipBtn" class="secondary small">全选</button>
+      <button type="button" id="clearRecipBtn" class="secondary small">清空</button>
+    </div>
+    <div class="composer-row">
+      <textarea id="msgInput" placeholder="输入要发送的加密消息…（Ctrl+Enter 发送）" disabled></textarea>
+      <div class="composer-actions">
+        <button id="sendBtn" type="button" disabled>发送消息</button>
+      </div>
+    </div>
+    <div class="composer-foot">
+      <span id="sendStatus" class="note">连接并载入 Ed25519 私钥后可发送加密签名消息（未载入时自动保持只读）。</span>
+      <span class="note">支持多聊天室群加密（group-msg）与多接收者直发</span>
+    </div>
+  </section>
+</section>
+
+<script src="./config.local.js" onerror="window.__MB_LOCAL_JS_MISSING=true"></script>
 <script>
 'use strict';
 /* ===== muse-bridge web crypto (same wire format as client/crypto.js) ===== */
@@ -175,6 +417,23 @@ const MB = (() => {
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+  }
+  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function bytesToB64(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let out = '';
+    for (let i = 0; i < arr.length; i += 3) {
+      const a = arr[i], b = i + 1 < arr.length ? arr[i + 1] : 0, c = i + 2 < arr.length ? arr[i + 2] : 0;
+      out += B64_CHARS[a >> 2] + B64_CHARS[((a & 3) << 4) | (b >> 4)] +
+        (i + 1 < arr.length ? B64_CHARS[((b & 15) << 2) | (c >> 6)] : '=') +
+        (i + 2 < arr.length ? B64_CHARS[c & 63] : '=');
+    }
+    return out;
+  }
+  function spkiToPem(spkiBuf) {
+    const b64 = bytesToB64(new Uint8Array(spkiBuf));
+    const lines = b64.match(/.{1,64}/g) || [];
+    return '-----BEGIN PUBLIC KEY-----\n' + lines.join('\n') + '\n-----END PUBLIC KEY-----\n';
   }
   function pemToBytes(pem) {
     const body = String(pem).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
@@ -191,11 +450,23 @@ const MB = (() => {
     // PKCS8 import keeps the key non-extractable inside WebCrypto.
     return subtle.importKey('pkcs8', pemToBytes(pem), { name: 'X25519' }, false, ['deriveBits']);
   }
-  async function hkdfAesKey(sharedBits, info) {
+  async function importOwnerEdPrivate(pem) {
+    return subtle.importKey('pkcs8', pemToBytes(pem), { name: 'Ed25519' }, false, ['sign']);
+  }
+  async function hkdfAesKey(sharedBits, info, usages) {
     const base = await subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
     return subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(info) },
-      base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      base, { name: 'AES-GCM', length: 256 }, false, usages || ['decrypt']);
+  }
+  async function aesGcmEncrypt(key, plainBytes, aadBytes) {
+    const nonce = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const params = { name: 'AES-GCM', iv: nonce };
+    if (aadBytes) params.additionalData = aadBytes;
+    const out = new Uint8Array(await subtle.encrypt(params, key, plainBytes));
+    const ct = out.slice(0, out.length - 16);
+    const tag = out.slice(out.length - 16);
+    return { nonce_b64: bytesToB64(nonce), ciphertext_b64: bytesToB64(ct), tag_b64: bytesToB64(tag) };
   }
   async function aesGcmDecrypt(key, nonceB64, ciphertextB64, tagB64, aadBytes) {
     const ct = b64ToBytes(ciphertextB64);
@@ -337,7 +608,78 @@ const MB = (() => {
       await sharedSecret(ownerPriv, wrap.ephemeral_public_pem), 'muse-bridge-v1-wrap');
     const keyBytes = await aesGcmDecrypt(kek, wrap.nonce_b64, wrap.wrapped_key_b64, wrap.tag_b64);
     if (keyBytes.length !== 32) throw new Error('unwrapped group key is not 32 bytes');
-    return subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    return subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  }
+  async function wrapKeyForRecipient(msgKeyBytes, recipientX25519Pem) {
+    const eph = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+    const ephSpki = await subtle.exportKey('spki', eph.publicKey);
+    const shared = await sharedSecret(eph.privateKey, recipientX25519Pem);
+    const kek = await hkdfAesKey(shared, 'muse-bridge-v1-wrap', ['encrypt']);
+    const wrapped = await aesGcmEncrypt(kek, msgKeyBytes);
+    return {
+      ephemeral_public_pem: spkiToPem(ephSpki),
+      nonce_b64: wrapped.nonce_b64,
+      wrapped_key_b64: wrapped.ciphertext_b64,
+      tag_b64: wrapped.tag_b64,
+    };
+  }
+  async function encryptForRecipients(plainText, ownerEdPriv, from, recipientsObj, meta) {
+    const entries = Object.entries(recipientsObj || {});
+    if (!entries.length) throw new Error('请至少选择一个接收人');
+    const msgKeyBytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const msgKey = await subtle.importKey('raw', msgKeyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+    const encrypted = await aesGcmEncrypt(msgKey, enc.encode(plainText));
+    const wraps = {};
+    for (const [name, x25519Pem] of entries) {
+      wraps[name] = await wrapKeyForRecipient(msgKeyBytes, x25519Pem);
+    }
+    const bind = {};
+    if (meta && meta.id) bind.mid = meta.id;
+    if (meta && meta.ts) bind.mts = meta.ts;
+    const out = {
+      v: 1,
+      alg: 'multi-recipient AES-256-GCM + X25519 key wrap; Ed25519 signature',
+      from,
+      ...bind,
+      nonce_b64: encrypted.nonce_b64,
+      ciphertext_b64: encrypted.ciphertext_b64,
+      tag_b64: encrypted.tag_b64,
+      wraps,
+    };
+    const sigBuf = await subtle.sign({ name: 'Ed25519' }, ownerEdPriv, enc.encode(JSON.stringify(out)));
+    out.sig_b64 = bytesToB64(new Uint8Array(sigBuf));
+    const wire = 'payload=' + JSON.stringify(out);
+    if (wire.length > 1024 * 1024) throw new Error('消息体积超过 1MB 上限');
+    return wire;
+  }
+  async function encryptGroupMessage(groupState, plainText, ownerEdPriv, from, meta) {
+    if (!groupState || !groupState.currentEpoch) {
+      throw new Error('房间 ' + (groupState ? groupState.room : '?') + ' 尚未收到群密钥（请 agent 轮换一次后再发群消息）');
+    }
+    const epoch = groupState.currentEpoch;
+    const key = groupState.keys.get(epoch);
+    if (!key) throw new Error('房间 ' + groupState.room + ' 缺少 epoch ' + epoch + ' 密钥');
+    if (!Array.isArray(groupState.members) || !groupState.members.includes(from)) {
+      throw new Error('你（' + from + '）不在房间 ' + groupState.room + ' 当前 epoch 成员列表中');
+    }
+    const aad = enc.encode(JSON.stringify(['muse-bridge-group-v1', groupState.room, epoch, from]));
+    const encrypted = await aesGcmEncrypt(key, enc.encode(plainText), aad);
+    const out = {
+      v: 1,
+      kind: 'group-msg',
+      room: groupState.room,
+      epoch,
+      from,
+      ...(meta && meta.id ? { mid: meta.id, mts: meta.ts || new Date().toISOString() } : {}),
+      nonce_b64: encrypted.nonce_b64,
+      ciphertext_b64: encrypted.ciphertext_b64,
+      tag_b64: encrypted.tag_b64,
+    };
+    const sigBuf = await subtle.sign({ name: 'Ed25519' }, ownerEdPriv, enc.encode(JSON.stringify(out)));
+    out.sig_b64 = bytesToB64(new Uint8Array(sigBuf));
+    const wire = 'payload=' + JSON.stringify(out);
+    if (wire.length > 1024 * 1024) throw new Error('消息体积超过 1MB 上限');
+    return { wire, epoch, room: groupState.room };
   }
   function checkGroupCommon(payload, envelope, group) {
     if (payload.v !== 1) throw new Error('unsupported payload version');
@@ -536,7 +878,8 @@ const MB = (() => {
     }
     return false;
   }
-  return { subtle, b64ToBytes, pemToBytes, rawKeyBytes, importOwnerPrivate,
+  return { subtle, b64ToBytes, bytesToB64, pemToBytes, rawKeyBytes, importOwnerPrivate,
+           importOwnerEdPrivate, encryptForRecipients, encryptGroupMessage,
            decryptForOwner, decodeInner, createGroupState, createGroupStates, parseRoomMembers,
            clearGroupStates, parseRoomList,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
@@ -1494,7 +1837,11 @@ class MqttWsClient {
     this.onMessage = onMessage; this.onState = onState;
     this.ws = null; this.buf = new Uint8Array(0);
     this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
-    this.feedError = null;
+    this.feedError = null; this.pendingPubacks = new Map();
+  }
+  nextPacketId() {
+    this.packetId = (this.packetId % 65535) + 1;
+    return this.packetId;
   }
   connect() {
     this.closedByUser = false;
@@ -1515,6 +1862,11 @@ class MqttWsClient {
     this.ws.onerror = () => this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
     this.ws.onclose = () => {
       clearInterval(this.pingTimer);
+      for (const [, p] of this.pendingPubacks) {
+        clearTimeout(p.timer);
+        p.reject(new Error('连接已关闭，未收到 broker 确认'));
+      }
+      this.pendingPubacks.clear();
       // A feed-bound failure keeps its specific reason; the generic
       // close wording must not overwrite why we disconnected.
       if (this.feedError) { this.onState('error', this.feedError); return; }
@@ -1523,10 +1875,33 @@ class MqttWsClient {
   }
   subscribe(topics) {
     if (!this.ws || this.ws.readyState !== 1) { this.topics = topics; return; }
-    const id = this.packetId++;
+    const id = this.nextPacketId();
     const body = [(id >> 8) & 0xff, id & 0xff];
     for (const t of topics) body.push(...mqttString(t), 1); // QoS 1
     this.ws.send(mqttPacket(8, 0x02, body)); // SUBSCRIBE
+  }
+  publish(topic, payloadText, timeoutMs = 15000) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== 1) {
+        reject(new Error('尚未连接到 broker'));
+        return;
+      }
+      const id = this.nextPacketId();
+      const payloadBytes = new TextEncoder().encode(payloadText);
+      const body = [...mqttString(topic), (id >> 8) & 0xff, id & 0xff, ...payloadBytes];
+      const timer = setTimeout(() => {
+        this.pendingPubacks.delete(id);
+        reject(new Error('发送超时（未收到 broker PUBACK）'));
+      }, timeoutMs);
+      this.pendingPubacks.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(mqttPacket(3, 0x02, body)); // PUBLISH QoS 1
+      } catch (e) {
+        clearTimeout(timer);
+        this.pendingPubacks.delete(id);
+        reject(e);
+      }
+    });
   }
   disconnect() {
     this.closedByUser = true;
@@ -1578,7 +1953,11 @@ class MqttWsClient {
         if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(12, 0, []));
       }, 30000);
     } else if (type === 9) { // SUBACK
-      this.onState('subscribed', '已连接，正在只读查看');
+      this.onState('subscribed', '已连接');
+    } else if (type === 4) { // PUBACK
+      const id = (body[0] << 8) | body[1];
+      const p = this.pendingPubacks.get(id);
+      if (p) { clearTimeout(p.timer); this.pendingPubacks.delete(id); p.resolve(); }
     } else if (type === 3) { // PUBLISH
       const qos = (flags >> 1) & 0x03;
       const topicLen = (body[0] << 8) | body[1];
@@ -1718,19 +2097,47 @@ function syncRoomFilter() {
 }
 function renderRooms() {
   const bar = $('rooms'); bar.innerHTML = '';
-  const rooms = viewModel.rooms || [];
+  const rooms = (viewModel.rooms && viewModel.rooms.length)
+    ? viewModel.rooms
+    : $('room').value.split(',').map((x) => x.trim()).filter(Boolean);
   if (!rooms.length) {
     bar.innerHTML = '<span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span>';
     return;
   }
+  const cur = $('roomFilter').value;
+  const addBtn = (val, label) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'room-tab' + (cur === val ? ' active' : '');
+    btn.textContent = label;
+    btn.addEventListener('click', () => {
+      const sel = $('roomFilter');
+      if (![...sel.options].some((o) => o.value === val)) {
+        const o = document.createElement('option');
+        o.value = val; o.textContent = label; sel.appendChild(o);
+      }
+      sel.value = val;
+      if (val === '__pairwise__') {
+        $('sendTarget').value = '__direct__';
+        updateSendTargetUI();
+      } else if (val !== 'all' && rooms.includes(val)) {
+        const optVal = 'room:' + val;
+        if ([...$('sendTarget').options].some((o) => o.value === optVal)) {
+          $('sendTarget').value = optVal;
+          updateSendTargetUI();
+        }
+      }
+      renderShell();
+    });
+    bar.appendChild(btn);
+  };
+  addBtn('all', '全部房间');
   for (const r of rooms) {
-    const chip = document.createElement('span');
-    chip.className = 'member';
     const epoch = viewModel.roomEpochs[r];
-    chip.textContent = '房间 ' + r + ' · epoch ' +
-      (epoch ? epoch : '未知（等群密钥分发，请 agent 轮换一次）');
-    bar.appendChild(chip);
+    addBtn(r, '房间 ' + r + ' · epoch ' +
+      (epoch ? epoch : '未知（等群密钥分发）'));
   }
+  addBtn('__pairwise__', '非群聊（私聊）');
 }
 function renderShell() {
   syncRoomFilter(); renderRooms();
@@ -1796,6 +2203,9 @@ function renderShell() {
     joins.insertAdjacentHTML('afterbegin',
       '<span class="note">待 owner 决定 ' + pending.length + ' 条</span> ');
   const log = $('log');
+  const shouldAutoScroll = !log.children.length ||
+    (log.scrollHeight - log.scrollTop - log.clientHeight < 64);
+  const prevScrollTop = log.scrollTop;
   log.innerHTML = '';
   const filter = { member: $('memberFilter').value,
                    room: $('roomFilter').value,
@@ -1827,9 +2237,15 @@ function renderShell() {
     // Unverified bodies never earn the important badge: a forged
     // plaintext must not be able to shout ★重要 at the owner.
     const important = msg.decrypt === 'ok' && IMPORTANT_RE.test(msg.body);
-    div.className = 'msg' + (important ? ' important' : '');
+    const isSelf = activeCtx && msg.from === activeCtx.ownerName;
+    div.className = 'msg' + (isSelf ? ' self' : '') + (important ? ' important' : '');
     const meta = document.createElement('div');
     meta.className = 'meta';
+    if (isSelf) {
+      const sb = document.createElement('span');
+      sb.className = 'self-badge'; sb.textContent = '我发送';
+      meta.appendChild(sb);
+    }
     if (important) {
       const badge = document.createElement('span');
       badge.className = 'badge'; badge.textContent = '★重要';
@@ -1873,12 +2289,314 @@ function renderShell() {
       viewModel.messages.length + ' 条。';
     log.appendChild(empty);
   }
-  log.scrollTop = log.scrollHeight;
+  if (shouldAutoScroll) log.scrollTop = log.scrollHeight;
+  else log.scrollTop = prevScrollTop;
 }
 $('memberFilter').addEventListener('change', renderShell);
 $('roomFilter').addEventListener('change', renderShell);
 $('kindFilter').addEventListener('change', renderShell);
 async function readFileText(file) { return file.text(); }
+
+/* ===== config loading, auto-login, collapsible panel & resizable log ===== */
+const CONFIG_STORAGE_KEY = 'mb-owner-web-config-v1';
+const UI_STORAGE_KEY = 'mb-owner-web-ui-v1';
+const configMemberKeys = new Map();
+let configOwnerPub = null;
+let activeCtx = null;
+let isConnected = false;
+
+function setSendStatus(text, cls) {
+  const el = $('sendStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'note' + (cls ? ' ' + cls : '');
+}
+function renderRecipients(memberNames) {
+  const list = $('recipientList');
+  if (!list) return;
+  const prevChecked = new Set([...list.querySelectorAll('input[type="checkbox"]:checked')].map((i) => i.value));
+  const hadBoxes = list.querySelectorAll('input[type="checkbox"]').length > 0;
+  list.innerHTML = '';
+  const ownerName = $('ownerName').value.trim() || 'owner';
+  const names = [...new Set(memberNames)].filter((n) => n && n !== ownerName);
+  if (!names.length) {
+    list.innerHTML = '<span class="note">请先导入成员公钥</span>';
+    return;
+  }
+  for (const name of names) {
+    const lbl = document.createElement('label');
+    lbl.className = 'recipient-chip';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = name;
+    cb.checked = hadBoxes ? prevChecked.has(name) : true;
+    lbl.append(cb, document.createTextNode(name));
+    list.appendChild(lbl);
+  }
+}
+function getSelectedRecipients() {
+  return [...$('recipientList').querySelectorAll('input[type="checkbox"]:checked')].map((i) => i.value);
+}
+function syncSendTargets() {
+  const sel = $('sendTarget');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const direct = document.createElement('option');
+  direct.value = '__direct__';
+  direct.textContent = '多接收者直发（勾选成员）';
+  sel.appendChild(direct);
+  const rooms = (viewModel.rooms && viewModel.rooms.length)
+    ? viewModel.rooms
+    : $('room').value.split(',').map((x) => x.trim()).filter(Boolean);
+  for (const r of rooms) {
+    const st = groupStates.get(r);
+    const opt = document.createElement('option');
+    opt.value = 'room:' + r;
+    opt.textContent = '群房间 #' + r + (st && st.currentEpoch ? '（epoch ' + st.currentEpoch + ' 就绪）' : '（等待群密钥分发）');
+    sel.appendChild(opt);
+  }
+  sel.value = [...sel.options].some((o) => o.value === prev) ? prev : '__direct__';
+  updateSendTargetUI();
+}
+function updateSendTargetUI() {
+  const val = $('sendTarget').value;
+  const isRoom = val.startsWith('room:');
+  $('recipientBar').hidden = isRoom;
+  const hint = $('sendTargetHint');
+  if (!isRoom) {
+    hint.textContent = '多接收者端到端加密（无需等待群密钥）';
+    hint.className = 'note';
+  } else {
+    const room = val.slice(5);
+    const st = groupStates.get(room);
+    if (st && st.currentEpoch) {
+      hint.textContent = '群房间 ' + room + ' · epoch ' + st.currentEpoch + ' · 成员：' + st.members.join(', ');
+      hint.className = 'note ok';
+    } else {
+      hint.textContent = '群房间 ' + room + ' 尚未收到群密钥（请 agent 轮换一次，或切回「多接收者直发」）';
+      hint.className = 'note warn';
+    }
+  }
+  updateComposerState();
+}
+function updateComposerState() {
+  const val = $('sendTarget').value;
+  const isRoom = val.startsWith('room:');
+  const roomReady = !isRoom || !!(groupStates.get(val.slice(5)) && groupStates.get(val.slice(5)).currentEpoch);
+  const canSend = isConnected && activeCtx && !!activeCtx.ownerEdPriv && roomReady;
+  $('msgInput').disabled = !canSend;
+  $('sendBtn').disabled = !canSend;
+  if (!isConnected) {
+    setSendStatus('请先连接 broker（未载入 Ed25519 私钥时保持只读）。');
+  } else if (!activeCtx || !activeCtx.ownerEdPriv) {
+    setSendStatus('已连接（只读模式）：在配置中导入主人 Ed25519 私钥后即可发消息。', 'warn');
+  } else if (!roomReady) {
+    setSendStatus('当前选中房间尚未收到群密钥，请等 agent 轮换一次，或切回「多接收者直发」。', 'warn');
+  } else {
+    setSendStatus(isRoom
+      ? '就绪：向群房间 #' + val.slice(5) + ' 发送群加密消息（Ctrl+Enter 发送）。'
+      : '就绪：勾选接收人并输入消息（Ctrl+Enter 发送）。', 'ok');
+  }
+}
+
+function setConfigNotice(text, cls) {
+  const el = $('configNotice');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'note' + (cls ? ' ' + cls : '');
+}
+function updateConfigSummary() {
+  const pill = $('configSummary');
+  const keyHint = $('memberKeyStatus');
+  if (!pill) return;
+  const broker = $('broker').value.trim();
+  const roomVal = $('room').value.trim();
+  const parts = [];
+  if (roomVal) parts.push('房间 ' + roomVal);
+  else if (broker) {
+    try { parts.push(new URL(broker).host); } catch { parts.push('已填 Broker'); }
+  }
+  const keyCount = configMemberKeys.size + ($('memberFiles').files ? $('memberFiles').files.length : 0) +
+    ($('memberText').value.trim() ? 1 : 0);
+  if (keyCount) parts.push('已载入公钥 ' + keyCount + ' 份');
+  pill.textContent = parts.length ? parts.join(' · ') : '未加载配置';
+  if (keyHint && configMemberKeys.size) {
+    keyHint.textContent = '已从配置载入 ' + configMemberKeys.size + ' 个成员公钥：' +
+      [...configMemberKeys.keys()].join(', ') + '（仍可通过上方文件或文本框补充/覆盖）。';
+  }
+}
+function parseMemberKeysInto(map, rawKeys) {
+  if (!rawKeys) return;
+  if (Array.isArray(rawKeys)) {
+    for (const item of rawKeys) {
+      if (item && typeof item === 'object' && typeof item.x25519 === 'string' &&
+          typeof item.ed25519 === 'string' && typeof item.from === 'string' && item.from.trim()) {
+        map.set(item.from.trim(), { x25519: item.x25519, ed25519: item.ed25519 });
+      }
+    }
+  } else if (typeof rawKeys === 'object') {
+    for (const [name, item] of Object.entries(rawKeys)) {
+      if (item && typeof item === 'object' && typeof item.x25519 === 'string' &&
+          typeof item.ed25519 === 'string') {
+        const keyName = (typeof item.from === 'string' && item.from.trim()) ? item.from.trim() : name;
+        if (keyName) map.set(keyName, { x25519: item.x25519, ed25519: item.ed25519 });
+      }
+    }
+  }
+}
+function formatRoomMembersInput(rm, rooms) {
+  if (!rm) return '';
+  if (typeof rm === 'string') return rm.trim();
+  if (Array.isArray(rm)) {
+    if (rooms.length > 1) return ''; // multi-room refuses shared list
+    return rm.map((x) => String(x).trim()).filter(Boolean).join(',');
+  }
+  if (typeof rm === 'object') {
+    return Object.entries(rm)
+      .filter(([r, list]) => r && (Array.isArray(list) ? list.length : String(list || '').trim()))
+      .map(([r, list]) => r + '=' + (Array.isArray(list)
+        ? list.map((x) => String(x).trim()).filter(Boolean).join(',')
+        : String(list).trim()))
+      .join(';');
+  }
+  return '';
+}
+function applyConfigObject(cfg, sourceLabel) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    throw new Error('配置文件必须是 JSON 对象');
+  }
+  if (typeof cfg.broker === 'string') $('broker').value = cfg.broker.trim();
+  if (typeof cfg.topic === 'string') $('topic').value = cfg.topic.trim();
+  if (typeof cfg.ownerName === 'string' && cfg.ownerName.trim())
+    $('ownerName').value = cfg.ownerName.trim();
+  const rawRooms = cfg.rooms !== undefined ? cfg.rooms : cfg.room;
+  const roomList = Array.isArray(rawRooms)
+    ? rawRooms.map((x) => String(x).trim()).filter(Boolean)
+    : typeof rawRooms === 'string'
+      ? rawRooms.split(',').map((x) => x.trim()).filter(Boolean)
+      : [];
+  if (rawRooms !== undefined) $('room').value = roomList.join(',');
+  const rm = cfg.roomMembers !== undefined ? cfg.roomMembers
+    : (Array.isArray(cfg.members) && cfg.members.every((x) => typeof x === 'string')
+        ? cfg.members
+        : (typeof cfg.members === 'string' ? cfg.members : undefined));
+  if (rm !== undefined) $('roomMembers').value = formatRoomMembersInput(rm, roomList);
+  const priv = cfg.privPem || cfg.privKey || cfg.privateKey || cfg.privText;
+  if (typeof priv === 'string' && priv.trim()) $('privText').value = priv.trim();
+  const edPriv = cfg.edPrivPem || cfg.ed25519PrivatePem || cfg.edPrivKey;
+  if (typeof edPriv === 'string' && edPriv.trim()) $('edPrivText').value = edPriv.trim();
+  configOwnerPub = (cfg.ownerPub && typeof cfg.ownerPub.x25519 === 'string' && typeof cfg.ownerPub.ed25519 === 'string')
+    ? cfg.ownerPub : null;
+  configMemberKeys.clear();
+  parseMemberKeysInto(configMemberKeys, cfg.memberKeys || cfg.publicKeys);
+  if (!configMemberKeys.size && Array.isArray(cfg.members) &&
+      cfg.members.some((x) => x && typeof x === 'object')) {
+    parseMemberKeysInto(configMemberKeys, cfg.members);
+  }
+  if (typeof cfg.autoConnect === 'boolean') $('autoConnectOpt').checked = cfg.autoConnect;
+  updateConfigSummary();
+  renderRooms();
+  syncSendTargets();
+  renderRecipients([...configMemberKeys.keys()]);
+  const broker = $('broker').value.trim();
+  const topic = $('topic').value.trim();
+  const privVal = $('privText').value.trim();
+  const complete = /^wss?:\/\//.test(broker) && !MB.isPlaceholderBroker(broker) &&
+    !!topic && !MB.isPlaceholderTopic(topic) && !!privVal &&
+    !privVal.includes('REPLACE_WITH_') && configMemberKeys.size > 0;
+  setConfigNotice('已加载配置（' + sourceLabel + '）' +
+    (complete ? '，信息完整' : '，仍有必填项未填或为占位值'), complete ? 'ok' : 'warn');
+  return { complete, autoConnect: cfg.autoConnect !== false };
+}
+async function buildExportConfig() {
+  let privPem = $('privText').value.trim();
+  if (!privPem && $('privFile').files[0]) privPem = (await readFileText($('privFile').files[0])).trim();
+  let edPrivPem = $('edPrivText').value.trim();
+  if (!edPrivPem && $('edPrivFile').files[0]) edPrivPem = (await readFileText($('edPrivFile').files[0])).trim();
+  const membersMap = new Map(configMemberKeys);
+  const addFromText = (jsonText, label) => {
+    let d;
+    try { d = JSON.parse(jsonText); }
+    catch { throw new Error(label + ' 不是合法 JSON'); }
+    if (d && typeof d.x25519 === 'string' && typeof d.ed25519 === 'string') {
+      membersMap.set(typeof d.from === 'string' && d.from ? d.from : label,
+        { x25519: d.x25519, ed25519: d.ed25519 });
+    }
+  };
+  for (const f of $('memberFiles').files) addFromText(await readFileText(f), f.name);
+  if ($('memberText').value.trim()) addFromText($('memberText').value.trim(), 'pasted');
+  const rooms = $('room').value.split(',').map((x) => x.trim()).filter(Boolean);
+  return {
+    broker: $('broker').value.trim(),
+    topic: $('topic').value.trim(),
+    ownerName: $('ownerName').value.trim() || 'owner',
+    ...(rooms.length > 1 ? { rooms } : { room: rooms[0] || '' }),
+    roomMembers: $('roomMembers').value.trim(),
+    privPem,
+    edPrivPem,
+    ...(configOwnerPub ? { ownerPub: configOwnerPub } : {}),
+    memberKeys: [...membersMap.entries()].map(([from, k]) => ({ from, x25519: k.x25519, ed25519: k.ed25519 })),
+    autoConnect: $('autoConnectOpt').checked,
+  };
+}
+async function maybePersistConfig() {
+  try {
+    if ($('rememberConfig').checked) {
+      const cfg = await buildExportConfig();
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+    }
+  } catch {}
+}
+function saveUiPrefs(patch) {
+  try {
+    const cur = JSON.parse(localStorage.getItem(UI_STORAGE_KEY) || '{}') || {};
+    localStorage.setItem(UI_STORAGE_KEY, JSON.stringify({ ...cur, ...patch }));
+  } catch {}
+}
+function loadUiPrefs() {
+  try { return JSON.parse(localStorage.getItem(UI_STORAGE_KEY) || '{}') || {}; }
+  catch { return {}; }
+}
+async function tryFetchLocalConfig() {
+  // Prefer fresh config.local.json over HTTP/HTTPS so edits to config.local.json
+  // take effect immediately; fall back to config.local.js (especially on file://).
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    try {
+      const res = await fetch('./config.local.json', { cache: 'no-store' });
+      if (res.ok) {
+        const text = await res.text();
+        let parsed;
+        try { parsed = JSON.parse(text); }
+        catch { return { ok: false, reason: 'invalid-json', detail: 'config.local.json 不是合法 JSON，请检查逗号/引号或换行转义。' }; }
+        return { ok: true, data: parsed, source: 'config.local.json' };
+      }
+      if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
+        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+      }
+      return {
+        ok: false,
+        reason: 'http-' + res.status,
+        detail: res.status === 404
+          ? '未找到同目录 config.local.json（HTTP 404）。请复制 config.example.json 为 config.local.json，或运行 node owner/web/gen-config.js 生成。'
+          : '读取 config.local.json 失败（HTTP ' + res.status + '）。',
+      };
+    } catch (e) {
+      if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
+        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+      }
+      return { ok: false, reason: 'fetch-error', detail: '无法读取 config.local.json：' + (e && e.message ? e.message : String(e)) };
+    }
+  }
+  if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
+    return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+  }
+  return {
+    ok: false,
+    reason: 'file-protocol',
+    detail: '当前通过 file:// 打开，浏览器禁止读取 config.local.json；请改用本地服务（如 npx serve owner/web）或使用同目录 config.local.js / 上方「一键导入配置 JSON」。',
+  };
+}
 
 async function collectInputs() {
   const broker = $('broker').value.trim();
@@ -1891,7 +2609,9 @@ async function collectInputs() {
   let privPem = $('privText').value.trim();
   if (!privPem && $('privFile').files[0]) privPem = (await readFileText($('privFile').files[0])).trim();
   if (!privPem) throw new Error('请导入或粘贴主人 X25519 私钥 PEM');
-  const members = new Map();
+  let edPrivPem = $('edPrivText').value.trim();
+  if (!edPrivPem && $('edPrivFile').files[0]) edPrivPem = (await readFileText($('edPrivFile').files[0])).trim();
+  const members = new Map(configMemberKeys);
   const addMember = (jsonText, label) => {
     let d;
     try { d = JSON.parse(jsonText); }
@@ -1906,6 +2626,8 @@ async function collectInputs() {
   if ($('memberText').value.trim()) addMember($('memberText').value.trim(), 'pasted');
   if (!members.size) throw new Error('请至少导入一个 agent 的公钥 JSON（用于验签）');
   const ownerPriv = await MB.importOwnerPrivate(privPem);
+  const ownerEdPriv = (edPrivPem && !edPrivPem.includes('REPLACE_WITH_'))
+    ? await MB.importOwnerEdPrivate(edPrivPem) : null;
   const rooms = MB.parseRoomList($('room').value);
   let group = null;
   const approvedByRoom = MB.parseRoomMembers(
@@ -1931,8 +2653,8 @@ async function collectInputs() {
   }
   const roomMembers = [...new Set(
     [...approvedByRoom.values()].flatMap((v) => v || []))];
-  return { broker, topic, ownerName, ownerPriv, members, group,
-           rooms, room: rooms[0] || null,
+  return { broker, topic, ownerName, ownerPriv, ownerEdPriv, ownerPub: configOwnerPub,
+           members, group, rooms, room: rooms[0] || null,
            shellMembers: roomMembers.length ? roomMembers
              : [...members.keys(), ownerName] };
 }
@@ -1964,18 +2686,26 @@ async function onRawMessage(raw, ctx) {
       seenIds.add(dedupKey);
       if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
     }
-    if (MBView.ingest(viewModel, r)) renderShell();
+    if (MBView.ingest(viewModel, r)) {
+      if (r.status === 'group-key' || r.status === 'group-key-stale') syncSendTargets();
+      renderShell();
+    }
   } finally {
     if (dedupKey) inFlightIds.delete(dedupKey);
   }
 }
 
-$('connectBtn').addEventListener('click', async () => {
+async function startConnect() {
   try {
     if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
     const ctx = await collectInputs();
+    activeCtx = ctx;
+    renderRecipients([...ctx.members.keys()]);
+    updateConfigSummary();
+    await maybePersistConfig();
     viewModel = MBView.createViewModel(
       { rooms: ctx.rooms, members: ctx.shellMembers });
+    syncSendTargets();
     renderShell();
     $('connectBtn').disabled = true;
     $('disconnectBtn').disabled = false;
@@ -2005,9 +2735,6 @@ $('connectBtn').addEventListener('click', async () => {
     };
     const applyPresence = () => {
       for (const m of ctx.shellMembers) {
-        // Record every room separately (chip names each room, a
-        // fresh room cannot mask an offline one); the headline
-        // presence is the freshest room's record.
         let best = null;
         for (const room of (ctx.rooms.length ? ctx.rooms : [null])) {
           const ev = tracker.evaluate(m, Date.now(), room);
@@ -2021,9 +2748,6 @@ $('connectBtn').addEventListener('click', async () => {
       }
       renderShell();
     };
-    // All inbound (presence + messages) runs through one serial
-    // queue in arrival order, capped pending 128 / 8MB; overflow
-    // drops the new arrival and shows only the drop count.
     const gen = ++connectGen;
     if (presenceTimer) clearInterval(presenceTimer);
     const inbound = MBView.createInboundQueue({
@@ -2035,7 +2759,7 @@ $('connectBtn').addEventListener('click', async () => {
     client = new MqttWsClient(ctx.broker, ctx.topic,
       (raw, topicName) => {
         inbound.push(new TextEncoder().encode(raw).length, async () => {
-          if (gen !== connectGen) return; // stale connection queue
+          if (gen !== connectGen) return;
           if (presenceByTopic.has(topicName)) {
             const { member, room } = presenceByTopic.get(topicName);
             try {
@@ -2046,50 +2770,326 @@ $('connectBtn').addEventListener('click', async () => {
             return;
           }
           await onRawMessage(raw, ctx);
-          refreshPresence(); // epoch may have rotated
+          refreshPresence();
         });
       },
       (state, text) => {
-        setStatus(text, state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
+        setStatus(
+          state === 'subscribed'
+            ? (ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）')
+            : text,
+          state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
+        if (state === 'subscribed') {
+          isConnected = true;
+          $('configPanel').open = false;
+          updateComposerState();
+        }
         if (state === 'closed' || state === 'error') {
+          isConnected = false;
           $('connectBtn').disabled = false;
           $('disconnectBtn').disabled = true;
+          updateComposerState();
         }
       });
     client.connect();
     refreshPresence();
-    presenceTimer = setInterval(applyPresence, 15000); // suspect/offline
+    presenceTimer = setInterval(applyPresence, 15000);
   } catch (e) {
     setStatus('错误：' + e.message, 'err');
     $('connectBtn').disabled = false;
     $('disconnectBtn').disabled = true;
   }
-});
+}
+
+$('connectBtn').addEventListener('click', startConnect);
 $('disconnectBtn').addEventListener('click', () => {
   connectGen++; // invalidate queued inbound from this connection
+  isConnected = false;
   if (presenceTimer) clearInterval(presenceTimer);
   if (client) client.disconnect();
   // Disconnect clears ring keys and decrypted group rows from page
   // memory; reconnecting needs a fresh key distribution.
   MB.clearGroupStates(groupStates);
   MBView.clearRoomPlaintext(viewModel);
+  syncSendTargets();
   renderShell();
   $('connectBtn').disabled = false;
   $('disconnectBtn').disabled = true;
+  updateComposerState();
 });
 
-(async () => {
-  const el = $('support');
-  if (!window.isSecureContext || !MB.subtle) {
-    el.innerHTML = '<span class="err">当前不是安全上下文（需要 https:// 或 http://localhost），WebCrypto 不可用，无法解密。</span>';
+async function sendMessage() {
+  if (!isConnected || !client || !activeCtx) {
+    setSendStatus('尚未连接到 broker。', 'err');
+    return;
+  }
+  if (!activeCtx.ownerEdPriv) {
+    setSendStatus('缺少主人 Ed25519 私钥，无法签名发送。', 'err');
+    return;
+  }
+  const body = $('msgInput').value.trim();
+  if (!body) {
+    setSendStatus('请输入要发送的内容。', 'warn');
+    return;
+  }
+  const targetVal = $('sendTarget').value;
+  const isRoom = targetVal.startsWith('room:');
+  $('sendBtn').disabled = true;
+  setSendStatus('加密签名并发送中…');
+  try {
+    const id = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    const inner = JSON.stringify({ type: 'msg', body });
+    let wireText, room = null, epoch = null, targetDesc;
+    if (isRoom) {
+      room = targetVal.slice(5);
+      const st = groupStates.get(room);
+      const encRes = await MB.encryptGroupMessage(st, inner, activeCtx.ownerEdPriv, activeCtx.ownerName, { id, ts });
+      wireText = encRes.wire;
+      epoch = encRes.epoch;
+      targetDesc = '房间 #' + room + '（epoch ' + epoch + '）';
+    } else {
+      const selected = getSelectedRecipients();
+      if (!selected.length) throw new Error('请至少勾选一个接收人');
+      const recipientsObj = {};
+      for (const name of selected) {
+        const m = activeCtx.members.get(name);
+        if (m && m.x25519) recipientsObj[name] = m.x25519;
+      }
+      if (!Object.keys(recipientsObj).length) throw new Error('所选接收人缺少 X25519 公钥');
+      if (activeCtx.ownerPub && activeCtx.ownerPub.x25519 && !recipientsObj[activeCtx.ownerName]) {
+        recipientsObj[activeCtx.ownerName] = activeCtx.ownerPub.x25519;
+      }
+      wireText = await MB.encryptForRecipients(
+        inner, activeCtx.ownerEdPriv, activeCtx.ownerName, recipientsObj, { id, ts });
+      targetDesc = selected.join(', ');
+    }
+    const envelope = JSON.stringify({ from: activeCtx.ownerName, id, ts, text: wireText });
+    seenIds.add(id.toLowerCase());
+    MBView.ingest(viewModel, {
+      from: activeCtx.ownerName, id, ts, room, epoch,
+      status: 'ok', inner: { type: 'msg', body },
+    });
+    renderShell();
+    await client.publish(activeCtx.topic, envelope);
+    $('msgInput').value = '';
+    setSendStatus('已加密发送给 ' + targetDesc + '（broker 已确认 PUBACK）', 'ok');
+  } catch (e) {
+    setSendStatus('发送失败：' + (e.message || e), 'err');
+  } finally {
+    updateComposerState();
+  }
+}
+$('sendTarget').addEventListener('change', updateSendTargetUI);
+$('sendBtn').addEventListener('click', sendMessage);
+$('msgInput').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+$('selectAllRecipBtn').addEventListener('click', () => {
+  for (const cb of $('recipientList').querySelectorAll('input[type="checkbox"]')) cb.checked = true;
+});
+$('clearRecipBtn').addEventListener('click', () => {
+  for (const cb of $('recipientList').querySelectorAll('input[type="checkbox"]')) cb.checked = false;
+});
+
+/* Collapsible monitor panel sync */
+function syncMonitorToggleBtn() {
+  const open = $('monitorPanel').open;
+  $('toggleMonitorBtn').textContent = open ? '隐藏监控' : '展开监控';
+  $('toggleMonitorBtn').setAttribute('aria-expanded', String(open));
+}
+$('toggleMonitorBtn').addEventListener('click', () => {
+  $('monitorPanel').open = !$('monitorPanel').open;
+  syncMonitorToggleBtn();
+});
+$('monitorPanel').addEventListener('toggle', syncMonitorToggleBtn);
+syncMonitorToggleBtn();
+
+/* Collapsible config panel sync */
+function syncConfigToggleBtn() {
+  const open = $('configPanel').open;
+  $('toggleConfigBtn').textContent = open ? '隐藏配置' : '展开配置';
+  $('toggleConfigBtn').setAttribute('aria-expanded', String(open));
+}
+$('toggleConfigBtn').addEventListener('click', () => {
+  $('configPanel').open = !$('configPanel').open;
+  syncConfigToggleBtn();
+});
+$('configPanel').addEventListener('toggle', syncConfigToggleBtn);
+syncConfigToggleBtn();
+
+for (const id of ['broker', 'room', 'memberFiles', 'memberText']) {
+  $(id).addEventListener('change', updateConfigSummary);
+}
+
+/* Config import / reload / export / clear */
+$('configFile').addEventListener('change', async (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  if (!f) return;
+  try {
+    const text = await readFileText(f);
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error('配置文件不是合法 JSON'); }
+    const res = applyConfigObject(parsed, f.name);
+    if ($('rememberConfig').checked) await maybePersistConfig();
+    if (res.complete && res.autoConnect && $('autoConnectOpt').checked) await startConnect();
+  } catch (e) {
+    setConfigNotice('导入配置失败：' + e.message, 'err');
+  }
+});
+$('reloadConfigBtn').addEventListener('click', async () => {
+  const fetched = await tryFetchLocalConfig();
+  if (!fetched.ok) {
+    setConfigNotice(fetched.detail, fetched.reason === 'invalid-json' ? 'err' : 'warn');
     return;
   }
   try {
-    await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
-    await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
-    el.innerHTML = '<span class="ok">浏览器支持 WebCrypto X25519 + Ed25519，可以使用。</span>';
-  } catch {
-    el.innerHTML = '<span class="err">此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。</span>';
+    const res = applyConfigObject(fetched.data, fetched.source);
+    if (res.complete && res.autoConnect && $('autoConnectOpt').checked) await startConnect();
+  } catch (e) {
+    setConfigNotice('解析 ' + fetched.source + ' 失败：' + e.message, 'err');
+  }
+});
+$('exportConfigBtn').addEventListener('click', async () => {
+  try {
+    const cfg = await buildExportConfig();
+    const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'config.local.json'; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setConfigNotice('已导出 config.local.json（含敏感信息，请妥善保管，切勿提交到仓库）', 'ok');
+  } catch (e) {
+    setConfigNotice('导出失败：' + e.message, 'err');
+  }
+});
+$('clearSavedBtn').addEventListener('click', () => {
+  try { localStorage.removeItem(CONFIG_STORAGE_KEY); } catch {}
+  $('rememberConfig').checked = false;
+  setConfigNotice('已清除本机浏览器保存的配置。', 'ok');
+});
+$('rememberConfig').addEventListener('change', () => {
+  if (!$('rememberConfig').checked) {
+    try { localStorage.removeItem(CONFIG_STORAGE_KEY); } catch {}
+    setConfigNotice('已取消记住配置并清除本机缓存。');
+  } else {
+    maybePersistConfig();
+    setConfigNotice('将在连接或修改时保存配置到本机浏览器。');
+  }
+});
+
+/* Resizable message log */
+function applyLogHeight(px, persist) {
+  const log = $('log');
+  const clamped = Math.max(180, Math.min(Math.round(px), Math.max(900, window.innerHeight * 2)));
+  log.style.height = clamped + 'px';
+  for (const btn of document.querySelectorAll('[data-log-height]')) {
+    const v = btn.dataset.logHeight;
+    btn.classList.toggle('active', v !== 'full' && Number(v) === clamped);
+  }
+  if (persist) saveUiPrefs({ logHeight: clamped });
+}
+for (const btn of document.querySelectorAll('[data-log-height]')) {
+  btn.addEventListener('click', () => {
+    const v = btn.dataset.logHeight;
+    const h = v === 'full' ? Math.max(360, window.innerHeight - 180) : Number(v);
+    applyLogHeight(h, true);
+    if (v === 'full') btn.classList.add('active');
+  });
+}
+$('scrollBottomBtn').addEventListener('click', () => {
+  const log = $('log');
+  log.scrollTop = log.scrollHeight;
+});
+(() => {
+  const handle = $('logResizeHandle');
+  const log = $('log');
+  let startY = 0, startH = 0, dragging = false;
+  handle.addEventListener('pointerdown', (e) => {
+    dragging = true; startY = e.clientY; startH = log.getBoundingClientRect().height;
+    handle.classList.add('dragging'); handle.setPointerCapture(e.pointerId); e.preventDefault();
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    applyLogHeight(startH + (e.clientY - startY), false);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false; handle.classList.remove('dragging');
+    try { handle.releasePointerCapture(e.pointerId); } catch {}
+    saveUiPrefs({ logHeight: Math.round(log.getBoundingClientRect().height) });
+  };
+  handle.addEventListener('pointerup', endDrag);
+  handle.addEventListener('pointercancel', endDrag);
+  handle.addEventListener('keydown', (e) => {
+    const step = e.key === 'PageDown' || e.key === 'PageUp' ? 120 : 40;
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+      e.preventDefault(); applyLogHeight(log.getBoundingClientRect().height + step, true);
+    } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+      e.preventDefault(); applyLogHeight(log.getBoundingClientRect().height - step, true);
+    }
+  });
+  let resizeTimer = null;
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => {
+      if (dragging) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const h = Math.round(log.getBoundingClientRect().height);
+        if (h >= 180) saveUiPrefs({ logHeight: h });
+      }, 250);
+    }).observe(log);
+  }
+})();
+
+/* Startup */
+(async () => {
+  const uiPrefs = loadUiPrefs();
+  applyLogHeight(Number.isFinite(uiPrefs.logHeight) && uiPrefs.logHeight >= 180 ? uiPrefs.logHeight : 420, false);
+
+  const el = $('support');
+  let cryptoOk = false;
+  if (!window.isSecureContext || !MB.subtle) {
+    el.innerHTML = '<span class="err">当前不是安全上下文（需要 https:// 或 http://localhost），WebCrypto 不可用，无法解密。</span>';
+  } else {
+    try {
+      await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+      await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+      el.innerHTML = '<span class="ok">WebCrypto X25519 + Ed25519 就绪</span>';
+      cryptoOk = true;
+    } catch {
+      el.innerHTML = '<span class="err">此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。</span>';
+    }
+  }
+
+  let loaded = null;
+  const fetched = await tryFetchLocalConfig();
+  if (fetched.ok) {
+    try { loaded = applyConfigObject(fetched.data, fetched.source); }
+    catch (e) { setConfigNotice(fetched.source + ' 解析失败：' + e.message, 'err'); }
+  } else {
+    let loadedFromStorage = false;
+    try {
+      const saved = localStorage.getItem(CONFIG_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        $('rememberConfig').checked = true;
+        loaded = applyConfigObject(parsed, '本机浏览器缓存');
+        loadedFromStorage = true;
+      }
+    } catch {}
+    if (!loadedFromStorage && fetched.detail) {
+      setConfigNotice(fetched.detail, fetched.reason === 'invalid-json' ? 'err' : '');
+    }
+  }
+  updateConfigSummary();
+
+  if (cryptoOk && loaded && loaded.complete && loaded.autoConnect && $('autoConnectOpt').checked) {
+    setStatus('检测到已配置信息，正在自动连接…');
+    await startConnect();
   }
 })();
 </script>
