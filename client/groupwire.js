@@ -626,7 +626,7 @@ function groupReadText(ctx, d, readEnvId) {
 }
 
 // If envelope d is a verified group ACK or read receipt for us,
-// return {kind:'ack'|'read', id, from}, else null. Used by the
+// return {kind:'ack'|'read', id, from, room}, else null. Used by the
 // offline-queue AckTracker (outbox.js extraControl).
 // Unapproved-path fallback (batch 4d): a brand-new member's first
 // message to a process whose in-memory list predates the join is
@@ -686,10 +686,12 @@ function groupControl(ctx, d) {
     if (inner && inner.type === 'ack' && inner.from === env.from &&
         typeof inner.ack_id === 'string' && UUID_RE.test(inner.ack_id) &&
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
-      return { kind: 'ack', id: inner.ack_id, from: env.from };
+      return { kind: 'ack', id: inner.ack_id, from: env.from,
+        room: snap.room };
     const readId = parseReadInner(inner,
       { from: env.from, maxAgeMs: maxAgeFromEnv() });
-    if (readId) return { kind: 'read', id: readId, from: env.from };
+    if (readId) return { kind: 'read', id: readId, from: env.from,
+      room: snap.room };
   } catch (e) { /* not a verifiable group ACK/read */ }
   return null;
 }

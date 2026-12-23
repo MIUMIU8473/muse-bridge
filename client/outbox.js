@@ -279,6 +279,13 @@ class AckTracker {
     if (waiter.room && ack.room !== waiter.room) return false;
     if (ack.kind === 'pairwise' && waiter.expectFrom &&
         ack.from !== waiter.expectFrom) return false;
+    // Multi-room: a group waiter bound to room:<room> is only
+    // satisfied by an ACK verified in that exact room. An ACK
+    // from another room (or with no room) must not clear this
+    // room's queue item (anti cross-room, fail closed).
+    if (ack.kind === 'group' && waiter.expectFrom &&
+        waiter.expectFrom.startsWith('room:') &&
+        ack.room !== waiter.expectFrom.slice(5)) return false;
     return true;
   }
   _pruneEarly(nowMs) {
@@ -375,7 +382,7 @@ class AckTracker {
           }
         }
       } catch (e) {
-        ackId = null; readId = null; readFrom = null;
+        ackId = null; readId = null; readFrom = null; ackRoom = null;
         ackFrom = null; ackKind = null;
       }
     }
