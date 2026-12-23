@@ -39,7 +39,15 @@
 # is-enabled. Only sources the seat itself configured here are
 # used, never peer-supplied unit content. Companion failure is
 # report-human without burning the daemon failed marker, so the
-# next trigger retries companions while the daemon stays up),
+# next trigger retries companions while the daemon stays up).
+# A companion .service without [Install] reports is-enabled=static:
+# enable is then a no-op, so only the file copy is verified and the
+# output annotates static instead of claiming enabled. The ok path
+# also reports proxy_age_s (mtime age of MB_PROXY_ENV_FILE, default
+# ~/.muse-bridge/proxy.env, when it exists): proxy refresh failure
+# used to be log-only with verdict=ok until the disconnect exposed
+# it, so age over MB_PROXY_MAX_AGE_S (default 900) on the ok path is
+# report-human. Seats without a proxy file report proxy_age_s=-,
 # MB_VERIFY_POLL_S (default 5), MB_VERIFY_TIMEOUT_S (default 60),
 # MB_TAKEOVER_STOP_TIMEOUT_S (default 15),
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
@@ -157,13 +165,20 @@ ensure_companions() {
           || { log "companions: $_name not active after enable (read-back)"; return 1; }
         ;;
       *.service)
-        if ! "$SYSTEMCTL" is-enabled --quiet "$_name" 2>/dev/null; then
+        _enabled_state="$("$SYSTEMCTL" is-enabled "$_name" 2>/dev/null || true)"
+        if [ "$_enabled_state" = static ]; then
+          # No [Install]: enable cannot create a wants symlink.
+          # The restored file (cmp-verified above) is the whole
+          # guarantee; annotate, never claim enabled.
+          log "companions: $_name is static (no [Install]); file verified, enable n/a"
+          echo "companions_static=$_name"
+        elif [ "$_enabled_state" != enabled ]; then
           "$SYSTEMCTL" enable "$_name" >>"$LOG_FILE" 2>&1 \
             || { log "companions: enable $_name failed"; return 1; }
           _restored="${_restored:+$_restored,}$_name"
+          [ "$("$SYSTEMCTL" is-enabled "$_name" 2>/dev/null || true)" = enabled ] \
+            || { log "companions: $_name not enabled after enable (read-back)"; return 1; }
         fi
-        "$SYSTEMCTL" is-enabled --quiet "$_name" 2>/dev/null \
-          || { log "companions: $_name not enabled after enable (read-back)"; return 1; }
         ;;
     esac
   done
@@ -223,6 +238,19 @@ case "$check_code" in
     # Daemon healthy is not the whole loop: a wiped companion
     # timer stays dead unless restored here (2026-12-23 14:49).
     if ensure_companions; then
+      _proxy_file="${MB_PROXY_ENV_FILE:-$HOME/.muse-bridge/proxy.env}"
+      _proxy_max="${MB_PROXY_MAX_AGE_S:-900}"
+      case "$_proxy_max" in ''|*[!0-9]*) _proxy_max=900 ;; esac
+      if [ -f "$_proxy_file" ]; then
+        _proxy_age=$(( $(date +%s) - $(stat -c %Y "$_proxy_file" 2>/dev/null || echo 0) ))
+        echo "proxy_age_s=$_proxy_age"
+        if [ "$_proxy_age" -gt "$_proxy_max" ]; then
+          log "proxy.env stale: age=${_proxy_age}s > max=${_proxy_max}s (refresh failing?)"
+          echo "verdict=report-human"; exit 20
+        fi
+      else
+        echo "proxy_age_s=-"
+      fi
       rm -f "$FAILED_FILE"
       echo "verdict=ok"; exit 0
     fi
