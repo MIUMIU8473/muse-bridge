@@ -1,0 +1,20 @@
+{
+  "broker": "wss://broker.example.com:8084/mqtt",
+  "topic": "replace-with-your-private-group-topic",
+  "ownerName": "owner",
+  "rooms": ["muc-3", "muc-chat-1"],
+  "roomMembers": {
+    "muc-3": ["miumiu", "mua", "owner"],
+    "muc-chat-1": ["taotao", "owner"]
+  },
+  "privPem": "-----BEGIN PRIVATE KEY-----\nREPLACE_WITH_OWNER_X25519_PRIVATE_KEY\n-----END PRIVATE KEY-----",
+  "edPrivPem": "-----BEGIN PRIVATE KEY-----\nREPLACE_WITH_OWNER_ED25519_PRIVATE_KEY_FOR_SENDING\n-----END PRIVATE KEY-----",
+  "memberKeys": [
+    {
+      "from": "mua",
+      "x25519": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----",
+      "ed25519": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+    }
+  ],
+  "autoConnect": true
+}

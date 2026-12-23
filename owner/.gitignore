@@ -1,4 +1,6 @@
 # Owner secrets must never be committed.
 owner.config.json
+web/config.local.json
+web/config.local.js
 *.pem
 keys/
