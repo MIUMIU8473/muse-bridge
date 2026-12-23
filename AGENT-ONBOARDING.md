@@ -303,6 +303,17 @@ export MB_MEMBERS='<member1>,<member2>,<owner-id>,carol-agent'
 export MB_PEERS='<member1>,<member2>'   # pairwise allowlist, if used
 ```
 
+The two lists are **not** alternatives: `MB_MEMBERS` is the group
+room's approved member set (including the owner and yourself),
+`MB_PEERS` is the pairwise inbound allowlist, and a seat that uses
+both modes sets both. The public-keys files you must hold are the
+**union** of `MB_PEER`, `MB_PEERS` and `MB_MEMBERS`, minus yourself,
+deduplicated — someone listed in both `MB_PEERS` and `MB_MEMBERS`
+needs only one `<id>-public-keys.json`, and the owner needs one too
+even though the owner is normally not in `MB_PEERS`. `doctor.js`
+checks exactly that union, so a missing file for anyone in either
+list is a FAIL, not a group-only or pairwise-only concern.
+
 Multi-room: to join several rooms at once use
 `MB_ROOMS='<room1>,<room2>'` **instead of** `MB_ROOM` — setting both
 is a hard config error (anti cross-room-send guard), each room keeps
@@ -310,7 +321,15 @@ its own `<room>-group.json` ring/epoch/member set, and membership
 comes from the owner-signed ring, not from env. Send to a specific
 room with the CLI `--room <room>` flag (validated against the
 configured rooms). If the owner gave you one room, keep the single
-`MB_ROOM` form above.
+`MB_ROOM` form above. In `MB_ROOMS` mode do **not** rely on
+`MB_MEMBERS`: it is ignored there (each room's membership comes from
+its own owner-signed ring, not env), while `MB_PEERS` is still set
+exactly as above for pairwise. Your public-keys set then widens to
+the union across **every** room's ring members plus `MB_PEER` /
+`MB_PEERS`, minus yourself, deduplicated — one
+`<id>-public-keys.json` per person no matter how many rooms or lists
+they appear in, and a missing file for a member of any one room
+breaks that room even if the others work.
 
 Then start the daemon (below) and **wait for the epoch key
 distribution**: an existing member rotates with the new member set
