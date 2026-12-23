@@ -7,7 +7,7 @@ const { spawn, execFile } = require('child_process');
 const assert = require('assert');
 const { socketPathFromEnv, request, daemonRunning, autostart,
   supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
-  readSupervisorStatus, readSupervisorStateFile, rotateLogFile,
+  readSupervisorStatus, readSupervisorStateFile, rotateLogFile, codeVersion,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES,
   IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
   createPresenceLedger, subackRefused, createSendChain,
@@ -969,6 +969,7 @@ const run = (args, env, input) => new Promise((resolve) => {
       lastWatchdog: { at: '2026-12-16T04:30:00.000Z',
         reason: 'unhealthy 95000ms', childPid: 222 },
       config: { heartbeatMs: 15000 },
+      startedAt: '2026-12-16T03:00:00.000Z', codeVersion: 'abc123def456',
       updatedAt: '2026-12-16T04:00:00.000Z' }));
     const st = readSupervisorStatus(sock, { MB_SUPERVISED: '1' }, now);
     assert.strictEqual(st.supervised, true);
@@ -977,6 +978,9 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.strictEqual(st.gaveUp, true);
     assert.strictEqual(st.lastExit.code, 1);
     assert.strictEqual(st.updatedAt, '2026-12-16T04:00:00.000Z');
+    assert.strictEqual(st.supervisorStartedAt, '2026-12-16T03:00:00.000Z');
+    assert.strictEqual(st.supervisorCodeVersion, 'abc123def456');
+    assert.match(codeVersion(), /^[0-9a-f]{12}$/);
     assert.strictEqual(st.heartbeatMs, 15000);
     // Negative/non-integer state-file heartbeat -> null (unknown),
     // never passed through to throw in signPresence; positive

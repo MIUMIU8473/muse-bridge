@@ -672,6 +672,18 @@ try{
     assert.strictEqual(d2.check('s6-a'),false);
     ok('S6 dedup capacity 50000 + has cache + restart suppression');
   }
+  { // status observability: per-recipient depth + oldest age
+    const f=path.join(dir,'obs-queue.json');
+    const q=new OfflineQueue(f,{});
+    q.enqueue({from:'mua',to:'taotao',text:'a'},{id:U('obs-1')});
+    q.enqueue({from:'mua',to:'taotao',text:'b'},{id:U('obs-2')});
+    q.enqueue({from:'mua',to:'miumiu',text:'c'},{id:U('obs-3')});
+    const sum=q.summaryByRecipient(Date.now()+60000);
+    assert.deepStrictEqual(sum.map(x=>[x.to,x.depth]),
+      [['miumiu',1],['taotao',2]]);
+    assert.ok(sum.every(x=>x.oldestAgeMs>=59000&&x.oldestAgeMs<=61000));
+    ok('summaryByRecipient depth + oldestAgeMs');
+  }
   console.log('queue-test: all '+passed+' tests passed');
 }finally{
   fs.rmSync(dir,{recursive:true,force:true});

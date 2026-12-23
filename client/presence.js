@@ -783,7 +783,8 @@ class PresenceTracker {
     const r = this.records.get(member);
     if (!r) return { id: member, presence: 'unknown', suspect: false,
       degraded: false, degradedReason: null, endpoint: 'resident',
-      health: null, lastSeen: null, queuePending: null, blockedReason: null,
+      health: null, lastSeen: null, lastSeenAgeMs: null, stale: true,
+      queuePending: null, blockedReason: null,
       supervisor: null, supervisorStale: false, supervisorClockSkew: false,
         peerBinding: null, guardianSource: null };
     const age = now - r.lastSeen;
@@ -855,6 +856,11 @@ class PresenceTracker {
       health: r.health ? { ...r.health } : null,
       lastSeen: Number.isFinite(r.lastSeen)
         ? new Date(r.lastSeen).toISOString() : null,
+      lastSeenAgeMs: Number.isFinite(r.lastSeen)
+        ? Math.max(0, now - r.lastSeen) : null,
+      // Stale = no heartbeat within suspectMs (or explicit offline):
+      // status consumers flag a silent peer without re-deriving TTLs.
+      stale: presence === 'offline' || !(age <= this.suspectMs),
       queuePending: presence === 'offline' ? null : r.queuePending,
       blockedReason: presence === 'blocked' ? r.blockedReason : null,
       supervisor: sup ? { ...sup,
