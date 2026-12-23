@@ -21,16 +21,34 @@ setup() { # fresh sandbox in $TMP
   # unless $TMP/enable-fails exists; counts enable attempts.
   cat > "$TMP/systemctl" <<EOF
 #!/bin/sh
+# Per-unit state: daemon unit -> $TMP/active, *.timer ->
+# $TMP/active-timer, enable records $TMP/enabled-<unit>.
+for _a in "\$@"; do _unit="\$_a"; done
 case "\$1" in
-  is-active) [ -f "$TMP/active" ] ;;
+  is-active)
+    case "\$_unit" in
+      *.timer) [ -f "$TMP/active-timer" ] ;;
+      *) [ -f "$TMP/active" ] ;;
+    esac ;;
+  is-enabled) [ -f "$TMP/enabled-\$_unit" ] ;;
   daemon-reload) exit 0 ;;
   enable)
     echo x >> "$TMP/enable-count"; echo "\$@" >> "$TMP/enable-args"
     echo enable >> "$TMP/sequence"
     [ -f "$TMP/enable-fails" ] && exit 1
-    touch "$TMP/active"; exit 0 ;;
+    touch "$TMP/enabled-\$_unit"
+    case "\$_unit" in
+      *.timer) touch "$TMP/active-timer" ;;
+      muse-bridge.service|muc-daemon.service) touch "$TMP/active" ;;
+    esac
+    exit 0 ;;
   disable)
-    echo disable >> "$TMP/sequence"; rm -f "$TMP/active"; exit 0 ;;
+    echo disable >> "$TMP/sequence"; rm -f "$TMP/enabled-\$_unit"
+    case "\$_unit" in
+      *.timer) rm -f "$TMP/active-timer" ;;
+      *) rm -f "$TMP/active" ;;
+    esac
+    exit 0 ;;
   *) exit 0 ;;
 esac
 EOF
@@ -358,6 +376,80 @@ out="$(run_reinstall)"; code=$?
 if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=ok'; then
   ok "healthy stock + env-file flag=1 stays ok"
 else bad "healthy stock flag" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 20. Companion timer+service wiped, daemon healthy: restored from
+# persistent sources on the ok path (2026-12-23 14:49 gap), timer
+# active, oneshot service enabled but never --now; second trigger
+# is a no-op (no extra enables).
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+mkdir -p "$TMP/persist"
+printf '[Timer]\nOnUnitActiveSec=30s\n' > "$TMP/persist/muc-online-check.timer"
+printf '[Service]\nType=oneshot\n' > "$TMP/persist/muc-online-check.service"
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.timer:$TMP/persist/muc-online-check.service" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=ok' \
+   && printf '%s' "$out" | grep -q 'companions=restored:' \
+   && cmp -s "$TMP/persist/muc-online-check.timer" "$TMP/unitdir/muc-online-check.timer" \
+   && cmp -s "$TMP/persist/muc-online-check.service" "$TMP/unitdir/muc-online-check.service" \
+   && [ -f "$TMP/active-timer" ] && [ -f "$TMP/enabled-muc-online-check.service" ] \
+   && grep -q 'enable --now muc-online-check.timer' "$TMP/enable-args" \
+   && ! grep -q 'enable --now muc-online-check.service' "$TMP/enable-args"; then
+  ok "companion timer+service restored on ok path, service not --now"
+else bad "companion restore ok path" "code=$code out=$out args=$(cat "$TMP/enable-args" 2>/dev/null)"; fi
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.timer:$TMP/persist/muc-online-check.service" run_reinstall)"; code=$?
+enables="$(wc -l < "$TMP/enable-count")"
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'companions=ok' \
+   && [ "$enables" = 2 ]; then
+  ok "companion second trigger no-op (enable ran exactly twice)"
+else bad "companion second trigger" "code=$code enables=$enables out=$out"; fi
+rm -rf "$TMP"
+
+# 21. Companion files present but timer inactive: enable --now only.
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+mkdir -p "$TMP/persist"
+printf '[Timer]\n' > "$TMP/persist/muc-online-check.timer"
+cp "$TMP/persist/muc-online-check.timer" "$TMP/unitdir/muc-online-check.timer"
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.timer" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && [ -f "$TMP/active-timer" ] \
+   && grep -q 'enable --now muc-online-check.timer' "$TMP/enable-args"; then
+  ok "companion timer present-but-inactive re-enabled"
+else bad "companion timer inactive" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 22. Companion source missing: report-human, daemon untouched, no
+# failed marker burned (next trigger can retry companions).
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.timer" run_reinstall)"; code=$?
+if [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'verdict=report-human' \
+   && [ -f "$TMP/active" ] \
+   && [ ! -f "$TMP/state/guardian-reinstall-failed.txt" ]; then
+  ok "companion source missing report-human, no marker"
+else bad "companion source missing" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 23. Daemon unit + companions all wiped: one trigger restores all.
+setup; mkdir -p "$TMP/persist"
+printf '[Timer]\n' > "$TMP/persist/muc-online-check.timer"
+printf '[Service]\nType=oneshot\n' > "$TMP/persist/muc-online-check.service"
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.timer:$TMP/persist/muc-online-check.service" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=reinstalled' \
+   && [ -f "$TMP/unitdir/muc-online-check.timer" ] \
+   && [ -f "$TMP/active-timer" ] \
+   && [ -f "$TMP/enabled-muc-online-check.service" ]; then
+  ok "daemon+companions wiped: single trigger restores all"
+else bad "daemon+companions wiped" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 24. Bad companion config (relative path / daemon name / dup):
+# env error exit 2 before state creation.
+setup
+out="$(MB_COMPANION_UNIT_SOURCES="relative/muc-online-check.timer" MB_STATE_DIR="$TMP/newstate" run_reinstall)"; code=$?
+# run_reinstall pins MB_STATE_DIR; check exit code only here.
+if [ "$code" = 2 ]; then ok "companion relative path exit2"
+else bad "companion relative path" "code=$code out=$out"; fi
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muse-bridge.service" run_reinstall)"; code=$?
+if [ "$code" = 2 ]; then ok "companion daemon-name exit2"
+else bad "companion daemon name" "code=$code out=$out"; fi
 rm -rf "$TMP"
 
 echo "guardian-reinstall-test: $pass passed, $fail failed"

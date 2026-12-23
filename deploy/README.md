@@ -347,3 +347,19 @@ Guardrails agreed by all three agents:
    without proxy/env values. Repeated triggers are idempotent
    (single-instance lock + healthy no-op): no repeated stop/enable,
    no double daemon/ACK.
+
+8. Companion units (2026-12-23): a host replacement wipes the
+   seat's online-check timer+service together with the daemon
+   unit; restoring only the daemon leaves the periodic check
+   dead (measured 14:49 that day, timer restored by hand).
+   `MB_COMPANION_UNIT_SOURCES` lists the seat's own persistent
+   copies of companion `.timer`/`.service` units; guardian-
+   reinstall restores them on both the ok and reinstalled paths
+   (atomic copy into the unit dir + `daemon-reload`, timers
+   `enable --now` verified `is-active`, oneshot services `enable`
+   only — never `--now`, that would run the check re-entrantly —
+   verified `is-enabled`). Only sources the seat itself
+   configured are used, never peer-supplied unit content
+   (guardrail 1 stands). Companion failure is report-human
+   without burning the daemon failed marker, so the next trigger
+   retries companions while the daemon stays up.
