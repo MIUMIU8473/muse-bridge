@@ -744,7 +744,8 @@ async function supervise(env = process.env) {
     }
   }
   const state = { supervisorPid: process.pid, childPid: null,
-    startedAt: new Date().toISOString(), totalRestarts,
+    startedAt: new Date().toISOString(), codeVersion: codeVersion(),
+    totalRestarts,
     consecutiveRestarts: 0, lastExit: null, nextRestartDelayMs: null,
     // gaveUp is legacy, always false: the guardian never gives up.
     gaveUp: false, degraded: false, degradedReason: null,
@@ -990,12 +991,26 @@ async function supervise(env = process.env) {
 // Nothing on the read side may stamp a fresh time: if the supervisor
 // dies or its writes fail, updatedAt stops and stale must show.
 // Pids are deliberately not exposed.
+// Code version marker: sha256 prefix of this file as loaded, so
+// status shows which code a long-lived supervisor/daemon actually
+// runs (a repo sync alone does not update a running supervisor).
+let _codeVersion = null;
+function codeVersion() {
+  if (_codeVersion === null) {
+    try {
+      _codeVersion = crypto.createHash('sha256')
+        .update(fs.readFileSync(__filename)).digest('hex').slice(0, 12);
+    } catch (e) { _codeVersion = 'unknown'; }
+  }
+  return _codeVersion;
+}
 function readSupervisorStatus(socketPath, env = process.env) {
   const base = { supervised: false, consecutiveRestarts: null,
     totalRestarts: null, gaveUp: false, degraded: false,
     degradedReason: null, intentionalStop: false,
     stopReason: null, heartbeatMs: null, lastExit: null,
     watchdogRestarts: null, lastWatchdog: null,
+    supervisorStartedAt: null, supervisorCodeVersion: null,
     updatedAt: null };
   // G28: malformed direct call returns the default shape instead
   // of throwing into the presence heartbeat.
@@ -1035,6 +1050,10 @@ function readSupervisorStatus(socketPath, env = process.env) {
       ? { at: st.lastWatchdog.at || null,
           reason: typeof st.lastWatchdog.reason === 'string'
             ? st.lastWatchdog.reason : null } : null,
+    supervisorStartedAt: typeof st.startedAt === 'string'
+      ? st.startedAt : null,
+    supervisorCodeVersion: typeof st.codeVersion === 'string'
+      ? st.codeVersion : null,
     updatedAt: st.updatedAt || null };
 }
 
@@ -1106,7 +1125,7 @@ function serve() {
   const { loadKeysMulti, peersFromEnv, keysForPeer, decryptText, encryptText, parsePayload, peerBindingUpdate } = require('./crypto');
   const { validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
     requireBindingFromEnv } = require('./envelope');
-  const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, makeInboxUsageCache } = require('./paths');
+  const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, makeInboxUsageCache, inboxLimits } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
   const { AckTracker, flushQueue, enqueueMessage, openQueue,
     makePublish, nextFlushDelayMs, makeSameErrorLogger,
@@ -1407,6 +1426,8 @@ function serve() {
   };
   const proxyStatus = () => ({ hash: proxyMeta.hash,
     mtimeMs: proxyMeta.mtimeMs, source: proxyMeta.source,
+    ageMs: Number.isFinite(proxyMeta.mtimeMs)
+      ? Math.max(0, Date.now() - proxyMeta.mtimeMs) : null,
     present: !!currentProxyState.proxy,
     lastRebuildAt: proxyGate.lastRebuildAtMs === null ? null
       : new Date(proxyGate.lastRebuildAtMs).toISOString() });
@@ -2353,6 +2374,16 @@ function serve() {
           supervisor: readSupervisorStatus(socketPath),
           requireBinding: requireBindingFromEnv(),
           queueRemaining: queue ? queue.size : null,
+          queueByRecipient: queue ? queue.summaryByRecipient() : null,
+          codeVersion: codeVersion(),
+          inbox: (() => { try {
+            const u = inboxCache.usage(), lim = inboxLimits();
+            const pct = Math.max(u.files / lim.maxFiles,
+              u.bytes / lim.maxBytes) * 100;
+            return { files: u.files, bytes: u.bytes,
+              usagePct: Math.round(pct * 10) / 10,
+              warning: pct >= 80, overflow: u.overflow === true };
+          } catch (e) { return null; } })(),
           presence: presenceCfg.enabled
             ? presenceTracker.snapshot(rosterMembers) : null,
           selfPresence: presenceCfg.enabled
@@ -2741,7 +2772,7 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
   armFirstLineTimeout, createIpcDecoder,
-  supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths,
+  supervise, supervisorConfigFromEnv, restartDelayMs, supervisorPaths, codeVersion,
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
   acquireDaemonLock, releaseDaemonLock, pidIsDaemon,

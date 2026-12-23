@@ -1081,4 +1081,21 @@ check('G56 reserved room/LWT aging/evaluate copies/cleanReason', () => {
     blockedReason: ' \u2028 ' }, priv), /blockedReason/);
 });
 
+check('evaluate stale + lastSeenAgeMs for status consumers', () => {
+  const tr = new PresenceTracker({});
+  const rec = parsePresence(signPresence({ room: 'muc-3', epoch: 4,
+    from: 'mua', bootId: 'b1', seq: 1, state: 'transport-only',
+    ts: iso(T0) }, priv), pub, { room: 'muc-3' });
+  assert.ok(tr.apply(rec));
+  const fresh = tr.evaluate('mua', T0 + 1000);
+  assert.strictEqual(fresh.stale, false);
+  assert.strictEqual(fresh.lastSeenAgeMs, 1000);
+  const stale = tr.evaluate('mua', T0 + 91000);
+  assert.strictEqual(stale.stale, true);
+  assert.strictEqual(stale.lastSeenAgeMs, 91000);
+  const unknown = tr.evaluate('nobody', T0);
+  assert.strictEqual(unknown.stale, true);
+  assert.strictEqual(unknown.lastSeenAgeMs, null);
+});
+
 console.log(`presence-test: ${n} passed`);

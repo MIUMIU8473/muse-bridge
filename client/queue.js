@@ -110,6 +110,28 @@ class OfflineQueue{
     this._withLock(()=>this._load(true,true));
   }
   get size(){ this._load(); return this.items.length; }
+  // Per-recipient depth + oldest age for status observability:
+  // total size alone cannot show whose lane is backing up when a
+  // peer is offline. Recipient is payload.to (ciphertext envelope);
+  // anything else groups under 'unknown'. Never throws on a stored
+  // item shape that passed load validation.
+  summaryByRecipient(now=Date.now()){
+    this._load();
+    const t=Number.isFinite(now)?now:Date.now();
+    const by=new Map();
+    for(const item of this.items){
+      const to=item&&item.payload&&typeof item.payload.to==='string'
+        &&item.payload.to?item.payload.to:'unknown';
+      const enq=Date.parse(item&&item.enqueuedAt);
+      const age=Number.isFinite(enq)?Math.max(0,t-enq):null;
+      const cur=by.get(to)||{to,depth:0,oldestAgeMs:null};
+      cur.depth+=1;
+      if(age!==null&&(cur.oldestAgeMs===null||age>cur.oldestAgeMs))
+        cur.oldestAgeMs=age;
+      by.set(to,cur);
+    }
+    return [...by.values()].sort((a,b)=>a.to<b.to?-1:a.to>b.to?1:0);
+  }
   // Reload from disk so other processes' updates are visible. A missing
   // file only means "empty" at construction; afterwards it means the
   // file was quarantined/removed externally, and keeping the in-memory
