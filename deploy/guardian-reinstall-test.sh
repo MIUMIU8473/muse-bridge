@@ -30,7 +30,10 @@ case "\$1" in
       *.timer) [ -f "$TMP/active-timer" ] ;;
       *) [ -f "$TMP/active" ] ;;
     esac ;;
-  is-enabled) [ -f "$TMP/enabled-\$_unit" ] ;;
+  is-enabled)
+    if [ -f "$TMP/static-\$_unit" ]; then echo static; exit 0; fi
+    if [ -f "$TMP/enabled-\$_unit" ]; then echo enabled; exit 0; fi
+    echo disabled; exit 1 ;;
   daemon-reload) exit 0 ;;
   enable)
     echo x >> "$TMP/enable-count"; echo "\$@" >> "$TMP/enable-args"
@@ -450,6 +453,37 @@ else bad "companion relative path" "code=$code out=$out"; fi
 out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muse-bridge.service" run_reinstall)"; code=$?
 if [ "$code" = 2 ]; then ok "companion daemon-name exit2"
 else bad "companion daemon name" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 25. Companion service static (no [Install]): file restored,
+# annotated companions_static, never claimed enabled, no enable call
+# for it; verdict ok.
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+mkdir -p "$TMP/persist"; touch "$TMP/static-muc-online-check.service"
+printf '[Service]\nType=oneshot\n' > "$TMP/persist/muc-online-check.service"
+out="$(MB_COMPANION_UNIT_SOURCES="$TMP/persist/muc-online-check.service" MB_PROXY_ENV_FILE="$TMP/no-proxy.env" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'companions_static=muc-online-check.service' \
+   && printf '%s' "$out" | grep -q 'verdict=ok' \
+   && [ -f "$TMP/unitdir/muc-online-check.service" ] \
+   && ! grep -q 'muc-online-check.service' "$TMP/enable-args" 2>/dev/null; then
+  ok "companion static service annotated, not claimed enabled"
+else bad "companion static" "code=$code out=$out"; fi
+rm -rf "$TMP"
+
+# 26. Proxy age on ok path: fresh reports age + ok; stale over max
+# is report-human (refresh failure no longer silent).
+setup; touch "$TMP/unitdir/muse-bridge.service" "$TMP/active"
+touch "$TMP/proxy.env"
+out="$(MB_PROXY_ENV_FILE="$TMP/proxy.env" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'proxy_age_s=' \
+   && printf '%s' "$out" | grep -q 'verdict=ok'; then
+  ok "proxy fresh age reported, verdict ok"
+else bad "proxy fresh" "code=$code out=$out"; fi
+touch -d '2 hours ago' "$TMP/proxy.env"
+out="$(MB_PROXY_ENV_FILE="$TMP/proxy.env" MB_PROXY_MAX_AGE_S=900 run_reinstall)"; code=$?
+if [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'verdict=report-human'; then
+  ok "proxy stale over max report-human"
+else bad "proxy stale" "code=$code out=$out"; fi
 rm -rf "$TMP"
 
 echo "guardian-reinstall-test: $pass passed, $fail failed"

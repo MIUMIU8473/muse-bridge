@@ -38,7 +38,7 @@ const shellQuote=(v)=>"'"+safeEcho(String(v),400).replace(/'/g,"'\\''")+"'";
 const KNOWN_MB_VARS=new Set([
   'MB_ACK_TIMEOUT_MS','MB_AUDIT','MB_AUDIT_FILE','MB_AUDIT_RETENTION_DAYS',
   'MB_BROKER','MB_BROKER_RECONNECT_UNIT_MS','MB_CONFIG','MB_CONNECT_TIMEOUT_MS',
-  'MB_DAEMON','MB_DAEMON_LOG_KEEP','MB_DAEMON_SEND_MAX_PENDING','MB_DAEMON_LOG_MAX_BYTES','MB_DAEMON_PING','MB_DAEMON_SOCKET','MB_DAEMON_STATUS_CMD',
+  'MB_COMPANION_UNIT_SOURCES','MB_DAEMON','MB_DAEMON_LOG_KEEP','MB_DAEMON_SEND_MAX_PENDING','MB_DAEMON_LOG_MAX_BYTES','MB_DAEMON_PING','MB_DAEMON_SOCKET','MB_DAEMON_STATUS_CMD',
   'MB_DEDUP','MB_DEDUP_FILE','MB_ENDPOINT','MB_ENV_FILE',
   'MB_GROUP_AUTO_ROTATE','MB_GROUP_FILE','MB_GROUP_ROTATE','MB_GUARDIAN_SOURCE',
   'MB_HEARTBEAT_AGE_S','MB_INBOX','MB_INBOX_MAX_BYTES','MB_INBOX_MAX_FILES','MB_INNER_MAX_AGE_MS','MB_KEYS_DIR',
@@ -152,6 +152,39 @@ if(peer===self)
       try{isFile=fs.statSync(unitFile).isFile();}catch(e){}
       if(!isFile){unitMissing=true;
         warn('guardian unit 文件不存在','MB_GUARDIAN_SOURCE='+gs+' 但 MB_UNIT_FILE='+unitFile+' 不存在或不是普通文件；宿主替换后 unit 会丢，按 deploy/README 重装 enable');}
+    }
+  }
+  // Companion units (online-check timer/service): guardian restores
+  // them from MB_COMPANION_UNIT_SOURCES persistent copies; a source
+  // that moved/vanished (e.g. kept in a goal workspace that got
+  // cleaned) silently breaks keep-online. Canonical home is
+  // ~/.config/muse-bridge/. Warn-only, stat only, never read content.
+  {
+    const comp=(process.env.MB_COMPANION_UNIT_SOURCES||'').trim();
+    if(comp){
+      for(const src of comp.split(':').map(x=>x.trim()).filter(Boolean)){
+        let isFile=false; try{isFile=fs.statSync(src).isFile()}catch(e){}
+        if(!isFile)warn('companion 源不存在 ('+safeEcho(path.basename(src))+')',
+          'MB_COMPANION_UNIT_SOURCES 指向的持久副本不存在，guardian 无法恢复该 unit；把副本放到 ~/.config/muse-bridge/ 并更新清单');
+        else if(!src.startsWith(path.join(os.homedir(),'.config','muse-bridge')+path.sep))
+          warn('companion 源不在规范位置 ('+safeEcho(path.basename(src))+')',
+            '持久副本建议放 ~/.config/muse-bridge/，放在 goal/临时目录会被清理静默断保活');
+        else ok('companion 源 '+safeEcho(path.basename(src)),true);
+      }
+      // ExecStart reachability of companion .service copies: the
+      // script it runs must exist or the timer fires into void.
+      for(const src of comp.split(':').map(x=>x.trim()).filter(x=>x.endsWith('.service'))){
+        let body=''; try{body=fs.readFileSync(src,'utf8')}catch(e){continue}
+        const m=body.match(/^ExecStart=(.+)$/m);
+        if(!m)continue;
+        const parts=m[1].trim().split(/\s+/);
+        const target=parts.find(x=>x.startsWith('/'))||parts[0];
+        // /bin/bash <script>: check the script arg when present.
+        const script=parts.find((x,i)=>i>0&&x.startsWith('/'))||target;
+        if(script&&script.startsWith('/')&&!fs.existsSync(script))
+          warn('companion ExecStart 不可达 ('+safeEcho(path.basename(src))+')',
+            'ExecStart 指向的脚本不存在，timer 触发将落空；迁移脚本到 ~/.config/muse-bridge/ 并同步 unit 副本');
+      }
     }
   }
   // Env file holds the private topic: group/other-readable is a

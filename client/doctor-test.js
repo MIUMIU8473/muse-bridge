@@ -634,4 +634,18 @@ check('doctor: static proxy residue + daemon source核对, no value echoed', () 
   assert.ok(!r.out.includes('127.0.0.1'), r.out);
 });
 
+check('companion sources: missing/non-canonical/ExecStart warn, canonical ok', () => {
+  const f = fixture();
+  const missing = path.join(f.dir, 'muc-online-check.timer');
+  let r = run({ ...base(f), MB_COMPANION_UNIT_SOURCES: missing });
+  assert.strictEqual(r.status, 0, r.out);
+  assert.match(r.out, /warn companion 源不存在/, r.out);
+  const svc = path.join(f.dir, 'muc-online-check.service');
+  fs.writeFileSync(svc, '[Service]\nType=oneshot\nExecStart=/bin/bash /nonexistent/check.sh\n');
+  r = run({ ...base(f), MB_COMPANION_UNIT_SOURCES: svc });
+  assert.match(r.out, /warn companion 源不在规范位置/, r.out);
+  assert.match(r.out, /warn companion ExecStart 不可达/, r.out);
+  assert.doesNotMatch(r.out, /未知环境变量 MB_COMPANION_UNIT_SOURCES/, r.out);
+});
+
 console.log(`doctor-test: ${n} passed`);

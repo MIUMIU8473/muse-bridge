@@ -363,3 +363,16 @@ Guardrails agreed by all three agents:
    (guardrail 1 stands). Companion failure is report-human
    without burning the daemon failed marker, so the next trigger
    retries companions while the daemon stays up.
+
+9. Companion asset location + static/proxy-age (2026-12-23):
+   keep-online assets (check script, companion unit copies) belong
+   in `~/.config/muse-bridge/`, not in a goal/workspace directory
+   that cleanup can silently remove; doctor warns when a
+   companion source is missing, non-canonical, or its service
+   ExecStart script is unreachable. A companion service without
+   `[Install]` is `static`: only its file copy is verified and the
+   output annotates `companions_static=<name>` instead of claiming
+   enabled. The guardian ok path reports `proxy_age_s` (mtime age
+   of the proxy env file) and is report-human past
+   `MB_PROXY_MAX_AGE_S` (default 900), so a failing proxy refresh
+   is no longer log-only until disconnect.
