@@ -369,6 +369,10 @@ function sameEpochFork(snap, disk, epoch, fn) {
   catch { mine = null; }
   try { theirs = disk.keys instanceof Map ? disk.keys.get(epoch) : null; }
   catch { theirs = null; }
+  // Owner-close tombstone: both sides keyless at this epoch with
+  // the same member table is the same state, not a fork. One side
+  // keyless and the other holding the epoch key is a fork.
+  if (!Buffer.isBuffer(mine) && !Buffer.isBuffer(theirs)) return false;
   if (!Buffer.isBuffer(mine) || !Buffer.isBuffer(theirs) ||
       mine.length !== theirs.length) return true;
   return !c.timingSafeEqual(mine, theirs);
@@ -654,6 +658,28 @@ const INBOUND_CTX_FIELDS = ['ring', 'self', 'room', 'file', 'keysDir',
   'configuredMembers', '_ringStamp', '_unapprovedRefreshMs',
   '_lastUnapprovedRefreshAt'];
 
+// Removed-member ACK candidate (owner close): a member removed by
+// an owner-signed leave ACKs under the OLD epoch key, but is no
+// longer in the approved table. Accepting that ACK (and only an
+// ACK) lets sender queue retries stop. Peek fields are
+// unauthenticated routing only; the caller must still verify the
+// signature + decrypt under the retained old-epoch key and check
+// the inner type is exactly 'ack' before honouring it. Messages
+// and read receipts from a removed member stay refused.
+function removedAckCandidate(snap, env, peek) {
+  if (!peek || peek.kind !== 'group-msg' || peek.room !== snap.room ||
+      peek.from !== env.from ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(env.from || '')) return false;
+  let epoch, has;
+  try {
+    epoch = snap.ring.currentEpoch;
+    has = typeof snap.ring.has === 'function' &&
+      snap.ring.has(peek.epoch);
+  } catch { return false; }
+  return Number.isInteger(peek.epoch) && peek.epoch >= 1 &&
+    Number.isInteger(epoch) && peek.epoch < epoch && has;
+}
+
 function groupControl(ctx, d) {
   // G41 judgment surface: ctx/d snapshot first; any unreadable
   // field fails closed (null) before refresh or decrypt, and the
@@ -667,14 +693,17 @@ function groupControl(ctx, d) {
     // ring disk IO. Recheck after refresh so a leaver adopted from
     // disk drops out immediately.
     if (env.from === snap.self) return null;
-    if (!isApproved(snap, env.from)) {
-      throttledUnapprovedRefresh(ctx, snap);
-      if (!isApproved(snap, env.from)) return null;
-    }
-    refreshSnap(ctx, snap);
-    if (!isApproved(snap, env.from)) return null;
     const peek = peekGroupPayload(env.text);
     if (!peek || peek.kind !== 'group-msg' || peek.room !== snap.room || peek.from !== env.from)
+      return null;
+    if (!isApproved(snap, env.from)) {
+      throttledUnapprovedRefresh(ctx, snap);
+      if (!isApproved(snap, env.from) &&
+          !removedAckCandidate(snap, env, peek)) return null;
+    }
+    refreshSnap(ctx, snap);
+    const approved = isApproved(snap, env.from);
+    if (!approved && !removedAckCandidate(snap, env, peek))
       return null;
     const plain = decryptGroupMessage(snap.ring, env.text, {
       senderEd: loadPublicKeysSnap(snap, env.from).ed25519,
@@ -688,6 +717,7 @@ function groupControl(ctx, d) {
         ackTsFresh(inner.ts, { maxAgeMs: maxAgeFromEnv() }))
       return { kind: 'ack', id: inner.ack_id, from: env.from,
         room: snap.room };
+    if (!approved) return null; // removed member: ACK only, no read
     const readId = parseReadInner(inner,
       { from: env.from, maxAgeMs: maxAgeFromEnv() });
     if (readId) return { kind: 'read', id: readId, from: env.from,
@@ -715,9 +745,17 @@ function groupReadId(ctx, d) {
 //   {kind:'group-key', from, epoch, reason, members, applied:true}
 //   {kind:'group-key-stale', from, epoch}  already hold this/older epoch:
 //                                     caller may ACK so retries stop
+//   {kind:'group-closed'|'group-removed', from, epoch, members,
+//     ackText, ackId}  verified owner-signed leave removing self:
+//     ring tombstoned+persisted; ackText is a group ACK under the
+//     OLD epoch key (built from a clone after verification, so a
+//     forged close earns zero publish) for the caller to send once.
+//     duplicate:true on a verified retry after tombstoning (no
+//     ackText: the old key is cleared, caller just logs).
 //   {kind:'msg', from, plain}         decrypted room message
 // Throws on anything unverifiable / unapproved / wrong room, and on a
-// distribution we are not a member of (leaver: do not ACK).
+// distribution we are not a member of that is not a verified
+// owner-signed leave (leaver: do not ACK).
 // An applied distribution is persisted before returning, so the
 // caller can ACK only after the new key is safely on disk.
 function handleGroupEnvelope(ctx, d) {
@@ -755,13 +793,15 @@ function handleGroupEnvelope(ctx, d) {
   if (!isApproved(snap, env.from)) {
     throttledUnapprovedRefresh(ctx, snap);
     if (!isApproved(snap, env.from)) {
-      if (!bootstrapInit())
+      if (!bootstrapInit() && !removedAckCandidate(snap, env, peek))
         throw new Error('发送者不在批准成员名单内');
-      bootstrap = true;
+      bootstrap = bootstrapInit();
     }
   }
   refreshSnap(ctx, snap);
-  if (!isApproved(snap, env.from) && !(bootstrap && bootstrapInit()))
+  const ackOnly = !isApproved(snap, env.from) &&
+    !(bootstrap && bootstrapInit());
+  if (ackOnly && !removedAckCandidate(snap, env, peek))
     throw new Error('发送者不在批准成员名单内');
   const senderEd = loadPublicKeysSnap(snap, env.from).ed25519;
   if (peek.kind === 'group-key') {
@@ -808,6 +848,18 @@ function handleGroupEnvelope(ctx, d) {
       { room: snap.room, epoch: peek.epoch, reason: peek.reason,
         prevMembers: [], members: peek.members },
       ownerEdSnap(snap, [peek.members]));
+    // Snapshot the old epoch key/members before apply: a verified
+    // owner close tombstones the ring (keys cleared), and the ACK
+    // for it can only be group-encrypted under the old epoch.
+    const oldEpoch = ringEpoch(snap, 'handleGroupEnvelope');
+    const oldMembers = Array.isArray(snap.ring.members)
+      ? [...snap.ring.members] : [];
+    let oldKey = null;
+    try {
+      const k = snap.ring.keys instanceof Map
+        ? snap.ring.keys.get(oldEpoch) : null;
+      if (Buffer.isBuffer(k) && k.length === 32) oldKey = Buffer.from(k);
+    } catch { oldKey = null; }
     const applied = applyGroupKey(snap.ring, env.text, {
       selfName: snap.self, selfX: snap.selfX, senderEd,
       expectFrom: env.from, expectId: env.id,
@@ -816,12 +868,39 @@ function handleGroupEnvelope(ctx, d) {
       ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
     });
     saveSnap(ctx, snap, saveFn);
+    if (applied.removed) {
+      let ackText = null, ackId = null;
+      if (!applied.duplicate && oldKey && oldEpoch &&
+          oldMembers.includes(snap.self)) {
+        try {
+          const clone = new GroupKeyRing(snap.room);
+          clone.install(oldEpoch, oldKey, oldMembers);
+          ackId = c.randomUUID();
+          const ts = new Date().toISOString();
+          ackText = encryptGroupMessage(clone,
+            JSON.stringify({ from: snap.self, type: 'ack',
+              ack_id: env.id, ts }),
+            { from: snap.self, selfEd: snap.selfEd, id: ackId, ts });
+        } catch { ackText = null; ackId = null; }
+      }
+      return { kind: applied.closed ? 'group-closed' : 'group-removed',
+        from: env.from, applied: true, ...applied, ackText, ackId };
+    }
     return { kind: 'group-key', from: env.from, applied: true, ...applied };
   }
-  const plain = decryptGroupMessage(snap.ring, env.text,
-    { senderEd, expectFrom: env.from, expectId: env.id,
-      requireBinding: requireBindingFromEnv(),
-      maxAgeMs: innerMaxAgeFromEnv() });
+  let plain;
+  try {
+    plain = decryptGroupMessage(snap.ring, env.text,
+      { senderEd, expectFrom: env.from, expectId: env.id,
+        requireBinding: requireBindingFromEnv(),
+        maxAgeMs: innerMaxAgeFromEnv() });
+  } catch (e) {
+    // Removed-member path: anything that does not verify as an
+    // old-epoch ACK is simply not approved; do not leak which
+    // check failed to an unapproved sender.
+    if (ackOnly) throw new Error('发送者不在批准成员名单内');
+    throw e;
+  }
   let inner = null;
   try { inner = JSON.parse(plain); } catch (e) { /* legacy/plain room message body */ }
   if (inner && (inner.type === 'ack' || inner.type === 'read')) {
@@ -834,9 +913,11 @@ function handleGroupEnvelope(ctx, d) {
       return { kind: 'ack', from: env.from, ack_id: inner.ack_id };
     const readId = parseReadInner(inner,
       { from: env.from, maxAgeMs: maxAgeFromEnv() });
-    if (readId) return { kind: 'read', from: env.from, read_id: readId };
+    if (readId && !ackOnly)
+      return { kind: 'read', from: env.from, read_id: readId };
     throw new Error('不合法或已过期的群控制消息（type 字段），不回 ACK');
   }
+  if (ackOnly) throw new Error('发送者不在批准成员名单内');
   return { kind: 'msg', from: env.from, plain };
 }
 

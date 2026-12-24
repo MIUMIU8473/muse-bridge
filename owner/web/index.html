@@ -37,6 +37,16 @@
     --ok: #16a34a;
     --warn: #b45309;
     --err: #dc2626;
+    /* meta line hues (Bibby 2026-12-24): name light orange, room
+       light blue, epoch light purple, time gray (--muted). Light
+       theme uses the darker shade of each hue for contrast on
+       white; dark theme uses the pale shade. */
+    --meta-name: #c2410c;
+    --meta-room: #0369a1;
+    --meta-epoch: #7e22ce;
+    --light-pending: #9ca3af;
+    --light-delivered: #2563eb;
+    --light-read: #16a34a;
     --radius: 12px;
     --radius-sm: 8px;
   }
@@ -56,6 +66,12 @@
       --ok: #22c55e;
       --warn: #f59e0b;
       --err: #f87171;
+      --meta-name: #fdba74;
+      --meta-room: #7dd3fc;
+      --meta-epoch: #d8b4fe;
+      --light-pending: #6b7280;
+      --light-delivered: #60a5fa;
+      --light-read: #4ade80;
     }
   }
   * { box-sizing: border-box; }
@@ -170,7 +186,26 @@
   .msg.important { border-left: 3px solid #f59e0b; padding-left: 10px; background: rgba(245, 158, 11, 0.06); }
   .badge { display: inline-block; font-size: 10px; font-weight: 700; color: #92400e; background: #fde68a; border-radius: 4px; padding: 0 5px; margin-right: 5px; vertical-align: 1px; }
   .self-badge { display: inline-block; font-size: 10px; font-weight: 600; color: #fff; background: var(--accent); border-radius: 4px; padding: 0 5px; margin-right: 5px; vertical-align: 1px; }
-  .meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .meta { font-size: 11px; color: var(--muted); margin-bottom: 2px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+  .meta-time { color: var(--muted); }
+  .meta-name { color: var(--meta-name); font-weight: 600; }
+  .meta-room { color: var(--meta-room); }
+  .meta-epoch { color: var(--meta-epoch); }
+  .msg-body { font-size: 12px; }
+  .lights { display: inline-flex; flex-wrap: wrap; gap: 3px;
+    align-items: center; margin-left: 2px; }
+  .light { width: 8px; height: 8px; border-radius: 999px;
+    border: 1px solid var(--border-strong); display: inline-block;
+    flex: 0 0 auto; }
+  .light-pending { background: var(--light-pending); }
+  .light-delivered { background: var(--light-delivered); }
+  .light-read { background: var(--light-read); }
+  .room-wrap { display: inline-flex; gap: 4px; align-items: center;
+    flex-wrap: wrap; }
+  button.danger { background: transparent; color: var(--err);
+    border-color: var(--err); }
+  button.danger:hover:not(:disabled) { background: rgba(220, 38, 38, 0.08); }
   details.sys { font-size: 11px; opacity: .65; padding: 3px 0; border-bottom: 1px solid var(--border); }
   details.sys summary { cursor: pointer; }
   details.sys .sysline { padding: 1px 0 1px 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -213,7 +248,6 @@
   .member[data-supervisor-stale="1"] { border-style: dashed; }
   .member[data-suspect="1"] { border-color: #d97706; background: #f59e0b22; }
   .member[data-binding="degraded"] { border-color: #dc2626; background: #dc262622; opacity: 1; }
-  .readby { font-size: 11px; color: var(--muted); margin-top: 2px; }
   #aggregate .latest { flex: 1 1 100%; font-size: 13px; padding: 6px 10px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); overflow-wrap: anywhere; white-space: pre-wrap; }
   code { font-family: ui-monospace, monospace; font-size: .92em; }
   #aggregate { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -520,7 +554,8 @@ const MB = (() => {
       ? [...new Set(approvedMembers)] : null;
     if (approved) for (const n of approved)
       if (!NAME_RE.test(n)) throw new Error('成员名不合法：' + n);
-    return { room, approved, keys: new Map(), currentEpoch: 0, members: [] };
+    return { room, approved, keys: new Map(), currentEpoch: 0, members: [],
+             prevMembers: [], closed: false };
   }
   const MAX_ROOMS = 16; // mirrors client/rooms.js
   // Room list input mirrors MB_ROOMS parsing: comma-separated,
@@ -599,7 +634,8 @@ const MB = (() => {
   // member list so decrypted state does not linger in page memory.
   function clearGroupStates(states, room) {
     const clearOne = (st) => { if (!st) return;
-      st.keys.clear(); st.currentEpoch = 0; st.members = []; };
+      st.keys.clear(); st.currentEpoch = 0; st.members = [];
+      st.prevMembers = []; st.closed = false; };
     if (room) { clearOne(states.get(room)); states.delete(room); }
     else for (const st of states.values()) clearOne(st);
   }
@@ -681,6 +717,186 @@ const MB = (() => {
     if (wire.length > 1024 * 1024) throw new Error('消息体积超过 1MB 上限');
     return { wire, epoch, room: groupState.room };
   }
+  // --- owner one-click rotate / close room (Bibby batch 2026-12-24).
+  // Same wire format as client/group.js rotateGroupKey +
+  // signMemberChange: the web page generates the next epoch key,
+  // wraps it per member, signs the distribution (and, for a member
+  // change, the plaintext member-change statement) with the owner
+  // Ed25519 key, and publishes it; members apply / auto-leave with
+  // no manual run. Private keys stay in page memory only.
+  function memberChangeStatement(o) {
+    const prev = [...o.prevMembers].sort(), next = [...o.members].sort();
+    return {
+      v: 1, kind: 'member-change', room: o.room, epoch: o.epoch,
+      reason: o.reason, prevMembers: prev, members: next,
+      added: next.filter((n) => !prev.includes(n)),
+      removed: prev.filter((n) => !next.includes(n)),
+      fingerprints: o.fingerprints || {},
+    };
+  }
+  // Human-readable plaintext the owner reads before signing; mirrors
+  // client/group.js formatMemberChangeRequest.
+  function formatMemberChangeRequest(stmt) {
+    const fp = (n) => (stmt.fingerprints && stmt.fingerprints[n]) || '未提供';
+    const lines = [
+      '成员变更签名请求（请看清明文再签，不盲签哈希）',
+      '房间: ' + stmt.room + '  新 epoch: ' + stmt.epoch +
+        '  原因: ' + stmt.reason,
+      '变更前成员: ' + stmt.prevMembers.join(', '),
+      '变更后成员: ' + stmt.members.join(', '),
+      '新增: ' + (stmt.added.join(', ') || '无'),
+      '移除: ' + (stmt.removed.join(', ') || '无'),
+    ];
+    for (const n of stmt.added) lines.push('新增成员指纹 ' + n + ': ' + fp(n));
+    for (const n of stmt.removed) lines.push('移除成员指纹 ' + n + ': ' + fp(n));
+    return lines.join('\n');
+  }
+  async function signMemberChange(stmt, ownerEdPriv) {
+    const sigBuf = await subtle.sign({ name: 'Ed25519' }, ownerEdPriv,
+      enc.encode(JSON.stringify(stmt)));
+    return { ...stmt, sig_b64: bytesToB64(new Uint8Array(sigBuf)) };
+  }
+  // Canonical join fingerprint, same domain/format as
+  // client/join.js fingerprintOf: domain-separated SHA-256 over
+  // both public keys' SPKI DER, Ed25519 first, length-prefixed.
+  async function fingerprintOf(publicKeys) {
+    if (!publicKeys || typeof publicKeys.ed25519 !== 'string' ||
+        typeof publicKeys.x25519 !== 'string')
+      throw new Error('join fingerprint needs ed25519 + x25519 public keys');
+    if (/PRIVATE KEY/.test(publicKeys.ed25519) ||
+        /PRIVATE KEY/.test(publicKeys.x25519))
+      throw new Error('join fingerprint needs public keys, not private keys');
+    const parts = [enc.encode('muse-bridge-join-fingerprint-v1\0')];
+    for (const [type, pem] of [['ed25519', publicKeys.ed25519],
+                               ['x25519', publicKeys.x25519]]) {
+      const der = pemToBytes(pem);
+      const len = new Uint8Array(4);
+      new DataView(len.buffer).setUint32(0, der.length);
+      parts.push(enc.encode(type + '\0'), len, der);
+    }
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const joined = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { joined.set(p, off); off += p.length; }
+    const digest = await subtle.digest('SHA-256', joined);
+    return [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // memberKeys: Map name->{x25519,ed25519} (activeCtx.members plus
+  // ownerPub under the owner name). Returns the x25519 PEM or null.
+  function memberEntry(memberKeys, name) {
+    // Duck-typed Map check: instanceof fails across realms.
+    return memberKeys && typeof memberKeys.get === 'function'
+      ? memberKeys.get(name) : memberKeys && memberKeys[name];
+  }
+  function memberX25519(memberKeys, name) {
+    const entry = memberEntry(memberKeys, name);
+    if (!entry) return null;
+    return typeof entry === 'string' ? entry : entry.x25519 || null;
+  }
+  function roomActionPlan(groupState, ownerName, kind) {
+    if (!groupState || !groupState.currentEpoch)
+      throw new Error('房间 ' + (groupState ? groupState.room : '?') +
+        ' 尚未收到群密钥，无法' + (kind === 'close' ? '关闭' : '轮换') +
+        '（等分发到达后再试）');
+    if (groupState.closed)
+      throw new Error('房间 ' + groupState.room + ' 已关闭');
+    const members = [...(groupState.members || [])].sort();
+    if (!members.includes(ownerName))
+      throw new Error('你（' + ownerName + '）不在房间 ' +
+        groupState.room + ' 当前成员列表中');
+    const epoch = groupState.currentEpoch + 1;
+    if (kind === 'close') {
+      // Protocol owner name is literally 'owner' (client/group.js
+      // OWNER_NAME): a differently-named owner cannot close, the
+      // members' checkOwnerAuth would reject the new table.
+      if (ownerName !== 'owner')
+        throw new Error('关闭房间要求 owner 名为 owner（当前为 ' +
+          ownerName + '），成员端会拒绝该成员变更');
+      const removed = members.filter((n) => n !== ownerName);
+      if (!removed.length)
+        throw new Error('房间 ' + groupState.room + ' 只剩 owner，无需关闭');
+      return { kind, room: groupState.room,
+        prevEpoch: groupState.currentEpoch, epoch,
+        prevMembers: members, members: [ownerName], removed };
+    }
+    return { kind, room: groupState.room,
+      prevEpoch: groupState.currentEpoch, epoch,
+      prevMembers: members, members, removed: [] };
+  }
+  // Build (but do not publish/install) a signed group-key
+  // distribution for plan. Fails listing every member whose x25519
+  // public key is missing, before generating anything publishable.
+  async function buildRoomDistribution(plan, opts) {
+    const o = opts || {};
+    const missing = plan.members.filter(
+      (n) => !memberX25519(o.memberKeys, n));
+    if (missing.length)
+      throw new Error('缺少以下成员的 X25519 公钥，未发送任何分发：' +
+        missing.join(', ') +
+        (missing.includes(o.from)
+          ? '（owner 公钥需在配置 ownerPub 中）' : ''));
+    if (!o.ownerEdPriv) throw new Error('缺少主人 Ed25519 私钥，无法签名');
+    let ownerAuth = null;
+    if (plan.kind === 'close') {
+      const fingerprints = {};
+      for (const n of plan.removed) {
+        const entry = memberEntry(o.memberKeys, n);
+        if (entry && entry.ed25519 && entry.x25519) {
+          try { fingerprints[n] = await fingerprintOf(entry); }
+          catch { /* plaintext still lists the removed name */ }
+        }
+      }
+      const stmt = memberChangeStatement({
+        room: plan.room, epoch: plan.epoch, reason: 'leave',
+        prevMembers: plan.prevMembers, members: plan.members,
+        fingerprints });
+      ownerAuth = await signMemberChange(stmt, o.ownerEdPriv);
+      plan.statement = stmt;
+    }
+    const keyBytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const wraps = {};
+    for (const name of plan.members)
+      wraps[name] = await wrapKeyForRecipient(
+        keyBytes, memberX25519(o.memberKeys, name));
+    const out = {
+      v: 1, kind: 'group-key', room: plan.room, epoch: plan.epoch,
+      from: o.from, ...(o.id ? { mid: o.id } : {}),
+      members: [...plan.members],
+      reason: plan.kind === 'close' ? 'leave' : 'periodic',
+      ts: o.ts || new Date().toISOString(), wraps,
+      ...(ownerAuth ? { ownerAuth } : {}),
+    };
+    const sigBuf = await subtle.sign({ name: 'Ed25519' }, o.ownerEdPriv,
+      enc.encode(JSON.stringify(out)));
+    out.sig_b64 = bytesToB64(new Uint8Array(sigBuf));
+    const wire = 'payload=' + JSON.stringify(out);
+    if (wire.length > 1024 * 1024)
+      throw new Error('分发体积超过 1MB 上限，未发送');
+    return { wire, epoch: plan.epoch, members: [...plan.members],
+             keyBytes, ownerAuth };
+  }
+  // Install a locally-built distribution after publish succeeds
+  // (publish-then-install: a failed publish must not advance the
+  // local epoch past the members). Keeps last 3 epoch keys so
+  // in-flight old-epoch messages/ACKs still decrypt after close.
+  async function installLocalGroupKey(groupState, dist, opts) {
+    const key = await subtle.importKey('raw', dist.keyBytes,
+      { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    dist.keyBytes.fill(0);
+    groupState.keys.set(dist.epoch, key);
+    // Idempotent reinstall after the distribution echo already
+    // applied must not overwrite prevMembers with the new table.
+    if (dist.epoch > groupState.currentEpoch)
+      groupState.prevMembers = [...(groupState.members || [])];
+    groupState.currentEpoch = dist.epoch;
+    groupState.members = [...dist.members].sort();
+    groupState.closed = !!(opts && opts.closed);
+    const floor = groupState.currentEpoch - 2;
+    for (const e of [...groupState.keys.keys()])
+      if (e < floor) groupState.keys.delete(e);
+    return { epoch: dist.epoch, members: groupState.members };
+  }
   function checkGroupCommon(payload, envelope, group) {
     if (payload.v !== 1) throw new Error('unsupported payload version');
     if (payload.room !== group.room) throw new Error('group room mismatch: ' + payload.room);
@@ -691,9 +907,19 @@ const MB = (() => {
       throw new Error('invalid epoch: ' + payload.epoch);
     // Approved senders: ring members once joined, else the configured
     // list; with neither, any sender whose public key was imported.
+    // Exception: a removed member's ACK under the old epoch (owner
+    // close) — prevMembers + older epoch passes here, and
+    // decryptGroupMsg then requires the inner type to be exactly
+    // 'ack', so messages/read receipts from them stay refused.
     const approved = group.currentEpoch ? group.members : group.approved;
-    if (approved && !approved.includes(envelope.from))
+    const removedAck = payload.kind === 'group-msg' &&
+      Number.isInteger(payload.epoch) &&
+      payload.epoch < group.currentEpoch &&
+      Array.isArray(group.prevMembers) &&
+      group.prevMembers.includes(envelope.from);
+    if (approved && !approved.includes(envelope.from) && !removedAck)
       throw new Error('sender not an approved room member: ' + envelope.from);
+    return removedAck && !(approved && approved.includes(envelope.from));
   }
   async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group) {
     checkGroupCommon(payload, envelope, group);
@@ -722,15 +948,18 @@ const MB = (() => {
     }
     const key = await unwrapGroupKey(payload.wraps[ownerName], ownerPriv);
     group.keys.set(payload.epoch, key);
+    group.prevMembers = [...(group.members || [])];
     group.currentEpoch = payload.epoch;
     group.members = [...payload.members].sort();
+    group.closed = payload.reason === 'leave' &&
+      group.members.length === 1 && group.members[0] === ownerName;
     const floor = group.currentEpoch - 2; // keep last 3 epochs, as desktop
     for (const e of [...group.keys.keys()]) if (e < floor) group.keys.delete(e);
     return { status: 'group-key', epoch: payload.epoch,
              members: group.members, reason: payload.reason };
   }
   async function decryptGroupMsg(payload, envelope, group) {
-    checkGroupCommon(payload, envelope, group);
+    const ackOnly = checkGroupCommon(payload, envelope, group);
     const key = group.keys.get(payload.epoch);
     if (!key) return { status: 'group-unknown-epoch', epoch: payload.epoch };
     if (b64ToBytes(payload.nonce_b64).length !== 12) throw new Error('invalid nonce length');
@@ -739,8 +968,11 @@ const MB = (() => {
       ['muse-bridge-group-v1', payload.room, payload.epoch, payload.from]));
     const plain = await aesGcmDecrypt(
       key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64, aad);
+    const inner = decodeInner(dec.decode(plain));
+    if (ackOnly && inner.type !== 'ack')
+      throw new Error('sender not an approved room member: ' + envelope.from);
     return { status: 'ok', epoch: payload.epoch,
-             inner: decodeInner(dec.decode(plain)) };
+             members: [...(group.members || [])], inner };
   }
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const uuidOrNull = (v) => (typeof v === 'string' && UUID_RE.test(v) ? v : null);
@@ -791,13 +1023,15 @@ const MB = (() => {
         if (plain === null) {
           return { ...base, status: 'not-for-owner', recipients: Object.keys(payload.wraps) };
         }
-        return { ...base, status: 'ok', inner: decodeInner(plain) };
+        return { ...base, status: 'ok', recipients: Object.keys(payload.wraps),
+                 inner: decodeInner(plain) };
       }
       if (payload.ephemeral_public_pem) {
         if (payload.to !== ownerName) {
           return { ...base, status: 'not-for-owner', recipients: payload.to ? [payload.to] : [] };
         }
-        return { ...base, status: 'ok', inner: decodeInner(await decryptPairwise(payload, ownerPriv)) };
+        return { ...base, status: 'ok', recipients: [ownerName],
+                 inner: decodeInner(await decryptPairwise(payload, ownerPriv)) };
       }
       return { ...base, status: 'error', error: 'malformed payload' };
     } catch (e) {
@@ -882,6 +1116,9 @@ const MB = (() => {
            importOwnerEdPrivate, encryptForRecipients, encryptGroupMessage,
            decryptForOwner, decodeInner, createGroupState, createGroupStates, parseRoomMembers,
            clearGroupStates, parseRoomList,
+           memberChangeStatement, formatMemberChangeRequest,
+           signMemberChange, fingerprintOf, roomActionPlan,
+           buildRoomDistribution, installLocalGroupKey,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
 })();
 /* MB-CRYPTO-END */
@@ -1119,9 +1356,20 @@ const MBView = (() => {
       const member = ensureMember(vm, ev.from);
       if (ev.ts) member.lastSeen = ev.ts; // transport evidence only
     }
+    // Expected recipients for the per-person delivery lights:
+    // explicit ev.expected (own sends), else multi/pairwise
+    // recipients, else the room member snapshot on a group msg.
+    // Bounded, deduped, sender excluded.
+    const expectedSrc = Array.isArray(ev.expected) ? ev.expected
+      : Array.isArray(ev.recipients) ? ev.recipients
+      : (ev.room && Array.isArray(ev.members)) ? ev.members : [];
+    const expected = [...new Set(expectedSrc
+      .filter((n) => typeof n === 'string' && n && n !== ev.from))]
+      .slice(0, MAX_VIEW_ACKERS);
     const base = { mid, from: ev.from, ts: ev.ts || null, kind: 'msg',
                    room: ev.room || null, epoch: ev.epoch ?? null,
                    body: '', decrypt: 'ok', ackFor: null, ackBy: [], readBy: [],
+                   expected,
                    failureCategory: null, count: 1,
                    lastTs: ev.ts || null };
     let msg;
@@ -1320,7 +1568,9 @@ const MBView = (() => {
     }
     if (upgrade) {
       const ackBy = upgrade.ackBy, readBy = upgrade.readBy;
-      Object.assign(upgrade, msg, { ackBy, readBy });
+      const expected = msg.expected && msg.expected.length
+        ? msg.expected : (upgrade.expected || []);
+      Object.assign(upgrade, msg, { ackBy, readBy, expected });
       msg = upgrade;
     } else {
       vm.messages.push(msg);
@@ -1803,7 +2053,33 @@ const MBView = (() => {
     if (room) delete vm.roomEpochs[room];
     else vm.roomEpochs = {};
   }
+  // Per-person delivery lights (Bibby 2026-12-24): one light per
+  // expected recipient, highest state only — read (green) replaces
+  // delivered (blue); neither ack nor read yet is pending (gray).
+  // Names seen in ackBy/readBy but not in expected are appended so
+  // real evidence is never hidden. Sender never gets a light.
+  function deliveryLights(msg) {
+    if (!msg) return [];
+    const read = new Set(msg.readBy || []);
+    const ack = new Set(msg.ackBy || []);
+    const names = [];
+    for (const n of [...(msg.expected || []), ...(msg.ackBy || []),
+                     ...(msg.readBy || [])])
+      // Sender excluded; owner excluded too — the viewer never
+      // ack/read-receipts itself, so an owner light would sit gray
+      // forever and say nothing.
+      if (n && n !== msg.from && n !== 'owner' && !names.includes(n))
+        names.push(n);
+    return names.slice(0, MAX_VIEW_ACKERS).map((name) => {
+      const state = read.has(name) ? 'read'
+        : ack.has(name) ? 'delivered' : 'pending';
+      const label = name + ' · ' + (state === 'read' ? '已读'
+        : state === 'delivered' ? '已送达' : '未ack');
+      return { name, state, label };
+    });
+  }
   return { PRESENCE_STATES, MESSAGE_KINDS, createViewModel, ingest,
+           deliveryLights,
            clearRoomPlaintext,
            createInboundQueue,
            setPresence, snapshot, createPresenceTracker,
@@ -2105,7 +2381,7 @@ function renderRooms() {
     return;
   }
   const cur = $('roomFilter').value;
-  const addBtn = (val, label) => {
+  const addBtn = (val, label, parent) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'room-tab' + (cur === val ? ' active' : '');
@@ -2129,13 +2405,40 @@ function renderRooms() {
       }
       renderShell();
     });
-    bar.appendChild(btn);
+    (parent || bar).appendChild(btn);
   };
   addBtn('all', '全部房间');
   for (const r of rooms) {
     const epoch = viewModel.roomEpochs[r];
+    const st = groupStates.get(r);
+    const wrap = document.createElement('span');
+    wrap.className = 'room-wrap';
+    bar.appendChild(wrap);
     addBtn(r, '房间 ' + r + ' · epoch ' +
-      (epoch ? epoch : '未知（等群密钥分发）'));
+      (epoch ? epoch : '未知（等群密钥分发）') +
+      (st && st.closed ? ' · 已关闭' : ''), wrap);
+    // Per-room owner actions: rotate (new epoch, same members) and
+    // close (owner-signed leave removing everyone else). Enabled
+    // only when connected with the owner Ed25519 key and a known
+    // epoch/member table; the click handler re-validates + shows a
+    // plaintext confirmation before publishing anything.
+    const canAct = isConnected && activeCtx && activeCtx.ownerEdPriv &&
+      st && st.currentEpoch && !st.closed &&
+      Array.isArray(st.members) && st.members.length > 1;
+    for (const [kind, label] of [['rotate', '轮换'], ['close', '关闭房间']]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'small ' + (kind === 'close' ? 'danger' : 'secondary');
+      btn.textContent = label;
+      btn.disabled = !canAct;
+      btn.title = canAct
+        ? (kind === 'close'
+          ? '一键关闭房间 ' + r + '：明文确认后签名分发，成员自动退房'
+          : '轮换房间 ' + r + ' 群密钥（epoch+1，成员不变）')
+        : '需连接、载入主人 Ed25519 私钥并收到该房间群密钥后可用';
+      btn.addEventListener('click', () => roomAction(r, kind));
+      wrap.appendChild(btn);
+    }
   }
   addBtn('__pairwise__', '非群聊（私聊）');
 }
@@ -2251,11 +2554,41 @@ function renderShell() {
       badge.className = 'badge'; badge.textContent = '★重要';
       meta.appendChild(badge);
     }
-    meta.appendChild(document.createTextNode(fmtTs(msg.ts) + ' · ' + msg.from +
-      (msg.room ? ' · 房间 ' + msg.room +
-        (msg.epoch ? ' · epoch ' + msg.epoch : '') : '')));
+    const metaSpan = (cls, text) => {
+      const s = document.createElement('span');
+      s.className = cls; s.textContent = text; meta.appendChild(s);
+    };
+    metaSpan('meta-time', fmtTs(msg.ts));
+    meta.appendChild(document.createTextNode('·'));
+    metaSpan('meta-name', msg.from);
+    if (msg.room) {
+      meta.appendChild(document.createTextNode('·'));
+      metaSpan('meta-room', '房间 ' + msg.room);
+      if (msg.epoch) {
+        meta.appendChild(document.createTextNode('·'));
+        metaSpan('meta-epoch', 'epoch ' + msg.epoch);
+      }
+    }
+    // Delivery/read lights on the meta line: gray=未ack,
+    // blue=已送达, green=已读, one per person, highest state only.
+    const lights = MBView.deliveryLights(msg);
+    if (lights.length) {
+      const wrap = document.createElement('span');
+      wrap.className = 'lights';
+      for (const l of lights) {
+        const dot = document.createElement('span');
+        dot.className = 'light light-' + l.state;
+        dot.title = l.label;
+        dot.setAttribute('aria-label', l.label);
+        dot.setAttribute('role', 'img');
+        wrap.appendChild(dot);
+      }
+      meta.appendChild(wrap);
+    }
     const body = document.createElement('div');
-    if (msg.decrypt !== 'ok') body.className = msg.decrypt === 'pending' ? 'warn' : 'err';
+    body.className = 'msg-body' +
+      (msg.decrypt !== 'ok'
+        ? ' ' + (msg.decrypt === 'pending' ? 'warn' : 'err') : '');
     // Merged unverified row: [未验 ×N·类别·首–末时间]; plaintext
     // keeps its first body (with the unsigned mark) after the
     // label, other categories show the label only.
@@ -2265,14 +2598,6 @@ function renderShell() {
           ? ' ' + msg.body : '')
       : msg.body; // textContent only: bodies are never HTML
     div.append(meta, body);
-    if (msg.ackBy.length || msg.readBy.length) {
-      const rb = document.createElement('div');
-      rb.className = 'readby';
-      rb.textContent = [msg.ackBy.length ? '已送达 ' + msg.ackBy.join(',') : '',
-        msg.readBy.length ? '已读 ' + msg.readBy.join(',') : '']
-        .filter(Boolean).join(' · ');
-      div.appendChild(rb);
-    }
     log.appendChild(div);
   }
   if (!viewModel.messages.length)
@@ -2450,7 +2775,9 @@ function syncSendTargets() {
     const st = groupStates.get(r);
     const opt = document.createElement('option');
     opt.value = 'room:' + r;
-    opt.textContent = '群房间 #' + r + (st && st.currentEpoch ? '（epoch ' + st.currentEpoch + ' 就绪）' : '（等待群密钥分发）');
+    opt.textContent = '群房间 #' + r + (st && st.closed
+      ? '（已关闭 epoch ' + st.currentEpoch + '）'
+      : st && st.currentEpoch ? '（epoch ' + st.currentEpoch + ' 就绪）' : '（等待群密钥分发）');
     sel.appendChild(opt);
   }
   sel.value = [...sel.options].some((o) => o.value === prev) ? prev : '__direct__';
@@ -2467,7 +2794,11 @@ function updateSendTargetUI() {
   } else {
     const room = val.slice(5);
     const st = groupStates.get(room);
-    if (st && st.currentEpoch) {
+    if (st && st.closed) {
+      hint.textContent = '群房间 ' + room + ' 已关闭（epoch ' +
+        st.currentEpoch + '），不可发送；可从配置中删除该房间';
+      hint.className = 'note warn';
+    } else if (st && st.currentEpoch) {
       hint.textContent = '群房间 ' + room + ' · epoch ' + st.currentEpoch + ' · 成员：' + st.members.join(', ');
       hint.className = 'note ok';
     } else {
@@ -2480,7 +2811,9 @@ function updateSendTargetUI() {
 function updateComposerState() {
   const val = $('sendTarget').value;
   const isRoom = val.startsWith('room:');
-  const roomReady = !isRoom || !!(groupStates.get(val.slice(5)) && groupStates.get(val.slice(5)).currentEpoch);
+  const roomReady = !isRoom || !!(groupStates.get(val.slice(5)) &&
+    groupStates.get(val.slice(5)).currentEpoch &&
+    !groupStates.get(val.slice(5)).closed);
   const canSend = isConnected && activeCtx && !!activeCtx.ownerEdPriv && roomReady;
   $('msgInput').disabled = !canSend;
   $('sendBtn').disabled = !canSend;
@@ -2489,7 +2822,10 @@ function updateComposerState() {
   } else if (!activeCtx || !activeCtx.ownerEdPriv) {
     setSendStatus('已连接（只读模式）：在配置中导入主人 Ed25519 私钥后即可发消息。', 'warn');
   } else if (!roomReady) {
-    setSendStatus('当前选中房间尚未收到群密钥，请等 agent 轮换一次，或切回「多接收者直发」。', 'warn');
+    const st = isRoom ? groupStates.get(val.slice(5)) : null;
+    setSendStatus(st && st.closed
+      ? '当前选中房间已关闭，不可发送；请切回「多接收者直发」或选择其他房间。'
+      : '当前选中房间尚未收到群密钥，请等 agent 轮换一次，或切回「多接收者直发」。', 'warn');
   } else {
     setSendStatus(isRoom
       ? '就绪：向群房间 #' + val.slice(5) + ' 发送群加密消息（Ctrl+Enter 发送）。'
@@ -2724,6 +3060,11 @@ async function collectInputs() {
   };
   for (const f of $('memberFiles').files) addMember(await readFileText(f), f.name);
   if ($('memberText').value.trim()) addMember($('memberText').value.trim(), 'pasted');
+  // Owner public keys join the member map so our own signed
+  // distributions (rotate/close) verify on echo and the owner wrap
+  // can be built; recipients/presence already exclude ownerName.
+  if (configOwnerPub && !members.has(ownerName))
+    members.set(ownerName, configOwnerPub);
   if (!members.size) throw new Error('请至少导入一个 agent 的公钥 JSON（用于验签）');
   const ownerPriv = await MB.importOwnerPrivate(privPem);
   const ownerEdPriv = (edPrivPem && !edPrivPem.includes('REPLACE_WITH_'))
@@ -2756,7 +3097,7 @@ async function collectInputs() {
   return { broker, topic, ownerName, ownerPriv, ownerEdPriv, ownerPub: configOwnerPub,
            members, group, rooms, room: rooms[0] || null,
            shellMembers: roomMembers.length ? roomMembers
-             : [...members.keys(), ownerName] };
+             : [...new Set([...members.keys(), ownerName])] };
 }
 
 async function onRawMessage(raw, ctx) {
@@ -2941,13 +3282,14 @@ async function sendMessage() {
     const id = crypto.randomUUID();
     const ts = new Date().toISOString();
     const inner = JSON.stringify({ type: 'msg', body });
-    let wireText, room = null, epoch = null, targetDesc;
+    let wireText, room = null, epoch = null, targetDesc, expected = [];
     if (isRoom) {
       room = targetVal.slice(5);
       const st = groupStates.get(room);
       const encRes = await MB.encryptGroupMessage(st, inner, activeCtx.ownerEdPriv, activeCtx.ownerName, { id, ts });
       wireText = encRes.wire;
       epoch = encRes.epoch;
+      expected = [...(st.members || [])];
       targetDesc = '房间 #' + room + '（epoch ' + epoch + '）';
     } else {
       const selected = getSelectedRecipients();
@@ -2963,12 +3305,13 @@ async function sendMessage() {
       }
       wireText = await MB.encryptForRecipients(
         inner, activeCtx.ownerEdPriv, activeCtx.ownerName, recipientsObj, { id, ts });
+      expected = selected;
       targetDesc = selected.join(', ');
     }
     const envelope = JSON.stringify({ from: activeCtx.ownerName, id, ts, text: wireText });
     seenIds.add(id.toLowerCase());
     MBView.ingest(viewModel, {
-      from: activeCtx.ownerName, id, ts, room, epoch,
+      from: activeCtx.ownerName, id, ts, room, epoch, expected,
       status: 'ok', inner: { type: 'msg', body },
     });
     renderShell();
@@ -2979,6 +3322,76 @@ async function sendMessage() {
     setSendStatus('发送失败：' + (e.message || e), 'err');
   } finally {
     updateComposerState();
+  }
+}
+// Owner per-room rotate / close. Build (sign) locally, show the
+// plaintext confirmation, publish, and only then install locally:
+// a failed/cancelled action publishes nothing and advances nothing.
+// Signing before the confirm is local-only; cancelling discards the
+// signed distribution and zeroes the epoch key bytes.
+async function roomAction(room, kind) {
+  if (!isConnected || !client || !activeCtx) {
+    setSendStatus('尚未连接到 broker。', 'err');
+    return;
+  }
+  if (!activeCtx.ownerEdPriv) {
+    setSendStatus('缺少主人 Ed25519 私钥，无法签名。', 'err');
+    return;
+  }
+  const st = groupStates.get(room);
+  let dist = null;
+  try {
+    const plan = MB.roomActionPlan(st, activeCtx.ownerName, kind);
+    const id = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    dist = await MB.buildRoomDistribution(plan, {
+      from: activeCtx.ownerName, ownerEdPriv: activeCtx.ownerEdPriv,
+      memberKeys: activeCtx.members, id, ts });
+    const confirmText = kind === 'close'
+      ? '关闭房间（明文确认，确认后立即签名分发，成员自动退房）\n\n' +
+        MB.formatMemberChangeRequest(plan.statement) +
+        '\n\nepoch ' + plan.prevEpoch + ' → ' + plan.epoch +
+        '；被移除成员将自动退房并被提示删除配置，无需他们手动运行。' +
+        '\n确定关闭房间 ' + room + '？'
+      : '轮换群密钥（明文确认）\n\n房间: ' + room +
+        '\nepoch ' + plan.prevEpoch + ' → ' + plan.epoch +
+        '\n成员不变: ' + plan.members.join(', ') +
+        '\n确定轮换？';
+    if (!window.confirm(confirmText)) {
+      dist.keyBytes.fill(0);
+      setSendStatus('已取消' + (kind === 'close' ? '关闭' : '轮换') +
+        '房间 ' + room + '，未发送任何分发。');
+      return;
+    }
+    setSendStatus((kind === 'close' ? '关闭' : '轮换') + '房间 ' + room +
+      ' 分发发送中…');
+    await client.publish(activeCtx.topic,
+      JSON.stringify({ from: activeCtx.ownerName, id, ts,
+        text: dist.wire }));
+    // Publish confirmed by broker PUBACK; now install locally. The
+    // distribution echo may already have installed the same epoch
+    // via decryptForOwner — installing again is idempotent.
+    await MB.installLocalGroupKey(st, dist, { closed: kind === 'close' });
+    viewModel.roomEpochs[room] = dist.epoch;
+    MBView.ingest(viewModel, {
+      from: activeCtx.ownerName, id: crypto.randomUUID(),
+      ts: new Date().toISOString(), room, epoch: dist.epoch,
+      status: 'group-key', members: dist.members });
+    syncSendTargets();
+    renderShell();
+    setSendStatus(kind === 'close'
+      ? '房间 ' + room + ' 已关闭（epoch ' + dist.epoch +
+        '）：分发已发布，被移除成员将自动退房并收到删除配置提示。' +
+        '本页保留该房间的已关闭标记；如不再使用，可从配置中删除该房间。'
+      : '房间 ' + room + ' 已轮换到 epoch ' + dist.epoch +
+        '（成员不变：' + dist.members.join(', ') + '）。', 'ok');
+  } catch (e) {
+    if (dist) dist.keyBytes.fill(0);
+    setSendStatus((kind === 'close' ? '关闭' : '轮换') + '房间 ' + room +
+      ' 失败：' + (e.message || e) +
+      '（本地 epoch 未推进；若发送超时，成员可能已收到分发，' +
+      '请看房间 epoch 是否已更新，必要时再轮换一次同步）', 'err');
+    renderShell();
   }
 }
 $('sendTarget').addEventListener('change', updateSendTargetUI);

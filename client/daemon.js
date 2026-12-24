@@ -1984,6 +1984,43 @@ function serve() {
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true, ctx);
     if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
+    if (r.kind === 'group-closed' || r.kind === 'group-removed') {
+      // Verified owner-signed leave: ring already tombstoned and
+      // persisted by groupwire. Notice to inbox (once; a verified
+      // duplicate retry after a lost ACK does not re-notify when
+      // dedup already recorded it), ACK under the old epoch key
+      // when groupwire built one so sender retries stop.
+      const notice = r.kind === 'group-closed'
+        ? '[group-closed] 房间 ' + ctx.room + ' 已被 owner 关闭（epoch ' +
+          r.epoch + '），本端已自动退房并清除群密钥。请从配置中删除该房间' +
+          '（MB_ROOMS/MB_ROOM）后重启 daemon；未删除前该房间无法收发。'
+        : '[group-removed] 你已被 owner 移出房间 ' + ctx.room +
+          '（epoch ' + r.epoch + '，现成员 ' + r.members.join(',') +
+          '），本端已自动退房并清除群密钥。请从配置中删除该房间' +
+          '（MB_ROOMS/MB_ROOM）后重启 daemon。';
+      console.error('[群模式] ' + notice);
+      let noticeInboxName = null;
+      if (!(r.duplicate && wasDuplicate)) {
+        try {
+          noticeInboxName = writeInbox(r.from, notice, ctx.room, d.id);
+        } catch (e) { fail('daemon-group', '退房通知写 inbox 失败，不回 ACK', e); return; }
+      }
+      dedup.check(dedupKey, { from: d.from, kind: r.kind,
+        inboxName: noticeInboxName });
+      dupGate.record(dedupKey, d.from, d.text,
+        { acked: true, kind: r.kind });
+      if (r.ackText && r.ackId) {
+        try {
+          client.publish(topic, JSON.stringify({ from: self,
+            id: r.ackId, ts: new Date().toISOString(),
+            text: r.ackText }), { qos: 1 });
+        } catch (e) { fail('daemon-group', '发送退房 ACK 失败', e); }
+      }
+      syncPresenceSubscriptions();
+      publishPresence();
+      failLog.reset('daemon-group|');
+      return;
+    }
     // Dedup is recorded only after the inbox write below succeeds:
     // recording first would turn a crash/write failure into silent
     // loss (retry seen as duplicate, ACKed, never delivered).

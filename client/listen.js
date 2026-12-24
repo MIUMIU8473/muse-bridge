@@ -333,6 +333,21 @@ function handleGroup(d){
     if(r.kind==='read')onReadReceipt(r.read_id,r.from);
     return;
   }
+  if(r.kind==='group-closed'||r.kind==='group-removed'){
+    // Verified owner-signed leave: ring tombstoned+persisted by
+    // groupwire. ACK under the old epoch key when built; a verified
+    // duplicate retry has no ackText (old key cleared), just log.
+    console.error('[群模式] 房间 '+group.room+(r.kind==='group-closed'
+      ?' 已被 owner 关闭（epoch '+r.epoch+'），本端已自动退房并清除群密钥。请从配置中删除该房间（MB_ROOMS/MB_ROOM）后重启。'
+      :' 你已被 owner 移出（epoch '+r.epoch+'），本端已自动退房并清除群密钥。请从配置中删除该房间（MB_ROOMS/MB_ROOM）后重启。'));
+    dedup.check(d.id,{from:d.from,kind:r.kind});
+    dupGate.record(d.id,d.from,d.text,{acked:true,kind:r.kind});
+    if(r.ackText&&r.ackId)
+      client.publish(topic,JSON.stringify({from:self,id:r.ackId,
+        ts:new Date().toISOString(),text:r.ackText}),{qos:1});
+    failLog.reset('listen-group|');
+    return;
+  }
   if(r.kind==='group-key'||r.kind==='group-key-stale'){
     if(wasDuplicate&&r.kind==='group-key-stale'){
       dupGate.record(d.id,d.from,d.text,{acked:true,kind:'group-key'});

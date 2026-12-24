@@ -1071,5 +1071,55 @@ check('filter room x member x kind combo; per-room presence chip', () => {
   assert.deepStrictEqual(order, ['a', 'b', 'x']);
   passed++;
   console.log('ok - inbound queue serial order, caps drop-new counted');
+  check('delivery lights: one per person, highest state, tooltip label', () => {
+    const v = MBView.createViewModel({ room: 'muc-3',
+      members: ['owner', 'mua', 'taotao', 'miumiu'] });
+    const id = '11111111-1111-4111-8111-111111111111';
+    MBView.ingest(v, { from: 'owner', id, ts: T('01'), room: 'muc-3',
+      epoch: 2, status: 'ok', expected: ['mua', 'taotao', 'miumiu', 'owner'],
+      inner: { type: 'msg', body: 'hi' } });
+    const msg = v.messages.find((m) => m.mid === id);
+    assert.deepStrictEqual([...msg.expected],
+      ['mua', 'taotao', 'miumiu']); // sender excluded, deduped
+    let lights = MBView.deliveryLights(msg);
+    assert.deepStrictEqual([...lights.map((l) => [l.name, l.state])],
+      [['mua', 'pending'], ['taotao', 'pending'], ['miumiu', 'pending']]);
+    assert.strictEqual(lights[0].label, 'mua · 未ack');
+    MBView.ingest(v, { from: 'mua', id: 'a1', ts: T('02'), room: 'muc-3',
+      status: 'ok', inner: { type: 'ack', ackId: id } });
+    MBView.ingest(v, { from: 'taotao', id: 'a2', ts: T('03'), room: 'muc-3',
+      status: 'ok', inner: { type: 'ack', ackId: id } });
+    MBView.ingest(v, { from: 'taotao', id: 'r2', ts: T('04'), room: 'muc-3',
+      status: 'ok', inner: { type: 'read', readId: id } });
+    lights = MBView.deliveryLights(msg);
+    // taotao read replaces delivered: exactly one light, green state.
+    assert.deepStrictEqual([...lights.map((l) => [l.name, l.state, l.label])],
+      [['mua', 'delivered', 'mua · 已送达'],
+       ['taotao', 'read', 'taotao · 已读'],
+       ['miumiu', 'pending', 'miumiu · 未ack']]);
+    // Group msg expected derives from the room member snapshot.
+    const v2 = MBView.createViewModel({});
+    MBView.ingest(v2, { from: 'mua', id: 'g1', ts: T('01'), room: 'muc-3',
+      epoch: 2, members: ['mua', 'taotao', 'owner'], status: 'ok',
+      inner: { type: 'msg', body: '群消息' } });
+    assert.deepStrictEqual([...v2.messages[0].expected],
+      ['taotao', 'owner']);
+    // Owner never gets a light (viewer does not ack itself).
+    assert.deepStrictEqual(
+      [...MBView.deliveryLights(v2.messages[0]).map((l) => l.name)],
+      ['taotao']);
+    // Multi-recipient expected derives from recipients; unknown
+    // ackers are appended, never hidden.
+    const v3 = MBView.createViewModel({});
+    MBView.ingest(v3, { from: 'owner', id: 'd1', ts: T('01'),
+      recipients: ['mua', 'owner'], status: 'ok',
+      inner: { type: 'msg', body: '直发' } });
+    const direct = v3.messages[0];
+    assert.deepStrictEqual([...direct.expected], ['mua']);
+    direct.ackBy.push('extra');
+    assert.deepStrictEqual(
+      [...MBView.deliveryLights(direct).map((l) => l.name)],
+      ['mua', 'extra']);
+  });
   console.log(`shell-test: ${passed} passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

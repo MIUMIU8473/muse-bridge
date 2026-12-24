@@ -805,6 +805,158 @@ test('S1 owner signature: member change in owner room needs owner auth, periodic
   assert.equal(applyO(rb, per, 'b').epoch, 3);
 });
 
+test('owner close: removed member auto-leaves, ring tombstoned + persisted shape', () => {
+  const ro = new GroupKeyRing('room1'), ra = new GroupKeyRing('room1'),
+    rb = new GroupKeyRing('room1');
+  const init = rotateGroupKey(ro, { from: 'owner',
+    selfEd: members.owner.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'init' });
+  const applyO = (ring, wire, self, sender = 'owner') =>
+    applyGroupKey(ring, wire, { selfName: self,
+      selfX: members[self].xPriv, senderEd: members[sender].edPub,
+      expectFrom: sender, ownerEd: members.owner.edPub });
+  applyO(ra, init, 'a'); applyO(rb, init, 'b');
+  const auth = signMemberChange(memberChangeStatement({
+    room: 'room1', epoch: 2, reason: 'leave',
+    prevMembers: ['a', 'b', 'owner'], members: ['owner'] }),
+    members.owner.edPriv);
+  const close = rotateGroupKey(ro, { from: 'owner',
+    selfEd: members.owner.edPriv, members: xPubs('owner'),
+    reason: 'leave', ownerAuth: auth, ownerEd: members.owner.edPub });
+  assert.equal(ro.currentEpoch, 2); // owner applies own close
+  const left = applyO(ra, close, 'a');
+  assert.equal(left.removed, true);
+  assert.equal(left.closed, true);
+  assert.equal(left.epoch, 2);
+  assert.deepEqual(left.members, ['owner']);
+  assert.equal(ra.currentEpoch, 2);
+  assert.deepEqual(ra.members, ['owner']);
+  assert.equal(ra.keys.size, 0); // every epoch key cleared
+  assert.throws(() => ra.currentKey(), /no group key/);
+  // Tombstone round-trips through persistence shape.
+  const restored = GroupKeyRing.fromJSON(
+    JSON.parse(JSON.stringify(ra.toJSON())));
+  assert.equal(restored.currentEpoch, 2);
+  assert.deepEqual(restored.members, ['owner']);
+  assert.equal(restored.keys.size, 0);
+  // Verified duplicate retry: duplicate flag, zero mutation.
+  const dup = applyO(restored, close, 'a');
+  assert.equal(dup.duplicate, true);
+  assert.equal(restored.currentEpoch, 2);
+  // Replay of the pre-close init cannot roll the tombstone back.
+  assert.throws(() => applyO(restored, init, 'a'),
+    /stale|not a member|member change requires/);
+  assert.equal(restored.currentEpoch, 2);
+  assert.equal(restored.keys.size, 0);
+  // Partial removal (b stays) is group-removed, not closed.
+  const rb2 = new GroupKeyRing('room1'); applyO(rb2, init, 'b');
+  const auth2 = signMemberChange(memberChangeStatement({
+    room: 'room1', epoch: 2, reason: 'leave',
+    prevMembers: ['a', 'b', 'owner'], members: ['b', 'owner'] }),
+    members.owner.edPriv);
+  const ro2 = new GroupKeyRing('room1'); applyO(ro2, init, 'owner');
+  const partial = rotateGroupKey(ro2, { from: 'owner',
+    selfEd: members.owner.edPriv, members: xPubs('b', 'owner'),
+    reason: 'leave', ownerAuth: auth2, ownerEd: members.owner.edPub });
+  const ra2 = new GroupKeyRing('room1'); applyO(ra2, init, 'a');
+  const removed = applyO(ra2, partial, 'a');
+  assert.equal(removed.removed, true);
+  assert.equal(removed.closed, false);
+  assert.deepEqual(ra2.members, ['b', 'owner']);
+  assert.equal(ra2.keys.size, 0);
+  assert.equal(applyO(rb2, partial, 'b').epoch, 2); // stayer applies
+});
+
+test('owner close forged/non-owner/stale: rejected, zero mutation', () => {
+  const setup = () => {
+    const ro = new GroupKeyRing('room1'), ra = new GroupKeyRing('room1');
+    const init = rotateGroupKey(ro, { from: 'owner',
+      selfEd: members.owner.edPriv, members: xPubs('a', 'b', 'owner'),
+      reason: 'init' });
+    applyGroupKey(ra, init, { selfName: 'a', selfX: members.a.xPriv,
+      senderEd: members.owner.edPub, expectFrom: 'owner',
+      ownerEd: members.owner.edPub });
+    return { ro, ra };
+  };
+  const snapshot = (ring) => JSON.stringify(ring.toJSON());
+  const stmt = memberChangeStatement({ room: 'room1', epoch: 2,
+    reason: 'leave', prevMembers: ['a', 'b', 'owner'],
+    members: ['owner'] });
+  // Forged ownerAuth (signed by member a, distribution from owner).
+  {
+    const { ro, ra } = setup(); const before = snapshot(ra);
+    const bad = signMemberChange(stmt, members.a.edPriv);
+    // Craft wire via a ring at epoch1 with an owner-only table
+    // (same-set prev, so rotate side does not verify the auth).
+    const evil = new GroupKeyRing('room1');
+    rotateGroupKey(evil, { from: 'owner', selfEd: members.owner.edPriv,
+      members: xPubs('owner'), reason: 'init' });
+    const wire = rotateGroupKey(evil, { from: 'owner',
+      selfEd: members.owner.edPriv, members: xPubs('owner'),
+      reason: 'leave', ownerAuth: bad });
+    assert.throws(() => applyGroupKey(ra, wire, { selfName: 'a',
+      selfX: members.a.xPriv, senderEd: members.owner.edPub,
+      expectFrom: 'owner', ownerEd: members.owner.edPub }),
+      /member change requires valid owner signature/);
+    assert.equal(snapshot(ra), before);
+    void ro;
+  }
+  // Non-owner sender even with a valid ownerAuth: refused.
+  {
+    const { ro, ra } = setup(); const before = snapshot(ra);
+    const rb = new GroupKeyRing('room1');
+    applyGroupKey(rb, rotateGroupKey(new GroupKeyRing('room1'),
+      { from: 'owner', selfEd: members.owner.edPriv,
+        members: xPubs('a', 'b', 'owner'), reason: 'init' }),
+      { selfName: 'b', selfX: members.b.xPriv,
+        senderEd: members.owner.edPub, expectFrom: 'owner',
+        ownerEd: members.owner.edPub });
+    void ro;
+    const wire = rotateGroupKey(rb, { from: 'b',
+      selfEd: members.b.edPriv, members: xPubs('b', 'owner'),
+      reason: 'leave', ownerAuth: signMemberChange(
+        memberChangeStatement({ room: 'room1', epoch: 2, reason: 'leave',
+          prevMembers: ['a', 'b', 'owner'], members: ['b', 'owner'] }),
+        members.owner.edPriv), ownerEd: members.owner.edPub });
+    assert.throws(() => applyGroupKey(ra, wire, { selfName: 'a',
+      selfX: members.a.xPriv, senderEd: members.b.edPub,
+      expectFrom: 'b', ownerEd: members.owner.edPub }),
+      /not a member of this epoch/);
+    assert.equal(snapshot(ra), before);
+  }
+  // Unsigned close from owner: refused.
+  {
+    const { ra } = setup(); const before = snapshot(ra);
+    const evil = new GroupKeyRing('room1');
+    rotateGroupKey(evil, { from: 'owner', selfEd: members.owner.edPriv,
+      members: xPubs('owner'), reason: 'init' });
+    const wire = rotateGroupKey(evil, { from: 'owner',
+      selfEd: members.owner.edPriv, members: xPubs('owner'),
+      reason: 'leave' });
+    assert.throws(() => applyGroupKey(ra, wire, { selfName: 'a',
+      selfX: members.a.xPriv, senderEd: members.owner.edPub,
+      expectFrom: 'owner', ownerEd: members.owner.edPub }),
+      /member change requires valid owner signature/);
+    assert.equal(snapshot(ra), before);
+  }
+  // Stale epoch close (epoch == current): refused, zero mutation.
+  {
+    const { ra } = setup(); const before = snapshot(ra);
+    const auth = signMemberChange(memberChangeStatement({
+      room: 'room1', epoch: 1, reason: 'leave',
+      prevMembers: ['a', 'b', 'owner'], members: ['owner'] }),
+      members.owner.edPriv);
+    const evil = new GroupKeyRing('room1');
+    const wire = rotateGroupKey(evil, { from: 'owner',
+      selfEd: members.owner.edPriv, members: xPubs('owner'),
+      reason: 'leave', ownerAuth: auth });
+    assert.throws(() => applyGroupKey(ra, wire, { selfName: 'a',
+      selfX: members.a.xPriv, senderEd: members.owner.edPub,
+      expectFrom: 'owner', ownerEd: members.owner.edPub }),
+      /not a member of this epoch/);
+    assert.equal(snapshot(ra), before);
+  }
+});
 
 (async () => {
   let failed = 0;
