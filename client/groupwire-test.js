@@ -970,6 +970,78 @@ test('multi-room: MB_ROOMS empty ring accepts only owner-signed init', () => {
   assert.equal(openedB2.groups.get(room2).ring.currentEpoch, 0);
 });
 
+test('owner close: member auto-leaves, tombstone persisted, old-epoch ACK', () => {
+  const room = 'mr-owner-close';
+  const owner = openGroup({ MB_ROOM: room },
+    { keysDir: keysDirs.owner, self: 'owner' });
+  const a = openGroup({ MB_ROOM: room, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.a, self: 'a' });
+  const init = prepareGroupSend(owner, 'seed', { rotate: 'init',
+    members: 'a,b,owner',
+    ownerAuth: ownerAuthFor(room, 1, 'init', [], ['a', 'b', 'owner']) });
+  handleGroupEnvelope(a, envelope('owner', init.distributions[0]));
+  assert.equal(a.ring.currentEpoch, 1);
+  const close = prepareGroupSend(owner, '', { rotate: 'leave',
+    members: 'owner',
+    ownerAuth: ownerAuthFor(room, 2, 'leave', ['a', 'b', 'owner'],
+      ['owner']) });
+  const closeEnv = envelope('owner', close.distributions[0]);
+  // Pre-close old-epoch msg/read from a, delivered after the close:
+  // only a's ACK may pass the removed-member gate, never these.
+  const preMsg = prepareGroupSend(a, 'pre-close');
+  const preReadText = groupReadText(a, closeEnv);
+  const r = handleGroupEnvelope(a, closeEnv);
+  assert.equal(r.kind, 'group-closed');
+  assert.equal(r.epoch, 2);
+  assert.deepEqual(r.members, ['owner']);
+  assert.equal(a.ring.currentEpoch, 2);
+  assert.deepEqual(a.ring.members, ['owner']);
+  assert.equal(a.ring.keys.size, 0);
+  // Tombstone persisted: a fresh openGroup loads epoch2/[owner]/no keys.
+  const reopened = openGroup({ MB_ROOM: room, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.equal(reopened.ring.currentEpoch, 2);
+  assert.deepEqual(reopened.ring.members, ['owner']);
+  assert.equal(reopened.ring.keys.size, 0);
+  // ACK is group-encrypted under the OLD epoch: owner (retained
+  // epoch1 key) verifies it as a group ack for the close envelope.
+  assert.ok(r.ackText && r.ackId);
+  const ackEnv = { from: 'a', id: r.ackId,
+    ts: new Date().toISOString(), text: r.ackText };
+  const ack = handleGroupEnvelope(owner, ackEnv);
+  assert.equal(ack.kind, 'ack');
+  assert.equal(ack.ack_id, closeEnv.id);
+  assert.equal(groupControl(owner, ackEnv).kind, 'ack');
+  assert.throws(() => handleGroupEnvelope(owner,
+    envelope('a', preMsg.text)), /批准成员/);
+  assert.throws(() => handleGroupEnvelope(owner,
+    envelope('a', preReadText)), /批准|控制消息/);
+  assert.equal(groupControl(owner, envelope('a', preReadText)), null);
+  // Verified duplicate retry: duplicate flag, no ackText (key gone).
+  const dup = handleGroupEnvelope(a, closeEnv);
+  assert.equal(dup.kind, 'group-closed');
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.ackText, null);
+  // Forged close (unsigned, from b) still throws, ring untouched.
+  const room2 = 'mr-owner-close-forged';
+  const b = openGroup({ MB_ROOM: room2 },
+    { keysDir: keysDirs.b, self: 'b' });
+  const a2 = openGroup({ MB_ROOM: room2, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.a, self: 'a' });
+  const init2 = prepareGroupSend(b, 'seed', { rotate: 'init',
+    members: 'a,b,owner',
+    ownerAuth: ownerAuthFor(room2, 1, 'init', [], ['a', 'b', 'owner']) });
+  handleGroupEnvelope(a2, envelope('b', init2.distributions[0]));
+  const forged = prepareGroupSend(b, '', { rotate: 'leave',
+    members: 'b,owner',
+    ownerAuth: ownerAuthFor(room2, 2, 'leave', ['a', 'b', 'owner'],
+      ['b', 'owner']) });
+  assert.throws(() => handleGroupEnvelope(a2,
+    envelope('b', forged.distributions[0])), /not a member of this epoch/);
+  assert.equal(a2.ring.currentEpoch, 1);
+  assert.deepEqual(a2.ring.members, ['a', 'b', 'owner']);
+  assert.ok(a2.ring.keys.size > 0);
+});
 
 (async () => {
   let failed = 0;

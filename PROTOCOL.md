@@ -776,9 +776,26 @@ needs one encryption instead of one wrap per recipient.
   Any current member may rotate; a receiver accepts a distribution
   only under an approved member's signing key (supplied by the caller,
   as in §4), only for its own room, and only if it is in the new
-  member set. Distributions with `epoch` less than or equal to the
+  member set — with one exception: a verified owner-signed `leave`
+  distribution that removes the receiver (sender is `owner`, reason
+  `leave`, epoch newer than the receiver's, the receiver's current
+  table contains itself and `owner`, the new table contains `owner`,
+  wraps exactly match the new table, and `ownerAuth` verifies the
+  prev→next statement) is accepted as an auto-leave. The receiver
+  tombstones its ring (all epoch keys cleared, epoch advanced to the
+  distribution's, members = new table, persisted), ACKs under the old
+  epoch key when it still can, and prompts to delete the room from
+  its config. A forged, unsigned, non-owner-sent or stale removal is
+  rejected with zero mutation, as is any other distribution the
+  receiver is not a member of. Closing a room is the special case
+  where the new table is exactly `[owner]`; the owner web viewer can
+  rotate a room (periodic, members unchanged) or close it this way
+  after showing the plaintext member-change statement for
+  confirmation. Distributions with `epoch` less than or equal to the
   current epoch are rejected as stale, so a replayed distribution
-  cannot roll a member back to an old key.
+  cannot roll a member back to an old key (a verified duplicate of
+  the close that tombstoned the ring is recognised as a duplicate,
+  not re-applied).
 - **Rotation on membership change:** whenever a member **joins** or
   **leaves** (or is removed), a new epoch key is generated and wrapped
   only for the new member set. A joining member therefore cannot read
@@ -847,7 +864,10 @@ needs one encryption instead of one wrap per recipient.
     from any approved member. An applied distribution is persisted
     before it is ACKed, and listening continues for a room message;
     a duplicate distribution for a held epoch is re-ACKed (signature
-    verified first) so sender retries stop. A distribution the
+    verified first) so sender retries stop. A verified owner-signed
+    leave removing the receiver auto-leaves (tombstone persisted,
+    ACK under the old epoch key, delete-config prompt; the daemon
+    also writes an inbox notice). Any other distribution the
     receiver is not a member of, an unapproved sender, a wrong room,
     or a pairwise payload in group mode is dropped without ACK.
     Room messages decrypt to `<from>-group-<room>-<ts>.txt` in the

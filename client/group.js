@@ -492,7 +492,14 @@ class GroupKeyRing {
         throw new Error('stored ring ' + f + ' must be a non-negative number');
       counters[f] = v;
     }
-    if (o.currentEpoch && !parsedKeys.has(o.currentEpoch))
+    // Owner-close tombstone: a verified owner-signed leave that
+    // removed this member clears every epoch key but keeps the new
+    // epoch + post-removal member table (which must contain owner),
+    // so replays/rollbacks stay stale and no old key can be used.
+    // Any other keyless/missing-current shape is still corruption.
+    const tombstone = o.currentEpoch > 0 && parsedKeys.size === 0 &&
+      storedMembers.includes(OWNER_NAME);
+    if (o.currentEpoch && !parsedKeys.has(o.currentEpoch) && !tombstone)
       throw new Error('stored ring is missing its current epoch key');
     // Internal consistency: future epochs, keys below the keep window,
     // or keys/members with no current epoch mean a corrupt/hand-edited
@@ -657,8 +664,62 @@ function applyGroupKey(ring, text, params) {
   const sorted = [...memberList].sort();
   if (JSON.stringify(wrapNames) !== JSON.stringify(sorted))
     throw new Error('group-key wraps do not match member list');
-  if (!memberList.includes(o.selfName))
-    throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+  if (!memberList.includes(o.selfName)) {
+    // Invalid epoch keeps the historical not-a-member error (and
+    // never echoes the peer epoch value).
+    if (!Number.isSafeInteger(p.epoch) || p.epoch < 1 ||
+        p.epoch > MAX_EPOCH)
+      throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+    // Owner one-click close / removal (Bibby batch 2026-12-24): a
+    // distribution excluding self is accepted ONLY as an auto-leave
+    // when every check holds — sender is owner (signature already
+    // verified above under the caller-supplied owner key), reason
+    // 'leave', epoch newer than ours, our current table contains
+    // self+owner, the new table contains owner, wraps match (above)
+    // and ownerAuth verifies prev->next. Anything else (forged,
+    // unsigned, non-owner sender, stale) throws with zero mutation,
+    // exactly as before. On success the ring is tombstoned: all
+    // epoch keys cleared, epoch advanced, members = new table, so
+    // old keys cannot be used and replays stay stale.
+    const prev = Array.isArray(snap.members) ? snap.members : [];
+    const alreadyTombstoned = snap.currentEpoch === p.epoch &&
+      snap.keys.size === 0 && prev.includes(OWNER_NAME) &&
+      !prev.includes(o.selfName);
+    if (alreadyTombstoned && p.from === OWNER_NAME &&
+        p.reason === 'leave' && sameSet(prev, sorted)) {
+      // Duplicate close retry (first ACK lost): re-verify ownerAuth
+      // against its own statement, which must show self removed
+      // from a table containing owner. No mutation; caller may ACK
+      // only if it still can (old key is gone, so usually just log).
+      const auth = p.ownerAuth;
+      if (!auth || !Array.isArray(auth.prevMembers) ||
+          !auth.prevMembers.includes(o.selfName) ||
+          !auth.prevMembers.includes(OWNER_NAME))
+        throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+      verifyMemberChange(auth,
+        { room: snap.room, epoch: p.epoch, reason: p.reason,
+          prevMembers: auth.prevMembers, members: sorted }, o.ownerEd);
+      return { epoch: p.epoch, reason: p.reason, members: [...sorted],
+        removed: true, closed: sameSet(sorted, [OWNER_NAME]),
+        duplicate: true };
+    }
+    if (p.from !== OWNER_NAME || p.reason !== 'leave' ||
+        p.epoch <= snap.currentEpoch ||
+        !prev.includes(o.selfName) || !prev.includes(OWNER_NAME) ||
+        !sorted.includes(OWNER_NAME))
+      throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+    verifyMemberChange(p.ownerAuth,
+      { room: snap.room, epoch: p.epoch, reason: p.reason,
+        prevMembers: prev, members: sorted }, o.ownerEd);
+    // All verification done; tombstone in one block.
+    snap.keys.clear();
+    ring.currentEpoch = p.epoch;
+    ring.members = [...sorted];
+    ring.lastRotatedAt = now;
+    ring.messagesSinceRotation = 0;
+    return { epoch: p.epoch, reason: p.reason, members: [...sorted],
+      removed: true, closed: sameSet(sorted, [OWNER_NAME]) };
+  }
   checkEpoch(p.epoch);
   // S1: reject member-table changes without a valid owner
   // signature (fixed wording, no secret echo), before unwrap/install.

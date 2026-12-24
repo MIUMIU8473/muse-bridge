@@ -259,6 +259,147 @@ MB.clearGroupStates(st);
 assert.strictEqual(st.get('muc-chat-1').currentEpoch, 0);
 assert.deepStrictEqual([...st.get('muc-chat-1').members], []);
 });
+await check('web rotate: payload applies on member client, installs locally', async () => {
+const { applyGroupKey } = require('../client/group');
+const ownerEdPriv = await MB.importOwnerEdPrivate(
+  fs.readFileSync(path.join(ownerDir, 'owner-ed25519-private.pem'), 'utf8'));
+const ownerPub = JSON.parse(fs.readFileSync(
+  path.join(muaDir, 'owner-public-keys.json'), 'utf8'));
+const memberKeys = new Map([
+  ['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519 }],
+  ['owner', { x25519: ownerPub.x25519, ed25519: ownerPub.ed25519 }]]);
+// group state is epoch1 [mua,owner] from the distribution above.
+const plan = MB.roomActionPlan(group, 'owner', 'rotate');
+assert.strictEqual(plan.prevEpoch, 1);
+assert.strictEqual(plan.epoch, 2);
+assert.deepStrictEqual([...plan.members], ['mua', 'owner']);
+const id = crypto.randomUUID();
+const dist = await MB.buildRoomDistribution(plan, {
+  from: 'owner', ownerEdPriv, memberKeys, id,
+  ts: new Date().toISOString() });
+const applied = applyGroupKey(mua.ring, dist.wire, {
+  selfName: 'mua',
+  selfX: fs.readFileSync(path.join(muaDir, 'mua-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: id,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(applied.epoch, 2);
+assert.deepStrictEqual(applied.members, ['mua', 'owner']);
+await MB.installLocalGroupKey(group, dist, {});
+assert.strictEqual(group.currentEpoch, 2);
+assert.deepStrictEqual([...group.members], ['mua', 'owner']);
+assert.strictEqual(group.closed, false);
+// Missing member pubkey: clear failure naming the member.
+const plan2 = MB.roomActionPlan(group, 'owner', 'rotate');
+await assert.rejects(() => MB.buildRoomDistribution(plan2, {
+  from: 'owner', ownerEdPriv,
+  memberKeys: new Map([['owner', memberKeys.get('owner')]]),
+  id: crypto.randomUUID(), ts: new Date().toISOString() }),
+  /缺少以下成员的 X25519 公钥.*mua/);
+assert.strictEqual(group.currentEpoch, 2); // nothing installed
+});
+await check('web close: owner-signed leave auto-leaves member, fingerprint matches join', async () => {
+const { applyGroupKey } = require('../client/group');
+const { fingerprintOf } = require('../client/join');
+const ownerEdPriv = await MB.importOwnerEdPrivate(
+  fs.readFileSync(path.join(ownerDir, 'owner-ed25519-private.pem'), 'utf8'));
+const ownerPub = JSON.parse(fs.readFileSync(
+  path.join(muaDir, 'owner-public-keys.json'), 'utf8'));
+const memberKeys = new Map([
+  ['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519 }],
+  ['owner', { x25519: ownerPub.x25519, ed25519: ownerPub.ed25519 }]]);
+assert.strictEqual(
+  await MB.fingerprintOf(memberKeys.get('mua')),
+  fingerprintOf(memberKeys.get('mua')));
+const plan = MB.roomActionPlan(group, 'owner', 'close');
+assert.strictEqual(plan.epoch, 3);
+assert.deepStrictEqual([...plan.removed], ['mua']);
+assert.deepStrictEqual([...plan.members], ['owner']);
+const id = crypto.randomUUID();
+const dist = await MB.buildRoomDistribution(plan, {
+  from: 'owner', ownerEdPriv, memberKeys, id,
+  ts: new Date().toISOString() });
+// Plaintext statement names room/removed/tables/epoch/fingerprint.
+const shown = MB.formatMemberChangeRequest(plan.statement);
+for (const frag of ['房间: muc-3', '移除: mua', '变更前成员: mua, owner',
+  '变更后成员: owner', '新 epoch: 3',
+  fingerprintOf(memberKeys.get('mua'))])
+  assert.ok(shown.includes(frag), frag);
+// Removed member's old-epoch ACK (built pre-close, as groupwire
+// does from a clone) is accepted by the web after close; a plain
+// message from them is not.
+const { encryptGroupMessage } = require('../client/group');
+const muaEdPriv = fs.readFileSync(
+  path.join(muaDir, 'mua-ed25519-private.pem'), 'utf8');
+const ackId = crypto.randomUUID();
+const ackWire = encryptGroupMessage(mua.ring, JSON.stringify(
+  { from: 'mua', type: 'ack', ack_id: id, ts: new Date().toISOString() }),
+  { from: 'mua', selfEd: muaEdPriv, id: ackId,
+    ts: new Date().toISOString() });
+const msgId = crypto.randomUUID();
+const msgWire = encryptGroupMessage(mua.ring, JSON.stringify(
+  { type: 'msg', body: 'pre-close' }),
+  { from: 'mua', selfEd: muaEdPriv, id: msgId,
+    ts: new Date().toISOString() });
+// Removed member client auto-leaves + tombstones.
+const left = applyGroupKey(mua.ring, dist.wire, {
+  selfName: 'mua',
+  selfX: fs.readFileSync(path.join(muaDir, 'mua-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: id,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(left.removed, true);
+assert.strictEqual(left.closed, true);
+assert.strictEqual(mua.ring.currentEpoch, 3);
+assert.deepStrictEqual(mua.ring.members, ['owner']);
+assert.strictEqual(mua.ring.keys.size, 0);
+// Owner applies own close echo, then local install is idempotent.
+const echoMembers = new Map([...members,
+  ['owner', { x25519: ownerPub.x25519, ed25519: ownerPub.ed25519 }]]);
+const echo = await MB.decryptForOwner(
+  { from: 'owner', id, ts: new Date().toISOString(), text: dist.wire },
+  ownerPriv, 'owner', echoMembers, group);
+assert.strictEqual(echo.status, 'group-key');
+assert.strictEqual(echo.epoch, 3);
+assert.deepStrictEqual([...echo.members], ['owner']);
+assert.strictEqual(group.closed, true);
+await MB.installLocalGroupKey(group, dist, { closed: true });
+assert.strictEqual(group.currentEpoch, 3);
+assert.strictEqual(group.closed, true);
+assert.throws(() => MB.roomActionPlan(group, 'owner', 'close'),
+  /已关闭/);
+const ackEcho = await MB.decryptForOwner(
+  { from: 'mua', id: ackId, ts: new Date().toISOString(), text: ackWire },
+  ownerPriv, 'owner', echoMembers, group);
+assert.strictEqual(ackEcho.status, 'ok');
+assert.strictEqual(ackEcho.inner.type, 'ack');
+assert.strictEqual(ackEcho.inner.ackId, id);
+const msgEcho = await MB.decryptForOwner(
+  { from: 'mua', id: msgId, ts: new Date().toISOString(), text: msgWire },
+  ownerPriv, 'owner', echoMembers, group);
+assert.strictEqual(msgEcho.status, 'error');
+});
+await check('web display format: meta colors, lights, 12px body, no readby', async () => {
+for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
+  '.meta-time { color: var(--muted); }',
+  '.meta-name { color: var(--meta-name);',
+  '.meta-room { color: var(--meta-room);',
+  '.meta-epoch { color: var(--meta-epoch);',
+  '.msg-body { font-size: 12px; }',
+  '.light-pending { background: var(--light-pending); }',
+  '.light-delivered { background: var(--light-delivered); }',
+  '.light-read { background: var(--light-read); }',
+  "dot.title = l.label;", "dot.setAttribute('aria-label', l.label);",
+  "metaSpan('meta-name', msg.from)",
+  "metaSpan('meta-room', '房间 ' + msg.room)",
+  "metaSpan('meta-epoch', 'epoch ' + msg.epoch)",
+  '轮换', '关闭房间'])
+  assert.ok(html.includes(frag), frag);
+assert.ok(!html.includes("rb.className = 'readby'"), 'old readby line removed');
+assert.ok(!html.includes('.readby'), 'readby CSS removed');
+// Both themes define the meta hues.
+assert.strictEqual((html.match(/--meta-name:/g) || []).length, 2);
+assert.strictEqual((html.match(/--meta-room:/g) || []).length, 2);
+assert.strictEqual((html.match(/--meta-epoch:/g) || []).length, 2);
+});
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}
 })().catch((e) => { console.error(e); process.exit(1);});
