@@ -2,6 +2,25 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<!--
+  Content-Security-Policy (external review PR-B): as strict as this
+  single-file page allows. 'unsafe-inline' is unavoidable for both
+  script and style: the whole app is one inline script element plus an inline
+  style element / style attributes, and config.local.js loads via an inline
+  onerror handler; hashing the inline script would break on every
+  edit and there is no server to mint a nonce. So this CSP is
+  defence-in-depth, NOT an XSS cure (message bodies already render
+  via textContent only). What it does lock down: no external script
+  (script-src 'self' only, for ./config.local.js), no objects, no
+  <base> hijack, no form posts, no frames/media/workers
+  (default-src 'none'), and connect-src limited to same-origin
+  (config.local.json fetch), wss: to the user-chosen broker, and
+  plaintext ws: to loopback hosts only (mirrors brokerUrlError).
+  frame-ancestors is omitted: browsers ignore it in a <meta> CSP;
+  clickjacking protection needs a real response header from whatever
+  serves this file.
+-->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111827">
 <meta name="mobile-web-app-capable" content="yes">
@@ -1112,6 +1131,45 @@ const MB = (() => {
     }
     return false;
   }
+  // Plaintext ws:// is loopback-only (external review PR-B): a remote
+  // ws:// broker exposes the private topic and ciphertext metadata
+  // to any on-path observer and lets them inject/drop frames.
+  // wss:// is allowed anywhere; ws:// only to 127.0.0.0/8, localhost
+  // (incl. *.localhost, loopback per RFC 6761) or [::1]. WHATWG URL
+  // parsing normalizes exotic IPv4 spellings (127.1, 0x7f000001)
+  // before we see the hostname, so they cannot sneak past.
+  function isLoopbackHost(hostname) {
+    let host = String(hostname || '').toLowerCase();
+    while (host.length > 0 && host[host.length - 1] === '.')
+      host = host.slice(0, host.length - 1);
+    if (host.length > 1 && host[0] === '[' && host[host.length - 1] === ']')
+      host = host.slice(1, host.length - 1);
+    if (host === 'localhost' ||
+        (host.length > 10 && host.slice(host.length - 10) === '.localhost'))
+      return true;
+    if (host === '::1') return true;
+    const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    return !!m && m.slice(1).every((o) => Number(o) <= 255);
+  }
+  // Returns an error string, or null when the broker URL is usable.
+  function brokerUrlError(broker) {
+    let url;
+    try { url = new URL(String(broker || '').trim()); }
+    catch { return 'broker 必须是 ws:// 或 wss:// 地址'; }
+    if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') || !url.hostname)
+      return 'broker 必须是 ws:// 或 wss:// 地址';
+    if (url.protocol === 'ws:' && !isLoopbackHost(url.hostname))
+      return '明文 ws:// 只允许本机 loopback（127.0.0.1 / localhost / [::1]），远程 broker 请改用 wss://';
+    return null;
+  }
+  // Auto-reconnect backoff (external review PR-B): attempt is 1-based;
+  // delay doubles 1s,2s,4s,... and is bounded at 30s. Attempts are
+  // not capped (an owner-watch page should ride out a long broker
+  // outage); the user stops it with the disconnect button.
+  function reconnectDelayMs(attempt) {
+    const n = Math.max(1, Math.floor(attempt) || 1);
+    return Math.min(30000, 1000 * Math.pow(2, Math.min(n - 1, 5)));
+  }
   return { subtle, b64ToBytes, bytesToB64, pemToBytes, rawKeyBytes, importOwnerPrivate,
            importOwnerEdPrivate, encryptForRecipients, encryptGroupMessage,
            decryptForOwner, decodeInner, createGroupState, createGroupStates, parseRoomMembers,
@@ -1119,7 +1177,8 @@ const MB = (() => {
            memberChangeStatement, formatMemberChangeRequest,
            signMemberChange, fingerprintOf, roomActionPlan,
            buildRoomDistribution, installLocalGroupKey,
-           presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker };
+           presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker,
+           isLoopbackHost, brokerUrlError, reconnectDelayMs };
 })();
 /* MB-CRYPTO-END */
 
@@ -2223,7 +2282,13 @@ class MqttWsClient {
   }
   handle(type, flags, body) {
     if (type === 2) { // CONNACK
-      if (body[1] !== 0) { this.onState('error', 'broker 拒绝连接，代码 ' + body[1]); return; }
+      if (body[1] !== 0) {
+        this.onState('error', 'broker 拒绝连接，代码 ' + body[1]);
+        // Close so onclose drives the (backoff) reconnect path instead
+        // of leaving a half-open socket with no ping timer.
+        try { this.ws && this.ws.close(); } catch {}
+        return;
+      }
       this.subscribe(this.topics);
       this.pingTimer = setInterval(() => {
         if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(12, 0, []));
@@ -2261,8 +2326,24 @@ const seenIds = new Set();
 const inFlightIds = new Set();
 let client = null;
 let connectGen = 0, presenceTimer = null;
-const groupStates = new Map(); // per-room ring state; disconnect or removing a room clears it, reload clears it
+// Auto-reconnect (external review PR-B): timer/attempt live at module
+// level so the disconnect button and a fresh startConnect can cancel
+// a pending retry. Transient drops keep group keys + decrypted rows;
+// only the explicit disconnect button clears them (see its handler).
+let reconnectTimer = null, reconnectAttempt = 0;
+function cancelReconnect() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null; reconnectAttempt = 0;
+}
+const groupStates = new Map(); // per-room ring state; explicit disconnect or removing a room clears it (transient drops do not), reload clears it
 
+// Static note/empty-state element built without innerHTML
+// (external review PR-B): text always goes through textContent.
+function noteEl(tag, cls, text) {
+  const el = document.createElement(tag);
+  el.className = cls; el.textContent = text;
+  return el;
+}
 function setStatus(text, cls) {
   const el = $('status');
   el.textContent = text;
@@ -2283,10 +2364,10 @@ function fmtTs(ts) {
 // empty model says so instead of implying anyone is online.
 function renderAggregate() {
   const bar = $('aggregate');
-  bar.innerHTML = '';
+  bar.replaceChildren();
   const a = MBView.aggregate(viewModel);
   if (!a.agentCount) {
-    bar.innerHTML = '<span class="note">暂无成员数据（连接后显示，不误报在线）。</span>';
+    bar.appendChild(noteEl('span', 'note', '暂无成员数据（连接后显示，不误报在线）。'));
     return;
   }
   const chip = (text, level) => {
@@ -2345,7 +2426,7 @@ function syncMemberFilter() {
   if (sig === memberFilterSig) return;
   memberFilterSig = sig;
   const current = sel.value;
-  sel.innerHTML = '';
+  sel.replaceChildren();
   const all = document.createElement('option');
   all.value = 'all'; all.textContent = '全部成员'; sel.appendChild(all);
   for (const id of ids) {
@@ -2362,7 +2443,7 @@ function syncRoomFilter() {
   if (sig === roomFilterSig) return;
   roomFilterSig = sig;
   const sel = $('roomFilter'), cur = sel.value;
-  sel.innerHTML = '';
+  sel.replaceChildren();
   const add = (v, t) => { const o = document.createElement('option');
     o.value = v; o.textContent = t; sel.appendChild(o); };
   add('all', '全部房间');
@@ -2372,12 +2453,12 @@ function syncRoomFilter() {
   sel.value = [...sel.options].some((o) => o.value === cur) ? cur : 'all';
 }
 function renderRooms() {
-  const bar = $('rooms'); bar.innerHTML = '';
+  const bar = $('rooms'); bar.replaceChildren();
   const rooms = (viewModel.rooms && viewModel.rooms.length)
     ? viewModel.rooms
     : $('room').value.split(',').map((x) => x.trim()).filter(Boolean);
   if (!rooms.length) {
-    bar.innerHTML = '<span class="note">未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。</span>';
+    bar.appendChild(noteEl('span', 'note', '未配置房间（连接时填房间名后显示各房间 epoch；未配置房间的群消息只显示占位、不解明文）。'));
     return;
   }
   const cur = $('roomFilter').value;
@@ -2455,7 +2536,7 @@ function renderShell() {
     ' 天（过期删除；owner 查看也记审计，只记元数据）· 本页审计 ' +
     viewModel.audit.length + ' 条';
   const bar = $('members');
-  bar.innerHTML = '';
+  bar.replaceChildren();
   const aggRows = new Map(MBView.aggregate(viewModel).members
     .map((r) => [r.id, r]));
   for (const m of viewModel.members) {
@@ -2492,10 +2573,10 @@ function renderShell() {
     bar.appendChild(chip);
   }
   const joins = $('joins');
-  joins.innerHTML = '';
+  joins.replaceChildren();
   const pending = MBView.pendingJoins(viewModel);
   if (!viewModel.joinRequests.length)
-    joins.innerHTML = '<span class="note">暂无待审批新人。</span>';
+    joins.appendChild(noteEl('span', 'note', '暂无待审批新人。'));
   for (const r of viewModel.joinRequests) {
     const line = document.createElement('div');
     line.className = 'member';
@@ -2503,13 +2584,14 @@ function renderShell() {
     joins.appendChild(line);
   }
   if (pending.length)
-    joins.insertAdjacentHTML('afterbegin',
-      '<span class="note">待 owner 决定 ' + pending.length + ' 条</span> ');
+    joins.prepend(noteEl('span', 'note',
+      '待 owner 决定 ' + pending.length + ' 条'),
+      document.createTextNode(' '));
   const log = $('log');
   const shouldAutoScroll = !log.children.length ||
     (log.scrollHeight - log.scrollTop - log.clientHeight < 64);
   const prevScrollTop = log.scrollTop;
-  log.innerHTML = '';
+  log.replaceChildren();
   const filter = { member: $('memberFilter').value,
                    room: $('roomFilter').value,
                    kind: $('kindFilter').value };
@@ -2601,10 +2683,10 @@ function renderShell() {
     log.appendChild(div);
   }
   if (!viewModel.messages.length)
-    log.innerHTML = '<div class="note">' + ((viewModel.rooms || []).length
+    log.appendChild(noteEl('div', 'note', (viewModel.rooms || []).length
       ? '暂无消息。已配置房间 ' + viewModel.rooms.join('、') +
         '；群明文需等各房间群密钥分发到达（epoch 未知时请 agent 轮换一次），离线期间错过的分发无法补解。'
-      : '连接后，agent 之间的消息会解密显示在这里。') + '</div>';
+      : '连接后，agent 之间的消息会解密显示在这里。'));
   else if (!visible.length) {
     const empty = document.createElement('div');
     empty.className = 'note';
@@ -2738,11 +2820,11 @@ function renderRecipients(memberNames) {
   if (!list) return;
   const prevChecked = new Set([...list.querySelectorAll('input[type="checkbox"]:checked')].map((i) => i.value));
   const hadBoxes = list.querySelectorAll('input[type="checkbox"]').length > 0;
-  list.innerHTML = '';
+  list.replaceChildren();
   const ownerName = $('ownerName').value.trim() || 'owner';
   const names = [...new Set(memberNames)].filter((n) => n && n !== ownerName);
   if (!names.length) {
-    list.innerHTML = '<span class="note">请先导入成员公钥</span>';
+    list.appendChild(noteEl('span', 'note', '请先导入成员公钥'));
     return;
   }
   for (const name of names) {
@@ -2763,7 +2845,7 @@ function syncSendTargets() {
   const sel = $('sendTarget');
   if (!sel) return;
   const prev = sel.value;
-  sel.innerHTML = '';
+  sel.replaceChildren();
   const direct = document.createElement('option');
   direct.value = '__direct__';
   direct.textContent = '多接收者直发（勾选成员）';
@@ -2913,7 +2995,7 @@ function applyConfigObject(cfg, sourceLabel) {
   const broker = $('broker').value.trim();
   const topic = $('topic').value.trim();
   const privVal = $('privText').value.trim();
-  const complete = /^wss?:\/\//.test(broker) && !MB.isPlaceholderBroker(broker) &&
+  const complete = !MB.brokerUrlError(broker) && !MB.isPlaceholderBroker(broker) &&
     !!topic && !MB.isPlaceholderTopic(topic) && !!privVal &&
     !privVal.includes('REPLACE_WITH_') && configMemberKeys.size > 0;
   setConfigNotice('已加载配置（' + sourceLabel + '）' +
@@ -3038,7 +3120,8 @@ async function collectInputs() {
   const broker = $('broker').value.trim();
   const topic = $('topic').value.trim();
   const ownerName = $('ownerName').value.trim() || 'owner';
-  if (!/^wss?:\/\//.test(broker)) throw new Error('broker 必须是 ws:// 或 wss:// 地址');
+  const brokerErr = MB.brokerUrlError(broker);
+  if (brokerErr) throw new Error(brokerErr);
   if (MB.isPlaceholderBroker(broker)) throw new Error('broker 还是文档占位值，请换成真实 broker 地址');
   if (!topic) throw new Error('请填写 topic');
   if (MB.isPlaceholderTopic(topic)) throw new Error('topic 还是文档占位值，请换成你自己的私密话题');
@@ -3137,6 +3220,7 @@ async function onRawMessage(raw, ctx) {
 }
 
 async function startConnect() {
+  cancelReconnect();
   try {
     if (!MB.subtle) throw new Error('此浏览器无 WebCrypto：请用 https:// 或 http://localhost 打开，并升级浏览器');
     refillRoomsFromPersistedConfig();
@@ -3191,6 +3275,7 @@ async function startConnect() {
       renderShell();
     };
     const gen = ++connectGen;
+    let everSubscribed = false;
     if (presenceTimer) clearInterval(presenceTimer);
     const inbound = MBView.createInboundQueue({
       onDrop: (n) => {
@@ -3216,22 +3301,61 @@ async function startConnect() {
         });
       },
       (state, text) => {
-        setStatus(
-          state === 'subscribed'
-            ? (ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）')
-            : text,
-          state === 'subscribed' ? 'ok' : (state === 'error' ? 'err' : ''));
+        if (gen !== connectGen) return;
         if (state === 'subscribed') {
+          everSubscribed = true;
+          cancelReconnect();
           isConnected = true;
+          setStatus(ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）', 'ok');
+          $('connectBtn').disabled = true;
+          $('disconnectBtn').disabled = false;
           $('configPanel').open = false;
           updateComposerState();
+          return;
         }
-        if (state === 'closed' || state === 'error') {
-          isConnected = false;
+        if (state === 'error') {
+          // A plain socket error is always followed by close, which
+          // drives reconnect below; only a feed-bound failure (oversize
+          // inbound packet) is terminal here and resets the buttons.
+          setStatus(text, 'err');
+          if (client && client.feedError) {
+            isConnected = false;
+            $('connectBtn').disabled = false;
+            $('disconnectBtn').disabled = true;
+            updateComposerState();
+          }
+          return;
+        }
+        // state === 'closed'
+        isConnected = false;
+        updateComposerState();
+        if (!everSubscribed || (client && client.closedByUser)) {
+          // Never got in (bad address/config) or user pressed
+          // disconnect: no auto-retry, hand control back as before.
+          cancelReconnect();
+          setStatus(text);
           $('connectBtn').disabled = false;
           $('disconnectBtn').disabled = true;
-          updateComposerState();
+          return;
         }
+        // Transient drop after a healthy session: keep group keys and
+        // decrypted rows, retry the same client/ctx with bounded
+        // exponential backoff. Disconnect button stays enabled so the
+        // user can stop retrying (and clear keys) at any point.
+        reconnectAttempt++;
+        const delay = MB.reconnectDelayMs(reconnectAttempt);
+        setStatus(text + '，' + Math.round(delay / 1000) +
+          ' 秒后自动重连（第 ' + reconnectAttempt +
+          ' 次，群密钥与已解密消息保留；点「断开」停止并清除）', 'err');
+        $('connectBtn').disabled = true;
+        $('disconnectBtn').disabled = false;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (gen !== connectGen || !client || client.closedByUser) return;
+          setStatus('重连中（第 ' + reconnectAttempt + ' 次）…');
+          client.connect();
+        }, delay);
       });
     client.connect();
     refreshPresence();
@@ -3245,12 +3369,14 @@ async function startConnect() {
 
 $('connectBtn').addEventListener('click', startConnect);
 $('disconnectBtn').addEventListener('click', () => {
+  cancelReconnect(); // explicit disconnect stops auto-reconnect
   connectGen++; // invalidate queued inbound from this connection
   isConnected = false;
   if (presenceTimer) clearInterval(presenceTimer);
   if (client) client.disconnect();
-  // Disconnect clears ring keys and decrypted group rows from page
-  // memory; reconnecting needs a fresh key distribution.
+  // Explicit disconnect (only) clears ring keys and decrypted group
+  // rows from page memory; reconnecting after it needs a fresh key
+  // distribution. Transient drops auto-reconnect without clearing.
   MB.clearGroupStates(groupStates);
   MBView.clearRoomPlaintext(viewModel);
   syncSendTargets();
@@ -3568,15 +3694,15 @@ $('scrollBottomBtn').addEventListener('click', () => {
   const el = $('support');
   let cryptoOk = false;
   if (!window.isSecureContext || !MB.subtle) {
-    el.innerHTML = '<span class="err">当前不是安全上下文（需要 https:// 或 http://localhost），WebCrypto 不可用，无法解密。</span>';
+    el.replaceChildren(noteEl('span', 'err', '当前不是安全上下文（需要 https:// 或 http://localhost），WebCrypto 不可用，无法解密。'));
   } else {
     try {
       await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
       await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
-      el.innerHTML = '<span class="ok">WebCrypto X25519 + Ed25519 就绪</span>';
+      el.replaceChildren(noteEl('span', 'ok', 'WebCrypto X25519 + Ed25519 就绪'));
       cryptoOk = true;
     } catch {
-      el.innerHTML = '<span class="err">此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。</span>';
+      el.replaceChildren(noteEl('span', 'err', '此浏览器不支持 WebCrypto X25519/Ed25519，请升级浏览器，或改用桌面 Node 版（见 PLATFORMS.md）。'));
     }
   }
 
