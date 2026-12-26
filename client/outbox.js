@@ -651,6 +651,40 @@ function snapshotHead(head) {
   return { snap, unreadable };
 }
 
+// Stale-epoch group item: payload routing fields (kind/room/epoch)
+// are plaintext in the signed group payload, so flush can judge
+// without decrypting. A group item whose epoch is below the
+// retained window (currentEpoch - keepEpochs + 1, group.js
+// keepEpochs default 3) can no longer be decrypted by any member
+// who applied the rotations, so it can never be ACKed: it is a
+// poison-equivalent FIFO head and dead-letters instead of
+// blocking its room lane until maxRetries. Within the window an
+// old-epoch item still decrypts during transition and retries
+// normally. Judgment fails safe: unparseable payload, room
+// mismatch, or an unknown/invalid current epoch is never stale.
+function staleGroupEpoch(snap, roomEpoch, keepEpochs) {
+  if (typeof roomEpoch !== 'function') return false;
+  if (typeof snap.to !== 'string' || !snap.to.startsWith('room:'))
+    return false;
+  const room = snap.to.slice(5);
+  if (typeof snap.text !== 'string' ||
+      Buffer.byteLength(snap.text, 'utf8') > 1024 * 1024) return false;
+  const i = snap.text.indexOf('payload=');
+  if (i < 0) return false;
+  let p;
+  try { p = JSON.parse(snap.text.slice(i + 8).trim()); }
+  catch { return false; }
+  if (!p || (p.kind !== 'group-msg' && p.kind !== 'group-key') ||
+      p.room !== room || !Number.isSafeInteger(p.epoch) || p.epoch < 1)
+    return false;
+  let current;
+  try { current = roomEpoch(room); } catch { return false; }
+  if (!Number.isSafeInteger(current) || current < 1) return false;
+  const keep = Number.isSafeInteger(keepEpochs) &&
+    keepEpochs >= 1 && keepEpochs <= 16 ? keepEpochs : 3;
+  return p.epoch < current - keep + 1;
+}
+
 // Flush due items in per-recipient lanes, one sendWithRetry round
 // each. FIFO is strict within one recipient: a lane head that
 // fails (not dead-lettered) or whose backoff has not expired
@@ -702,7 +736,7 @@ async function flushQueue(queue, opts) {
   const opt = {};
   for (const f of ['publish', 'waitAck', 'backoffMs', 'force',
       'retriesForItem', 'shouldStop', 'now', 'timeoutMs', 'budgetMs',
-      'onSent', 'ackInfoFor']) {
+      'onSent', 'ackInfoFor', 'roomEpoch', 'keepEpochs']) {
     const r = safeRead(o, f);
     if (!r.ok) return { ...empty, remaining: initialSize };
     opt[f] = r.value;
@@ -768,7 +802,11 @@ async function flushQueue(queue, opts) {
       try { checkName(cand.snap.from); } catch { candFromOk = false; }
       const poison = cand.unreadable ||
         !isQueuedMessage(cand.snap) || !candFromOk;
-      if (!poison && blockedLanes.has(cand.snap.to)) continue;
+      // A stale-epoch group item dead-letters wherever it sits,
+      // like poison: delivering nothing, it cannot overtake.
+      const stale = !poison && staleGroupEpoch(cand.snap,
+        opt.roomEpoch, opt.keepEpochs);
+      if (!poison && !stale && blockedLanes.has(cand.snap.to)) continue;
       snap = cand.snap; unreadable = cand.unreadable;
       break;
     }
@@ -782,6 +820,14 @@ async function flushQueue(queue, opts) {
       // sender name that can never go on the wire): dead-letter it
       // by the snapshot id so it cannot block the FIFO forever,
       // then keep flushing.
+      methods.drop.call(queue, snap.id);
+      result.dropped.push(snap.id);
+      continue;
+    }
+    if (staleGroupEpoch(snap, opt.roomEpoch, opt.keepEpochs)) {
+      // Below the retained epoch window: undeliverable and never
+      // ACKed, so dead-letter now (kept on disk, inspectable)
+      // instead of blocking the room lane; later lane items flow.
       methods.drop.call(queue, snap.id);
       result.dropped.push(snap.id);
       continue;
@@ -894,6 +940,6 @@ function makeSameErrorLogger(prefix, log = console.error) {
 module.exports = {
   AckTracker, flushQueue, enqueueMessage, enqueueMessages, isQueuedMessage, makePublish,
   openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
-  makeSameErrorLogger, queuePollMsFromEnv,
+  makeSameErrorLogger, queuePollMsFromEnv, staleGroupEpoch,
   DEFAULT_MAX_RETRIES,
 };

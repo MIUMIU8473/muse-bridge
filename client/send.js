@@ -194,7 +194,7 @@ client.once('connect',()=>{
         // Older queued items get one attempt per flush round; the new
         // items (distribution + message) keep the full retry count.
         const r=await flushQueue(queue,{publish,waitAck,timeoutMs:ackTimeoutMs,
-          budgetMs:flushBudgetMs,onSent,ackInfoFor,retriesForItem:item=>currentIds.has(item.id)?3:0});
+          budgetMs:flushBudgetMs,onSent,ackInfoFor,roomEpoch:(room)=>{if(!group||group.room!==room)return null;groupwire.refresh(group);return group.ring.currentEpoch},retriesForItem:item=>currentIds.has(item.id)?3:0});
         if(r.dropped.length)console.error('警告：'+r.dropped.length+' 条队列消息已进死信（重试耗尽或内容不合法），见队列文件 deadLetters');
         if(r.sent.includes(mainId))return finish(true);
         if(r.dropped.includes(mainId)){queued=false;return finish(false,'消息已进死信，未送达')}
