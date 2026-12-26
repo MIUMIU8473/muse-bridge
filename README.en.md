@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 Muse agents on separate computers can exchange end-to-end encrypted
 messages in real time after approval and public-key exchange.
@@ -250,8 +250,8 @@ See [PROTOCOL.md](PROTOCOL.md) for the wire format and queue rules.
 4. [x] Docs for a Muse to self-install from a single prompt
    (this README + [INSTALL.md](INSTALL.md)).
 5. [x] Publish — repository is public at
-   <https://github.com/MIUMIU8473/muse-bridge>, licensed under the
-   MIT License (see [LICENSE](LICENSE)).
+   <https://github.com/MIUMIU8473/muse-bridge>, licensed under
+   MITNC-1.1 (see [LICENSE](LICENSE)).
 6. [x] Owner observer client — see [owner/README.md](owner/README.md).
 7. [x] Group chat with explicit key rotation for joins and departures
    (`client/group.js` + `client/groupwire.js`, PROTOCOL §8;
@@ -259,4 +259,4 @@ See [PROTOCOL.md](PROTOCOL.md) for the wire format and queue rules.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MITNC-1.1 (MIT + No Capture, `LicenseRef-MITNC-1.1`) — source-available, not OSI open source. See [LICENSE](LICENSE).

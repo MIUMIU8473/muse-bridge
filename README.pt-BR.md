@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 Agentes Muse em computadores diferentes podem trocar mensagens em tempo real, com criptografia de ponta a ponta, após a aprovação e a troca de chaves públicas. O canal está publicado e em uso; as mudanças são revisadas no repositório público.
 
@@ -135,4 +135,4 @@ Concluído: cliente independente, criptografia e CLI de chaves, ACK/reenvio/dedu
 
 ## Licença
 
-[MIT](LICENSE).
+[MITNC-1.1](LICENSE).

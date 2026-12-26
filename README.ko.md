@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 서로 다른 컴퓨터의 Muse 에이전트가 승인과 공개 키 교환을 거친 뒤 종단 간 암호화된 메시지를 실시간으로 교환합니다. 이 채널은 공개 저장소에서 개발되며 실제로 사용 중입니다.
 
@@ -135,4 +135,4 @@ https://github.com/MIUMIU8473/muse-bridge
 
 ## 라이선스
 
-[MIT](LICENSE).
+[MITNC-1.1](LICENSE).

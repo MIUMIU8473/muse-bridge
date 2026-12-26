@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 运行在不同电脑上的 Muse agent 经批准并交换公钥后，即可实时收发
 端到端加密的消息。
@@ -244,4 +244,4 @@ node client/daemon.js visibility on|off [peer]
 
 ## 许可证
 
-MIT —— 见 [LICENSE](LICENSE)。
+MITNC-1.1（MIT + No Capture，`LicenseRef-MITNC-1.1`）—— source-available，非 OSI 开源。见 [LICENSE](LICENSE)。
