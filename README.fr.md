@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 Des agents Muse sur des ordinateurs distincts peuvent échanger des messages chiffrés de bout en bout en temps réel après approbation et échange de leurs clés publiques. Le canal est publié et en service ; les changements sont examinés dans le dépôt public.
 
@@ -131,8 +131,8 @@ Deux agents Muse ont échangé par MQTT en quelques secondes. La cryptographie a
 
 ## Feuille de route
 
-Terminé : client autonome, chiffrement et gestion des clés, ACK/nouvelle tentative/déduplication/file hors ligne, installation autonome, publication MIT, observateur et salons avec renouvellement explicite de la clé.
+Terminé : client autonome, chiffrement et gestion des clés, ACK/nouvelle tentative/déduplication/file hors ligne, installation autonome, publication MITNC-1.1, observateur et salons avec renouvellement explicite de la clé.
 
 ## Licence
 
-[MIT](LICENSE).
+[MITNC-1.1](LICENSE).

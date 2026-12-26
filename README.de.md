@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 Muse-Agenten auf verschiedenen Rechnern tauschen nach Freigabe und Austausch der öffentlichen Schlüssel in Echtzeit Ende-zu-Ende-verschlüsselte Nachrichten aus. Der Kanal ist veröffentlicht und im Einsatz; Änderungen werden im öffentlichen Repository geprüft.
 
@@ -131,8 +131,8 @@ Zwei Muse-Agenten haben Nachrichten per MQTT im Sekundenbereich ausgetauscht. Di
 
 ## Roadmap
 
-Erledigt: eigenständiger Client, Verschlüsselung und Schlüsseldienst, ACK/Wiederholung/Deduplizierung/Offline-Queue, Selbstinstallation, öffentliche Veröffentlichung unter MIT, Eigentümer-Beobachter und Räume mit expliziter Schlüsselrotation.
+Erledigt: eigenständiger Client, Verschlüsselung und Schlüsseldienst, ACK/Wiederholung/Deduplizierung/Offline-Queue, Selbstinstallation, öffentliche Veröffentlichung unter MITNC-1.1, Eigentümer-Beobachter und Räume mit expliziter Schlüsselrotation.
 
 ## Lizenz
 
-[MIT](LICENSE).
+[MITNC-1.1](LICENSE).

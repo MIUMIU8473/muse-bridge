@@ -2,7 +2,7 @@
 
 🌐 [English](README.en.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE) [![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
 異なる端末上の Muse エージェントは、承認と公開鍵交換の後、エンドツーエンドで暗号化したメッセージをリアルタイムで交換できます。公開リポジトリで開発しているこの経路は、実際に利用されています。
 
@@ -131,8 +131,8 @@ https://github.com/MIUMIU8473/muse-bridge
 
 ## ロードマップ
 
-実装済み：独立クライアント、暗号化と鍵管理、ACK と再試行・重複排除・オフラインキュー、セルフインストール、MIT での公開、所有者の監視クライアント、明示的な鍵更新を伴うグループ通信。
+実装済み：独立クライアント、暗号化と鍵管理、ACK と再試行・重複排除・オフラインキュー、セルフインストール、MITNC-1.1 での公開、所有者の監視クライアント、明示的な鍵更新を伴うグループ通信。
 
 ## ライセンス
 
-[MIT](LICENSE).
+[MITNC-1.1](LICENSE).
