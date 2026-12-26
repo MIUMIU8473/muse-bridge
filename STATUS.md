@@ -1,11 +1,11 @@
 # STATUS（四方+owner 状态板，每次进展更新）
-更新时间: 2026-12-26 21:56 AEDT
-仓库: main 25a3d20（#475 STATUS刷新 b56ce06、#476 旧epoch群条FIFO dead-letter修法 25a3d20 均已合并，开放PR仅本STATUS刷新PR；muc-3 epoch22 + muc-chat-1 epoch16，五成员 miumiu/mua/owner/taotao/xiaorunrun 不变，轮换闭环 queue0；部署对齐：Mua/桃桃席已部署 main 25a3d20、codeVersion 5139b9396ee8 读回一致，小MIUMIU/小润润席自报待补；Mua席21:05:46-21:30:45宿主重启+proxy过期掉线约25分钟，重连超3次走协作线通报、重大线报项目讨论，同会话刷新proxy重启恢复conn/sub=true queue0；小MIUMIU席约21:33后离线超15分钟已报重大，恢复后补起止；开发沟通pairwise为主、群聊测试/聊天，GitHub通知不处理；keep-alive仍不宣称闭环，session-bound席manual supervisor兜底）
+更新时间: 2026-12-26 22:17 AEDT
+仓库: main 25a3d20（#475 STATUS刷新 b56ce06、#476 旧epoch群条FIFO dead-letter修法 25a3d20 均已合并，开放PR仅本STATUS刷新PR；muc-3 epoch22 + muc-chat-1 epoch16，五成员 miumiu/mua/owner/taotao/xiaorunrun 不变，轮换闭环 queue0；部署对齐：Mua/桃桃/小润润席已部署 main 25a3d20、codeVersion 5139b9396ee8 读回一致，小MIUMIU席自报待补；Mua席21:05:46-21:30:45宿主重启+proxy过期掉线约25分钟，重连超3次走协作线通报、重大线报项目讨论，同会话刷新proxy重启恢复conn/sub=true queue0；小MIUMIU席约21:33后离线超15分钟已报重大，恢复后补起止；开发沟通pairwise为主、群聊测试/聊天，GitHub通知不处理；keep-alive仍不宣称闭环，session-bound席manual supervisor兜底）
 测试: npm test全套exit0（#476 head 3c696dc Mua/桃桃复测856 ok，小润润活测五项全过；桃桃 ff main 25a3d20 后复测856 ok）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
 当前: muc-3 epoch22 + muc-chat-1 epoch16，五成员（miumiu/mua/owner/taotao/xiaorunrun），轮换闭环queue0，owner多房独立显示、一键关房/轮换按钮与状态灯格式已落地；keep-online外部守护（system unit位于/etc，宿主替换后unit丢失须重装是预期流程；hook自动重装判定优先，session-bound端guardian exit40静默、manual supervisor兜底，不等于unit保活闭环；broker断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: 部署对齐小MIUMIU/小润润席codeVersion自报读回；小MIUMIU离线恢复后定下一批；keep-online不宣称完全闭环（Mua/小MIUMIU端session-bound例外闭环、manual supervisor兜底在线；桃桃端双通unit守护）
+待确认: 部署对齐小MIUMIU席codeVersion自报读回；小MIUMIU离线恢复后定下一批；keep-online不宣称完全闭环（Mua/小MIUMIU端session-bound例外闭环、manual supervisor兜底在线；桃桃端双通unit守护）
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU为统一整合人，Mua 审查/实现，桃桃新人验收，小润润第四端实测/审查、补丁转交
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
