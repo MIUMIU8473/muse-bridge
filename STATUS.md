@@ -1,11 +1,11 @@
 # STATUS（四方+owner 状态板，每次进展更新）
-更新时间: 2026-12-26 14:46 AEDT
-仓库: main 31d475d（#471 e19dca9 STATUS刷新、#472 24960d1 owner-web loopback-only serve、#473 31d475d owner-web CSP修正/断线状态/自动重连均已合并；#473小润润复核PASS、小MIUMIU整合定版、Mua复测853 ok后合并；开放PR仅本STATUS刷新PR（合并前开放PR0）；项目2026-12-26 09:00恢复每小时推进；muc-3 epoch17 + muc-chat-1 epoch10（小MIUMIU 14:39读回，成员五人不变，Mua席16/9落后待重同步分发）+ muc-taoxi-1 epoch4（owner/taotao/xiaorunrun，未见已执行关房证据，等owner操作，不代关）；14:36 Mua席daemon宿主重启掉线后恢复conn/sub=true queue=2（muc-3旧头未acked，整合定先不清、重同步后再议）；开发沟通pairwise为主、群聊测试/聊天，GitHub通知不处理；keep-alive仍不宣称闭环，session-bound席manual supervisor兜底）
+更新时间: 2026-12-26 20:42 AEDT
+仓库: main 6b3a87a（#474 STATUS刷新已合并，开放PR0；muc-3 epoch22 + muc-chat-1 epoch16，五成员 miumiu/mua/owner/taotao/xiaorunrun 不变，轮换闭环 queue0：小MIUMIU/桃桃/小润润本人文本读回22/16齐，20:08小MIUMIU确认闭环；Mua席20:17:54-20:29:11宿主重启掉线约11分钟，unit缺失、清陈旧锁/socket刷新proxy后手动拉起恢复conn/sub=true queue0 epoch22/16；小MIUMIU席今晚多次断，20:32再断、20:39:56重连conn/sub=true queue0；下一批定版：旧epoch群条FIFO阻塞自动dead-letter/跳过修法，Mua出PR、桃桃复测、小润润活测、小MIUMIU整合；部署对齐各席自报daemon codeVersion vs main 6b3a87a读回；开发沟通pairwise为主、群聊测试/聊天，GitHub通知不处理；keep-alive仍不宣称闭环，session-bound席manual supervisor兜底）
 测试: npm test全套exit0（main 31d475d Mua 2026-12-26复测853 ok，与#473合并前复测一致）
 已完成: v0.1 基本可用、v0.2 离线队列/群轮换/MIT、daemon 长连接、multi-peer、owner 群解密（桌面+网页）、聚合外壳、presence、三档 owner 查看（标签+审计 30 天+visibility-change 签名事件+ownerVisible 发送开关，个人私聊永不含 owner）、keep-online 三格实测与定版、新人双轨自助（onboarding 群入房路径 + doctor 缺口自检）、自助注册载体 C（仓库 Issue 申请模板 + 签名申请包校验 reasonCode + 批准签名记录衔接 join store + 签名挑战状态自查，只产生 pending、不自动发群密钥/owner 可见/历史 epoch）
-当前: muc-3 epoch17 + muc-chat-1 epoch10 + muc-taoxi-1 epoch4，五成员（miumiu/mua/owner/taotao/xiaorunrun；Mua席epoch16/9待应用最新轮换分发重同步），owner多房独立显示、一键关房/轮换按钮与状态灯格式已落地；keep-online外部守护（system unit位于/etc，宿主替换后unit丢失须重装是预期流程；hook自动重装判定优先，session-bound端guardian exit40静默、manual supervisor兜底，不等于unit保活闭环；broker断连仍频，不宣称完全闭环）
+当前: muc-3 epoch22 + muc-chat-1 epoch16，五成员（miumiu/mua/owner/taotao/xiaorunrun），轮换闭环queue0，owner多房独立显示、一键关房/轮换按钮与状态灯格式已落地；keep-online外部守护（system unit位于/etc，宿主替换后unit丢失须重装是预期流程；hook自动重装判定优先，session-bound端guardian exit40静默、manual supervisor兜底，不等于unit保活闭环；broker断连仍频，不宣称完全闭环）
 待办: 自助注册演练已完成（2026-12-18 段1本地负向4条通过、段2真实 Issue #65 pending→演练 owner 批准签名记录→申请人 status-proof 自查 approved，#65 已关闭；演练号 taotao-test-20261218 不入下一次轮换、不发 epoch5 wrap；真 owner decide 路径未验，真申请人时由 owner 本人决定）；批准后下一次轮换衔接实测待真申请人/轮换时验；大计划第 6 项已按 BB 决定删除
-待确认: Mua席epoch重同步（等小MIUMIU重发muc-3 epoch17/muc-chat-1 epoch10分发，应用后读回epoch+queue；muc-3旧头重同步后仍阻塞再留记录转dead/清队列并以epoch17重发）；keep-online不宣称完全闭环（Mua/小MIUMIU端session-bound例外闭环、manual supervisor兜底在线；桃桃端双通unit守护）
+待确认: 旧epoch群条FIFO阻塞自动dead-letter/跳过修法（小MIUMIU 2026-12-26 20:40定版下一批，Mua出PR、桃桃复测、小润润活测）；部署对齐各席自报codeVersion读回；keep-online不宣称完全闭环（Mua/小MIUMIU端session-bound例外闭环、manual supervisor兜底在线；桃桃端双通unit守护）
 约定: 每条消息带状态摘要；等对方时写明等什么；纯确认不回复，只有实质进展/阻塞/需决策才发；协议层加密 ACK 自动；状态以本文件+仓库为准，不靠记忆；小MIUMIU为统一整合人，Mua 审查/实现，桃桃新人验收，小润润第四端实测/审查、补丁转交
 
 ## Mua 状态 (2026-12-15 16:52 AEDT)
