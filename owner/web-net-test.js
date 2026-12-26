@@ -25,7 +25,6 @@ check('wss broker allowed anywhere, ws loopback allowed', () => {
     'ws://localhost:8083/mqtt',
     'ws://LOCALHOST./mqtt',
     'ws://dev.localhost/mqtt',
-    'ws://[::1]:8083/mqtt',
     'ws://127.1/mqtt', // WHATWG URL normalizes to 127.0.0.1
   ]) assert.strictEqual(MB.brokerUrlError(ok), null, ok);
 });
@@ -47,6 +46,11 @@ check('non-ws schemes and garbage rejected as before', () => {
   for (const bad of ['http://127.0.0.1/mqtt', 'mqtt://127.0.0.1', '',
                      'not a url', 'ws://', null, undefined, 42])
     assert.match(MB.brokerUrlError(bad), /ws:\/\/ 或 wss:\/\//, String(bad));
+});
+
+check('ws [::1] rejected with 127.0.0.1 guidance (CSP cannot allow it)', () => {
+  assert.match(MB.brokerUrlError('ws://[::1]:8083/mqtt'), /127\.0\.0\.1/);
+  assert.strictEqual(MB.brokerUrlError('wss://[::1]:8084/mqtt'), null);
 });
 
 check('isLoopbackHost boundaries', () => {
@@ -85,8 +89,14 @@ check('CSP meta locks down everything the single file allows', () => {
   assert.ok(connect.includes("'self'"), 'config.local.json fetch');
   assert.ok(connect.includes('wss:'), 'remote broker over wss');
   assert.ok(!connect.includes('ws:'), 'no bare ws: (plaintext anywhere)');
-  for (const loop of ['ws://127.0.0.1:*', 'ws://localhost:*', 'ws://[::1]:*'])
+  for (const loop of ['ws://127.0.0.1:*', 'ws://localhost:*'])
     assert.ok(connect.includes(loop), loop);
+  // No IPv6 literal source syntax in CSP: Chromium ignores
+  // ws://[::1]:* as invalid, so it must not be listed (fail-closed
+  // but misleading); brokerUrlError redirects [::1] to 127.0.0.1.
+  assert.ok(!csp[1].includes('[::1]'), 'no invalid [::1] CSP token');
+  // CSS fold-arrow mask is a data:image/svg+xml; img-src must allow it.
+  assert.deepStrictEqual(directives['img-src'], ["'self'", 'data:']);
   // frame-ancestors is ignored in meta CSP; it must not pretend.
   assert.ok(!('frame-ancestors' in directives));
 });
@@ -116,6 +126,8 @@ check('auto-reconnect only after a healthy session, disconnect cancels', () => {
   assert.strictEqual(html.split('MB.clearGroupStates(groupStates);').length - 1, 1,
     'full clear only in disconnect handler');
   assert.ok(!/state === 'closed'[\s\S]{0,200}clearGroupStates/.test(html));
+  // Explicit disconnect must not leave a stale connected status.
+  assert.ok(disc.slice(0, 800).includes("setStatus('已断开');"));
 });
 
 console.log('web-net-test: ' + passed + ' passed');

@@ -20,7 +20,7 @@
   clickjacking protection needs a real response header from whatever
   serves this file.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#111827">
 <meta name="mobile-web-app-capable" content="yes">
@@ -1158,8 +1158,10 @@ const MB = (() => {
     catch { return 'broker 必须是 ws:// 或 wss:// 地址'; }
     if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') || !url.hostname)
       return 'broker 必须是 ws:// 或 wss:// 地址';
+    if (url.protocol === 'ws:' && url.hostname === '[::1]')
+      return 'CSP 无法放行 ws://[::1]（无 IPv6 literal 写法），请改用 ws://127.0.0.1 或 ws://localhost';
     if (url.protocol === 'ws:' && !isLoopbackHost(url.hostname))
-      return '明文 ws:// 只允许本机 loopback（127.0.0.1 / localhost / [::1]），远程 broker 请改用 wss://';
+      return '明文 ws:// 只允许本机 loopback（127.0.0.1 / localhost），远程 broker 请改用 wss://';
     return null;
   }
   // Auto-reconnect backoff (external review PR-B): attempt is 1-based;
@@ -3383,6 +3385,7 @@ $('disconnectBtn').addEventListener('click', () => {
   renderShell();
   $('connectBtn').disabled = false;
   $('disconnectBtn').disabled = true;
+  setStatus('已断开');
   updateComposerState();
 });
 
