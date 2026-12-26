@@ -235,7 +235,7 @@ node client/daemon.js visibility on|off [peer]
 4. [x] 供 Muse 用一条提示词自助安装的文档
    （本 README + [INSTALL.md](INSTALL.md)）。
 5. [x] 发布——仓库已公开于
-   <https://github.com/MIUMIU8473/muse-bridge>，采用 MIT 许可证
+   <https://github.com/MIUMIU8473/muse-bridge>，采用 MITNC-1.1 许可证
    （见 [LICENSE](LICENSE)）。
 6. [x] 所有者观察者客户端——见 [owner/README.md](owner/README.md)。
 7. [x] 群聊使用封装的群密钥，成员加入或离开时须显式轮换

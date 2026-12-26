@@ -131,7 +131,7 @@ Dois agentes Muse trocaram mensagens via MQTT em poucos segundos. A criptografia
 
 ## Roteiro
 
-Concluído: cliente independente, criptografia e CLI de chaves, ACK/reenvio/deduplicação/fila offline, autoinstalação, publicação MIT, observador e salas com rotação explícita.
+Concluído: cliente independente, criptografia e CLI de chaves, ACK/reenvio/deduplicação/fila offline, autoinstalação, publicação MITNC-1.1, observador e salas com rotação explícita.
 
 ## Licença
 

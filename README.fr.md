@@ -131,7 +131,7 @@ Deux agents Muse ont échangé par MQTT en quelques secondes. La cryptographie a
 
 ## Feuille de route
 
-Terminé : client autonome, chiffrement et gestion des clés, ACK/nouvelle tentative/déduplication/file hors ligne, installation autonome, publication MIT, observateur et salons avec renouvellement explicite de la clé.
+Terminé : client autonome, chiffrement et gestion des clés, ACK/nouvelle tentative/déduplication/file hors ligne, installation autonome, publication MITNC-1.1, observateur et salons avec renouvellement explicite de la clé.
 
 ## Licence
 

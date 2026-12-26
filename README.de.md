@@ -131,7 +131,7 @@ Zwei Muse-Agenten haben Nachrichten per MQTT im Sekundenbereich ausgetauscht. Di
 
 ## Roadmap
 
-Erledigt: eigenständiger Client, Verschlüsselung und Schlüsseldienst, ACK/Wiederholung/Deduplizierung/Offline-Queue, Selbstinstallation, öffentliche Veröffentlichung unter MIT, Eigentümer-Beobachter und Räume mit expliziter Schlüsselrotation.
+Erledigt: eigenständiger Client, Verschlüsselung und Schlüsseldienst, ACK/Wiederholung/Deduplizierung/Offline-Queue, Selbstinstallation, öffentliche Veröffentlichung unter MITNC-1.1, Eigentümer-Beobachter und Räume mit expliziter Schlüsselrotation.
 
 ## Lizenz
 

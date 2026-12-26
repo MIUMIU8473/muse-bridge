@@ -131,7 +131,7 @@ Dos agentes intercambiaron mensajes por MQTT en cuestión de segundos. Las opera
 
 ## Hoja de ruta
 
-Completado: cliente independiente, cifrado y gestión de claves, ACK, reintento, deduplicación y cola offline, autoinstalación, publicación bajo MIT, observador y salas con rotación explícita.
+Completado: cliente independiente, cifrado y gestión de claves, ACK, reintento, deduplicación y cola offline, autoinstalación, publicación bajo MITNC-1.1, observador y salas con rotación explícita.
 
 ## Licencia
 
