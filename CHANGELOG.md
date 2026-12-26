@@ -1,5 +1,16 @@
 # Changelog
 ## Unreleased
+### 0.1.1 本地候选版（2026-12-27）
+
+- 守护进程将群密钥分发和正文按顺序一次写入离线队列。离线且无法入队时返回 `no-ack`，保留原群密钥、成员和消息计数。后台重发与主动发送共用一个串行队列，避免等待 ACK 时重复发布。
+- 队列状态查询一次读取在队和死信状态，总数与按收件人分组统计来自同一份快照。批量入队复用解析结果，按消息 ID 匹配已有条目。
+- Owner 网页重连时丢弃残包并恢复最新订阅。主消息订阅被拒绝时提示原因，成员状态订阅不完整时保留聊天。收包按偏移读取，跨帧消息体只复制一次。
+- `mqtt` 从 5.17.0 升级到 5.18.1。保留 Node.js 18 支持、现有消息协议和队列文件格式。
+
+本地验证通过。Linux 环境使用 Node 18.20.8 和 22.16.0 分别运行 `npm test`，各输出 867 条 `ok -`。两个守护进程通过本机模拟 MQTT 服务完成双向私聊、建群及轮换，双方均收到 ACK。Chrome 验证了半包断线重连、恢复订阅、解密以及订阅被拒绝时的提示。未连接生产服务。
+
+### 此前变更
+
 - docs同步到d46ad0f、入账多房间批次落地（#418 daemon per-room路由/IPC send room、#425 isolation修复、#427 CLI send --room rebase+ACK room binding（#419已关）、#426 owner web多房间查看含per-room approved/ack-read绑room/分房presence/disconnect清明文，均已合并至main d46ad0f；开放PR仅#424本docs同步，小润润新人验收待补；muc-3 epoch9冻结五成员不变，npm test exit0/787ok/rooms6，Mua自测与桃桃独立复测一致）
 - docs同步到c851ae1、入账多房间解冻与#416/#417/#423合并（owner 2026-12-23 07:39定版开发多房间群聊，旧延后冻结口径作废：#416 MB_ROOMS解析（与MB_ROOM同设硬报错防串房、source显式报告、房间数上限16）、#417 openGroups per-room ring隔离、#423 openGroups exact routing落地（land #417）已合并至main c851ae1；#418 daemon per-room路由/IPC send room/status rooms+source待合、#419 CLI send --room冲突待修；muc-3 epoch7五成员不变，开发沟通pairwise为主、GitHub通知不处理；本条同时补记此前#399–#422批次已合并、STATUS头部main号与多房间口径同步，细节以各PR与STATUS为准）
 - docs同步到9311c66、入账#397/#398与批一 unit缺失自动重装定版（小MIUMIU 2026-12-22定版、桃桃补验收五条，基线main 9311c66，保活批#397/#398已合并；Mua领fix、docs本PR由Mua亲推、桃桃验收、小MIUMIU整合，票齐先docs后fix sha-guard，epoch5冻结、公共群暂停开发走私信、GitHub通知不处理：背景=宿主替换后systemd unit丢失、手工supervisor/daemon在场时guardian-reinstall判定verdict=report-human exit20挡重装，三端都中招，autostart在线但unit未闭环；①判定区分手工supervisor与unit缺失：guardian-check新增verdict=takeover-needed exit30，仅unit文件缺失（unit_present=0）+daemon响应+supervisor心跳新鲜（<120s）+status supervised=1且guardianSource∈{manual,unknown,null,systemd-system（unit已缺失、该声明为env残留）}时成立，已授权重装不再被report-human挡；systemd-user/launchd/windows-service他守护在场、unit在场但inactive且daemon活、心跳陈旧、status不可判读一律仍exit20 report-human不接管；unit缺失+daemon死仍exit10原重装、健康仍exit0，旧版reinstall遇exit30按未知exit安全降级report-human；②接管顺序先备后停、断连有界：单实例锁内先渲染unit+daemon-reload（手工仍在线不扰动），记queueRemaining后IPC stop手工（supervisor intentional退出不重启），有界等ping熄灭（MB_TAKEOVER_STOP_TIMEOUT_S默认15s），立即systemctl enable --now，验证窗MB_VERIFY_TIMEOUT_S默认60s，日志记stop时刻与gap秒数；stop超时不enable防双daemon；③接管前队列不丢：outbox落盘队列文件接管全程不触碰，新daemon同env/keysDir续载同一队列，queue_before/queue_after入日志对账（验证后可因正常flush变小）；④重装后connected+subscribed才算闭环：unit active+daemon响应+guardianSource=systemd-system+connectedSince新鲜（enable后、<120s）+health.brokerConnected且subscribed全真才verdict=reinstalled；⑤失败回滚手工兜底不裸奔：stop后enable/验证任一步失败→停用并移除本次新建unit+daemon-reload恢复接管前状态，手工兜底重启（env文件安全解析注入子进程env、MB_GUARDIAN_SOURCE=manual据实、秘密值不走argv/不入日志），写failed marker熔断exit20，人工清marker后可重试；stop本身失败则手工未动、不enable、同样熔断报人；⑥重复触发幂等：单实例锁+健康no-op，重复触发不重复stop/enable、不双daemon双ACK；⑦日志报因不打代理值：日志记unit_missing/manual_supervisor/guardian_source_before/queue_before/after/gap_s/rollback原因，代理/env值不入日志，渲染unit不带静态代理（无HTTPS_PROXY行、活代理只走proxy.env）。验收（桃桃五条+小MIUMIU六条）：unit缺失自动enable --now且connected、队列不丢、停手工与装unit断连有界、失败回滚不裸奔、重复触发幂等、unit无静态代理、日志无值泄漏。红线合法语义不变、报错不回显秘密）：PR #397（docs保活批daemon冷启动优先proxy.env规格）与PR #398（fix保活批）已合并至9311c66。

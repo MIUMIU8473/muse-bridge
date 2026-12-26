@@ -110,12 +110,19 @@ class OfflineQueue{
     this._withLock(()=>this._load(true,true));
   }
   get size(){ this._load(); return this.items.length; }
+  // Check both lists in one disk snapshot. A missing id by itself
+  // says nothing about delivery: only the sender can prove an ACK.
+  itemState(id){
+    this._load();
+    const stillQueued=this.items.some(i=>i.id===id);
+    return {stillQueued,deadLetter:!stillQueued&&this.dead.some(i=>i.id===id)};
+  }
   // Per-recipient depth + oldest age for status observability:
   // total size alone cannot show whose lane is backing up when a
   // peer is offline. Recipient is payload.to (ciphertext envelope);
   // anything else groups under 'unknown'. Never throws on a stored
   // item shape that passed load validation.
-  summaryByRecipient(now=Date.now()){
+  summary(now=Date.now()){
     this._load();
     const t=Number.isFinite(now)?now:Date.now();
     const by=new Map();
@@ -130,8 +137,10 @@ class OfflineQueue{
         cur.oldestAgeMs=age;
       by.set(to,cur);
     }
-    return [...by.values()].sort((a,b)=>a.to<b.to?-1:a.to>b.to?1:0);
+    const byRecipient=[...by.values()].sort((a,b)=>a.to<b.to?-1:a.to>b.to?1:0);
+    return {remaining:this.items.length,byRecipient};
   }
+  summaryByRecipient(now){ return this.summary(now).byRecipient; }
   // Reload from disk so other processes' updates are visible. A missing
   // file only means "empty" at construction; afterwards it means the
   // file was quarantined/removed externally, and keeping the in-memory
@@ -343,10 +352,10 @@ class OfflineQueue{
     // G45: a toJSON that swaps the payload for a scalar/array must
     // not land on disk -- re-check the serialized shape before
     // _mutate, zero mutation on rejection.
-    let reparsed;
-    try{ reparsed=JSON.parse(serialized); }catch(e){ reparsed=undefined; }
-    if(!((typeof reparsed==='string'&&reparsed)||
-         (reparsed&&typeof reparsed==='object'&&!Array.isArray(reparsed))))
+    let payloadValue;
+    try{ payloadValue=JSON.parse(serialized); }catch(e){ payloadValue=undefined; }
+    if(!((typeof payloadValue==='string'&&payloadValue)||
+         (payloadValue&&typeof payloadValue==='object'&&!Array.isArray(payloadValue))))
       throw new TypeError('queue payload must be a non-empty string or an object');
     // id contract (G11, tightened G51): undefined generates a
     // UUID, a UUID string is accepted as-is, anything else
@@ -355,7 +364,6 @@ class OfflineQueue{
     if(id!==undefined&&(typeof id!=='string'||!UUID_RE.test(id)))
       throw new TypeError('queue id must be a UUID');
     const itemId=id===undefined?crypto.randomUUID():id;
-    const payloadValue=JSON.parse(serialized);
     return this._mutate(()=>{
       // G51: same id + same payload idempotent; same id +
       // different payload (queued or dead) QUEUE_ID_CONFLICT
@@ -414,8 +422,7 @@ class OfflineQueue{
         throw new TypeError('queue payload must be a non-empty string or an object');
       if(id!==undefined&&(typeof id!=='string'||!UUID_RE.test(id)))
         throw new TypeError('queue id must be a UUID');
-      return {id:id===undefined?crypto.randomUUID():id,
-        payload:JSON.parse(serialized)};
+      return {id:id===undefined?crypto.randomUUID():id,payload:reparsed};
     });
     const seen=new Map();
     for(const e of prepared){
@@ -431,13 +438,18 @@ class OfflineQueue{
     return this._mutate(()=>{
       // G51: conflict against queued/dead checked for the whole
       // batch before caps or any mutation (atomic, zero change).
-      for(const e of prepared){
-        const cur=this.items.find(i=>i.id===e.id)||
-          this.dead.find(i=>i.id===e.id);
-        if(cur&&!payloadEq(cur.payload,e.payload))
+      // Scan each list once, indexing only ids in this batch.
+      const queued=new Map();
+      for(const item of this.items){
+        if(!seen.has(item.id)) continue;
+        if(!payloadEq(item.payload,seen.get(item.id))) throw conflictError();
+        queued.set(item.id,item);
+      }
+      for(const item of this.dead){
+        if(seen.has(item.id)&&!payloadEq(item.payload,seen.get(item.id)))
           throw conflictError();
       }
-      const fresh=prepared.filter(e=>!this.items.some(i=>i.id===e.id));
+      const fresh=prepared.filter(e=>!queued.has(e.id));
       if(this.items.length+fresh.length>this.max){
         const err=new Error('offline queue full (max '+this.max+')');
         err.code='QUEUE_FULL'; throw err;
@@ -451,12 +463,15 @@ class OfflineQueue{
         const err=new Error('offline queue full (bytes '+bytes+' > maxBytes '+this.maxBytes+')');
         err.code='QUEUE_FULL'; throw err;
       }
-      for(const item of newItems){
-        this.dead=this.dead.filter(i=>i.id!==item.id);
-        this.items.push(item);
+      if(newItems.length){
+        this.dead=this.dead.filter(i=>!seen.has(i.id));
+        for(const item of newItems){
+          this.items.push(item);
+          queued.set(item.id,item);
+        }
+        this._persist();
       }
-      if(newItems.length)this._persist();
-      return prepared.map(e=>clone(this.items.find(i=>i.id===e.id)));
+      return prepared.map(e=>clone(queued.get(e.id)));
     });
   }
   peek(){ this._load(); return this.items.length?clone(this.items[0]):null; }

@@ -2151,10 +2151,10 @@ const MBView = (() => {
 })();
 /* MB-VIEWMODEL-END */
 
-/* ===== minimal MQTT 3.1.1 client over WebSocket (subscribe-only) ===== */
+/* ===== minimal MQTT 3.1.1 client over WebSocket ===== */
 /* Hand-written so this page needs no third-party script. It implements
-   CONNECT / SUBSCRIBE / PINGREQ / DISCONNECT and receives PUBLISH
-   (QoS 0/1, replies PUBACK). It never publishes application messages. */
+   CONNECT / SUBSCRIBE / PINGREQ / DISCONNECT, receives PUBLISH (QoS 0/1,
+   replies PUBACK), and supports explicit QoS 1 sends. */
 function mqttEncodeLength(len) {
   const out = [];
   do { let b = len % 128; len = Math.floor(len / 128); if (len > 0) b |= 0x80; out.push(b); } while (len > 0);
@@ -2172,7 +2172,8 @@ class MqttWsClient {
   constructor(url, topic, onMessage, onState) {
     this.url = url; this.topic = topic; this.topics = [topic];
     this.onMessage = onMessage; this.onState = onState;
-    this.ws = null; this.buf = new Uint8Array(0);
+    this.ws = null; this.connacked = false; this.pendingSubId = null;
+    this.packet = null; this.buf = new Uint8Array(0);
     this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
     this.feedError = null; this.pendingPubacks = new Map();
   }
@@ -2180,46 +2181,72 @@ class MqttWsClient {
     this.packetId = (this.packetId % 65535) + 1;
     return this.packetId;
   }
+  resetSession() {
+    // Only the desired subscriptions survive a new MQTT clean session.
+    this.connacked = false;
+    this.pendingSubId = null;
+    this.packet = null;
+    this.buf = new Uint8Array(0);
+    clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    for (const p of this.pendingPubacks.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('连接已关闭，未收到 broker 确认'));
+    }
+    this.pendingPubacks.clear();
+  }
   connect() {
+    const previous = this.ws;
+    this.resetSession();
     this.closedByUser = false;
     // A fresh connection must not inherit a previous feed-bound
     // failure reason, or a later normal close would re-report it.
     this.feedError = null;
-    this.ws = new WebSocket(this.url, 'mqtt');
-    this.ws.binaryType = 'arraybuffer';
-    this.ws.onopen = () => {
+    this.closeReason = null;
+    const ws = this.ws = new WebSocket(this.url, 'mqtt');
+    if (previous) { try { previous.close(); } catch {} }
+    const active = () => this.ws === ws && !this.closedByUser && !this.feedError;
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      if (!active()) return;
       const clientId = 'mb-owner-web-' + Math.random().toString(16).slice(2, 10);
       const body = [
         ...mqttString('MQTT'), 4, 0x02, 0, 60, // MQTT 3.1.1, clean session, keepalive 60s
         ...mqttString(clientId),
       ];
-      this.ws.send(mqttPacket(1, 0, body)); // CONNECT
+      ws.send(mqttPacket(1, 0, body)); // CONNECT
     };
-    this.ws.onmessage = (ev) => this.feed(new Uint8Array(ev.data));
-    this.ws.onerror = () => this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
-    this.ws.onclose = () => {
-      clearInterval(this.pingTimer);
-      for (const [, p] of this.pendingPubacks) {
-        clearTimeout(p.timer);
-        p.reject(new Error('连接已关闭，未收到 broker 确认'));
-      }
-      this.pendingPubacks.clear();
+    ws.onmessage = (ev) => {
+      if (active() && ws.readyState === 1) this.feed(new Uint8Array(ev.data));
+    };
+    ws.onerror = () => {
+      if (active()) this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.resetSession();
       // A feed-bound failure keeps its specific reason; the generic
       // close wording must not overwrite why we disconnected.
       if (this.feedError) { this.onState('error', this.feedError); return; }
-      this.onState('closed', this.closedByUser ? '已断开' : '连接已关闭（broker 可能拒绝或网络中断）');
+      this.onState('closed', this.closedByUser ? '已断开' :
+        (this.closeReason || '连接已关闭（broker 可能拒绝或网络中断）'));
     };
   }
   subscribe(topics) {
-    if (!this.ws || this.ws.readyState !== 1) { this.topics = topics; return; }
+    // Presence topics can change before CONNACK, online or during backoff.
+    // WebSocket OPEN alone does not mean MQTT has accepted CONNECT.
+    this.topics = [...topics];
+    if (!this.connacked || !this.ws || this.ws.readyState !== 1) return;
     const id = this.nextPacketId();
     const body = [(id >> 8) & 0xff, id & 0xff];
-    for (const t of topics) body.push(...mqttString(t), 1); // QoS 1
+    for (const t of this.topics) body.push(...mqttString(t), 1); // QoS 1
+    this.pendingSubId = id;
     this.ws.send(mqttPacket(8, 0x02, body)); // SUBSCRIBE
   }
   publish(topic, payloadText, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== 1) {
+      if (!this.connacked || !this.ws || this.ws.readyState !== 1) {
         reject(new Error('尚未连接到 broker'));
         return;
       }
@@ -2242,44 +2269,56 @@ class MqttWsClient {
   }
   disconnect() {
     this.closedByUser = true;
-    clearInterval(this.pingTimer);
+    this.resetSession();
     try { if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(14, 0, [])); } catch {}
     try { this.ws && this.ws.close(); } catch {}
   }
   feed(chunk) {
     // Inbound bounds (batch 4a): a declared remaining-length above
-    // the cap, a >4-byte varint, or a buffer that grows past the
-    // cap without completing a packet closes the socket loudly
-    // instead of buffering unboundedly. Cap = 1MB payload + topic
-    // /header slack, same payload cap as the daemon.
+    // the cap or a >4-byte varint closes the socket before allocation.
+    // Cap = 1MB payload + topic/header slack, same as the daemon.
     const MAX_PACKET = 1024 * 1024 + 65536;
-    const fail = () => {
-      this.buf = new Uint8Array(0);
-      this.feedError = '入站包超过上限，已断开（防无界缓冲）';
-      this.onState('error', this.feedError);
-      try { this.ws && this.ws.close(); } catch {}
-    };
-    const joined = new Uint8Array(this.buf.length + chunk.length);
-    joined.set(this.buf); joined.set(chunk, this.buf.length);
-    this.buf = joined;
-    for (;;) {
-      if (this.buf.length < 2) return;
-      let len = 0, mult = 1, pos = 1, byte;
-      do {
-        if (pos >= this.buf.length) return;
-        if (pos > 4) { fail(); return; } // varint max 4 bytes
-        byte = this.buf[pos++];
-        len += (byte & 0x7f) * mult; mult *= 128;
-      } while (byte & 0x80);
-      if (len > MAX_PACKET) { fail(); return; }
-      if (this.buf.length < pos + len) {
-        if (this.buf.length > MAX_PACKET + 5) fail();
+    const ws = this.ws;
+    let pos = 0;
+    while (pos < chunk.length) {
+      if (!this.packet) this.packet = {
+        header: chunk[pos++], length: 0, shift: 0, ready: false, have: 0,
+      };
+      const p = this.packet;
+      while (!p.ready) {
+        if (pos === chunk.length) return;
+        const byte = chunk[pos++];
+        p.length += (byte & 0x7f) << p.shift;
+        p.shift += 7;
+        p.ready = !(byte & 0x80);
+        if (p.length > MAX_PACKET || (!p.ready && p.shift === 28)) {
+          this.resetSession();
+          this.feedError = '入站包超过上限，已断开（防无界缓冲）';
+          this.onState('error', this.feedError);
+          try { this.ws && this.ws.close(); } catch {}
+          return;
+        }
+      }
+      // Consume complete bodies in place. Only a split body needs storage:
+      // copy its bytes once, never retain a view into a whole WebSocket frame.
+      const need = p.length - p.have;
+      if (chunk.length - pos < need) {
+        if (pos === chunk.length) return;
+        if (!p.have) this.buf = new Uint8Array(p.length);
+        this.buf.set(chunk.subarray(pos), p.have);
+        p.have += chunk.length - pos;
         return;
       }
-      const header = this.buf[0];
-      const body = this.buf.slice(pos, pos + len);
-      this.buf = this.buf.slice(pos + len);
-      this.handle(header >> 4, header & 0x0f, body);
+      let body = chunk.subarray(pos, pos + need);
+      if (p.have) {
+        this.buf.set(body, p.have);
+        body = this.buf;
+        this.buf = new Uint8Array(0);
+      }
+      pos += need;
+      this.packet = null;
+      this.handle(p.header >> 4, p.header & 0x0f, body);
+      if (this.ws !== ws || this.closedByUser || (ws && ws.readyState !== 1)) return;
     }
   }
   handle(type, flags, body) {
@@ -2291,12 +2330,30 @@ class MqttWsClient {
         try { this.ws && this.ws.close(); } catch {}
         return;
       }
+      this.connacked = true;
       this.subscribe(this.topics);
+      clearInterval(this.pingTimer);
+      const ws = this.ws;
       this.pingTimer = setInterval(() => {
-        if (this.ws && this.ws.readyState === 1) this.ws.send(mqttPacket(12, 0, []));
+        if (ws && this.ws === ws && ws.readyState === 1) ws.send(mqttPacket(12, 0, []));
       }, 30000);
     } else if (type === 9) { // SUBACK
-      this.onState('subscribed', '已连接');
+      // A roster change can replace a subscription while the old request
+      // is in flight. Only the latest complete grant establishes readiness.
+      const id = (body[0] << 8) | body[1];
+      if (!this.connacked || id !== this.pendingSubId) return;
+      this.pendingSubId = null;
+      const grants = body.subarray(2);
+      if (grants.length !== this.topics.length || grants[0] > 1) {
+        this.closeReason = grants[0] === 0x80
+          ? 'broker 拒绝订阅消息主题' : 'broker 订阅确认异常';
+        this.connacked = false;
+        this.ws.close();
+        return;
+      }
+      // The first topic carries messages. Additional topics carry
+      // presence. A refused presence subscription leaves chat usable.
+      this.onState('subscribed', '已连接', grants.some(code => code > 1));
     } else if (type === 4) { // PUBACK
       const id = (body[0] << 8) | body[1];
       const p = this.pendingPubacks.get(id);
@@ -2307,13 +2364,14 @@ class MqttWsClient {
       let pos = 2 + topicLen;
       let packetId = null;
       if (qos > 0) { packetId = (body[pos] << 8) | body[pos + 1]; pos += 2; }
-      const payload = body.slice(pos);
+      // Decode synchronously: only strings cross into the async inbound queue.
+      const payload = body.subarray(pos);
       if (qos === 1 && packetId !== null) {
         this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
       }
       if (payload.length > 1024 * 1024) return; // inbound cap, same as daemon
       this.onMessage(new TextDecoder().decode(payload),
-        new TextDecoder().decode(body.slice(2, 2 + topicLen)));
+        new TextDecoder().decode(body.subarray(2, 2 + topicLen)));
     }
     // PINGRESP (13) and others: ignore
   }
@@ -3185,7 +3243,7 @@ async function collectInputs() {
              : [...new Set([...members.keys(), ownerName])] };
 }
 
-async function onRawMessage(raw, ctx) {
+async function onRawMessage(raw, ctx, gen) {
   let env;
   try { env = JSON.parse(raw); } catch { return; }
   if (!env || typeof env.from !== 'string') return;
@@ -3207,6 +3265,7 @@ async function onRawMessage(raw, ctx) {
   }
   try {
     const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
+    if (gen !== connectGen) return;
     if (dedupKey && (r.status === 'ok' || r.status === 'group-key' ||
         r.status === 'group-key-stale')) {
       seenIds.add(dedupKey);
@@ -3239,27 +3298,32 @@ async function startConnect() {
     $('disconnectBtn').disabled = false;
     setStatus('连接中…');
     $('dropNotice').textContent = '';
+    const gen = ++connectGen;
     const tracker = MBView.createPresenceTracker({});
-    const presenceByTopic = new Map();
+    let presenceByTopic = new Map();
     let presenceSig = '';
     const refreshPresence = async () => {
+      if (gen !== connectGen) return;
       const roomEpochs = ctx.rooms.length
         ? ctx.rooms.map((r) => [r, ctx.group.get(r).currentEpoch])
         : [[null, 0]];
       const sig = roomEpochs.map(([r, e]) => r + ':' + e).join(',');
       if (sig === presenceSig) return;
       presenceSig = sig;
-      presenceByTopic.clear();
-      const topics = [];
+      // Keep routing on the last complete map until the new one is ready.
+      // Neither an older epoch nor a previous page connection may overwrite it.
+      const next = new Map();
       for (const [room, epoch] of roomEpochs)
         for (const m of ctx.shellMembers) {
           if (m === ctx.ownerName || !ctx.members.get(m)) continue;
           for (const e of (epoch > 1 ? [epoch, epoch - 1] : [epoch])) {
             const t = await MB.presenceTopic(ctx.topic, room, e, m);
-            presenceByTopic.set(t, { member: m, room }); topics.push(t);
+            if (gen !== connectGen || sig !== presenceSig) return;
+            next.set(t, { member: m, room });
           }
         }
-      if (client) client.subscribe([ctx.topic, ...topics]);
+      presenceByTopic = next;
+      if (client) client.subscribe([ctx.topic, ...next.keys()]);
     };
     const applyPresence = () => {
       for (const m of ctx.shellMembers) {
@@ -3276,7 +3340,6 @@ async function startConnect() {
       }
       renderShell();
     };
-    const gen = ++connectGen;
     let everSubscribed = false;
     if (presenceTimer) clearInterval(presenceTimer);
     const inbound = MBView.createInboundQueue({
@@ -3294,21 +3357,23 @@ async function startConnect() {
             try {
               const rec = await MB.verifyPresence(raw,
                 ctx.members.get(member).ed25519, member, room);
-              if (tracker.apply(rec)) applyPresence();
+              if (gen === connectGen && tracker.apply(rec)) applyPresence();
             } catch { /* unverified presence never counts */ }
             return;
           }
-          await onRawMessage(raw, ctx);
+          await onRawMessage(raw, ctx, gen);
           refreshPresence();
         });
       },
-      (state, text) => {
+      (state, text, presenceIncomplete) => {
         if (gen !== connectGen) return;
         if (state === 'subscribed') {
           everSubscribed = true;
           cancelReconnect();
           isConnected = true;
-          setStatus(ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）', 'ok');
+          const mode = ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）';
+          setStatus(presenceIncomplete ? mode + '，成员状态订阅不完整' : mode,
+            presenceIncomplete ? 'warn' : 'ok');
           $('connectBtn').disabled = true;
           $('disconnectBtn').disabled = false;
           $('configPanel').open = false;

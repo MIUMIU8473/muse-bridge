@@ -278,17 +278,36 @@ const VISIBILITY_GATE_BYTES = 256;
 function createSendChain(gate) {
   if (!gate || typeof gate.tryEnter !== 'function')
     throw new TypeError('gate must provide tryEnter');
-  let chain = Promise.resolve();
+  let chain = Promise.resolve(), pendingFlush = null, flushing = false;
+  function append(fn) {
+    const run = chain.then(fn);
+    chain = run.catch(() => {});
+    return run;
+  }
   return {
     enqueue(bytes, fn) {
       if (typeof fn !== 'function')
         throw new TypeError('send chain work must be a function');
       const release = gate.tryEnter(bytes);
       if (!release) return null;
-      const run = chain.then(fn);
-      chain = run.catch(() => {});
-      return { run, release };
+      return { run: append(fn), release };
     },
+    // Polls and reconnects share the FIFO with the entire IPC send,
+    // including write-ahead enqueue. Otherwise two flushes can publish
+    // the same id, or a background ACK can disappear from the IPC result.
+    // Reserve one coalesced slot independent of the user send limit.
+    enqueueFlush(fn) {
+      if (typeof fn !== 'function')
+        throw new TypeError('flush work must be a function');
+      if (!pendingFlush) pendingFlush = append(async () => {
+        pendingFlush = null;
+        flushing = true;
+        try { return await fn(); }
+        finally { flushing = false; }
+      });
+      return pendingFlush;
+    },
+    get flushing() { return flushing || pendingFlush !== null; },
   };
 }
 
@@ -1218,7 +1237,7 @@ function serve() {
     requireBindingFromEnv } = require('./envelope');
   const { keysDirFromEnv, inboxFromEnv, assertInboxQuota, makeInboxUsageCache, inboxLimits } = require('./paths');
   const { Dedup, sendWithRetry } = require('./reliability');
-  const { AckTracker, flushQueue, enqueueMessage, openQueue,
+  const { AckTracker, flushQueue, enqueueMessages, openQueue,
     makePublish, nextFlushDelayMs, makeSameErrorLogger,
     queuePollMsFromEnv } = require('./outbox');
   const { readReceiptsEnabled, pairwiseReadText, ReadTracker, readLogLine } = require('./read');
@@ -1312,14 +1331,14 @@ function serve() {
   // unlinks a socket file that is still the one we created.
   let socketIdentity = null;
   const startedAt = new Date().toISOString();
-  let connected = false, flushing = null, flushAgain = false;
+  let connected = false;
   // Mutable client reference (proxy recovery): every closure below
   // reads the CURRENT client, so a proxy-refresh rebuild swaps the
   // connection under publish/presence/message handling atomically.
   let client = null;
   let lastPeerBinding = null, received = 0, sent = 0;
   const sendGate = createSendGate(envInt('MB_DAEMON_SEND_MAX_PENDING', 100, 1));
-  // One serialized chain for send + visibility (G50).
+  // One serialized chain for send, visibility and background flush.
   const sendChain = createSendChain(sendGate);
 
   const presenceCfg = presenceLib.configFromEnv(process.env);
@@ -1618,22 +1637,18 @@ function serve() {
 
   function runFlush() {
     if (!queue || !connected) return Promise.resolve();
-    if (flushing) { flushAgain = true; return flushing; }
-    flushing = (async () => {
+    return sendChain.enqueueFlush(async () => {
+      if (!connected || shuttingDown) return;
       try {
-        do {
-          flushAgain = false;
-          const r = await flushQueue(queue, { publish, waitAck,
-            timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
-            onSent, ackInfoFor, roomEpoch });
-          if (r.sent.length)
-            console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
-              ' 条，剩余 ' + r.remaining + ' 条');
-        } while (flushAgain);
+        const r = await flushQueue(queue, { publish, waitAck,
+          timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
+          shouldStop: () => !connected || shuttingDown,
+          onSent, ackInfoFor, roomEpoch });
+        if (r.sent.length)
+          console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
+            ' 条，剩余 ' + r.remaining + ' 条');
       } catch (e) { console.error('警告：离线队列重发失败（' + require('./broker').brokerErrLabel(e) + '）'); }
-      finally { flushing = null; }
-    })();
-    return flushing;
+    });
   }
   if (queue && pollMs > 0) {
     // Same poll error only logs once until it changes or a poll
@@ -1641,7 +1656,7 @@ function serve() {
     const logPollError = makeSameErrorLogger(
       '警告：轮询离线队列失败 (queue poll)：');
     const t = setInterval(() => {
-      if (!connected || flushing) return;
+      if (!connected || sendChain.flushing || sendGate.snapshot().pending) return;
       try {
         if (nextFlushDelayMs(queue) === 0) runFlush();
         logPollError.reset();
@@ -2289,19 +2304,28 @@ function serve() {
   // optional rotation distribution first, then the room message).
   // First verified ACK (pairwise peer, or any approved group member)
   // counts as delivered and drops the queue item.
-  async function doSendItems(items) {
+  async function doSendItems(items, onAccepted) {
     const t0 = Date.now();
     const mainId = items[items.length - 1].id;
     const currentIds = new Set(items.map(i => i.id));
     let queued = false;
     if (queue) {
       try {
-        for (const item of items) enqueueMessage(queue, item);
+        // Rotation and body must fit together and land in FIFO order
+        // in one durable write.
+        enqueueMessages(queue, items);
         queued = true;
-      } catch (e) { console.error('警告：入队失败，直接发送（' + require('./broker').brokerErrLabel(e) + '）'); }
+      } catch (e) {
+        console.error('警告：入队失败，' + (connected ? '改为直接发送' : '离线未发送') +
+          '（' + require('./broker').brokerErrLabel(e) + '）');
+      }
     }
+    // Activate a staged room key before publishing (including direct
+    // mode) so incoming ACKs can be decrypted. Offline rejection has
+    // no distribution to recover, so it must leave the ring alone.
+    if ((queued || connected) && onAccepted) onAccepted();
     if (!connected) {
-      return { ok: true, acked: false, queued, status: 'queued',
+      return { ok: true, acked: false, queued, status: queued ? 'queued' : 'no-ack',
         unknown: false, id: mainId, ids: items.map(i => i.id),
         attempts: 0, ms: Date.now() - t0 };
     }
@@ -2311,22 +2335,23 @@ function serve() {
       for (;;) {
         r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
+          shouldStop: () => !connected || shuttingDown,
           onSent, ackInfoFor, roomEpoch,
           retriesForItem: (item) => currentIds.has(item.id) ? 3 : 0 });
-        if (r.sent.includes(mainId) || r.dropped.includes(mainId)) break;
-        if (!queue.list().some(i => i.id === mainId)) break;
+        if (r.sent.includes(mainId) || r.dropped.includes(mainId) ||
+            !connected || shuttingDown) break;
+        if (!queue.itemState(mainId).stillQueued) break;
         const delay = nextFlushDelayMs(queue);
         if (delay === null || Date.now() + Math.min(delay, 5000) > deadline) break;
         await new Promise(res => setTimeout(res, Math.min(Math.max(delay, 250), 5000)));
-        if (!connected) break;
+        if (!connected || shuttingDown) break;
       }
       // Ack-semantics batch: only flush's sent list proves delivery.
       // A queue item that vanished without landing in sent (another
       // process removed it, external edit, isolation) is unknown --
       // never inferred acked from disappearance.
       const acked = r.sent.includes(mainId);
-      const stillQueued = queue.list().some(i => i.id === mainId);
-      const dead = queue.deadLetters().some(i => i.id === mainId);
+      const { stillQueued, deadLetter: dead } = queue.itemState(mainId);
       const status = acked ? 'acked'
         : (r.dropped.includes(mainId) || dead) ? 'dropped'
         : stillQueued ? 'queued' : 'unknown';
@@ -2417,7 +2442,11 @@ function serve() {
       ? group : groupwire.groupForRoom(openedRooms, opts.room);
     if (!ctx) throw new Error('unknown room: ' + opts.room);
     groupwire.refresh(ctx);
-    const prepared = groupwire.prepareGroupSend(ctx, body, {
+    // save:false prevents a file write, but rotation and encryption
+    // still mutate the ring (including its message counter).
+    const { GroupKeyRing } = require('./group');
+    const staged = { ...ctx, ring: GroupKeyRing.fromJSON(ctx.ring.toJSON()) };
+    const prepared = groupwire.prepareGroupSend(staged, body, {
       save: false,
       rotate: opts.rotate || null,
       members: opts.members || undefined,
@@ -2429,20 +2458,23 @@ function serve() {
     if (prepared.text !== null)
       items.push({ id: prepared.id, from: self,
         to: 'room:' + ctx.room, text: prepared.text });
-    const run = doSendItems(items);
-    // Persist the (possibly rotated) ring after write-ahead enqueue
-    // inside doSendItems has run synchronously up to its first await;
-    // enqueue happens before any publish, so saving now cannot lose
-    // the only distribution copy.
-    try { groupwire.save(ctx); }
-    catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
-    const r = await run;
+    // An inbound rotation can update ctx while we wait for the ACK.
+    // The receipt describes this batch, while status reports the live ring.
+    const describe = ring => ({ room: ctx.room, epoch: ring.currentEpoch,
+      members: [...ring.members] });
+    let receipt = describe(ctx.ring);
+    const r = await doSendItems(items, () => {
+      receipt = describe(staged.ring);
+      ctx.ring = staged.ring;
+      ctx._ringStamp = staged._ringStamp;
+      try { groupwire.save(ctx); }
+      catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+    });
     // Rotation may have changed epoch/members: converge presence
     // subscriptions now instead of waiting for the sync timer.
     syncPresenceSubscriptions();
     publishPresence();
-    return { ...r, group: { room: ctx.room, epoch: prepared.epoch,
-      members: ctx.ring.members } };
+    return { ...r, group: receipt };
   }
 
   const ipcLimiter = createIpcConnectionLimiter();
@@ -2513,6 +2545,7 @@ function serve() {
           // Refresh + roster sync before assembling status so
           // presence/group member lists never disagree in one reply.
           syncPresenceSubscriptions();
+          const summary = queue ? queue.summary() : null;
           return reply({ ok: true, connected,
           health: healthSnapshot(), proxy: proxyStatus(),
           startedAt, received, sent, lastPeerBinding, peers, peer,
@@ -2523,8 +2556,8 @@ function serve() {
           guardianSource: presenceCfg.guardianSource,
           supervisor: readSupervisorStatus(socketPath),
           requireBinding: requireBindingFromEnv(),
-          queueRemaining: queue ? queue.size : null,
-          queueByRecipient: queue ? queue.summaryByRecipient() : null,
+          queueRemaining: summary ? summary.remaining : null,
+          queueByRecipient: summary ? summary.byRecipient : null,
           codeVersion: codeVersion(),
           modulesVersion: modulesVersion(),
           inbox: (() => { try {
