@@ -815,6 +815,58 @@ test('flush lanes: poison behind a blocked lane still dead-letters', async () =>
   assert.deepEqual(q.list().map((i) => i.id), [b1]);
 });
 
+
+test('flush stale-epoch: below retained window dead-letters, lane flows', async () => {
+  const q = makeQueue();
+  const staleId = c.randomUUID(), freshId = c.randomUUID();
+  const gmsg = (epoch) => ({ from: 'a', to: 'room:r1',
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind: 'group-msg', room: 'r1', epoch }) });
+  enqueueMessage(q, { id: staleId, ...gmsg(16) });
+  enqueueMessage(q, { id: freshId, ...gmsg(22) });
+  const r = recorder('all');
+  // current 22, keep 3 -> floor 20; epoch16 undeliverable.
+  const res = await flushQueue(q, { ...r, roomEpoch: () => 22 });
+  assert.deepEqual(res.dropped, [staleId], 'stale head dead-lettered');
+  assert.deepEqual(res.sent, [freshId], 'later lane item delivered');
+  assert.deepEqual(r.published.map((x) => x.id), [freshId],
+    'stale item never published');
+  assert.deepEqual(q.deadLetters().map((i) => i.id), [staleId],
+    'kept in dead letters, not silently lost');
+  assert.equal(q.list().length, 0);
+});
+
+test('flush stale-epoch: within retained window retries normally', async () => {
+  const q = makeQueue();
+  const id = c.randomUUID();
+  enqueueMessage(q, { id, from: 'a', to: 'room:r1',
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind: 'group-msg', room: 'r1', epoch: 20 }) });
+  const r = recorder('all');
+  const res = await flushQueue(q, { ...r, roomEpoch: () => 22 });
+  assert.deepEqual(res.sent, [id], 'epoch at floor still deliverable');
+  assert.deepEqual(res.dropped, []);
+});
+
+test('flush stale-epoch: unknown epoch or room mismatch never stale', async () => {
+  const q = makeQueue();
+  const a = c.randomUUID(), b = c.randomUUID();
+  const gmsg = (room, epoch) => ({ from: 'a', to: 'room:r1',
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind: 'group-msg', room, epoch }) });
+  enqueueMessage(q, { id: a, ...gmsg('r1', 1) });
+  enqueueMessage(q, { id: b, ...gmsg('other', 1) });
+  const r = recorder('all');
+  const res = await flushQueue(q, { ...r, roomEpoch: () => null });
+  assert.deepEqual(res.sent, [a, b], 'unknown current epoch: no judgment');
+  const q2 = makeQueue();
+  const d = c.randomUUID();
+  enqueueMessage(q2, { id: d, ...gmsg('other', 1) });
+  const res2 = await flushQueue(q2,
+    { ...recorder('all'), roomEpoch: () => 22 });
+  assert.deepEqual(res2.sent, [d], 'room mismatch: not judged stale');
+});
+
 (async () => {
   let failed = 0;
   try {

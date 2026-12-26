@@ -1247,6 +1247,14 @@ function serve() {
     { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const group = openedRooms.primary;
+  // Current epoch per room for flushQueue stale-epoch judgment
+  // (below retained window -> dead-letter, see outbox.js).
+  const roomEpoch = (room) => {
+    const ctx = groupwire.groupForRoom(openedRooms, room);
+    if (!ctx) return null;
+    groupwire.refresh(ctx);
+    return ctx.ring.currentEpoch;
+  };
   const inbox = inboxFromEnv();
   const sentLog = require('./sent-log').makeSentLogger(
     process.env, keysDir);
@@ -1617,7 +1625,7 @@ function serve() {
           flushAgain = false;
           const r = await flushQueue(queue, { publish, waitAck,
             timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
-            onSent, ackInfoFor });
+            onSent, ackInfoFor, roomEpoch });
           if (r.sent.length)
             console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
               ' 条，剩余 ' + r.remaining + ' 条');
@@ -2303,7 +2311,7 @@ function serve() {
       for (;;) {
         r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
-          onSent, ackInfoFor,
+          onSent, ackInfoFor, roomEpoch,
           retriesForItem: (item) => currentIds.has(item.id) ? 3 : 0 });
         if (r.sent.includes(mainId) || r.dropped.includes(mainId)) break;
         if (!queue.list().some(i => i.id === mainId)) break;

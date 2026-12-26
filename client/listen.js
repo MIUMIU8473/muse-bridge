@@ -137,7 +137,7 @@ function runFlush(){
     try{
       do{
         flushAgain=false;
-        const r=await flushQueue(queue,{publish,waitAck:(id,ms,opts)=>tracker.waitAck(id,ms,opts),
+        const r=await flushQueue(queue,{publish,waitAck:(id,ms,opts)=>tracker.waitAck(id,ms,opts),roomEpoch:(room)=>{if(!group||group.room!==room)return null;groupwire.refresh(group);return group.ring.currentEpoch},
           timeoutMs:ackTimeoutMs,budgetMs:flushBudgetMs,shouldStop:()=>stopping,
           onSent:(info)=>sentLog({...info,status:'acked'}),
           ackInfoFor:(id)=>tracker.ackInfoFor(id)});
