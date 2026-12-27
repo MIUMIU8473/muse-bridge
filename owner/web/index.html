@@ -31,11 +31,13 @@
 <title>muse-bridge 主人端（多房间监控与收发）</title>
 <!--
   muse-bridge owner web viewer — no build step, read-only by default.
-  Style lives in ./style.css (external review 4 gradual split); keep
-  index.html and style.css together when copying the viewer.
+  Style lives in ./style.css and pure view logic in ./view.js
+  (external review 4 gradual split); keep index.html, style.css and
+  view.js together when copying the viewer.
   Works in a modern browser on Windows / macOS / iOS / Android.
-  No external scripts, no CDN, no analytics: app code below is inline,
-  so the page that holds your private key loads no third-party code.
+  No external scripts, no CDN, no analytics: app code is inline below
+  plus same-directory ./view.js, so the page that holds your private
+  key loads no third-party code.
   Keys and topic are kept in page memory only and are never uploaded;
   reloading the page clears them. Watching never publishes messages
   (only MQTT protocol-level PUBACK/PING, which carry no content).
