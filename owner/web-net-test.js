@@ -72,7 +72,8 @@ check('CSP meta locks down everything the single file allows', () => {
   const csp = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
   assert.ok(csp, 'CSP meta present');
   // CSP must precede the inline style/script it governs.
-  assert.ok(html.indexOf('Content-Security-Policy') < html.indexOf('<style>'));
+  assert.ok(html.indexOf('Content-Security-Policy') < html.indexOf('<link rel="stylesheet"'));
+  assert.ok(!html.includes('<style>'), 'style extracted to style.css (external review 4)');
   const directives = {};
   for (const part of csp[1].split(';')) {
     const [name, ...vals] = part.trim().split(/\s+/);
@@ -84,7 +85,7 @@ check('CSP meta locks down everything the single file allows', () => {
   assert.deepStrictEqual(directives['form-action'], ["'none'"]);
   // Inline script/style are the page itself; external script is not.
   assert.deepStrictEqual(directives['script-src'], ["'self'", "'unsafe-inline'"]);
-  assert.deepStrictEqual(directives['style-src'], ["'unsafe-inline'"]);
+  assert.deepStrictEqual(directives['style-src'], ["'self'", "'unsafe-inline'"]);
   const connect = directives['connect-src'];
   assert.ok(connect.includes("'self'"), 'config.local.json fetch');
   assert.ok(connect.includes('wss:'), 'remote broker over wss');

@@ -13,6 +13,7 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
   fs.writeFileSync(path.join(dir, 'index.html'), '<html>viewer</html>');
   fs.writeFileSync(path.join(dir, 'config.local.json'), '{"topic":"x"}');
   fs.writeFileSync(path.join(dir, 'config.local.js'), 'window.MB_OWNER_CONFIG={};');
+  fs.writeFileSync(path.join(dir, 'style.css'), 'body{}');
   fs.writeFileSync(path.join(dir, 'gen-config.js'), 'secret-script');
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'do not serve');
   const server = createServer(dir);
@@ -41,6 +42,9 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
       const js = await fetch(base + '/config.local.js');
       assert.strictEqual(js.status, 200);
       assert.strictEqual(js.headers.get('cache-control'), 'no-store');
+      const css = await fetch(base + '/style.css');
+      assert.strictEqual(css.status, 200);
+      assert.match(css.headers.get('content-type'), /text\/css/);
     });
     await check('allowlist only: scripts, notes, listing, traversal are 404', async () => {
       for (const p of ['/gen-config.js', '/notes.txt', '/serve.js',
