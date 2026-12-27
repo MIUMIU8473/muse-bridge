@@ -11,6 +11,7 @@ const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
 
 check('wx: pre-planted symlink at predicted tmp name not followed', () => {
+  if (process.platform === 'win32') { console.log('skip (win32, symlink): ' + __filename); return; }
   const file = path.join(dir, 'state.json');
   const victim = path.join(dir, 'victim.txt');
   fs.writeFileSync(victim, 'original');
@@ -279,6 +280,7 @@ check('G60 non-durable close failure cleans tmp, rethrows, one close', () => {
 });
 
 check('sweepStaleTmp: dead-pid and old removed, fresh-alive/own/symlink/other kept', () => {
+  if (process.platform === 'win32') { console.log('skip (win32, symlink): ' + __filename); return; }
   const sd = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sweep-'));
   const now = Date.now();
   const mk = (name, ageMs) => {
