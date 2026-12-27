@@ -26,6 +26,7 @@ const ALLOWLIST = new Map([
   ['/config.local.json', { file: 'config.local.json', type: 'application/json; charset=utf-8', noStore: true }],
   ['/config.local.js', { file: 'config.local.js', type: 'text/javascript; charset=utf-8', noStore: true }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
+  ['/view.js', { file: 'view.js', type: 'text/javascript; charset=utf-8' }],
   ['/config.example.json', { file: 'config.example.json', type: 'application/json; charset=utf-8' }],
 ]);
 
