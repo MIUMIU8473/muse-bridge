@@ -47,7 +47,13 @@
 # ~/.muse-bridge/proxy.env, when it exists): proxy refresh failure
 # used to be log-only with verdict=ok until the disconnect exposed
 # it, so age over MB_PROXY_MAX_AGE_S (default 900) on the ok path is
-# report-human. Seats without a proxy file report proxy_age_s=-,
+# report-human -- unless this wake's refresh just succeeded with
+# verdict=refreshed/unchanged (定版 2026-12-27): unchanged keeps
+# mtime by design (mtime churn must not fake a rotation), so age
+# then measures time since rotation, not refresh failure, and
+# must not false-alarm. no-proxy-in-env / probe-failed / refresh
+# error give no such evidence and the age check still applies.
+# Seats without a proxy file report proxy_age_s=-,
 # MB_VERIFY_POLL_S (default 5), MB_VERIFY_TIMEOUT_S (default 60),
 # MB_TAKEOVER_STOP_TIMEOUT_S (default 15),
 # MB_HEARTBEAT_AGE_S (passed to guardian-check).
@@ -203,8 +209,12 @@ fi
 # per session, proxy.env is the daemon's live source. A refresh
 # failure never blocks the reinstall verdict; it is logged only,
 # and the old proxy.env stays untouched on a bad value.
-if ! bash "$REPO/deploy/proxy-env-refresh.sh" >/dev/null 2>&1; then
-  log "proxy-env-refresh failed (old proxy.env kept)"
+proxy_refresh_out="$(bash "$REPO/deploy/proxy-env-refresh.sh" 2>/dev/null)"
+proxy_refresh_code=$?
+proxy_refresh_verdict="$(printf '%s' "$proxy_refresh_out" \
+  | sed -n 's/^verdict=\([a-z-]*\).*/\1/p' | head -1)"
+if [ "$proxy_refresh_code" != 0 ]; then
+  log "proxy-env-refresh failed verdict=${proxy_refresh_verdict:-unknown} (old proxy.env kept)"
 fi
 
 # Session-bound flag wiring (2026-12-22): guardian-check reads
@@ -238,13 +248,15 @@ case "$check_code" in
     # Daemon healthy is not the whole loop: a wiped companion
     # timer stays dead unless restored here (2026-12-23 14:49).
     if ensure_companions; then
-      _proxy_file="${MB_PROXY_ENV_FILE:-$HOME/.muse-bridge/proxy.env}"
+      _proxy_file="${MB_PROXY_ENV_FILE:-${MB_PROXY_ENV:-$HOME/.muse-bridge/proxy.env}}"
       _proxy_max="${MB_PROXY_MAX_AGE_S:-900}"
       case "$_proxy_max" in ''|*[!0-9]*) _proxy_max=900 ;; esac
       if [ -f "$_proxy_file" ]; then
         _proxy_age=$(( $(date +%s) - $(stat -c %Y "$_proxy_file" 2>/dev/null || echo 0) ))
-        echo "proxy_age_s=$_proxy_age"
-        if [ "$_proxy_age" -gt "$_proxy_max" ]; then
+        echo "proxy_age_s=$_proxy_age proxy_refresh=${proxy_refresh_verdict:-unknown}"
+        if [ "$_proxy_age" -gt "$_proxy_max" ] \
+           && [ "$proxy_refresh_verdict" != "refreshed" ] \
+           && [ "$proxy_refresh_verdict" != "unchanged" ]; then
           log "proxy.env stale: age=${_proxy_age}s > max=${_proxy_max}s (refresh failing?)"
           echo "verdict=report-human"; exit 20
         fi

@@ -14,8 +14,19 @@
 # never trigger a daemon rebuild onto a dead proxy. Unchanged
 # content is not rewritten (mtime stays put; hash is the daemon's
 # change signal, mtime churn must not fake a rotation).
-# Exit: 0 refreshed/unchanged/no-op | 2 usage/env error.
-# Overrides: MB_PROXY_ENV (default ~/.muse-bridge/proxy.env).
+# A *changed* candidate is probe-verified before it is written
+# (定版 2026-12-27): a CONNECT handshake through the candidate
+# toward the broker target (client/proxy-probe.js probeConnect)
+# must succeed, so a shape-valid but dead/auth-rejected (407)
+# value never replaces a working file. Probe failure keeps the
+# old file and exits 3; the next hook wake retries. Unchanged
+# candidates skip the probe (already proven in use).
+# Exit: 0 refreshed/unchanged/no-op | 2 usage/env error |
+# 3 candidate probe failed, old file kept.
+# Overrides: MB_PROXY_ENV (default ~/.muse-bridge/proxy.env),
+# MB_PROXY_PROBE=0 disables the write probe (escape hatch for
+# seats whose hook context cannot reach the proxy the unit can),
+# MB_PROXY_PROBE_TIMEOUT_MS (default 3000).
 set -u
 if [ "$#" -gt 0 ]; then
   echo "错误：proxy-env-refresh.sh 不接受参数（配置走 MB_PROXY_ENV 与现行代理环境变量）" >&2
@@ -38,9 +49,9 @@ if ! MB_PROXY_CANDIDATE="$proxy" MB_REPO="$REPO" node -e 'try{
   const u=new URL(process.env.MB_PROXY_CANDIDATE);
   if(!/^https?:$/.test(u.protocol)||!u.hostname)process.exit(1);
   // Acceptance口径: the value must construct an agent, not just
-  // parse. Broker reachability is NOT a write gate (hook layer
-  // cannot judge it); daemon hash-compare + rebuild fallback own
-  // that. Missing module = URL check only, never a false refusal.
+  // parse. Broker reachability is probed separately below before
+  // a changed candidate is written. Missing module = URL check
+  // only, never a false refusal.
   try{const r=require("module").createRequire(
       process.env.MB_REPO+"/package.json");
     new (r("https-proxy-agent").HttpsProxyAgent)(
@@ -67,6 +78,32 @@ if [ -f "$PROXY_FILE" ] && cmp -s "$tmp" "$PROXY_FILE"; then
   chmod 600 "$PROXY_FILE" 2>/dev/null || true
   echo "verdict=unchanged"
   exit 0
+fi
+# Changed candidate: prove it before writing. The candidate
+# travels via env, never argv; only the error class is printed.
+if [ "${MB_PROXY_PROBE:-1}" != "0" ]; then
+  probe_timeout="${MB_PROXY_PROBE_TIMEOUT_MS:-3000}"
+  case "$probe_timeout" in ''|*[!0-9]*) probe_timeout=3000 ;; esac
+  probe_class="$(MB_PROXY_CANDIDATE="$proxy" MB_REPO="$REPO" \
+    MB_PROXY_PROBE_TIMEOUT_MS="$probe_timeout" node -e '
+    (async () => {
+      try {
+        const { probeConnect } = require(
+          process.env.MB_REPO + "/client/proxy-probe.js");
+        const { resolveBroker } = require(
+          process.env.MB_REPO + "/client/broker.js");
+        const r = await probeConnect({
+          proxy: process.env.MB_PROXY_CANDIDATE,
+          broker: resolveBroker(process.env),
+          timeoutMs: Number(process.env.MB_PROXY_PROBE_TIMEOUT_MS),
+        });
+        console.log(r.reachable ? "ok" : (r.errorClass || "other"));
+      } catch (e) { console.log("other"); }
+    })();' 2>/dev/null)"
+  if [ "$probe_class" != "ok" ]; then
+    echo "verdict=probe-failed error_class=${probe_class:-other}"
+    exit 3
+  fi
 fi
 mv -f "$tmp" "$PROXY_FILE" || { echo "错误：原子替换 proxy.env 失败" >&2; exit 2; }
 trap - EXIT

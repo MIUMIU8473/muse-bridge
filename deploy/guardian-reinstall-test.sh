@@ -102,6 +102,8 @@ run_reinstall() {
   MB_ENV_FILE="$TMP/env" \
   MB_STATE_DIR="$TMP/state" \
   MB_HEARTBEAT_AGE_S=5 \
+  MB_PROXY_ENV="$TMP/proxy.env" \
+  MB_PROXY_ENV_FILE="$TMP/proxy.env" \
   MB_VERIFY_POLL_S=0 MB_VERIFY_TIMEOUT_S=2 \
     bash deploy/guardian-reinstall.sh 2>&1
 }
@@ -480,10 +482,22 @@ if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'proxy_age_s=' \
   ok "proxy fresh age reported, verdict ok"
 else bad "proxy fresh" "code=$code out=$out"; fi
 touch -d '2 hours ago' "$TMP/proxy.env"
-out="$(MB_PROXY_ENV_FILE="$TMP/proxy.env" MB_PROXY_MAX_AGE_S=900 run_reinstall)"; code=$?
+out="$(unset HTTPS_PROXY https_proxy; MB_PROXY_ENV_FILE="$TMP/proxy.env" MB_PROXY_MAX_AGE_S=900 run_reinstall)"; code=$?
 if [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'verdict=report-human'; then
   ok "proxy stale over max report-human"
 else bad "proxy stale" "code=$code out=$out"; fi
+# Stale mtime but this wake's refresh verdict=unchanged (candidate
+# identical, mtime kept by design): age is time since rotation,
+# not refresh failure -- no false report-human.
+printf 'HTTPS_PROXY=http://127.0.0.1:18080\n' > "$TMP/proxy.env"
+touch -d '2 hours ago' "$TMP/proxy.env"
+out="$(unset NODE_USE_ENV_PROXY; MB_PROXY_ENV="$TMP/proxy.env" \
+  MB_PROXY_ENV_FILE="$TMP/proxy.env" MB_PROXY_MAX_AGE_S=900 \
+  HTTPS_PROXY="http://127.0.0.1:18080" run_reinstall)"; code=$?
+if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'proxy_refresh=unchanged' \
+   && printf '%s' "$out" | grep -q 'verdict=ok'; then
+  ok "proxy stale mtime + refresh unchanged verdict ok"
+else bad "proxy unchanged stale" "code=$code out=$out"; fi
 rm -rf "$TMP"
 
 echo "guardian-reinstall-test: $pass passed, $fail failed"
