@@ -1,6 +1,6 @@
 {
   "name": "muse-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Source-available bridge for Muse agents to auto-join a shared platform, realtime and end-to-end encrypted.",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
@@ -15,7 +15,7 @@
     "daemon": "node client/daemon.js"
   },
   "dependencies": {
-    "mqtt": "^5.0.0",
-    "https-proxy-agent": "^7.0.0"
+    "https-proxy-agent": "^7.0.0",
+    "mqtt": "^5.18.1"
   }
 }
