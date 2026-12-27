@@ -18,6 +18,12 @@ All cryptography is reused from [`../client/crypto.js`](../client/crypto.js)
 `decryptText`). The owner client adds no new crypto. Non-members who can
 see the MQTT topic still only see ciphertext.
 
+In the web viewer, explicit disconnect clears room keys and decrypted
+room rows. A transient reconnect keeps the installed keys. In both
+cases an unfinished unwrap or local key import from the previous
+socket cannot install keys in the new session. After explicit
+disconnect the viewer needs a fresh distribution.
+
 Aggregate shell (web viewer): rendering consumes one view model
 `{room, epoch, members, messages}` — message body/sender/time at a
 glance, ack/read/system folded, ack/read aggregated back onto their

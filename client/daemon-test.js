@@ -1817,6 +1817,37 @@ const run = (args, env, input) => new Promise((resolve) => {
       }
     }
 
+    // An online broker must not turn a refused rotation into a direct send.
+    {
+      const sock = path.join(root3, 'reject.sock');
+      const log = path.join(root3, 'reject.log');
+      const qfile = path.join(root3, 'reject.json');
+      const child = spawn(process.execPath, [path.join(__dirname, 'daemon.js')],
+        { env: { ...envA, MB_DAEMON_SOCKET: sock, MB_TEST_MQTT_LOG: log,
+          MB_ROOM: 'reject', MB_MEMBERS: 'mua,miumiu', MB_QUEUE_FILE: qfile,
+          MB_QUEUE_MAX: '1', MB_ACK_TIMEOUT_MS: '40', MB_QUEUE_FLUSH_MS: '50' } });
+      try {
+        assert.ok(await wait3(async () => {
+          try { return (await request(sock, {cmd:'ping'}, 500)).connected; }
+          catch { return false; }
+        }));
+        const send = body => request(sock, {cmd:'send', group:true, rotate:'init', body}, 10000);
+        const refused = await send('does not fit');
+        check('online daemon refuses partial rotation without direct fallback', () => {
+          assert.strictEqual(refused.group.epoch, 0);
+          assert.strictEqual(refused.status, 'no-ack');
+          assert.ok(!fs.existsSync(path.join(keys3, 'reject-group.json')));
+          assert.ok(!mqttLog(log).some(e => e.op === 'publish'));
+        });
+        const retry = await send('');
+        check('online rotate-only retry retains distribution on ACK timeout', () => {
+          assert.strictEqual(retry.group.epoch, 1);
+          assert.strictEqual(retry.status, 'queued');
+          assert.strictEqual(JSON.parse(fs.readFileSync(qfile)).items[0].id, retry.id);
+          assert.ok(mqttLog(log).some(e => e.op === 'publish'));
+        });
+      } finally { child.kill('SIGKILL'); }
+    }
     // (b) Presence roster diff via true rotation join/leave.
     const logB = path.join(root3, 'mqtt-b.log');
     const envB = { ...envA, MB_TEST_MQTT_LOG: logB,

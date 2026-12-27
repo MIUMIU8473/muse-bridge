@@ -320,6 +320,9 @@ class OfflineQueue{
   }
   // Reload + mutate + persist atomically w.r.t. other queue processes.
   _mutate(fn){ return this._withLock(()=>{ this._load(false,true); return fn(); }); }
+  // Serialize outbound ring saves/recovery with other processes using
+  // this queue. Callback is synchronous and must not mutate the queue.
+  withGroupLock(fn){ return this._withLock(fn); }
   // Enqueue a payload; returns the stored item {id,payload,attempts,
   // enqueuedAt,lastAttemptAt,nextRetryAt}. Re-enqueueing an id that is
   // already queued with the same payload is a no-op returning the
@@ -399,7 +402,7 @@ class OfflineQueue{
   // is pre-validated and both caps are checked for the whole batch
   // before any mutation, so a failure lands zero items (never a
   // partial batch a caller might re-send direct and duplicate).
-  enqueueMany(entries){
+  enqueueMany(entries,checkBatch){
     if(!Array.isArray(entries)||!entries.length)
       throw new TypeError('queue enqueueMany entries must be a non-empty array');
     const prepared=entries.map((entry)=>{
@@ -464,12 +467,22 @@ class OfflineQueue{
         err.code='QUEUE_FULL'; throw err;
       }
       if(newItems.length){
+        // Recheck the room epoch under the same lock as the append.
+        if(checkBatch) checkBatch(this.items);
+        const priorDead=this.dead, priorSize=this.items.length;
         this.dead=this.dead.filter(i=>!seen.has(i.id));
         for(const item of newItems){
           this.items.push(item);
           queued.set(item.id,item);
         }
-        this._persist();
+        try{ this._persist(); }
+        catch(e){
+          // On the first write ENOENT readers retain the memory copy.
+          // Never expose an uncommitted batch through list()/peek().
+          this.items.length=priorSize;
+          this.dead=priorDead;
+          throw e;
+        }
       }
       return prepared.map(e=>clone(queued.get(e.id)));
     });
@@ -510,7 +523,7 @@ class OfflineQueue{
   // the item moves to dead letters (kept on disk, inspectable via
   // deadLetters(), not silently lost). Returns {item,dropped}, or
   // null if no matching item (e.g. another process already acked it).
-  recordFailure(id){
+  recordFailure(id,retain=false){
     return this._mutate(()=>{
       const idx=id===undefined?0:this.items.findIndex(i=>i.id===id);
       if(idx<0||idx>=this.items.length) return null;
@@ -519,7 +532,9 @@ class OfflineQueue{
       const now=Date.now();
       item.lastAttemptAt=new Date(now).toISOString();
       item.nextRetryAt=new Date(now+Math.min(1000*2**(item.attempts-1),60000)).toISOString();
-      const dropped=item.attempts>=this.maxRetries;
+      // A key distribution is a FIFO barrier. Keep it in place at
+      // exhaustion so a later message cannot overtake it.
+      const dropped=!retain&&item.attempts>=this.maxRetries;
       if(dropped){
         this.items.splice(idx,1);
         this.dead.push(item); this._trimDead();

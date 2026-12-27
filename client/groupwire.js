@@ -581,6 +581,89 @@ function prepareGroupSend(ctx, input, opts = {}) {
     epoch: ringEpoch(snap, 'prepareGroupSend') };
 }
 
+// A durable distribution already contains the sender's signed self-wrap.
+// Recover it after a crash between queue rename and ring rename, without
+// generating another key or changing the queued message IDs.
+function ensureDistribution(ctx, item, queue) {
+  if (!ctx) throw new Error('room unavailable for distribution recovery');
+  refresh(ctx);
+  const p = peekGroupPayload(item.text);
+  if (!p || p.kind !== 'group-key' || p.room !== ctx.room ||
+      item.from !== ctx.self || p.from !== ctx.self || p.mid !== item.id ||
+      !Number.isSafeInteger(p.epoch) || p.epoch < 1)
+    throw new Error('invalid queued distribution');
+  if (p.epoch <= ctx.ring.currentEpoch) {
+    const key = ctx.ring.keys.get(p.epoch);
+    if (!key || !key.equals(require('./crypto').unwrapKey(p.wraps[ctx.self], ctx.selfX)))
+      throw new Error('queued distribution conflicts with local key');
+    return;
+  }
+  if (p.epoch !== ctx.ring.currentEpoch + 1)
+    throw new Error('missing predecessor for queued distribution');
+  const staged = { ...ctx, ring: GroupKeyRing.fromJSON(ctx.ring.toJSON()) };
+  applyGroupKey(staged.ring, item.text, {
+    selfName: ctx.self, selfX: ctx.selfX,
+    senderEd: loadPublicKeysSnap(ctx, ctx.self).ed25519,
+    expectFrom: ctx.self, expectId: item.id, requireBinding: true,
+    maxAgeMs: innerMaxAgeFromEnv(),
+    ownerEd: ownerEdSnap(ctx, [ctx.ring.members, p.members]),
+  });
+  // Restore the rotation clock and count the body of the atomic
+  // batch, if present. A rotate-only batch has no such item.
+  staged.ring.lastRotatedAt = Date.parse(p.ts);
+  if (queue && queue.list().some(i => {
+    if (i.payload.to !== item.to || i.payload.from !== ctx.self) return false;
+    const msg = peekGroupPayload(i.payload.text);
+    return msg?.kind === 'group-msg' && msg.epoch === p.epoch;
+  })) staged.ring.messagesSinceRotation = 1;
+  if (!save(staged)) throw new Error('room advanced during recovery');
+  ctx.ring = staged.ring;
+  ctx._ringStamp = staged._ringStamp;
+}
+
+// Shared by one-shot and daemon sends. The queue rename commits the
+// distribution. The live context changes only after the ring save.
+function stageGroupSend(ctx, queue, body, opts) {
+  refresh(ctx);
+  const lane = 'room:' + ctx.room;
+  const pending = item => item.payload.to === lane &&
+    peekGroupPayload(item.payload.text)?.kind === 'group-key';
+  if (queue) {
+    for (const item of queue.list()) {
+      if (pending(item) && peekGroupPayload(item.payload.text).epoch >= ctx.ring.currentEpoch)
+        queue.withGroupLock(() => ensureDistribution(ctx, { ...item.payload, id: item.id }, queue));
+    }
+  }
+  const staged = { ...ctx, ring: GroupKeyRing.fromJSON(ctx.ring.toJSON()) };
+  const prepared = prepareGroupSend(staged, body, { ...opts, save: false });
+  const rotating = prepared.distributions.length > 0;
+  const base = prepared.epoch - (rotating ? 1 : 0);
+  const items = prepared.distributions.map((text, i) => ({
+    id: prepared.distributionIds[i], from: ctx.self, to: lane, text }));
+  if (prepared.text !== null)
+    items.push({ id: prepared.id, from: ctx.self, to: lane, text: prepared.text });
+  // Another process can prepare against the same base. Test both
+  // durable records while holding OfflineQueue's mutation lock.
+  function checkBatch(existing) {
+    const disk = fs.existsSync(ctx.file) ? GroupKeyRing.load(ctx.file) : null;
+    if ((disk?.currentEpoch || 0) !== base ||
+        (disk && (disk.room !== ctx.room || sameEpochFork(ctx, disk, base))) ||
+        existing.some(i => pending(i) && peekGroupPayload(i.payload.text).epoch > base))
+      throw new Error('room changed during enqueue');
+    if (rotating && existing.some(i => pending(i) &&
+        prepared.epoch - peekGroupPayload(i.payload.text).epoch >= staged.ring.keepEpochs))
+      throw new Error('pending distribution would lose its ACK key');
+  }
+  function install() {
+    if (!save(staged)) throw new Error('room advanced during send');
+    ctx.ring = staged.ring;
+    ctx._ringStamp = staged._ringStamp;
+  }
+  const commit = () => queue ? queue.withGroupLock(install) : install();
+  return { items, rotating, checkBatch, commit, epoch: prepared.epoch,
+    members: [...staged.ring.members] };
+}
+
 // Peek at the signed payload kind/from without decrypting. The fields
 // are unauthenticated until group.js verifies the signature; this is
 // only routing. Returns null for non-group payloads.
@@ -960,6 +1043,7 @@ function groupForRoom(opened, room) {
 }
 
 module.exports = {
+  stageGroupSend, ensureDistribution,
   parseMembers, loadSelfKeys, loadPublicKeys, groupFileFromEnv,
   openGroup, openGroups, groupForRoom, approvedMembers, isApproved, refresh, save,
   prepareGroupSend, peekGroupPayload, groupAckText, groupAckId,

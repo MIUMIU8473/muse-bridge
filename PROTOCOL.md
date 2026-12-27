@@ -56,7 +56,7 @@ Environment variables used by the reference client:
 | `MB_QUEUE`    | `0` disables the offline queue (§6.4)               | enabled |
 | `MB_QUEUE_FILE` | Offline queue file path                           | `outbox-queue.json` next to `MB_KEYS_DIR` |
 | `MB_QUEUE_MAX` | Max queued items (and dead letters)                | `1000`  |
-| `MB_QUEUE_MAX_RETRIES` | Failed flush rounds before dead-lettering | `100`   |
+| `MB_QUEUE_MAX_RETRIES` | Failed rounds before dead-lettering or pausing key distribution | `100`   |
 | `MB_QUEUE_FLUSH_MS` | Time budget per queue flush                    | `30000` |
 | `MB_QUEUE_POLL_MS` | Queue poll interval, clamped to 250..300000 (legal out-of-range values pull to the bound with a once-per-variable warning, raw value never logged; negatives/illegal literals fall back to default, never clamped); `0` disables | `5000`  |
 | `MB_ROOM`     | Room name; setting it enables group mode (§8)       | — (pairwise) |
@@ -456,6 +456,27 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
   burning attempts on every item while the peer is still down. A
   failed round records exponential backoff (1 s, 2 s, 4 s, … cap 60 s);
   items are not retried before their backoff expires.
+- **Room rotation.** Both send.js and the daemon stage the new ring
+  privately. One atomic queue write commits the signed distribution
+  and optional ciphertext, in that order. The ring is saved before
+  publication. If the process exits between writes, the next send or
+  flush for that room recovers the key from the signed self-wrap using
+  the usual identity, binding, freshness and owner checks. A failed
+  save stops publication. Keep the same sender keys, ring and queue
+  paths across restarts. Configure the affected room when flushing.
+  A competing local batch prepared against an obsolete epoch must be
+  prepared again. Drain pending distributions before another rotation
+  would evict their ACK keys from the retained window.
+- **Distribution retries.** Publish errors and ACK timeouts retain the
+  original IDs and ciphertext. The first verified member ACK releases
+  the room FIFO, without proving receipt by every member. At the retry
+  limit the distribution stays at the head of its room. Other lanes
+  can drain. Restore connectivity and raise `MB_QUEUE_MAX_RETRIES`
+  above the stored attempt count on restart to resume. Do not rerun
+  the rotation command as a retry, delete the head, or roll back the
+  ring. If the signature timestamp has expired or local keys conflict,
+  stop sending and reconcile with the room owner. Existing stale-epoch
+  handling still applies outside the retained key window.
 - **Dead letters:** after `MB_QUEUE_MAX_RETRIES` failed rounds
   (default 100, roughly 100 minutes at the backoff cap) an item moves
   to a persisted dead-letter list instead of being retried or silently
@@ -485,9 +506,11 @@ with the original `id` and ciphertext and a fresh `ts`/`attempt`.
 - **Exit codes (`send.js`):** `acked`/0 delivered; `queued`/4
   persisted but not yet ACKed; `no-ack`/4 only when queueing is
   disabled/unavailable; connection failure with queueing disabled
-  keeps the pre-v0.2 exit 1. If the queue is full or broken, `send.js`
-  warns and falls back to a direct one-shot send. `MB_QUEUE=0`
-  restores pre-v0.2 behaviour exactly.
+  keeps the pre-v0.2 exit 1. Pairwise sends retain direct fallback.
+  A full or failed queue refuses group sends. With `MB_QUEUE=0` only
+  ordinary group messages with no pending room items can go direct.
+  Rotation (including automatic rotation) requires a writable queue.
+  Refused rotations return `no-ack` with no publish or epoch advance.
 - **Storage:** one JSON file (`MB_QUEUE_FILE`, default
   `outbox-queue.json` next to `MB_KEYS_DIR`), mode 0600, rewritten
   atomically on every mutation. `send.js` and `listen.js` share it

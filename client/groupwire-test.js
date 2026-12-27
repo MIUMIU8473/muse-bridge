@@ -239,6 +239,149 @@ test('openGroup rejects swapped self private keys at load', () => {
   assert.throws(() => openGroup({ MB_ROOM: 'room9', MB_MEMBERS: 'a,b' },
     { keysDir: d2, self: 'a' }), /expected x25519/);
 });
+for (const mode of ['full', 'disabled', 'unavailable']) {
+  test('send.js refuses undurable rotation: ' + mode, () => {
+    const room = 'reject-' + mode;
+    const env = { MB_TOPIC: 'fixture-' + c.randomUUID(), MB_SELF: 'a', MB_KEYS_DIR: keysDirs.a,
+      MB_BROKER: 'wss://127.0.0.1:9/mqtt', MB_CONNECT_TIMEOUT_MS: '200',
+      MB_ROOM: room, MB_MEMBERS: 'a,b', MB_GROUP_ROTATE: 'init',
+      MB_QUEUE_FILE: path.join(dir, room + '.json') };
+    if (mode === 'full') env.MB_QUEUE_MAX = '1';
+    if (mode === 'disabled') env.MB_QUEUE = '0';
+    if (mode === 'unavailable') env.MB_QUEUE_FILE = path.join(__filename, 'invalid');
+    const r = runClient('send.js', [], env, 'body');
+    assert.ok(!fs.existsSync(path.join(keysDirs.a, room + '-group.json')),
+      'uncommitted epoch reached disk');
+    assert.equal(r.stdout.trim(), 'no-ack');
+    assert.equal(r.status, 4);
+  });
+}
+test('send.js process exit after queue commit restores the signed self-wrap before the next rotation', () => {
+  const env = { MB_ROOM: 'process-exit', MB_MEMBERS: 'a,b', MB_GROUP_ROTATE: 'init',
+    MB_SELF: 'a', MB_KEYS_DIR: keysDirs.a, MB_TOPIC: 'fixture-' + c.randomUUID(),
+    MB_BROKER: 'wss://127.0.0.1:9/mqtt', MB_QUEUE_FILE: path.join(dir, 'exit.json') };
+  const child = spawnSync(process.execPath, ['-e', `
+    const proto = require('./queue').OfflineQueue.prototype;
+    const append = proto.enqueueMany;
+    proto.enqueueMany = function(...args) {
+      append.apply(this, args);
+      process.exit(73);
+    };
+    require('./send');
+  `], { cwd: __dirname, env: { ...process.env, ...env, HTTPS_PROXY: '', MB_QUEUE: '1' },
+    input: 'committed', timeout: 10000 });
+  assert.equal(child.status, 73);
+  const q = new OfflineQueue(env.MB_QUEUE_FILE);
+  const a = ctx('a', env), b = ctx('b', env);
+  assert.equal(a.ring.currentEpoch, 0);
+  const next = require('./groupwire').stageGroupSend(a, q, '', { rotate: 'periodic' });
+  assert.equal(next.epoch, 2);
+  assert.equal(a.ring.messagesSinceRotation, 1);
+  const [dist, msg] = q.list();
+  handleGroupEnvelope(b, envelope('a', dist.payload.text));
+  assert.equal(handleGroupEnvelope(b, envelope('a', msg.payload.text)).plain, 'committed');
+  assert.deepEqual(b.ring.currentKey(), a.ring.currentKey());
+});
+
+test('failed first queue rename leaves no phantom batch to commit or flush', () => {
+  const q = new OfflineQueue(path.join(dir, 'rename-failure.json'));
+  const a = ctx('a', { MB_ROOM: 'rename-failure', MB_MEMBERS: 'a,b' });
+  const batch = require('./groupwire').stageGroupSend(a, q, 'test', { rotate: 'init' });
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (src, dst) => {
+      if (dst === q.file) throw new Error('injected rename failure');
+      return rename(src, dst);
+    };
+    assert.throws(() => require('./outbox').enqueueMessages(q, batch.items, batch.checkBatch),
+      /injected rename failure/);
+  } finally { fs.renameSync = rename; }
+  assert.equal(q.list().length, 0);
+  assert.equal(a.ring.currentEpoch, 0);
+});
+
+test('crash after enqueue, publish failure, ACK loss and restart preserve the rotation barrier', async () => {
+  const { stageGroupSend, ensureDistribution } = require('./groupwire');
+  const { enqueueMessages, flushQueue, nextFlushDelayMs } = require('./outbox');
+  const env = { MB_ROOM: 'restart', MB_MEMBERS: 'a,b' };
+  const file = path.join(dir, 'restart.json');
+  const open = maxRetries => new OfflineQueue(file, { maxRetries });
+  let q = open(2), a = ctx('a', env);
+  const b = ctx('b', env);
+  const one = stageGroupSend(a, q, 'first', { rotate: 'init' });
+  const race = stageGroupSend(ctx('a', env), q, 'race', { rotate: 'init' });
+  enqueueMessages(q, one.items, one.checkBatch);
+  assert.throws(() => enqueueMessages(q, race.items, race.checkBatch), /room changed/);
+  // Discard every staged object without calling commit(), then reopen from disk.
+  a = ctx('a', env);
+  assert.equal(a.ring.currentEpoch, 0);
+  const published = [];
+  let mode = 'offline';
+  const flush = () => flushQueue(q, { force: true,
+    ensureDistribution: (room, snap) => ensureDistribution(a, snap),
+    publish: async obj => {
+      published.push(obj);
+      if (mode === 'offline') throw new Error('offline');
+    }, waitAck: async () => mode === 'ack' });
+  q = open(2);
+  await flush();
+  assert.equal(a.ring.currentEpoch, 1);
+  const firstKey = a.ring.currentKey();
+  a = ctx('a', env);
+  assert.deepEqual(a.ring.currentKey(), firstKey);
+  mode = 'timeout';
+  await flush();
+  mode = 'ack';
+  await flush();
+  assert.equal(nextFlushDelayMs(q), null);
+  assert.deepEqual(published.map(p => p.id), [one.items[0].id, one.items[0].id]);
+  assert.equal(published[0].text, published[1].text);
+  q = open(3);
+  const two = stageGroupSend(a, q, 'second', { rotate: 'periodic' });
+  enqueueMessages(q, two.items, two.checkBatch);
+  two.commit();
+  assert.notDeepEqual(a.ring.currentKey(), firstKey);
+  const result = await flush();
+  assert.deepEqual(result.sent, [...one.items, ...two.items].map(i => i.id));
+  assert.equal(result.remaining, 0);
+  assert.deepEqual(published.slice(2).map(p => {
+    const r = handleGroupEnvelope(b, p);
+    return r.plain || r.kind;
+  }), ['group-key', 'first', 'group-key', 'second']);
+  assert.equal(b.ring.currentEpoch, 2);
+  assert.deepEqual(b.ring.currentKey(), a.ring.currentKey());
+});
+
+test('ring write failure blocks publish and direct bypass until the same batch recovers', async () => {
+  const { stageGroupSend, ensureDistribution } = require('./groupwire');
+  const { enqueueMessages, flushQueue, canSendGroupDirect } = require('./outbox');
+  const env = { MB_ROOM: 'save-error', MB_MEMBERS: 'a,b', MB_QUEUE: '0',
+    MB_QUEUE_FILE: path.join(dir, 'save-error.json') };
+  const q = new OfflineQueue(env.MB_QUEUE_FILE);
+  const a = ctx('a', env);
+  const batch = stageGroupSend(a, q, 'recover', { rotate: 'init' });
+  enqueueMessages(q, batch.items, batch.checkBatch);
+  // A directory in place of the destination prevents atomic rename.
+  fs.mkdirSync(a.file);
+  const sent = [];
+  const flush = () => flushQueue(q, {
+    ensureDistribution: (room, item) => ensureDistribution(a, item),
+    publish: async obj => sent.push(obj.id), waitAck: async () => true });
+  try {
+    assert.throws(batch.commit);
+    await flush();
+    assert.equal(a.ring.currentEpoch, 0);
+    assert.deepEqual(sent, []);
+    assert.equal(q.size, 2);
+  } finally { fs.rmdirSync(a.file); }
+  const next = stageGroupSend(a, q, 'after restart');
+  assert.equal(next.epoch, 1);
+  assert.equal(canSendGroupDirect(next, keysDirs.a, env), false);
+  await flush();
+  assert.deepEqual(sent, batch.items.map(i => i.id));
+  assert.equal(canSendGroupDirect(next, keysDirs.a, env), true);
+});
+
 test('send.js group mode: distribution+message queued FIFO when broker down', () => {
   const queueFile = path.join(dir, 'group-queue.json');
   const env = {

@@ -903,11 +903,12 @@ const MB = (() => {
     const key = await subtle.importKey('raw', dist.keyBytes,
       { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
     dist.keyBytes.fill(0);
+    if (opts?.isCurrent && !opts.isCurrent()) return null;
+    if (dist.epoch <= groupState.currentEpoch)
+      return dist.epoch === groupState.currentEpoch
+        ? { epoch: dist.epoch, members: groupState.members } : null;
     groupState.keys.set(dist.epoch, key);
-    // Idempotent reinstall after the distribution echo already
-    // applied must not overwrite prevMembers with the new table.
-    if (dist.epoch > groupState.currentEpoch)
-      groupState.prevMembers = [...(groupState.members || [])];
+    groupState.prevMembers = [...(groupState.members || [])];
     groupState.currentEpoch = dist.epoch;
     groupState.members = [...dist.members].sort();
     groupState.closed = !!(opts && opts.closed);
@@ -940,7 +941,7 @@ const MB = (() => {
       throw new Error('sender not an approved room member: ' + envelope.from);
     return removedAck && !(approved && approved.includes(envelope.from));
   }
-  async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group) {
+  async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group, isCurrent) {
     checkGroupCommon(payload, envelope, group);
     if (!GROUP_REASONS.includes(payload.reason))
       throw new Error('invalid rotation reason: ' + payload.reason);
@@ -966,6 +967,10 @@ const MB = (() => {
         ' (current ' + group.currentEpoch + ')');
     }
     const key = await unwrapGroupKey(payload.wraps[ownerName], ownerPriv);
+    // No await between the final session/epoch check and installation.
+    if (isCurrent && !isCurrent()) return { status: 'cancelled' };
+    if (payload.epoch <= group.currentEpoch)
+      return { status: 'group-key-stale', epoch: payload.epoch };
     group.keys.set(payload.epoch, key);
     group.prevMembers = [...(group.members || [])];
     group.currentEpoch = payload.epoch;
@@ -1009,7 +1014,7 @@ const MB = (() => {
     return { type: 'msg', body: plain };
   }
   // envelope: {from,id,ts,text}; members: Map name->{x25519,ed25519}
-  async function decryptForOwner(envelope, ownerPriv, ownerName, members, group) {
+  async function decryptForOwner(envelope, ownerPriv, ownerName, members, group, isCurrent) {
     const base = { from: envelope.from, id: envelope.id || null, ts: envelope.ts || null };
     const sender = members.get(envelope.from);
     if (!sender) return { ...base, status: 'unknown-sender' };
@@ -1033,7 +1038,7 @@ const MB = (() => {
                    room: payload.room || null, epoch: payload.epoch || null };
         }
         const r = payload.kind === 'group-key'
-          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, state)
+          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, state, isCurrent)
           : await decryptGroupMsg(payload, envelope, state);
         return { ...base, room: payload.room, ...r };
       }
@@ -2383,7 +2388,7 @@ const seenIds = new Set();
 // Ids currently decrypting: onRawMessage is async, so a duplicate
 // arriving mid-decrypt must not double-display. The id moves to
 // seenIds only after a verified outcome (see onRawMessage).
-const inFlightIds = new Set();
+const inFlightBySocket = new WeakMap();
 let client = null;
 let connectGen = 0, presenceTimer = null;
 // Auto-reconnect (external review PR-B): timer/attempt live at module
@@ -3243,7 +3248,9 @@ async function collectInputs() {
              : [...new Set([...members.keys(), ownerName])] };
 }
 
-async function onRawMessage(raw, ctx, gen) {
+async function onRawMessage(raw, ctx, socket, isCurrent) {
+  if (!inFlightBySocket.has(socket)) inFlightBySocket.set(socket, new Set());
+  const inFlightIds = inFlightBySocket.get(socket);
   let env;
   try { env = JSON.parse(raw); } catch { return; }
   if (!env || typeof env.from !== 'string') return;
@@ -3264,8 +3271,8 @@ async function onRawMessage(raw, ctx, gen) {
     inFlightIds.add(dedupKey);
   }
   try {
-    const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group);
-    if (gen !== connectGen) return;
+    const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group, isCurrent);
+    if (!isCurrent()) return;
     if (dedupKey && (r.status === 'ok' || r.status === 'group-key' ||
         r.status === 'group-key-stale')) {
       seenIds.add(dedupKey);
@@ -3350,19 +3357,22 @@ async function startConnect() {
       } });
     client = new MqttWsClient(ctx.broker, ctx.topic,
       (raw, topicName) => {
+        const socket = client.ws;
+        const isCurrent = () => gen === connectGen && client.ws === socket &&
+          socket?.readyState === 1 && !client.closedByUser && !client.feedError;
         inbound.push(new TextEncoder().encode(raw).length, async () => {
-          if (gen !== connectGen) return;
+          if (!isCurrent()) return;
           if (presenceByTopic.has(topicName)) {
             const { member, room } = presenceByTopic.get(topicName);
             try {
               const rec = await MB.verifyPresence(raw,
                 ctx.members.get(member).ed25519, member, room);
-              if (gen === connectGen && tracker.apply(rec)) applyPresence();
+              if (isCurrent() && tracker.apply(rec)) applyPresence();
             } catch { /* unverified presence never counts */ }
             return;
           }
-          await onRawMessage(raw, ctx, gen);
-          refreshPresence();
+          await onRawMessage(raw, ctx, socket, isCurrent);
+          if (isCurrent()) refreshPresence();
         });
       },
       (state, text, presenceIncomplete) => {
@@ -3534,6 +3544,10 @@ async function roomAction(room, kind) {
   }
   const st = groupStates.get(room);
   let dist = null;
+  const gen = connectGen, socket = client.ws;
+  const isCurrent = () => gen === connectGen && isConnected && client.ws === socket &&
+    socket?.readyState === 1 && !client.closedByUser && !client.feedError &&
+    groupStates.get(room) === st;
   try {
     const plan = MB.roomActionPlan(st, activeCtx.ownerName, kind);
     const id = crypto.randomUUID();
@@ -3541,6 +3555,7 @@ async function roomAction(room, kind) {
     dist = await MB.buildRoomDistribution(plan, {
       from: activeCtx.ownerName, ownerEdPriv: activeCtx.ownerEdPriv,
       memberKeys: activeCtx.members, id, ts });
+    if (!isCurrent()) { dist.keyBytes.fill(0); return; }
     const confirmText = kind === 'close'
       ? '关闭房间（明文确认，确认后立即签名分发，成员自动退房）\n\n' +
         MB.formatMemberChangeRequest(plan.statement) +
@@ -3565,7 +3580,8 @@ async function roomAction(room, kind) {
     // Publish confirmed by broker PUBACK; now install locally. The
     // distribution echo may already have installed the same epoch
     // via decryptForOwner — installing again is idempotent.
-    await MB.installLocalGroupKey(st, dist, { closed: kind === 'close' });
+    const installed = await MB.installLocalGroupKey(st, dist, { closed: kind === 'close', isCurrent });
+    if (!installed || !isCurrent()) return;
     viewModel.roomEpochs[room] = dist.epoch;
     MBView.ingest(viewModel, {
       from: activeCtx.ownerName, id: crypto.randomUUID(),
@@ -3581,6 +3597,7 @@ async function roomAction(room, kind) {
         '（成员不变：' + dist.members.join(', ') + '）。', 'ok');
   } catch (e) {
     if (dist) dist.keyBytes.fill(0);
+    if (!isCurrent()) return;
     setSendStatus((kind === 'close' ? '关闭' : '轮换') + '房间 ' + room +
       ' 失败：' + (e.message || e) +
       '（本地 epoch 未推进；若发送超时，成员可能已收到分发，' +
