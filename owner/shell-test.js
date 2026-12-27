@@ -1,5 +1,6 @@
 // Owner aggregate shell MVP (P0) + presence interface reserved (P1):
-// extract the inline MBView block from owner/web/index.html and run
+// extract the MBView block from owner/web/view.js (external review 4
+// slice 2; index.html loads it via <script src="./view.js">) and run
 // fixture events through the view-model contract 小MIUMIU定版:
 // {room, epoch, members:[{id,role,presence,lastSeen,queuePending,
 // blockedReason}], messages:[{mid,from,ts,kind,body,decrypt,ackFor,
@@ -9,8 +10,11 @@ const assert = require('assert'), vm = require('vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(__dirname, 'web', 'style.css'), 'utf8');
-const m = html.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
-assert.ok(m, 'MB-VIEWMODEL block not found in owner/web/index.html');
+const viewJs = fs.readFileSync(path.join(__dirname, 'web', 'view.js'), 'utf8');
+const m = viewJs.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
+assert.ok(m, 'MB-VIEWMODEL block not found in owner/web/view.js');
+assert.ok(html.includes('<script src="./view.js"></script>'), 'index.html loads view.js');
+assert.ok(!html.includes('MB-VIEWMODEL-BEGIN'), 'view-model extracted from index.html');
 const sandbox = { console };
 vm.createContext(sandbox);
 vm.runInContext(m[1] + '\n;globalThis.__MBView = MBView;', sandbox);
