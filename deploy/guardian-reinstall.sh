@@ -371,7 +371,8 @@ if [ "$node_ok" != 1 ]; then
   echo "错误：MB_NODE_BIN 须为 Node ≥18 的绝对路径普通可执行文件" >&2
   echo "verdict=env-error"; exit 2
 fi
-for _p in "$REPO" "$HOME" "$NODE_BIN" "$ENV_FILE" "$STATE_DIR" "$UNIT_FILE"; do
+PROXY_ENV_FILE="${MB_PROXY_ENV_FILE:-${MB_PROXY_ENV:-$HOME/.muse-bridge/proxy.env}}"
+for _p in "$REPO" "$HOME" "$NODE_BIN" "$ENV_FILE" "$PROXY_ENV_FILE" "$STATE_DIR" "$UNIT_FILE"; do
   case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*|*'"'*|*';'*|*$'\n'*|*$'\r'*|*$'\t'*)
     fail "path contains characters unsafe to render: $_p" ;;
   esac
@@ -387,6 +388,7 @@ trap 'rm -f "$_tmp"' EXIT
 sed -e "s|%h/workspace/muse-bridge-repo|$REPO|g" \
     -e "s|/usr/bin/node|$NODE_BIN|" \
     -e "s|__MB_ENV_FILE__|$ENV_FILE|" \
+    -e "s|__MB_PROXY_ENV_FILE__|$PROXY_ENV_FILE|" \
     -e "s|__MB_STATE_DIR__|$STATE_DIR|g" \
     -e "s|WantedBy=default.target|WantedBy=multi-user.target|" \
     "$REPO/deploy/muse-bridge.service" > "$_tmp" || fail "unit render failed"

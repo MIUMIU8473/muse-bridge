@@ -10,6 +10,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/muse-bridge"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/muse-bridge"
+PROXY_ENV_FILE="${MB_PROXY_ENV_FILE:-${MB_PROXY_ENV:-$HOME/.muse-bridge/proxy.env}}"
 # Check node before creating anything: a missing node must fail
 # loudly, not leave half-installed directories behind.
 NODE_BIN="${MB_NODE_BIN:-$(command -v node || true)}"
@@ -36,7 +37,7 @@ if [ -d "$UNIT_DIR/muse-bridge.service" ] || [ -d "$ENV_DIR/muse-bridge.env" ]; 
   echo "错误：unit/env 目标路径是目录，无法安装" >&2; exit 1
 fi
 # Paths are rendered with sed: | & \ would corrupt the unit/env.
-for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR"; do
+for _p in "$REPO" "$HOME" "$NODE_BIN" "$UNIT_DIR" "$ENV_DIR" "$STATE_DIR" "$PROXY_ENV_FILE"; do
   case "$_p" in *'|'*|*'&'*|*'\'*|*'%'*|*' '*|*'"'*|*';'*|*$'\n'*|*$'\r'*|*$'\t'*)
     echo "错误：路径含特殊字符（| & \\ % 空格 引号 分号 控制字符），无法安全渲染：$_p" >&2; exit 1 ;;
   esac
@@ -62,6 +63,7 @@ trap 'rm -f "$_tmp"' EXIT
 sed -e "s|%h/workspace/muse-bridge-repo|$REPO|g" \
     -e "s|/usr/bin/node|$NODE_BIN|" \
     -e "s|__MB_ENV_FILE__|$ENV_DIR/muse-bridge.env|" \
+    -e "s|__MB_PROXY_ENV_FILE__|$PROXY_ENV_FILE|" \
     -e "s|__MB_STATE_DIR__|$STATE_DIR|g" \
     "$REPO/deploy/muse-bridge.service" > "$_tmp"
 mv "$_tmp" "$UNIT_DIR/muse-bridge.service"
