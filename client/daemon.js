@@ -1266,6 +1266,8 @@ function serve() {
     { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const group = openedRooms.primary;
+  const ensureDistribution = (room, item) =>
+    groupwire.ensureDistribution(groupwire.groupForRoom(openedRooms, room), item, queue);
   // Current epoch per room for flushQueue stale-epoch judgment
   // (below retained window -> dead-letter, see outbox.js).
   const roomEpoch = (room) => {
@@ -1643,7 +1645,7 @@ function serve() {
         const r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
           shouldStop: () => !connected || shuttingDown,
-          onSent, ackInfoFor, roomEpoch });
+          onSent, ackInfoFor, roomEpoch, ensureDistribution });
         if (r.sent.length)
           console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
             ' 条，剩余 ' + r.remaining + ' 条');
@@ -2304,7 +2306,7 @@ function serve() {
   // optional rotation distribution first, then the room message).
   // First verified ACK (pairwise peer, or any approved group member)
   // counts as delivered and drops the queue item.
-  async function doSendItems(items, onAccepted) {
+  async function doSendItems(items, batch) {
     const t0 = Date.now();
     const mainId = items[items.length - 1].id;
     const currentIds = new Set(items.map(i => i.id));
@@ -2313,18 +2315,26 @@ function serve() {
       try {
         // Rotation and body must fit together and land in FIFO order
         // in one durable write.
-        enqueueMessages(queue, items);
+        enqueueMessages(queue, items, batch?.checkBatch);
         queued = true;
       } catch (e) {
-        console.error('警告：入队失败，' + (connected ? '改为直接发送' : '离线未发送') +
+        console.error('警告：入队失败，' + (connected && !batch ? '改为直接发送' : '未发送') +
           '（' + require('./broker').brokerErrLabel(e) + '）');
       }
     }
-    // Activate a staged room key before publishing (including direct
-    // mode) so incoming ACKs can be decrypted. Offline rejection has
-    // no distribution to recover, so it must leave the ring alone.
-    if ((queued || connected) && onAccepted) onAccepted();
-    if (!connected) {
+    let accepted = queued || connected;
+    if (batch) {
+      if (!queued && !require('./outbox').canSendGroupDirect(batch, keysDir))
+        accepted = false;
+      if (accepted) {
+        try { batch.commit(); }
+        catch (e) {
+          accepted = false;
+          console.error('保存群密钥状态失败，停止发布（' + require('./broker').brokerErrLabel(e) + '）');
+        }
+      }
+    }
+    if (!connected || !accepted) {
       return { ok: true, acked: false, queued, status: queued ? 'queued' : 'no-ack',
         unknown: false, id: mainId, ids: items.map(i => i.id),
         attempts: 0, ms: Date.now() - t0 };
@@ -2336,7 +2346,7 @@ function serve() {
         r = await flushQueue(queue, { publish, waitAck,
           timeoutMs: ackTimeoutMs, budgetMs: flushBudgetMs,
           shouldStop: () => !connected || shuttingDown,
-          onSent, ackInfoFor, roomEpoch,
+          onSent, ackInfoFor, roomEpoch, ensureDistribution,
           retriesForItem: (item) => currentIds.has(item.id) ? 3 : 0 });
         if (r.sent.includes(mainId) || r.dropped.includes(mainId) ||
             !connected || shuttingDown) break;
@@ -2441,35 +2451,17 @@ function serve() {
     const ctx = opts.room === undefined
       ? group : groupwire.groupForRoom(openedRooms, opts.room);
     if (!ctx) throw new Error('unknown room: ' + opts.room);
-    groupwire.refresh(ctx);
-    // save:false prevents a file write, but rotation and encryption
-    // still mutate the ring (including its message counter).
-    const { GroupKeyRing } = require('./group');
-    const staged = { ...ctx, ring: GroupKeyRing.fromJSON(ctx.ring.toJSON()) };
-    const prepared = groupwire.prepareGroupSend(staged, body, {
-      save: false,
+    const batch = groupwire.stageGroupSend(ctx, queue, body, {
       rotate: opts.rotate || null,
       members: opts.members || undefined,
       ownerAuth: opts.ownerAuth || undefined,
     });
-    const items = prepared.distributions.map((text, i) => ({
-      id: prepared.distributionIds[i], from: self,
-      to: 'room:' + ctx.room, text }));
-    if (prepared.text !== null)
-      items.push({ id: prepared.id, from: self,
-        to: 'room:' + ctx.room, text: prepared.text });
     // An inbound rotation can update ctx while we wait for the ACK.
     // The receipt describes this batch, while status reports the live ring.
-    const describe = ring => ({ room: ctx.room, epoch: ring.currentEpoch,
-      members: [...ring.members] });
-    let receipt = describe(ctx.ring);
-    const r = await doSendItems(items, () => {
-      receipt = describe(staged.ring);
-      ctx.ring = staged.ring;
-      ctx._ringStamp = staged._ringStamp;
-      try { groupwire.save(ctx); }
-      catch (e) { console.error('警告：保存群密钥状态失败（' + require('./broker').brokerErrLabel(e) + '）'); }
-    });
+    const r = await doSendItems(batch.items, batch);
+    const receipt = r.status === 'no-ack' && r.attempts === 0
+      ? { room: ctx.room, epoch: ctx.ring.currentEpoch, members: [...ctx.ring.members] }
+      : { room: ctx.room, epoch: batch.epoch, members: batch.members };
     // Rotation may have changed epoch/members: converge presence
     // subscriptions now instead of waiting for the sync timer.
     syncPresenceSubscriptions();

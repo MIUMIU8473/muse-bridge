@@ -186,7 +186,7 @@ function enqueueMessage(queue, msg) {
 // G49: batch form of enqueueMessage — snapshot+validate ALL
 // messages first, then one atomic queue.enqueueMany, so send.js
 // never lands a partial batch it might re-send direct.
-function enqueueMessages(queue, msgs) {
+function enqueueMessages(queue, msgs, checkBatch) {
   if (!Array.isArray(msgs) || !msgs.length)
     throw new TypeError('enqueueMessages: messages array required');
   const entries = msgs.map((msg) => {
@@ -208,7 +208,7 @@ function enqueueMessages(queue, msgs) {
   const enqueueMany = readStrict(queue, 'enqueueMany', 'enqueueMessages queue');
   if (typeof enqueueMany !== 'function')
     throw new TypeError('enqueueMessages: queue required');
-  return enqueueMany.call(queue, entries);
+  return enqueueMany.call(queue, entries, checkBatch);
 }
 
 // Tracks encrypted inner ACKs for in-flight sends. Only an ACK that
@@ -598,6 +598,7 @@ function nextFlushDelayMs(queue, now = Date.now()) {
           lanes.add(lane);
         }
         if (unreadable || !isQueuedMessage(snap)) return 0;
+        if (parkedDistribution(queue, snap)) continue;
         const due = snap.nextRetryAt
           ? Date.parse(snap.nextRetryAt) : NaN;
         if (!Number.isFinite(due) || due - at > 60000) return 0;
@@ -631,10 +632,11 @@ function nextFlushDelayMs(queue, now = Date.now()) {
 // recordFailure/result) shares.
 function snapshotHead(head) {
   const snap = { id: undefined, from: undefined, to: undefined,
-    text: undefined, nextRetryAt: undefined };
+    text: undefined, nextRetryAt: undefined, attempts: undefined };
   if (!head || (typeof head !== 'object' && typeof head !== 'function'))
     return { snap, unreadable: true };
   let unreadable = false;
+  snap.attempts = safeRead(head, 'attempts').value;
   const idR = safeRead(head, 'id');
   if (idR.ok) snap.id = idR.value; else unreadable = true;
   const retryR = safeRead(head, 'nextRetryAt');
@@ -649,6 +651,31 @@ function snapshotHead(head) {
     if (r.ok) snap[f] = r.value; else unreadable = true;
   }
   return { snap, unreadable };
+}
+
+// Disabling the queue must not let an ordinary group send bypass
+// a distribution left by an earlier run. Inspect without quarantining.
+function canSendGroupDirect(batch, keysDir, env = process.env) {
+  if (batch.rotating || queueEnabled(env)) return false;
+  const fs = require('fs');
+  try {
+    const file = queueFileFromEnv(env, keysDir);
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    if (!st) return true;
+    if (!st.isFile() || st.size > 128 * 1024 * 1024) return false;
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return data.version === 1 && !data.items.some(i => i.payload.to === batch.items[0].to);
+  } catch { return false; }
+}
+
+function distribution(snap) {
+  if (typeof snap.to !== 'string' || !snap.to.startsWith('room:')) return null;
+  const p = require('./groupwire').peekGroupPayload(snap.text);
+  return p && p.kind === 'group-key' && snap.to === 'room:' + p.room ? p : null;
+}
+function parkedDistribution(queue, snap) {
+  return Number.isSafeInteger(snap.attempts) && distribution(snap) &&
+    snap.attempts >= safeRead(queue, 'maxRetries').value;
 }
 
 // Stale-epoch group item: payload routing fields (kind/room/epoch)
@@ -736,7 +763,7 @@ async function flushQueue(queue, opts) {
   const opt = {};
   for (const f of ['publish', 'waitAck', 'backoffMs', 'force',
       'retriesForItem', 'shouldStop', 'now', 'timeoutMs', 'budgetMs',
-      'onSent', 'ackInfoFor', 'roomEpoch', 'keepEpochs']) {
+      'onSent', 'ackInfoFor', 'roomEpoch', 'keepEpochs', 'ensureDistribution']) {
     const r = safeRead(o, f);
     if (!r.ok) return { ...empty, remaining: initialSize };
     opt[f] = r.value;
@@ -832,6 +859,12 @@ async function flushQueue(queue, opts) {
       result.dropped.push(snap.id);
       continue;
     }
+    const dist = distribution(snap);
+    if (dist && parkedDistribution(queue, snap)) {
+      if (result.deferred === null) result.deferred = snap.id;
+      blockedLanes.add(snap.to);
+      continue;
+    }
     // G51: defer only within the legitimate 60s backoff bound;
     // a far-future nextRetryAt (poison/clock damage, queue._load
     // also clamps it) is due now, never an unbounded FIFO defer.
@@ -846,6 +879,11 @@ async function flushQueue(queue, opts) {
     }
     let retries;
     try {
+      if (dist && opt.ensureDistribution) {
+        const recover = () => opt.ensureDistribution(dist.room, snap);
+        if (queue instanceof OfflineQueue) queue.withGroupLock(recover);
+        else recover();
+      }
       // retriesForItem sees a plain item built from the snapshot,
       // never the live head object.
       retries = retriesForItem({ id: snap.id,
@@ -877,7 +915,7 @@ async function flushQueue(queue, opts) {
       }
       continue;
     }
-    const rec = methods.recordFailure.call(queue, snap.id);
+    const rec = methods.recordFailure.call(queue, snap.id, !!dist);
     if (!rec) continue; // another process acked/removed it meanwhile
     const droppedR = (typeof rec === 'object' || typeof rec === 'function')
       ? safeRead(rec, 'dropped') : { ok: false, value: undefined };
@@ -939,7 +977,7 @@ function makeSameErrorLogger(prefix, log = console.error) {
 
 module.exports = {
   AckTracker, flushQueue, enqueueMessage, enqueueMessages, isQueuedMessage, makePublish,
-  openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs,
+  openQueue, queueEnabled, queueFileFromEnv, nextFlushDelayMs, canSendGroupDirect,
   makeSameErrorLogger, queuePollMsFromEnv, staleGroupEpoch,
   DEFAULT_MAX_RETRIES,
 };

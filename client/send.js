@@ -60,15 +60,13 @@ const input=(()=>{const chunks=[];let total=0;const buf=Buffer.alloc(65536);
 // Outbound items in publish order. Pairwise: one message. Group: an
 // optional rotation distribution first, then the room message (or
 // distribution only for a rotate-only run with empty stdin).
-let items;
+let items, batch, queue=null, queued=false, partial=false;
+try { queue=openQueue(process.env,keysDir); }
+catch(e){ console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'）'); }
 try{
   if(group){
-    const prepared=groupwire.prepareGroupSend(group,input,{save:false});
-    items=prepared.distributions.map((text,i)=>({id:prepared.distributionIds[i],from:self,to:'room:'+group.room,text}));
-    if(prepared.text!==null)
-      items.push({id:prepared.id,from:self,to:'room:'+group.room,text:prepared.text});
-    if(prepared.distributions.length)
-      console.error('[群模式] 房间 '+group.room+' 轮换到 epoch '+prepared.epoch+'，先分发新群密钥');
+    batch=groupwire.stageGroupSend(group,queue,input);
+    items=batch.items;
   }else{
     const mid=crypto.randomUUID();
     const scope=visibility.normalizeScope(process.env.MB_SCOPE);
@@ -90,12 +88,9 @@ for(const item of items)if(Buffer.byteLength(item.text)>=1024*1024){
   console.error('错误：消息太大（加密信封须 <1MiB）');process.exit(1)}
 const mainId=items[items.length-1].id;
 const currentIds=new Set(items.map(i=>i.id));
-// Write-ahead enqueue. If the queue is disabled, full, or broken, fall
-// back to a direct one-shot send rather than not sending at all.
-let queue=null,queued=false,partial=false;
+// Write-ahead enqueue. Only pairwise sends can fall back on queue errors.
 try{
-  queue=openQueue(process.env,keysDir);
-  if(queue){enqueueMessages(queue,items);queued=true}
+  if(queue){enqueueMessages(queue,items,batch?.checkBatch);queued=true}
 }catch(e){
   // G49②: atomic enqueue lands all or none; but if anything of
   // this batch is already on disk (persist-then-error race), it
@@ -105,18 +100,24 @@ try{
   try{landed=queue?queue.list().filter(i=>currentIds.has(i.id)):[]}
   catch{landed=[]}
   if(landed.length){
-    queued=true;partial=!landed.some(i=>i.id===mainId);
+    queued=true;partial=landed.length!==items.length;
     console.error('警告：离线队列部分入队（'+landed.length+'/'+items.length+
       ' 已落盘），不直发、只走队列重发（'+require('./broker').brokerErrLabel(e)+'）');
   }else{
-    console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），改为直接发送，失败不入队');
+    console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'）');
     queue=null;queued=false;
   }
 }
-// Persist the (possibly rotated) ring only after the distribution is
-// queued, so a crash cannot advance the epoch while losing it. In
-// direct mode this still happens before publishing.
-if(group){try{groupwire.save(group)}catch(e){console.error('警告：保存群密钥状态失败（'+require('./broker').brokerErrLabel(e)+'）')}}
+if(batch){
+  if(partial || (!queued && !require('./outbox').canSendGroupDirect(batch,keysDir))){
+    console.error('群消息未完整入队，未发送或推进群密钥');
+    console.log(partial?'partial':'no-ack');process.exit(4);
+  }
+  try{batch.commit()}catch(e){
+    console.error('保存群密钥状态失败，停止发布（'+require('./broker').brokerErrLabel(e)+'）');
+    console.log(queued?'queued':'no-ack');process.exit(4);
+  }
+}
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
 const client=mqtt.connect(require('./broker').resolveBrokerOrExit(process.env),opts);
@@ -193,6 +194,7 @@ client.once('connect',()=>{
         // Older queued items get one attempt per flush round; the new
         // items (distribution + message) keep the full retry count.
         const r=await flushQueue(queue,{publish,waitAck,timeoutMs:ackTimeoutMs,
+          ensureDistribution:(room,item)=>groupwire.ensureDistribution(group,item,queue),
           budgetMs:flushBudgetMs,onSent,ackInfoFor,roomEpoch:(room)=>{if(!group||group.room!==room)return null;groupwire.refresh(group);return group.ring.currentEpoch},retriesForItem:item=>currentIds.has(item.id)?3:0});
         if(r.dropped.length)console.error('警告：'+r.dropped.length+' 条队列消息已进死信（重试耗尽或内容不合法），见队列文件 deadLetters');
         if(r.sent.includes(mainId))return finish(true);

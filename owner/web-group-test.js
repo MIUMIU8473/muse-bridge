@@ -78,6 +78,60 @@ assert.strictEqual(r.epoch, 1);
 assert.deepStrictEqual([...r.members], ['mua', 'owner']);
 assert.strictEqual(group.currentEpoch, 1);
 });
+await check('disconnect during unwrap cannot restore keys or roll back a new session', async () => {
+  const next = groupwire.prepareGroupSend({ ...mua, ring:
+    require('../client/group').GroupKeyRing.fromJSON(mua.ring.toJSON()) },
+    '', { rotate: 'periodic', save: false });
+  for (const reconnect of [false, true]) {
+    let resume, entered, generation = 1;
+    const paused = new Promise(r => { entered = r; });
+    const gate = new Promise(r => { resume = r; });
+    const subtle = new Proxy(crypto.webcrypto.subtle, {
+      get(target, name) {
+        const fn = target[name].bind(target);
+        if (name !== 'importKey') return fn;
+        return async (...args) => {
+          const key = await fn(...args);
+          if (args[0] === 'raw' && args[2].name === 'AES-GCM') {
+            entered();
+            await gate;
+          }
+          return key;
+        };
+      },
+    });
+    const box = { ...sandbox, crypto: { subtle } };
+    vm.runInNewContext(m[1] + '\n;globalThis.api = MB;', box);
+    const st = MB.createGroupState('muc-3', ['mua','owner']);
+    const old = box.api.decryptForOwner(distEnv, ownerPriv, 'owner', members, st,
+      () => generation === 1);
+    await Promise.race([paused, old.then(() => { throw new Error('unwrap did not pause'); })]);
+    generation++;
+    MB.clearGroupStates(new Map([['muc-3', st]]));
+    if (reconnect) {
+      const result = await MB.decryptForOwner({ ...distEnv, id: next.distributionIds[0],
+        text: next.distributions[0] }, ownerPriv, 'owner', members, st);
+      assert.strictEqual(result.status, 'group-key');
+    }
+    resume();
+    const late = await old;
+    assert.strictEqual(st.currentEpoch, reconnect ? 2 : 0);
+    assert.deepStrictEqual([...st.keys.keys()], reconnect ? [2] : []);
+    assert.strictEqual(late.status, 'cancelled');
+  }
+});
+await check('disconnect during local key import cancels installation and clears bytes', async () => {
+  const st = MB.createGroupState('muc-3', ['mua','owner']);
+  const dist = { epoch: 1, members: ['mua','owner'], keyBytes: crypto.randomBytes(32) };
+  let current = true;
+  const pending = MB.installLocalGroupKey(st, dist, { isCurrent: () => current });
+  current = false;
+  MB.clearGroupStates(new Map([['muc-3', st]]));
+  assert.strictEqual(await pending, null);
+  assert.strictEqual(st.currentEpoch, 0);
+  assert.strictEqual(st.keys.size, 0);
+  assert.ok(dist.keyBytes.every(byte => byte === 0));
+});
 await check('duplicate distribution is stale, not an error', async () => {
 const r = await MB.decryptForOwner(distEnv, ownerPriv, 'owner', members, group);
 assert.strictEqual(r.status, 'group-key-stale');

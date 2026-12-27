@@ -127,7 +127,9 @@ function scheduleFlush(){
   let delay=null;
   try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败（'+require('./broker').brokerErrLabel(e)+'）')}
   if(delay===null)return;
-  flushTimer=setTimeout(()=>runFlush(),Math.min(delay,65000));
+  // A missing room context or failed ring save can leave a due head
+  // unattempted. Avoid a zero-delay retry loop until it can recover.
+  flushTimer=setTimeout(()=>runFlush(),Math.max(250,Math.min(delay,65000)));
   flushTimer.unref&&flushTimer.unref();
 }
 function runFlush(){
@@ -138,6 +140,7 @@ function runFlush(){
       do{
         flushAgain=false;
         const r=await flushQueue(queue,{publish,waitAck:(id,ms,opts)=>tracker.waitAck(id,ms,opts),roomEpoch:(room)=>{if(!group||group.room!==room)return null;groupwire.refresh(group);return group.ring.currentEpoch},
+          ensureDistribution:(room,item)=>groupwire.ensureDistribution(group,item,queue),
           timeoutMs:ackTimeoutMs,budgetMs:flushBudgetMs,shouldStop:()=>stopping,
           onSent:(info)=>sentLog({...info,status:'acked'}),
           ackInfoFor:(id)=>tracker.ackInfoFor(id)});
