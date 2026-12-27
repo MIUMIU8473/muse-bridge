@@ -169,6 +169,52 @@ try{
   assert.strictEqual(q1.peek().attempts,1);
   ok('shared file: instances see updates, no resurrection');
 
+  // One fresh disk snapshot per query, even when another instance
+  // moves an item from pending to dead letters or acknowledges it.
+  {
+    const f=path.join(dir,'snapshots.json');
+    const reader=new OfflineQueue(f),writer=new OfflineQueue(f);
+    assert.deepStrictEqual(reader.summary(),{remaining:0,byRecipient:[]});
+    const id=U('snapshot'),payload={to:'a',text:'cipher'};
+    const first=writer.enqueue(payload,{id});
+    let loads=0;
+    const load=reader._load.bind(reader);
+    reader._load=(...args)=>{loads++;return load(...args);};
+    assert.deepStrictEqual(reader.itemState(id),{stillQueued:true,deadLetter:false});
+    assert.strictEqual(loads,1);
+    const now=Date.parse(first.enqueuedAt)+1000;
+    const snap=reader.summary(now);
+    assert.strictEqual(loads,2);
+    assert.deepStrictEqual(snap,{remaining:1,byRecipient:[
+      {to:'a',depth:1,oldestAgeMs:1000}]});
+    assert.deepStrictEqual(reader.summaryByRecipient(now),snap.byRecipient);
+    writer.drop(id);
+    assert.deepStrictEqual(reader.itemState(id),{stillQueued:false,deadLetter:true});
+    assert.deepStrictEqual(reader.summary(),{remaining:0,byRecipient:[]});
+    writer.enqueue(payload,{id});
+    writer.ack(id);
+    assert.deepStrictEqual(reader.itemState(id),{stillQueued:false,deadLetter:false});
+    ok('itemState and summary each reload once and see external updates');
+  }
+
+  {
+    const q=new OfflineQueue(path.join(dir,'batch-revive.json'));
+    const [a,b,c,d]=['a','b','c','d'].map(x=>({id:U('batch-'+x),payload:{x}}));
+    q.enqueueMany([a,b,c]);
+    q.drop(a.id); q.drop(c.id);
+    const before=fs.readFileSync(q.file,'utf8');
+    assert.throws(()=>q.enqueueMany([d,b,{id:a.id,payload:{x:'wrong'}}]),
+      e=>e.code==='QUEUE_ID_CONFLICT');
+    assert.strictEqual(fs.readFileSync(q.file,'utf8'),before);
+    const result=q.enqueueMany([d,b,a]);
+    assert.deepStrictEqual(result.map(i=>i.id),[d.id,b.id,a.id]);
+    result[0].payload.x='mutated';
+    assert.strictEqual(q.items[1].payload.x,'d');
+    assert.deepStrictEqual(q.list().map(i=>i.id),[b.id,d.id,a.id]);
+    assert.deepStrictEqual(q.deadLetters().map(i=>i.id),[c.id]);
+    ok('mixed batch preserves FIFO, revives matching dead letters and returns copies');
+  }
+
   // A stale lock from a killed process is broken; a fresh lock times out.
   const lockFile=path.join(dir,'locked.json');
   fs.writeFileSync(lockFile+'.lock','999999');

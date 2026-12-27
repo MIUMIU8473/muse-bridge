@@ -181,6 +181,38 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.throws(() => chain.enqueue(1, null), TypeError);
     passed++; console.log('ok - G50 visibility in send chain + gate');
 
+    // A reconnect during a send and a send during a reconnect must
+    // serialize before either side looks at the on-disk queue.
+    const busy = createSendChain(createSendGate(1, 1000));
+    const events = [];
+    let finishSend, finishFlush;
+    const send = busy.enqueue(100, () => new Promise(resolve => {
+      events.push('send');
+      finishSend = resolve;
+    }));
+    const flush = busy.enqueueFlush(() => new Promise(resolve => {
+      events.push('flush');
+      finishFlush = resolve;
+    }));
+    assert.strictEqual(busy.enqueueFlush(() => assert.fail('duplicate')), flush);
+    assert.strictEqual(busy.flushing, true);
+    await Promise.resolve();
+    assert.deepStrictEqual(events, ['send']);
+    finishSend();
+    await send.run;
+    send.release();
+    const second = busy.enqueue(1, () => events.push('next'));
+    await Promise.resolve();
+    assert.deepStrictEqual(events, ['send', 'flush']);
+    finishFlush();
+    await second.run;
+    second.release();
+    assert.deepStrictEqual(events, ['send', 'flush', 'next']);
+    assert.strictEqual(busy.flushing, false);
+    await assert.rejects(busy.enqueueFlush(() => { throw new Error('busy'); }));
+    assert.strictEqual(await busy.enqueueFlush(() => 'recovered'), 'recovered');
+    passed++; console.log('ok - background flush serializes with IPC sends and coalesces');
+
     // 4) Shutdown publish wait: callback fast path, 1s timeout cap.
     assert.strictEqual(SHUTDOWN_PUBLISH_TIMEOUT_MS, 1000);
     assert.strictEqual(await publishWithTimeout(cb => cb()), 'callback');
@@ -900,13 +932,21 @@ const run = (args, env, input) => new Promise((resolve) => {
     // G50: IPC connection bound — 64 idle connections admitted,
     // the next is refused/destroyed, admitted daemon recovers
     // once the idle ones go away.
-    const idle = [];
-    for (let i = 0; i < IPC_MAX_CONNECTIONS; i++) {
-      const c = net.connect(env.MB_DAEMON_SOCKET);
-      c.on('error', () => {});
-      idle.push(c);
+    // The preceding request can still occupy a slot until the daemon
+    // observes its close. Refill any refused sockets before testing the
+    // 65th connection, and verify all 64 are actually open.
+    let idle = [];
+    for (let i = 0; i < 10; i++) {
+      while (idle.length < IPC_MAX_CONNECTIONS) {
+        const c = net.connect(env.MB_DAEMON_SOCKET);
+        c.on('error', () => {});
+        idle.push(c);
+      }
+      await new Promise(r => setTimeout(r, 100));
+      idle = idle.filter(c => !c.destroyed);
+      if (idle.filter(c => c.readyState === 'open').length === IPC_MAX_CONNECTIONS) break;
     }
-    await new Promise(r => setTimeout(r, 400));
+    assert.strictEqual(idle.filter(c => c.readyState === 'open').length, IPC_MAX_CONNECTIONS);
     let excessRefused = false;
     try {
       await request(env.MB_DAEMON_SOCKET, { cmd: 'ping' }, 1500);
@@ -960,6 +1000,7 @@ const run = (args, env, input) => new Promise((resolve) => {
     JSON.stringify({ from: 'owner', ...genKeys(root, 'owner') }));
   const genv = { ...env, MB_ROOM: 'test-room',
     MB_MEMBERS: 'mua,miumiu,owner',
+    MB_QUEUE_MAX: '3',
     MB_DAEMON_SOCKET: path.join(root, 'daemon-group.sock'),
     MB_QUEUE_FILE: path.join(root, 'group-queue.json') };
   const gdaemon = spawn(process.execPath,
@@ -996,6 +1037,45 @@ const run = (args, env, input) => new Promise((resolve) => {
       assert.strictEqual(gsend.queued, true);
       const q = fs.readFileSync(genv.MB_QUEUE_FILE, 'utf8');
       assert.ok(q.includes('group-msg') && !q.includes('hello room'));
+    });
+    // One slot left. A distribution without its body must not land,
+    // and an unsent rotation must change neither memory nor disk.
+    const ringFile = path.join(keysDir, 'test-room-group.json');
+    const beforeRing = fs.readFileSync(ringFile);
+    const beforeQueue = fs.readFileSync(genv.MB_QUEUE_FILE);
+    const batch = { cmd: 'send', group: true, rotate: 'periodic', body: 'rotate and send' };
+    const refused = await request(genv.MB_DAEMON_SOCKET, batch, 5000);
+    const afterRefusal = await request(genv.MB_DAEMON_SOCKET, { cmd: 'status' }, 5000);
+    check('offline group batch with one slot left leaves queue and ring intact', () => {
+      assert.strictEqual(refused.status, 'no-ack');
+      assert.strictEqual(refused.queued, false);
+      assert.strictEqual(refused.attempts, 0);
+      assert.strictEqual(refused.group.epoch, 1);
+      assert.strictEqual(afterRefusal.group.epoch, 1);
+      assert.strictEqual(afterRefusal.queueRemaining, 2);
+      assert.strictEqual(afterRefusal.queueByRecipient[0].depth, 2);
+      assert.ok(fs.readFileSync(genv.MB_QUEUE_FILE).equals(beforeQueue));
+      assert.ok(fs.readFileSync(ringFile).equals(beforeRing));
+    });
+    const q = new (require('./queue').OfflineQueue)(genv.MB_QUEUE_FILE);
+    q.ack(rot.id);
+    const retry = await request(genv.MB_DAEMON_SOCKET, batch, 5000);
+    check('offline retry advances once and queues distribution before body', () => {
+      assert.strictEqual(retry.status, 'queued');
+      assert.strictEqual(retry.group.epoch, 2);
+      const items = q.list();
+      assert.deepStrictEqual(items.map(i => i.id), [gsend.id, ...retry.ids]);
+      assert.deepStrictEqual(items.slice(1).map(i =>
+        JSON.parse(i.payload.text.slice(8)).kind), ['group-key', 'group-msg']);
+      assert.strictEqual(JSON.parse(fs.readFileSync(ringFile)).currentEpoch, 2);
+    });
+    const fullRing = fs.readFileSync(ringFile);
+    const full = await request(genv.MB_DAEMON_SOCKET,
+      { cmd: 'send', group: true, body: 'no room' }, 5000);
+    check('full queue does not count unsent messages or claim queued', () => {
+      assert.strictEqual(full.status, 'no-ack');
+      assert.strictEqual(full.queued, false);
+      assert.ok(fs.readFileSync(ringFile).equals(fullRing));
     });
     await request(genv.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
     await new Promise(r => gdaemon.on('exit', r));
@@ -1478,6 +1558,7 @@ const run = (args, env, input) => new Promise((resolve) => {
       MB_BROKER: 'wss://127.0.0.1:9/mqtt',
       MB_DAEMON_SOCKET: path.join(root3, 'a.sock'),
       MB_QUEUE_FILE: path.join(root3, 'a-queue.json'),
+      MB_QUEUE_POLL_MS: '250',
       MB_DEDUP_FILE: path.join(root3, 'a-dedup.json'),
       MB_PRESENCE: '0', MB_READ_RECEIPTS: '0',
       MB_SUPERVISOR_STATE: path.join(root3, 'a-supervisor.json') };
@@ -1528,6 +1609,26 @@ const run = (args, env, input) => new Promise((resolve) => {
       check('third delivery re-ACKs, inbox still one file', () => {
         assert.strictEqual(
           fs.readdirSync(path.join(blocker, 'inbox')).length, 1);
+      });
+      // Delay a real signed ACK past two queue polls. The daemon's
+      // background flush must not compete with the IPC flush.
+      const sends = () => mqttLog(logA).filter(e => e.op === 'publish').slice(2);
+      const pending = request(envA.MB_DAEMON_SOCKET,
+        { cmd: 'send', body: 'slow ACK' }, 10000);
+      assert.ok(await wait3(() => sends().length > 0), errA);
+      const sentId = JSON.parse(sends()[0].payload).id;
+      await new Promise(resolve => setTimeout(resolve, 550));
+      const id = crypto.randomUUID(), ts = new Date().toISOString();
+      const inner = JSON.stringify({ from: 'miumiu', type: 'ack', ack_id: sentId, ts });
+      daemonA.stdin.write(JSON.stringify({ from: 'miumiu', id, ts,
+        text: encryptText(inner, loadKeys(peerKeys, 'miumiu', 'mua'),
+          'miumiu', 'mua', { id, ts }) }) + '\n');
+      const reply = await pending;
+      check('slow ACK across polls publishes once and reaches the IPC caller', () => {
+        assert.strictEqual(reply.status, 'acked');
+        assert.strictEqual(reply.id, sentId);
+        assert.strictEqual(reply.queue.remaining, 0);
+        assert.strictEqual(sends().length, 1);
       });
       await request(envA.MB_DAEMON_SOCKET, { cmd: 'stop' }, 5000);
       await new Promise(r => daemonA.on('exit', r));

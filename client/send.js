@@ -146,8 +146,7 @@ function finish(acked,reason,fatal){
   // item gone from queue+deadLetters without that proof is unknown.
   if(!acked&&queued&&queue){
     try{
-      const stillQueued=queue.list().some(i=>i.id===mainId);
-      const dead=queue.deadLetters().some(i=>i.id===mainId);
+      const {stillQueued,deadLetter:dead}=queue.itemState(mainId);
       if(!stillQueued&&!dead&&!partial)unknown=true; // partial: main never landed, not vanished
       if(dead)queued=false;
     }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告（'+require('./broker').brokerErrLabel(e)+'）')}

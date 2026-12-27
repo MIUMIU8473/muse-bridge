@@ -1,6 +1,6 @@
 // Owner web viewer groupwire decryption: extract the inline MB crypto
-// block from owner/web/index.html and run it in Node (WebCrypto is
-// global there) against real groupwire envelopes from client/groupwire.
+// block from owner/web/index.html and run it against real groupwire
+// envelopes. Node 18 exposes WebCrypto via crypto.webcrypto.
 const fs = require('fs'), os = require('os'), path = require('path');
 const crypto = require('crypto'), assert = require('assert'), vm = require('vm');
 const groupwire = require('../client/groupwire');
@@ -8,7 +8,7 @@ const groupwire = require('../client/groupwire');
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
 const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
-const sandbox = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console, URL};
+const sandbox = { crypto: crypto.webcrypto, TextEncoder, TextDecoder, atob, console, URL };
 vm.createContext(sandbox);
 vm.runInContext(m[1] + '\n;globalThis.__MB = MB;', sandbox);
 const MB = sandbox.__MB;
@@ -163,12 +163,12 @@ const decode = html.indexOf('this.onMessage(new TextDecoder().decode(payload)');
 assert.ok(cap >= 0 && decode > cap, 'web 1MB cap before decode');
 });
 
-await check('web feed bounds: oversize declared length / varint closes', async () => {
 const cls = html.match(/class MqttWsClient \{[\s\S]*?\n\}\n/);
 assert.ok(cls, 'MqttWsClient class not found');
 const helpers = html.match(/function mqttEncodeLength[\s\S]*?function mqttString\(s\) \{[\s\S]*?\n\}\n/);
 assert.ok(helpers, 'mqtt helpers not found');
-const sb = { TextEncoder, TextDecoder, console, setInterval, clearInterval };
+const sb = { TextEncoder, TextDecoder, console, setTimeout, clearTimeout,
+  setInterval: (fn) => fn, clearInterval() {} };
 vm.createContext(sb);
 vm.runInContext(helpers[0] + cls[0] +
   '\n;globalThis.__MqttWsClient = MqttWsClient;', sb);
@@ -180,6 +180,7 @@ const mk = () => {
   c.ws = { readyState: 1, send() {}, close() { closed = true; } };
   return { c, states, msgs, closed: () => closed };
 };
+await check('web feed bounds: oversize declared length / varint closes', async () => {
 // Declared remaining-length 2MB (> cap) closes before buffering it.
 {
   const { c, states, closed } = mk();
@@ -222,6 +223,145 @@ const mk = () => {
   assert.strictEqual(closed(), false);
   assert.deepEqual(msgs, ['hi']);
 }
+});
+await check('web reconnect discards partial packets and restores latest subscriptions', async () => {
+  sb.WebSocket = class {
+    constructor() { this.readyState = 1; this.sent = []; }
+    send(bytes) { this.sent.push([...bytes]); }
+    receive(bytes) { this.onmessage({ data: Uint8Array.from(bytes).buffer }); }
+    close() { this.readyState = 3; }
+  };
+  const { c, states, msgs } = mk();
+  const connect = () => {
+    c.connect();
+    c.ws.onopen();
+    return c.ws;
+  };
+  const connack = [0x20, 2, 0, 0];
+  const subscriptions = (ws) => ws.sent.filter((p) => p[0] === 0x82)
+    .map((p) => p.slice(4)); // one-byte length + two-byte variable packet id
+  const first = connect();
+  c.subscribe(['t', 'a']);
+  await assert.rejects(c.publish('t', 'too early'), /尚未连接/);
+  assert.strictEqual(c.pendingPubacks.size, 0);
+  assert.deepStrictEqual(first.sent.map((p) => p[0]), [0x10], 'only CONNECT before CONNACK');
+  first.receive(connack);
+  const stalePing = c.pingTimer;
+  assert.deepStrictEqual(subscriptions(first), [[0, 1, 116, 1, 0, 1, 97, 1]]);
+  const updated = ['t', 'b'];
+  c.subscribe(updated);
+  updated.pop(); // the client must keep its own copy
+  const latest = [0, 1, 116, 1, 0, 1, 98, 1];
+  assert.deepStrictEqual(subscriptions(first)[1], latest);
+  first.receive([0x30, 120, 0, 1, 116]); // drop halfway through a PUBLISH
+  const pending = assert.rejects(c.publish('t', 'message'), /连接已关闭/);
+  first.close(); first.onclose();
+  await pending;
+  assert.strictEqual(c.pendingPubacks.size, 0);
+  assert.strictEqual(c.pingTimer, null);
+  assert.strictEqual(c.buf.length, 0);
+  const second = connect();
+  await assert.rejects(c.publish('t', 'too early again'), /尚未连接/);
+  second.receive(connack);
+  assert.deepStrictEqual(subscriptions(second), [latest]);
+  const before = states.length;
+  first.onopen(); first.onerror(); first.onclose();
+  first.readyState = 1;
+  stalePing();
+  first.receive([0x30, 4, 0, 1, 116, 97]);
+  assert.strictEqual(states.length, before, 'stale socket callbacks ignored');
+  assert.strictEqual(second.sent.length, 2);
+  assert.deepStrictEqual(msgs, []);
+  second.receive([0x30, 0x80]); // drop during a multi-byte remaining length
+  second.close(); second.onclose();
+  c.subscribe(['t', 'c']); // update during backoff
+  const third = connect();
+  third.receive(connack);
+  assert.deepStrictEqual(subscriptions(third), [[0, 1, 116, 1, 0, 1, 99, 1]]);
+  third.receive([0x30, 4, 0, 1, 116, 98]);
+  assert.deepStrictEqual(msgs, ['b']);
+  const sent = c.publish('t', 'ok');
+  third.receive([0x40, 2, c.packetId >> 8, c.packetId & 0xff]);
+  await sent;
+  assert.strictEqual(c.pendingPubacks.size, 0);
+  c.disconnect();
+  third.onclose();
+  assert.strictEqual(c.closedByUser, true);
+});
+await check('web SUBACK tracks latest subscription and distinguishes refused topics', async () => {
+  const { c, closed } = mk();
+  const states = [];
+  c.onState = (...args) => states.push(args);
+  c.feed(Uint8Array.of(0x20, 2, 0, 0));
+  const first = c.packetId;
+  c.subscribe(['t', 'presence']);
+  const ack = (id, ...codes) => c.feed(Uint8Array.of(
+    0x90, codes.length + 2, id >> 8, id & 255, ...codes));
+  ack(first, 1);
+  assert.deepStrictEqual(states, [], 'stale SUBACK cannot mark connected');
+  ack(c.packetId, 0, 0x80);
+  assert.deepStrictEqual(states, [['subscribed', '已连接', true]]);
+  assert.strictEqual(closed(), false, 'chat still works without presence');
+  c.subscribe(['t', 'presence']);
+  ack(c.packetId, 1, 1);
+  assert.deepStrictEqual(states.at(-1), ['subscribed', '已连接', false]);
+  c.subscribe(['t', 'presence']);
+  ack(c.packetId, 0x80, 1);
+  assert.strictEqual(closed(), true);
+  assert.match(c.closeReason, /拒绝订阅/);
+  assert.strictEqual(states.length, 2, 'no success on primary refusal');
+  const short = mk();
+  short.c.subscribe(['t', 'presence']);
+  short.c.feed(Uint8Array.of(0x20, 2, 0, 0));
+  short.c.feed(Uint8Array.of(0x90, 3, 0, short.c.packetId, 1));
+  assert.strictEqual(short.closed(), true, 'incomplete grants rejected');
+  assert.strictEqual(short.states.length, 0);
+});
+await check('web feed accepts every split point, coalesced packets and QoS 1', async () => {
+  const text = '分片'.repeat(30);
+  const wire = Uint8Array.from([
+    0xd0, 0, // zero-length PINGRESP
+    ...sb.mqttPacket(3, 2, [0, 1, 116, 1, 2, ...new TextEncoder().encode(text)]),
+    0x30, 4, 0, 1, 116, 97,
+  ]);
+  for (let i = 0; i <= wire.length; i++) {
+    const { c, closed } = mk();
+    const sent = [], delivered = [];
+    c.ws.send = (p) => sent.push([...p]);
+    c.onMessage = (m, topic) => delivered.push([m, topic]);
+    const first = wire.slice(0, i);
+    c.feed(first);
+    first.fill(0); // the caller can reuse its input immediately
+    c.feed(wire.subarray(i));
+    assert.deepStrictEqual(delivered, [[text, 't'], ['a', 't']], 'split ' + i);
+    assert.deepStrictEqual(sent, [[0x40, 2, 1, 2]]);
+    assert.strictEqual(c.buf.length, 0);
+    assert.strictEqual(closed(), false);
+  }
+});
+await check('web feed reuses one bounded partial body and enforces both byte limits', async () => {
+  const { c, msgs, closed } = mk();
+  const cap = 1024 * 1024;
+  for (const size of [cap + 3, cap + 4, cap + 65536]) {
+    const packet = new Uint8Array(4 + size);
+    packet.set([0x30, ...sb.mqttEncodeLength(size), 0, 1, 116]);
+    c.feed(packet.subarray(0, 10));
+    const storage = c.buf;
+    assert.strictEqual(storage.length, size);
+    for (let pos = 10; pos < packet.length; pos += 512) {
+      assert.strictEqual(c.buf, storage);
+      c.feed(packet.subarray(pos, pos + 512));
+    }
+    assert.strictEqual(c.buf.length, 0);
+    assert.strictEqual(closed(), false);
+  }
+  assert.deepStrictEqual(msgs.map((m) => m.length), [cap]);
+  c.feed(Uint8Array.from([0x30, ...sb.mqttEncodeLength(cap + 65537), 0]));
+  assert.strictEqual(closed(), true);
+  assert.strictEqual(c.buf.length, 0);
+  const bad = mk();
+  for (const byte of [0x30, 128, 128, 128, 128]) bad.c.feed(Uint8Array.of(byte));
+  assert.strictEqual(bad.closed(), true, 'fourth continuation byte fails immediately');
 });
 await check('G56 reserved room name rejected (group + presence)', async () => {
   assert.throws(() => MB.createGroupState('-', ['mua', 'owner']));

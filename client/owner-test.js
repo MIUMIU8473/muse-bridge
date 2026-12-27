@@ -114,12 +114,22 @@ try {
     // Close failure after write+fsync: complete key set is kept.
     const dirClose = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-close-'));
     try {
-      const realClose = fs.closeSync;
-      fs.closeSync = (fd) => { realClose(fd);
-        throw Object.assign(new Error('simulated close failure'), {code: 'EIO'}); };
+      // Node 18 also calls fs.closeSync during the verification reads.
+      // Inject only after successful fsync of each newly written file.
+      const realClose = fs.closeSync, realFsync = fs.fsyncSync;
+      const synced = new Set();
+      let failures = 0;
+      fs.fsyncSync = fd => { realFsync(fd); synced.add(fd); };
+      fs.closeSync = fd => {
+        realClose(fd);
+        if (!synced.delete(fd)) return;
+        failures++;
+        throw Object.assign(new Error('simulated close failure'), {code: 'EIO'});
+      };
       let joinedClose;
       try { joinedClose = joinOwner({keysDir: dirClose}); }
-      finally { fs.closeSync = realClose; }
+      finally { fs.closeSync = realClose; fs.fsyncSync = realFsync; }
+      assert.strictEqual(failures, 3, 'injected after all three key file writes');
       assert.strictEqual(joinedClose.created, true);
       assert.strictEqual(fs.readdirSync(dirClose).length, 3,
         'complete key set kept despite close failure');
