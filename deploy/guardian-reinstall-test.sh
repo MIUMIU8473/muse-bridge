@@ -123,6 +123,7 @@ out="$(run_reinstall)"; code=$?
 if [ "$code" = 0 ] && printf '%s' "$out" | grep -q 'verdict=reinstalled' \
    && grep -q 'WantedBy=multi-user.target' "$TMP/unitdir/muse-bridge.service" \
    && grep -q "EnvironmentFile=$TMP/env" "$TMP/unitdir/muse-bridge.service" \
+   && grep -q "EnvironmentFile=-$TMP/proxy.env" "$TMP/unitdir/muse-bridge.service" \
    && [ -f "$TMP/state/guardian-reinstall-pending-report.txt" ] \
    && [ -f "$TMP/state/guardian-reinstall.log" ]; then
   ok "unit loss reinstalls system unit + log + pending marker"
