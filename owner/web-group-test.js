@@ -6,6 +6,7 @@ const crypto = require('crypto'), assert = require('assert'), vm = require('vm')
 const groupwire = require('../client/groupwire');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, 'web', 'style.css'), 'utf8');
 const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
 const sandbox = { crypto: crypto.webcrypto, TextEncoder, TextDecoder, atob, console, URL };
@@ -586,13 +587,13 @@ for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   "metaSpan('meta-room', '房间 ' + msg.room)",
   "metaSpan('meta-epoch', 'epoch ' + msg.epoch)",
   '轮换', '关闭房间'])
-  assert.ok(html.includes(frag), frag);
+  assert.ok((html + css).includes(frag), frag);
 assert.ok(!html.includes("rb.className = 'readby'"), 'old readby line removed');
-assert.ok(!html.includes('.readby'), 'readby CSS removed');
+assert.ok(!(html + css).includes('.readby'), 'readby CSS removed');
 // Both themes define the meta hues.
-assert.strictEqual((html.match(/--meta-name:/g) || []).length, 2);
-assert.strictEqual((html.match(/--meta-room:/g) || []).length, 2);
-assert.strictEqual((html.match(/--meta-epoch:/g) || []).length, 2);
+assert.strictEqual((css.match(/--meta-name:/g) || []).length, 2);
+assert.strictEqual((css.match(/--meta-room:/g) || []).length, 2);
+assert.strictEqual((css.match(/--meta-epoch:/g) || []).length, 2);
 });
 console.log(`web-group-test: ${passed} passed`);
 } finally { fs.rmSync(root, { recursive: true, force: true});}

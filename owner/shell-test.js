@@ -8,6 +8,7 @@ const fs = require('fs'), path = require('path');
 const assert = require('assert'), vm = require('vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, 'web', 'style.css'), 'utf8');
 const m = html.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
 assert.ok(m, 'MB-VIEWMODEL block not found in owner/web/index.html');
 const sandbox = { console };
@@ -535,7 +536,7 @@ check('owner page wires aggregate bar + filters + fmtTs (no dead refs)', () => {
   assert.match(html, /MBView\.aggregate\(viewModel\)/);
   assert.match(html, /MBView\.filterMessages\(viewModel, filter\)/);
   assert.match(html, /当前筛选下无消息/); // filter empty state
-  assert.match(html, /@media \(max-width: 560px\)/); // narrow screens
+  assert.match(css, /@media \(max-width: 560px\)/); // narrow screens (style.css)
 });
 
 check('aggregate freshness: stale/no-data-time never online, guardian measured only', () => {
