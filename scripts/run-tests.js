@@ -2,7 +2,10 @@
 // Test suite runner (external review item 5: Windows support).
 // POSIX: runs every suite in order, same as the old shell chain.
 // win32: bash suites are skipped BY NAME and listed in the summary;
-// nothing is silently skipped. Exit code is nonzero if any run suite fails.
+// in-suite check skips (lines starting "skip ") are counted and
+// listed separately too, so a skipped check never inflates the
+// passed count unnoticed. Nothing is silently skipped. Exit code
+// is nonzero if any run suite fails.
 const { spawnSync } = require('child_process');
 const path = require('path');
 const SUITES = [
@@ -55,6 +58,7 @@ const SUITES = [
 ];
 const root = path.join(__dirname, '..');
 const skipped = [];
+const checkSkips = [];
 let failed = 0;
 for (const s of SUITES) {
   if (s.kind === 'bash' && process.platform === 'win32') {
@@ -63,10 +67,18 @@ for (const s of SUITES) {
     continue;
   }
   const r = spawnSync(s.kind === 'bash' ? 'bash' : process.execPath,
-    [path.join(root, s.file)], { stdio: 'inherit', cwd: root });
+    [path.join(root, s.file)],
+    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
+  for (const line of (r.stdout || '').split('\n')) {
+    if (/^skip[ (]/.test(line)) checkSkips.push(s.file + ': ' + line.trim());
+  }
   if (r.status !== 0) { failed++; console.log('FAIL - ' + s.file); break; }
 }
 console.log(`suites: ${SUITES.length} total, ${skipped.length} skipped` +
   (skipped.length ? ' [' + skipped.join('; ') + ']' : '') +
+  `, ${checkSkips.length} checks skipped` +
+  (checkSkips.length ? ' [' + checkSkips.join('; ') + ']' : '') +
   `, ${failed} failed`);
 process.exit(failed ? 1 : 0);
