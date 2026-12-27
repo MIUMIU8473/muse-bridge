@@ -466,6 +466,7 @@ check('CLI end to end: apply -> verify/submit -> decide -> status', () => {
 });
 
 check('mb writeFileAtomic: symlink tmp not followed, chmod failure throws', () => {
+  if (process.platform === 'win32') { console.log('skip (win32, symlink): ' + __filename); return; }
   const { writeFileAtomic } = require('../cli/mb');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-atomic-'));
   const file = path.join(dir, 'a-x25519-private.pem');

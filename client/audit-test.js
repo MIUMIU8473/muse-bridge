@@ -129,6 +129,7 @@ check('corrupt lines + invalid ts logged with count before write-back drop', () 
 });
 
 check('pre-planted pid-tmp symlink/wide tmp not followed (random suffix)', () => {
+  if (process.platform === 'win32') { console.log('skip (win32, symlink): ' + __filename); return; }
   const f5 = path.join(tmp, 'audit-symlink.jsonl');
   const victim = path.join(tmp, 'victim.txt');
   fs.writeFileSync(victim, 'original');

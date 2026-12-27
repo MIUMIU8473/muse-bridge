@@ -26,6 +26,7 @@ check('keygen writes three files, private keys 0600', () => {
 });
 
 check('pre-planted symlink is refused, target untouched, nothing created', () => {
+  if (process.platform === 'win32') { console.log('skip (win32, symlink): ' + __filename); return; }
   const dir = tmpDir();
   try {
     const victim = path.join(dir, 'victim.txt');
