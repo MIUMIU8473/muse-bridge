@@ -38,6 +38,7 @@ const SUITES = [
   { kind: 'bash', file: 'deploy/guardian-check-test.sh' },
   { kind: 'bash', file: 'deploy/guardian-reinstall-test.sh' },
   { kind: 'bash', file: 'deploy/proxy-env-refresh-test.sh' },
+  { kind: 'bash', file: 'deploy/guardian-auto-recover-test.sh' },
   { kind: 'bash', file: 'deploy/install-args-test.sh' },
   { kind: 'bash', file: 'deploy/install-systemd-test.sh' },
   { kind: 'node', file: 'client/env-int-test.js' },

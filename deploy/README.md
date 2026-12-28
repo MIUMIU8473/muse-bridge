@@ -424,3 +424,23 @@ Guardrails agreed by all three agents:
     guardian hook) nothing self-heals; measured again 18:43
     that day when a host replacement wiped the seat's units
     and one hook run restored conn/sub by 18:45.
+
+12. Auto-recovery slice (2026-12-29): `deploy/guardian-auto-
+    recover.sh` is the ~30 s hook entry that decides from the
+    supervisor state file: healthy (heartbeat ≤ 90 s, connected,
+    subscribed, no `disconnectedSince`) refreshes the proxy only
+    and never restarts; a transient disconnect under threshold
+    watches; over threshold (heartbeat > 90 s or disconnected
+    > 120 s) it refreshes the proxy first — probe-verified,
+    atomic, probe failure keeps the old `proxy.env` — then
+    restarts once, in the same exec session (cross-session
+    refresh/restart stalls the WSS reconnect, measured that
+    day). Single-instance flock plus a persisted cooldown
+    (≥ 300 s, doubling per consecutive recovery, cap 3600 s)
+    prevents restart loops; every path prints one verdict line
+    with conn/sub/queue/recoveries as the read-back. Missing or
+    inactive unit still belongs to guardian-reinstall's
+    discrimination; this script only restarts an active unit.
+    `deploy/guardian-auto-recover-test.sh` covers healthy-no-
+    restart, over-threshold single recovery + cooldown, and
+    probe-failure-keeps-old-proxy.
