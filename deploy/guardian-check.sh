@@ -64,7 +64,12 @@ if [ -f "$_sup_lock" ]; then
     *)
       _pid="${_holder%%:*}"; _ticks=""
       case "$_holder" in *:*) _ticks="${_holder#*:}" ;; esac
-      if ! kill -0 "$_pid" 2>/dev/null; then lock_holder=stale
+      # pid 0 (or all-zero) is never a holder: kill -0 0 probes the
+      # caller's process group and would misread as live. Same
+      # rejection as daemon.js parseLockHolder (pid <= 0).
+      case "$_pid" in *[!0]*) ;; *) _pid="" ;; esac
+      if [ -z "$_pid" ]; then lock_holder=unreadable
+      elif ! kill -0 "$_pid" 2>/dev/null; then lock_holder=stale
       elif [ -r "/proc/$_pid/cmdline" ] \
            && ! tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null \
                 | grep -q 'daemon.js supervise'; then lock_holder=stale

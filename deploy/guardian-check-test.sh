@@ -122,6 +122,9 @@ run_lock() { # name lock_content want_holder
 run_lock "lock absent" ABSENT none
 run_lock "lock dead pid" "999999" stale
 run_lock "lock garbage" "abc" unreadable
+run_lock "lock pid zero" "0" unreadable
+run_lock "lock pid zero with ticks" "0:1" unreadable
+run_lock "lock pid all zeros" "00:123" unreadable
 run_lock "lock non-supervise pid" "$$" stale
 printf 'setTimeout(()=>{},30000);\n' > "$TMP/daemon.js"
 node "$TMP/daemon.js" supervise & FAKE_PID=$!
