@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Guardian auto-recovery, callable from a ~30s hook (定版
+# 2026-12-29, 小MIUMIU 07:16/07:31): one slice that decides from
+# the supervisor state file whether this wake only refreshes the
+# proxy or also restarts the daemon.
+#
+#   healthy   heartbeat age <= MB_HEARTBEAT_MAX_S (90) AND
+#             brokerConnected AND subscribed AND no
+#             disconnectedSince: refresh proxy only, never restart.
+#   watching  unhealthy but under threshold (transient disconnect
+#             the daemon's own reconnect/backoff owns): refresh
+#             proxy (the daemon re-reads proxy.env on reconnect),
+#             never restart.
+#   recover   heartbeat age > 90 OR disconnectedSince older than
+#             MB_DISCONNECTED_MAX_S (120): in THIS exec session,
+#             first refresh proxy (probe-verified, atomic, probe
+#             failure keeps the old proxy.env and never prints the
+#             value — deploy/proxy-env-refresh.sh), then restart
+#             supervisor/daemon once, then poll the read-back.
+#             Refresh and restart must share one session: doing
+#             them across sessions stalls the WSS reconnect
+#             (measured 2026-12-29, three seats aligned).
+#             A probe failure does not block the restart: the
+#             daemon is already over threshold on the old proxy,
+#             and a hung supervisor needs the restart either way;
+#             the verdict names proxy=probe-failed so the seat
+#             sees the candidate was rejected.
+#
+# Anti-loop: single-instance flock (a concurrent wake verdicts
+# locked and does nothing) plus a persisted cooldown: after a
+# recovery, the next one waits MB_COOLDOWN_S (300) doubling per
+# consecutive recovery (cap 3600); a quiet hour resets the count.
+# Every path prints exactly one verdict line carrying
+# conn/sub/queue/recoveries so a hook log line is the read-back.
+#
+# Exit: 0 healthy/watching/cooldown/locked/recovered |
+#       3 healthy but proxy probe failed (old proxy.env kept) |
+#       20 recovery attempted, read-back still unhealthy |
+#       2 usage/env error.
+# Overrides (tests): MB_SUPERVISOR_STATE, MB_QUEUE_FILE,
+# MB_PROXY_REFRESH_CMD, MB_RESTART_CMD, MB_SYSTEMCTL, MB_UNIT_NAME,
+# MB_RECOVER_STATE, MB_RECOVER_LOCK, MB_NOW_S, MB_HEARTBEAT_MAX_S,
+# MB_DISCONNECTED_MAX_S, MB_COOLDOWN_S, MB_VERIFY_TIMEOUT_S,
+# MB_VERIFY_POLL_S.
+set -u
+if [ "$#" -gt 0 ]; then
+  echo "错误：guardian-auto-recover.sh 不接受参数（配置走 MB_* 环境变量）" >&2
+  exit 2
+fi
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+STATE_FILE="${MB_SUPERVISOR_STATE:-$HOME/.muse-bridge/daemon-supervisor.json}"
+QUEUE_FILE="${MB_QUEUE_FILE:-$HOME/.muse-bridge/outbox-queue.json}"
+REFRESH_CMD="${MB_PROXY_REFRESH_CMD:-bash $REPO/deploy/proxy-env-refresh.sh}"
+RECOVER_STATE="${MB_RECOVER_STATE:-$HOME/.muse-bridge/guardian-auto-recover.state}"
+LOCK_FILE="${MB_RECOVER_LOCK:-$HOME/.muse-bridge/guardian-auto-recover.lock}"
+HB_MAX="${MB_HEARTBEAT_MAX_S:-90}"
+DISC_MAX="${MB_DISCONNECTED_MAX_S:-120}"
+COOLDOWN="${MB_COOLDOWN_S:-300}"
+VERIFY_TIMEOUT="${MB_VERIFY_TIMEOUT_S:-20}"
+VERIFY_POLL="${MB_VERIFY_POLL_S:-2}"
+for v in "$HB_MAX" "$DISC_MAX" "$COOLDOWN" "$VERIFY_TIMEOUT" "$VERIFY_POLL"; do
+  case "$v" in ''|*[!0-9]*)
+    echo "错误：阈值配置须为非负整数" >&2; exit 2 ;;
+  esac
+done
+now_s() {
+  if [ -n "${MB_NOW_S:-}" ]; then printf '%s' "$MB_NOW_S";
+  else date +%s; fi
+}
+case "$(now_s)" in ''|*[!0-9]*)
+  echo "错误：MB_NOW_S 须为 epoch 秒整数" >&2; exit 2 ;;
+esac
+
+mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$RECOVER_STATE")" 2>/dev/null
+exec 9>"$LOCK_FILE" || { echo "错误：无法打开锁文件" >&2; exit 2; }
+if ! flock -n 9; then
+  echo "verdict=locked conn=- sub=- queue=- recoveries=-"
+  exit 0
+fi
+
+# Recovery history: last=<epoch> count=<n>, digits only trusted.
+last=0; count=0
+if [ -f "$RECOVER_STATE" ]; then
+  while IFS='=' read -r k v; do
+    case "$v" in ''|*[!0-9]*) continue ;; esac
+    case "$k" in last) last="$v" ;; count) count="$v" ;; esac
+  done < "$RECOVER_STATE"
+fi
+
+queue_len() {
+  node -e 'try{const d=require("fs").readFileSync(process.argv[1],"utf8");
+    const q=JSON.parse(d);const n=Array.isArray(q.items)?q.items.length:-1;
+    console.log(n>=0?n:"-")}catch(e){console.log("-")}' \
+    "$QUEUE_FILE" 2>/dev/null || echo -
+}
+
+# One parse of the supervisor state: "conn sub hb_age_s disc_age_s"
+# with -1 for unknown ages. Heartbeat is health.updatedAt, falling
+# back to the state file mtime; a missing/unparseable state is
+# heartbeat-unknown, which is over threshold by construction.
+read_health() {
+  MB_STATE_FILE="$STATE_FILE" MB_NOW_S="$(now_s)" node -e '
+    const fs=require("fs");
+    let conn=0,sub=0,hb=-1,disc=-1;
+    try{
+      const raw=fs.readFileSync(process.env.MB_STATE_FILE,"utf8");
+      const d=JSON.parse(raw), h=d.health||{};
+      conn=h.brokerConnected===true?1:0;
+      sub=h.subscribed===true?1:0;
+      const now=Number(process.env.MB_NOW_S)*1000;
+      let t=Date.parse(h.updatedAt||d.updatedAt||"");
+      if(!Number.isFinite(t))
+        t=fs.statSync(process.env.MB_STATE_FILE).mtimeMs;
+      hb=Math.max(0,Math.round((now-t)/1000));
+      if(h.disconnectedSince){
+        const dt=Date.parse(h.disconnectedSince);
+        disc=Number.isFinite(dt)?Math.max(0,Math.round((now-dt)/1000)):-2;
+      }
+    }catch(e){}
+    console.log([conn,sub,hb,disc].join(" "));' 2>/dev/null \
+    || echo "0 0 -1 -1"
+}
+
+refresh_code=0; proxy=error
+refresh_proxy() {
+  # Sets $proxy (verdict token) and $refresh_code in this shell;
+  # command substitution would lose the exit code to a subshell.
+  out="$(eval "$REFRESH_CMD" 2>/dev/null)"; refresh_code=$?
+  proxy="$(printf '%s' "$out" | sed -n 's/.*verdict=\([a-z-]*\).*/\1/p' \
+    | head -1)"
+  [ -n "$proxy" ] || proxy=error
+}
+
+set -- $(read_health)
+conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
+now="$(now_s)"
+
+healthy=0
+if [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
+   && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
+  healthy=1
+fi
+over=0
+if [ "$hb" -lt 0 ] || [ "$hb" -gt "$HB_MAX" ] || [ "$disc" = -2 ] \
+   || { [ "$disc" -ge 0 ] && [ "$disc" -gt "$DISC_MAX" ]; }; then
+  over=1
+fi
+
+if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
+  refresh_proxy
+  if [ "$healthy" = 1 ]; then verdict=healthy; else verdict=watching; fi
+  echo "verdict=$verdict proxy=$proxy conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+  if [ "$healthy" = 1 ] && [ "$refresh_code" = 3 ]; then exit 3; fi
+  exit 0
+fi
+
+# Over threshold: cooldown gate before touching anything.
+required="$COOLDOWN"
+i=1
+while [ "$i" -lt "$count" ] && [ "$required" -lt 3600 ]; do
+  required=$((required * 2)); i=$((i + 1))
+done
+[ "$required" -gt 3600 ] && required=3600
+if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$required" ]; then
+  echo "verdict=cooldown remaining_s=$((required - (now - last))) conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+  exit 0
+fi
+
+# Same session, in order: probe-verified proxy refresh, then one
+# restart. Default restart: systemctl restart of the seat's unit
+# when it is active; otherwise guardian-reinstall owns the
+# missing/inactive-unit discrimination (never fight it here).
+refresh_proxy
+if [ -n "${MB_RESTART_CMD:-}" ]; then
+  eval "$MB_RESTART_CMD" >/dev/null 2>&1; restart_code=$?
+else
+  unit="${MB_UNIT_NAME:-muse-bridge.service}"
+  if "${MB_SYSTEMCTL:-systemctl}" is-active --quiet "$unit" 2>/dev/null; then
+    "${MB_SYSTEMCTL:-systemctl}" restart "$unit" >/dev/null 2>&1
+    restart_code=$?
+  else
+    bash "$REPO/deploy/guardian-reinstall.sh" >/dev/null 2>&1
+    restart_code=$?
+  fi
+fi
+
+if [ "$last" -gt 0 ] && [ $((now - last)) -gt 3600 ]; then
+  count=1
+else
+  count=$((count + 1))
+fi
+tmp="$(mktemp "$(dirname "$RECOVER_STATE")/.auto-recover.XXXXXX")" \
+  && printf 'last=%s\ncount=%s\n' "$now" "$count" > "$tmp" \
+  && chmod 600 "$tmp" && mv -f "$tmp" "$RECOVER_STATE"
+
+# Read-back poll: conn/sub true with a fresh heartbeat is proof;
+# anything else after the bounded wait is recovery-failed (the
+# next wake is cooldown-gated, a human sees exit 20 in the log).
+waited=0
+while :; do
+  set -- $(read_health)
+  conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
+  if [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
+     && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
+    echo "verdict=recovered proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb recoveries=$count"
+    exit 0
+  fi
+  [ "$waited" -ge "$VERIFY_TIMEOUT" ] && break
+  sleep "$VERIFY_POLL"; waited=$((waited + VERIFY_POLL))
+done
+echo "verdict=recovery-failed proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+exit 20

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Tests for guardian-auto-recover.sh (定版 2026-12-29 acceptance):
+# ① healthy refreshes proxy only, never restarts;
+# ② unhealthy over threshold refreshes then restarts exactly once,
+#    immediate re-wake is cooldown-gated (no restart loop);
+# ③ probe failure keeps the old proxy.env (real proxy-env-refresh
+#    against a dead candidate), restart still happens once.
+# Plus: transient disconnect watches without restarting, the
+# single-instance lock, and args refused. Stubs count invocations
+# in files; MB_NOW_S pins the clock.
+set -u
+cd "$(dirname "$0")/.."
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+pass=0; fail=0
+ok() { if [ "$2" = 0 ]; then echo "ok - $1"; pass=$((pass+1));
+  else echo "FAIL - $1"; fail=$((fail+1)); fi; }
+NOW=1798500000
+
+# write_state <hb_age_s> <conn> <sub> <disc_age_s|-1>
+write_state() {
+  MB_TMP="$TMP" MB_NOW_S="$NOW" HB="$1" CONN="$2" SUB="$3" DISC="$4" \
+  node -e 'const fs=require("fs");
+    const now=Number(process.env.MB_NOW_S)*1000;
+    const iso=ms=>new Date(ms).toISOString();
+    const h={brokerConnected:process.env.CONN==="1",
+      subscribed:process.env.SUB==="1",
+      updatedAt:iso(now-Number(process.env.HB)*1000),
+      disconnectedSince:Number(process.env.DISC)>=0
+        ?iso(now-Number(process.env.DISC)*1000):null};
+    fs.writeFileSync(process.env.MB_TMP+"/state.json",
+      JSON.stringify({health:h,updatedAt:h.updatedAt}));'
+}
+echo '{"items":[1,2]}' > "$TMP/queue.json"
+cat > "$TMP/refresh-stub.sh" <<EOF
+#!/usr/bin/env bash
+echo x >> "$TMP/refresh.count"
+echo "verdict=unchanged"
+EOF
+cat > "$TMP/restart-stub.sh" <<EOF
+#!/usr/bin/env bash
+echo x >> "$TMP/restart.count"
+# Simulate the daemon coming back healthy on the same clock.
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const t=new Date(Number(process.env.MB_NOW_S)*1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    disconnectedSince:null},updatedAt:t}));'
+EOF
+run() {
+  MB_SUPERVISOR_STATE="$TMP/state.json" MB_QUEUE_FILE="$TMP/queue.json" \
+  MB_RECOVER_STATE="$TMP/recover.state" MB_RECOVER_LOCK="$TMP/recover.lock" \
+  MB_PROXY_REFRESH_CMD="bash $TMP/refresh-stub.sh" \
+  MB_RESTART_CMD="bash $TMP/restart-stub.sh" \
+  MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
+  bash deploy/guardian-auto-recover.sh
+}
+count_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
+
+# ① healthy: refresh only.
+write_state 10 1 1 -1
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'conn=1 sub=1 queue=2' \
+  && [ "$(count_of "$TMP/refresh.count")" = 1 ] \
+  && [ "$(count_of "$TMP/restart.count")" = 0 ]
+ok "healthy refreshes proxy only, no restart" $?
+
+# Transient disconnect under threshold: watch, no restart.
+write_state 5 0 0 30
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && [ "$(count_of "$TMP/restart.count")" = 0 ]
+ok "transient disconnect watches, no restart" $?
+
+# ② over threshold (disconnected 300s): refresh + one restart,
+# read-back recovered with recoveries=1.
+write_state 5 0 0 300
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out" | grep -q 'conn=1 sub=1 queue=2' \
+  && printf '%s' "$out" | grep -q 'recoveries=1' \
+  && [ "$(count_of "$TMP/restart.count")" = 1 ]
+ok "over threshold recovers once with read-back" $?
+
+# Immediate re-wake while unhealthy again: cooldown, no 2nd restart.
+write_state 5 0 0 300
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=cooldown ' \
+  && printf '%s' "$out" | grep -q 'remaining_s=300' \
+  && [ "$(count_of "$TMP/restart.count")" = 1 ]
+ok "cooldown gates the next recovery" $?
+
+# Stale heartbeat alone is over threshold too (false-alive).
+rm -f "$TMP/recover.state"
+write_state 600 1 1 -1
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = 2 ]
+ok "stale heartbeat recovers despite conn/sub flags" $?
+
+# ③ probe failure keeps old proxy.env: real refresh script, dead
+# candidate proxy, unhealthy daemon. Old file byte-identical,
+# verdict names probe-failed, restart still exactly once.
+rm -f "$TMP/recover.state"
+printf 'HTTPS_PROXY=http://127.0.0.1:18080\n' > "$TMP/proxy.env"
+cp "$TMP/proxy.env" "$TMP/proxy.before"
+write_state 5 0 0 300
+out="$(MB_SUPERVISOR_STATE="$TMP/state.json" \
+  MB_QUEUE_FILE="$TMP/queue.json" \
+  MB_RECOVER_STATE="$TMP/recover.state" \
+  MB_RECOVER_LOCK="$TMP/recover.lock" \
+  MB_PROXY_ENV="$TMP/proxy.env" \
+  HTTPS_PROXY="http://127.0.0.1:9" https_proxy="" \
+  MB_RESTART_CMD="bash $TMP/restart-stub.sh" \
+  MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
+  bash deploy/guardian-auto-recover.sh)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q 'proxy=probe-failed' \
+  && cmp -s "$TMP/proxy.env" "$TMP/proxy.before" \
+  && [ "$(count_of "$TMP/restart.count")" = 3 ] \
+  && ! printf '%s' "$out" | grep -q '127.0.0.1'
+ok "probe failure keeps old proxy.env, value never printed" $?
+
+# Single-instance lock: a held flock verdicts locked, no refresh.
+write_state 10 1 1 -1
+before="$(count_of "$TMP/refresh.count")"
+( flock -x "$TMP/recover.lock" sleep 3 ) &
+sleep 1
+out="$(run)"; code=$?
+wait
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=locked ' \
+  && [ "$(count_of "$TMP/refresh.count")" = "$before" ]
+ok "concurrent wake is locked out" $?
+
+bash deploy/guardian-auto-recover.sh extra 2>/dev/null
+[ "$?" = 2 ]; ok "args refused" $?
+
+echo "guardian-auto-recover-test: $pass passed, $fail failed"
+[ "$fail" = 0 ]
