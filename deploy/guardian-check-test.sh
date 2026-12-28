@@ -108,5 +108,28 @@ mkdir -p "$TMP/unitdir.service"
 out="$(MB_UNIT_FILE="$TMP/unitdir.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh 2>/dev/null)"; code=$?
 if [ "$code" = 2 ]; then echo "ok - unit file directory exit2"; pass=$((pass+1));
 else echo "FAIL - unit file directory code=$code out=$out"; fail=$((fail+1)); fi
+# lock_holder evidence: same discrimination as daemon.js
+# (dead pid stale; same-name supervise with wrong start ticks
+# reused; matching ticks live; garbage unreadable; absent none).
+run_lock() { # name lock_content want_holder
+  if [ "$2" = ABSENT ]; then rm -f "$TMP/sup.lock";
+  else printf '%s' "$2" > "$TMP/sup.lock"; fi
+  out="$(MB_SUPERVISOR_LOCK="$TMP/sup.lock" MB_UNIT_FILE="$TMP/unit.service" MB_SYSTEMCTL="$TMP/systemctl-ok" MB_DAEMON_PING="true" MB_HEARTBEAT_AGE_S=5 ./deploy/guardian-check.sh)"; code=$?
+  if [ "$code" = 0 ] && printf '%s' "$out" | grep -q "lock_holder=$3"; then
+    echo "ok - $1"; pass=$((pass+1))
+  else echo "FAIL - $1 code=$code out=$out"; fail=$((fail+1)); fi
+}
+run_lock "lock absent" ABSENT none
+run_lock "lock dead pid" "999999" stale
+run_lock "lock garbage" "abc" unreadable
+run_lock "lock non-supervise pid" "$$" stale
+printf 'setTimeout(()=>{},30000);\n' > "$TMP/daemon.js"
+node "$TMP/daemon.js" supervise & FAKE_PID=$!
+sleep 0.3
+FAKE_TICKS="$(sed 's/^.*) //' "/proc/$FAKE_PID/stat" | awk '{print $20}')"
+run_lock "lock live supervise matching ticks" "$FAKE_PID:$FAKE_TICKS" live
+run_lock "lock reused pid wrong ticks" "$FAKE_PID:1" reused
+run_lock "lock legacy pid-only live supervise" "$FAKE_PID" live
+kill "$FAKE_PID" 2>/dev/null
 echo "guardian-check-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]

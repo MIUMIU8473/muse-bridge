@@ -429,11 +429,23 @@ if [ "$takeover" = 1 ]; then
   _lock_deadline=$(( $(date +%s) + STOP_TIMEOUT_S ))
   while [ -f "$_sup_lock" ]; do
     _holder="$(cat "$_sup_lock" 2>/dev/null || true)"
-    case "$_holder" in ''|*[!0-9]*) break ;; esac
-    kill -0 "$_holder" 2>/dev/null || break
-    if [ -r "/proc/$_holder/cmdline" ] \
-       && ! tr '\0' ' ' < "/proc/$_holder/cmdline" 2>/dev/null \
+    # Lock shape: legacy pid, current pid:startTicks (daemon.js).
+    case "$_holder" in ''|*[!0-9:]*|:*|*:*:*|*:) break ;; esac
+    _pid="${_holder%%:*}"; _ticks=""
+    case "$_holder" in *:*) _ticks="${_holder#*:}" ;; esac
+    kill -0 "$_pid" 2>/dev/null || break
+    if [ -r "/proc/$_pid/cmdline" ] \
+       && ! tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null \
             | grep -q 'daemon.js supervise'; then break; fi
+    # Reused pid (start ticks differ): stale lock, does not block —
+    # same discrimination as daemon.js acquirePidLock.
+    if [ -n "$_ticks" ] && [ -r "/proc/$_pid/stat" ]; then
+      _now_ticks="$(sed 's/^.*) //' "/proc/$_pid/stat" 2>/dev/null \
+        | awk '{print $20}')"
+      if [ -n "$_now_ticks" ] && [ "$_now_ticks" != "$_ticks" ]; then
+        break
+      fi
+    fi
     [ "$(date +%s)" -ge "$_lock_deadline" ] && break
     sleep 0.2
   done

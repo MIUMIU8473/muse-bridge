@@ -653,6 +653,40 @@ function pidAlive(pid) {
   catch (e) { return e.code === 'EPERM'; }
 }
 
+// Process start time (clock ticks since boot, /proc/<pid>/stat field
+// 22). A lock records `pid:startTicks` so a stale lock whose pid was
+// reused — even by another `daemon.js supervise` of a different
+// state dir, which cmdline alone cannot tell apart (observed
+// 2026-12-28 00:33 single-instance misjudgment) — is recognised as
+// reused and reclaimed instead of blocking recovery forever.
+// Returns null without /proc (macOS) or if the process vanished.
+function procStartTicks(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  let stat;
+  try { stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); }
+  catch (e) { return null; }
+  const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
+  // Remainder starts at field 3 (state); starttime is field 22.
+  const ticks = stat.slice(close + 2).split(' ')[19];
+  return /^\d+$/.test(ticks || '') ? ticks : null;
+}
+
+function lockContent() {
+  const ticks = procStartTicks(process.pid);
+  return ticks ? process.pid + ':' + ticks : String(process.pid);
+}
+
+// Lock holder shape: legacy `pid`, current `pid:startTicks`.
+// Anything else is unreadable (age-gated by the caller).
+function parseLockHolder(content) {
+  const m = /^(\d+)(?::(\d+))?\s*$/.exec(String(content));
+  if (!m) return null;
+  const pid = Number(m[1]);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  return { pid, ticks: m[2] || null };
+}
+
 // True only if pid is alive AND actually a daemon supervisor. After a
 // host restart the lock file survives but its pid may have been reused
 // by an unrelated live process; pidAlive alone then blocks recovery
@@ -716,7 +750,7 @@ function acquirePidLock(lockPath, isHolder, label) {
         // as a different (dead) holder and reclaim under us.
         // Zero/negative/over-long returns are a fixed failure;
         // the catch below cleans the lock up whole.
-        const pidBuf = Buffer.from(String(process.pid));
+        const pidBuf = Buffer.from(lockContent());
         let written = 0;
         while (written < pidBuf.length) {
           const n = fs.writeSync(fd, pidBuf, written,
@@ -740,13 +774,13 @@ function acquirePidLock(lockPath, isHolder, label) {
       return true;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      let holder = NaN, readErr = null;
-      try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
+      let holderRec = null, readErr = null;
+      try { holderRec = parseLockHolder(fs.readFileSync(lockPath, 'utf8')); }
       catch (err) {
         if (err && err.code === 'ENOENT') continue; // lock just vanished
         readErr = err;
       }
-      if (readErr || !Number.isInteger(holder) || holder <= 0) {
+      if (readErr || !holderRec) {
         // Unreadable/non-integer holder may be a live supervisor whose
         // pid is not written yet: never reclaim blind (two supervisors
         // would fight over the socket). One age gate for both: fresh
@@ -775,8 +809,15 @@ function acquirePidLock(lockPath, isHolder, label) {
         catch (err) { warnLockUnlink(lockPath, err, label); return false; }
         continue;
       }
-      if (holder === process.pid) return true;
-      if (isHolder(holder)) return false;
+      if (holderRec.pid === process.pid) return true;
+      // Reused pid: same number, different process instance. The
+      // recorded start ticks prove it even when the new process is
+      // a same-name daemon.js supervise (cmdline cannot separate).
+      const holderTicks = holderRec.ticks
+        ? procStartTicks(holderRec.pid) : null;
+      const reused = holderRec.ticks && holderTicks &&
+        holderTicks !== holderRec.ticks;
+      if (!reused && isHolder(holderRec.pid)) return false;
       // Stale reclaim: warn, then keep the bounded retry (attempt 2
       // re-checks; a lock that still cannot go returns false).
       try { fs.unlinkSync(lockPath); }
@@ -789,8 +830,8 @@ function acquirePidLock(lockPath, isHolder, label) {
 function releasePidLock(lockPath, label) {
   if (!isNonEmptyStr(lockPath))
     throw new TypeError('lockPath must be a non-empty string');
-  let holder;
-  try { holder = parseInt(fs.readFileSync(lockPath, 'utf8'), 10); }
+  let holderRec;
+  try { holderRec = parseLockHolder(fs.readFileSync(lockPath, 'utf8')); }
   catch (e) { // ENOENT already gone; anything else leaves a lock behind
     // whose origin acquire-side age reclaim cannot explain: warn.
     if (e && e.code !== 'ENOENT')
@@ -798,7 +839,7 @@ function releasePidLock(lockPath, label) {
         ')：' + require('./broker').brokerErrLabel(e) + '，锁可能残留');
     return;
   }
-  if (holder !== process.pid) return;
+  if (!holderRec || holderRec.pid !== process.pid) return;
   try { fs.unlinkSync(lockPath); }
   catch (e) { warnLockUnlink(lockPath, e, label); } // never throw on release
 }
@@ -2955,5 +2996,6 @@ module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateL
   readSupervisorStatus, readSupervisorStateFile, keepalive,
   acquireSupervisorLock, releaseSupervisorLock,
   acquireDaemonLock, releaseDaemonLock, pidIsDaemon,
+  procStartTicks, parseLockHolder,
   clearStaleSocket, unlinkOwnSocket,
   parseSendArgs, DAEMON_USAGE };

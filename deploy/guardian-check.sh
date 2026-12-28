@@ -49,6 +49,35 @@ if [ -d "$UNIT_FILE" ]; then
   echo "错误：MB_UNIT_FILE 是目录，不是 unit 文件" >&2; exit 2
 fi
 
+# Lock-holder evidence, same discrimination as client/daemon.js
+# (pid alive + cmdline `daemon.js supervise` + start-ticks match
+# when the lock records pid:startTicks). Read-only: reported as
+# lock_holder=none|live|stale|reused|unreadable, verdict unchanged.
+# A reused pid — even a same-name supervise of another state dir —
+# must not read as a live holder (2026-12-28 00:33 misjudgment).
+lock_holder=none
+_sup_lock="${MB_SUPERVISOR_LOCK:-$HOME/.muse-bridge/daemon-supervisor.lock}"
+if [ -f "$_sup_lock" ]; then
+  _holder="$(cat "$_sup_lock" 2>/dev/null || true)"
+  case "$_holder" in
+    ''|*[!0-9:]*|:*|*:*:*|*:) lock_holder=unreadable ;;
+    *)
+      _pid="${_holder%%:*}"; _ticks=""
+      case "$_holder" in *:*) _ticks="${_holder#*:}" ;; esac
+      if ! kill -0 "$_pid" 2>/dev/null; then lock_holder=stale
+      elif [ -r "/proc/$_pid/cmdline" ] \
+           && ! tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null \
+                | grep -q 'daemon.js supervise'; then lock_holder=stale
+      elif [ -n "$_ticks" ] && [ -r "/proc/$_pid/stat" ]; then
+        _now_ticks="$(sed 's/^.*) //' "/proc/$_pid/stat" 2>/dev/null \
+          | awk '{print $20}')"
+        if [ -n "$_now_ticks" ] && [ "$_now_ticks" != "$_ticks" ]; then
+          lock_holder=reused
+        else lock_holder=live; fi
+      else lock_holder=live; fi ;;
+  esac
+fi
+
 unit_present=0; unit_active=0; daemon_ok=0
 [ -f "$UNIT_FILE" ] && unit_present=1
 if [ "$unit_present" = 1 ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" 2>/dev/null; then
@@ -77,10 +106,10 @@ hb_digits="${hb_age#+}"
 if [ "${#hb_digits}" -gt 9 ]; then hb_valid=0; fi
 if [ "$hb_valid" = 1 ]; then
   hb_age=$((10#$hb_digits))
-  fields="unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age"
+  fields="unit_present=$unit_present unit_active=$unit_active daemon_responds=$daemon_ok heartbeat_age_s=$hb_age lock_holder=$lock_holder"
 else
-  printf 'unit_present=%s unit_active=%s daemon_responds=%s heartbeat_age_s=%q manual_supervisor=0 guardian_source=- queue_remaining=-\n' \
-    "$unit_present" "$unit_active" "$daemon_ok" "$hb_age"
+  printf 'unit_present=%s unit_active=%s daemon_responds=%s heartbeat_age_s=%q lock_holder=%s manual_supervisor=0 guardian_source=- queue_remaining=-\n' \
+    "$unit_present" "$unit_active" "$daemon_ok" "$hb_age" "$lock_holder"
   echo "verdict=report-human"; exit 20
 fi
 manual_supervisor=0; guardian_source=-; queue_remaining=-

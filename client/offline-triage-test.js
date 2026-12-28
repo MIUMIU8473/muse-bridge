@@ -60,4 +60,20 @@ check('retained-lwt LWT-only: lastSeen unknown, lwtReceivedAt evidence', () => {
   assert.ok(!r.evidence.some(e => /约 \d+ 分钟/.test(e)), r.evidence.join(','));
 });
 
+check('stale intentionalStop residue is not intentional-stop', () => {
+  const r = classifyOffline({ ...base, presence: 'offline',
+    stale: true, lastSeen: '2026-12-28T00:33:00Z',
+    lastSeenAgeMs: 60 * 60000, supervisorStale: true,
+    guardianSource: 'manual',
+    supervisor: { intentionalStop: true, stopReason: 'ipc-stop' } });
+  assert.strictEqual(r.category, 'heartbeat-stopped');
+  assert.ok(r.evidence.some(e => e.includes('残留')), r.evidence.join(','));
+  // Fresh supervisor record: intentional stop still trusted.
+  assert.strictEqual(classifyOffline({ ...base, presence: 'offline',
+    stale: true, lastSeen: '2026-12-28T00:33:00Z',
+    supervisorStale: false,
+    supervisor: { intentionalStop: true } }).category,
+    'intentional-stop');
+});
+
 console.log(`offline-triage-test: ${n} passed`);
