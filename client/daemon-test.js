@@ -18,7 +18,8 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   armFirstLineTimeout, createIpcDecoder,
   releaseSupervisorLock, acquireDaemonLock,
   clearStaleSocket, unlinkOwnSocket,
-  releaseDaemonLock } = require('./daemon');
+  releaseDaemonLock, procStartTicks,
+  parseLockHolder } = require('./daemon');
 
 function genKeys(dir, name) {
   const x = crypto.generateKeyPairSync('x25519');
@@ -420,8 +421,8 @@ const run = (args, env, input) => new Promise((resolve) => {
           { code: 'EIO' }); };
       try { assert.strictEqual(acquireSupervisorLock(lock), true); }
       finally { fs.closeSync = realClose; }
-      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
-        String(process.pid));
+      assert.match(fs.readFileSync(lock, 'utf8'),
+        new RegExp('^' + process.pid + '(:\\d+)?$'));
       releaseSupervisorLock(lock);
       assert.ok(!fs.existsSync(lock));
       const realWrite = fs.writeSync;
@@ -448,8 +449,9 @@ const run = (args, env, input) => new Promise((resolve) => {
       };
       try { assert.strictEqual(acquireSupervisorLock(lock), true); }
       finally { fs.writeSync = realWrite; }
-      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
-        String(process.pid), 'no truncated pid after short writes');
+      assert.match(fs.readFileSync(lock, 'utf8'),
+        new RegExp('^' + process.pid + '(:\\d+)?$'),
+        'no truncated pid after short writes');
       assert.ok(calls >= Math.min(2, String(process.pid).length),
         'write looped: ' + calls);
       releaseSupervisorLock(lock);
@@ -546,8 +548,8 @@ const run = (args, env, input) => new Promise((resolve) => {
       // Stale NaN lock: crash residue, reclaim and acquire.
       fs.utimesSync(lock, old, old);
       assert.strictEqual(acquireSupervisorLock(lock), true);
-      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
-        String(process.pid));
+      assert.match(fs.readFileSync(lock, 'utf8'),
+        new RegExp('^' + process.pid + '(:\\d+)?$'));
       releaseSupervisorLock(lock);
       assert.ok(!fs.existsSync(lock));
       // Fresh read error: held, not reclaimed.
@@ -598,6 +600,46 @@ const run = (args, env, input) => new Promise((resolve) => {
     } finally {
       console.error = realErr; fs.readFileSync = realRead;
       fs.statSync = realStat;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  check('supervisor lock reused pid: start-ticks discrimination', () => {
+    // 2026-12-28 00:33 class: stale lock pid reused by a same-name
+    // daemon.js supervise (another state dir) must be reclaimed;
+    // the genuine holder (matching ticks) must be respected.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-sup-reused-'));
+    const lock = path.join(dir, 'daemon-supervisor.lock');
+    fs.writeFileSync(path.join(dir, 'daemon.js'),
+      'setTimeout(() => {}, 30000);\n');
+    const fake = spawn(process.execPath,
+      [path.join(dir, 'daemon.js'), 'supervise'],
+      { stdio: 'ignore' });
+    try {
+      const ticks = procStartTicks(fake.pid);
+      if (!ticks) { // no /proc: legacy behaviour, nothing to prove
+        console.log('ok - reused-pid check skipped (no /proc)');
+        return;
+      }
+      // Genuine holder: pid + its real start ticks.
+      fs.writeFileSync(lock, fake.pid + ':' + ticks);
+      assert.strictEqual(acquireSupervisorLock(lock), false,
+        'live holder with matching ticks respected');
+      // Reused pid: same number, ticks of the dead original holder.
+      fs.writeFileSync(lock, fake.pid + ':1');
+      assert.strictEqual(acquireSupervisorLock(lock), true,
+        'reused pid reclaimed despite same-name cmdline');
+      assert.strictEqual(parseLockHolder(
+        fs.readFileSync(lock, 'utf8')).pid, process.pid);
+      releaseSupervisorLock(lock);
+      assert.ok(!fs.existsSync(lock));
+      // Legacy pid-only lock with live same-name holder: respected
+      // (cannot prove reuse without ticks).
+      fs.writeFileSync(lock, String(fake.pid));
+      assert.strictEqual(acquireSupervisorLock(lock), false,
+        'legacy pid-only live holder respected');
+    } finally {
+      fake.kill();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -772,9 +814,10 @@ const run = (args, env, input) => new Promise((resolve) => {
         'second daemon exit must not unlink first socket');
       assert.strictEqual(await daemonRunning(env.MB_DAEMON_SOCKET),
         true, 'first daemon still answers after second refused');
-      assert.strictEqual(
+      assert.match(
         fs.readFileSync(env.MB_DAEMON_SOCKET + '.lock', 'utf8'),
-        String(daemon.pid), 'lock holder is the first daemon');
+        new RegExp('^' + daemon.pid + '(:\\d+)?$'),
+        'lock holder is the first daemon');
       passed++;
       console.log('ok - daemon single-instance: second refuses, ' +
         'first socket intact');
@@ -2412,8 +2455,8 @@ const run = (args, env, input) => new Promise((resolve) => {
       const lock = path.join(dir, 'daemon.sock.lock');
       fs.writeFileSync(lock, '999999999'); // dead holder: reclaim
       assert.strictEqual(acquireDaemonLock(lock), true);
-      assert.strictEqual(fs.readFileSync(lock, 'utf8'),
-        String(process.pid));
+      assert.match(fs.readFileSync(lock, 'utf8'),
+        new RegExp('^' + process.pid + '(:\\d+)?$'));
       // Holder is this test process (not a daemon): a second
       // acquire reclaims rather than wedging forever.
       releaseDaemonLock(lock);

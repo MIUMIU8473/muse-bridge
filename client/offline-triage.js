@@ -38,7 +38,15 @@ function classifyOffline(m) {
     : m.degradedReason === 'lwt-received'
       ? 'lastSeen未知（LWT签名=连接时刻非死亡时刻）'
       : 'lastSeen 缺失';
-  if (sup && sup.intentionalStop)
+  // A stale supervisor record's intentionalStop is residue from an
+  // earlier stop, not evidence about this outage: when the
+  // supervisor heartbeat itself is stale, fall through to the
+  // offline categories and label the residue in evidence instead
+  // of misjudging a dead seat as intentionally stopped
+  // (2026-12-28 00:33 misjudgment class).
+  const staleIntentional = !!(sup && sup.intentionalStop &&
+    m.supervisorStale);
+  if (sup && sup.intentionalStop && !staleIntentional)
     return { category: 'intentional-stop',
       evidence: ['supervisor.intentionalStop=true', seen],
       next: '有意停机，不按掉线处理；恢复时正常启动即可' };
@@ -55,6 +63,8 @@ function classifyOffline(m) {
   if (m.presence === 'offline' && m.stale && m.lastSeen) {
     const ev = ['presence=offline', 'stale=true', seen];
     if (m.supervisorStale) ev.push('supervisorStale=true');
+    if (staleIntentional)
+      ev.push('intentionalStop=true（supervisor 记录陈旧，按残留处理）');
     if (typeof m.guardianSource === 'string')
       ev.push('guardianSource=' + m.guardianSource);
     if (m.supervisorStale && SYSTEMD_GUARDIANS.has(m.guardianSource))
