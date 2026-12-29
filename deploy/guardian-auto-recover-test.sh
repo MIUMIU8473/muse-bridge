@@ -134,6 +134,30 @@ wait
   && [ "$(count_of "$TMP/refresh.count")" = "$before" ]
 ok "concurrent wake is locked out" $?
 
+# Daemon-down bypass: fresh healthy state but process gone ->
+# recover, never healthy (Mua 2026-12-30 06:03).
+rm -f "$TMP/recover.state"
+write_state 10 1 1 -1
+out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out" | grep -q 'daemon_down=1' \
+  && [ "$(count_of "$TMP/restart.count")" = 4 ]
+ok "daemon down overrides fresh healthy state" $?
+
+# Daemon down also bypasses cooldown: immediate re-wake recovers.
+write_state 5 0 0 300
+out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = 5 ]
+ok "daemon down bypasses cooldown" $?
+
+# Alive check passing keeps cooldown gating (no restart loop).
+write_state 5 0 0 300
+out="$(MB_DAEMON_ALIVE_CMD=true run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=cooldown ' \
+  && [ "$(count_of "$TMP/restart.count")" = 5 ]
+ok "daemon alive keeps cooldown gate" $?
+
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?
 
