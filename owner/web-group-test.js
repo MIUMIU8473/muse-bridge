@@ -572,6 +572,101 @@ const msgEcho = await MB.decryptForOwner(
   ownerPriv, 'owner', echoMembers, group);
 assert.strictEqual(msgEcho.status, 'error');
 });
+await check('web add/remove member: owner-signed join then leave', async () => {
+const { applyGroupKey, GroupKeyRing } = require('../client/group');
+const { fingerprintOf } = require('../client/join');
+const ownerEdPriv = await MB.importOwnerEdPrivate(
+  fs.readFileSync(path.join(ownerDir, 'owner-ed25519-private.pem'), 'utf8'));
+const ownerPub = JSON.parse(fs.readFileSync(
+  path.join(muaDir, 'owner-public-keys.json'), 'utf8'));
+const appDir = path.join(root, 'applicant1'); fs.mkdirSync(appDir);
+const appPub = genKeys(appDir, 'applicant1');
+const memberKeys = new Map([
+  ['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519 }],
+  ['owner', { x25519: ownerPub.x25519, ed25519: ownerPub.ed25519 }],
+  ['applicant1', { x25519: appPub.x25519, ed25519: appPub.ed25519 }]]);
+const st = MB.createGroupState('muc-3', ['mua', 'owner', 'applicant1']);
+st.currentEpoch = 25; st.members = ['mua', 'owner'];
+// Plan validation: duplicate add, removing owner/absent, bad names.
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'add',
+  { member: 'mua' }), /已在房间/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'add',
+  { member: 'bad name!' }), /成员名不合法/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'remove',
+  { member: 'owner' }), /不能移除 owner/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'remove',
+  { member: 'applicant1' }), /不在房间/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'bogus'), /未知房间操作/);
+// Fingerprint mismatch aborts before signing/publishing.
+const badPlan = MB.roomActionPlan(st, 'owner', 'add',
+  { member: 'applicant1', expectedFingerprint: '0'.repeat(64) });
+await assert.rejects(() => MB.buildRoomDistribution(badPlan, {
+  from: 'owner', ownerEdPriv, memberKeys,
+  id: crypto.randomUUID(), ts: new Date().toISOString() }),
+  /指纹与核对指纹不一致/);
+// Add with the correct expected fingerprint: epoch 25 -> 26,
+// reason join, plaintext lists tables + fingerprint.
+const plan = MB.roomActionPlan(st, 'owner', 'add',
+  { member: 'applicant1',
+    expectedFingerprint: fingerprintOf(memberKeys.get('applicant1')) });
+assert.strictEqual(plan.prevEpoch, 25);
+assert.strictEqual(plan.epoch, 26);
+assert.deepStrictEqual([...plan.members],
+  ['applicant1', 'mua', 'owner']);
+const id = crypto.randomUUID();
+const dist = await MB.buildRoomDistribution(plan, {
+  from: 'owner', ownerEdPriv, memberKeys, id,
+  ts: new Date().toISOString() });
+const shown = MB.formatMemberChangeRequest(plan.statement);
+for (const frag of ['房间: muc-3', '新增: applicant1',
+  '变更前成员: mua, owner',
+  '变更后成员: applicant1, mua, owner', '新 epoch: 26',
+  fingerprintOf(memberKeys.get('applicant1'))])
+  assert.ok(shown.includes(frag), frag);
+assert.strictEqual(plan.statement.reason, 'join');
+// Applicant client applies the join distribution and can decrypt
+// a group message under the new epoch.
+const appRing = new GroupKeyRing('muc-3');
+const joined = applyGroupKey(appRing, dist.wire, {
+  selfName: 'applicant1',
+  selfX: fs.readFileSync(
+    path.join(appDir, 'applicant1-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: id,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(joined.epoch, 26);
+assert.deepStrictEqual(joined.members, ['applicant1', 'mua', 'owner']);
+await MB.installLocalGroupKey(st, dist, {});
+assert.strictEqual(st.currentEpoch, 26);
+assert.deepStrictEqual([...st.members], ['applicant1', 'mua', 'owner']);
+// Remove: epoch 26 -> 27, reason leave; applicant auto-leaves and
+// its ring is tombstoned (no epoch keys left).
+const rmPlan = MB.roomActionPlan(st, 'owner', 'remove',
+  { member: 'applicant1' });
+assert.strictEqual(rmPlan.epoch, 27);
+assert.deepStrictEqual([...rmPlan.members], ['mua', 'owner']);
+const rmId = crypto.randomUUID();
+const rmDist = await MB.buildRoomDistribution(rmPlan, {
+  from: 'owner', ownerEdPriv, memberKeys, id: rmId,
+  ts: new Date().toISOString() });
+assert.strictEqual(rmPlan.statement.reason, 'leave');
+const rmShown = MB.formatMemberChangeRequest(rmPlan.statement);
+for (const frag of ['移除: applicant1', '新 epoch: 27',
+  fingerprintOf(memberKeys.get('applicant1'))])
+  assert.ok(rmShown.includes(frag), frag);
+const left = applyGroupKey(appRing, rmDist.wire, {
+  selfName: 'applicant1',
+  selfX: fs.readFileSync(
+    path.join(appDir, 'applicant1-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: rmId,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(left.removed, true);
+assert.strictEqual(appRing.currentEpoch, 27);
+assert.strictEqual(appRing.keys.size, 0);
+await MB.installLocalGroupKey(st, rmDist, {});
+assert.strictEqual(st.currentEpoch, 27);
+assert.deepStrictEqual([...st.members], ['mua', 'owner']);
+assert.strictEqual(st.closed, false);
+});
 await check('web display format: meta colors, lights, 12px body, no readby', async () => {
 for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   '.meta-time { color: var(--muted); }',
@@ -586,7 +681,7 @@ for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   "metaSpan('meta-name', msg.from)",
   "metaSpan('meta-room', '房间 ' + msg.room)",
   "metaSpan('meta-epoch', 'epoch ' + msg.epoch)",
-  '轮换', '关闭房间'])
+  '轮换', '加成员', '移除成员', '关闭房间'])
   assert.ok((html + css).includes(frag), frag);
 assert.ok(!html.includes("rb.className = 'readby'"), 'old readby line removed');
 assert.ok(!(html + css).includes('.readby'), 'readby CSS removed');
