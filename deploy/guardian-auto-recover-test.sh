@@ -39,6 +39,8 @@ EOF
 cat > "$TMP/restart-stub.sh" <<EOF
 #!/usr/bin/env bash
 echo x >> "$TMP/restart.count"
+if [ -e /proc/self/fd/9 ]; then echo open >> "$TMP/restart-fd9.count";
+else echo closed >> "$TMP/restart-fd9.count"; fi
 # Simulate the daemon coming back healthy on the same clock.
 MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
   const t=new Date(Number(process.env.MB_NOW_S)*1000).toISOString();
@@ -79,8 +81,9 @@ out="$(run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && printf '%s' "$out" | grep -q 'conn=1 sub=1 queue=2' \
   && printf '%s' "$out" | grep -q 'recoveries=1' \
-  && [ "$(count_of "$TMP/restart.count")" = 1 ]
-ok "over threshold recovers once with read-back" $?
+  && [ "$(count_of "$TMP/restart.count")" = 1 ] \
+  && [ "$(cat "$TMP/restart-fd9.count")" = closed ]
+ok "over threshold recovers once, restart cmd gets no flock fd9" $?
 
 # Immediate re-wake while unhealthy again: cooldown, no 2nd restart.
 write_state 5 0 0 300

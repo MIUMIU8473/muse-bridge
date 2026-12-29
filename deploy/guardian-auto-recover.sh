@@ -172,7 +172,11 @@ fi
 # missing/inactive-unit discrimination (never fight it here).
 refresh_proxy
 if [ -n "${MB_RESTART_CMD:-}" ]; then
-  eval "$MB_RESTART_CMD" >/dev/null 2>&1; restart_code=$?
+  # Close the flock fd (9) for the restart command: a daemon it
+  # spawns must not inherit the lock, or every later wake would
+  # verdict locked for the daemon's whole lifetime (Mua seat,
+  # 2026-12-29 live wiring test).
+  eval "$MB_RESTART_CMD" >/dev/null 2>&1 9>&-; restart_code=$?
 else
   unit="${MB_UNIT_NAME:-muse-bridge.service}"
   if "${MB_SYSTEMCTL:-systemctl}" is-active --quiet "$unit" 2>/dev/null; then
