@@ -26,6 +26,15 @@
 #             the verdict names proxy=probe-failed so the seat
 #             sees the candidate was rejected.
 #
+# Daemon-down bypass (Mua seat 2026-12-30 06:03: process gone,
+# guardian still verdict healthy off a fresh state file, then
+# cooldown would have gated the restart): when a liveness check
+# is configured (MB_DAEMON_ALIVE_CMD, or MB_UNIT_NAME for a
+# systemctl is-active check) and it says the daemon process/unit
+# is down, the state file is not trusted -- verdict is never
+# healthy/watching and the cooldown does not gate the restart.
+# No liveness check configured: behaviour unchanged.
+#
 # Anti-loop: single-instance flock (a concurrent wake verdicts
 # locked and does nothing) plus a persisted cooldown: after a
 # recovery, the next one waits MB_COOLDOWN_S (300) doubling per
@@ -40,6 +49,7 @@
 # Overrides (tests): MB_SUPERVISOR_STATE, MB_QUEUE_FILE,
 # MB_PROXY_REFRESH_CMD, MB_RESTART_CMD, MB_SYSTEMCTL, MB_UNIT_NAME,
 # MB_RECOVER_STATE, MB_RECOVER_LOCK, MB_NOW_S, MB_HEARTBEAT_MAX_S,
+# MB_DAEMON_ALIVE_CMD (exit 0 = daemon process alive),
 # MB_DISCONNECTED_MAX_S, MB_COOLDOWN_S, MB_VERIFY_TIMEOUT_S,
 # MB_VERIFY_POLL_S.
 set -u
@@ -94,6 +104,21 @@ queue_len() {
     "$QUEUE_FILE" 2>/dev/null || echo -
 }
 
+# daemon_down: 0 only when a configured liveness check positively
+# reports the process/unit gone; unknown/unconfigured is not down.
+daemon_down() {
+  if [ -n "${MB_DAEMON_ALIVE_CMD:-}" ]; then
+    eval "$MB_DAEMON_ALIVE_CMD" >/dev/null 2>&1 9>&- && return 1
+    return 0
+  fi
+  if [ -n "${MB_UNIT_NAME:-}" ]; then
+    "${MB_SYSTEMCTL:-systemctl}" is-active --quiet "$MB_UNIT_NAME" \
+      >/dev/null 2>&1 && return 1
+    return 0
+  fi
+  return 1
+}
+
 # One parse of the supervisor state: "conn sub hb_age_s disc_age_s"
 # with -1 for unknown ages. Heartbeat is health.updatedAt, falling
 # back to the state file mtime; a missing/unparseable state is
@@ -135,13 +160,14 @@ set -- $(read_health)
 conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
 now="$(now_s)"
 
+down=0; daemon_down && down=1
 healthy=0
-if [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
+if [ "$down" = 0 ] && [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
    && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
   healthy=1
 fi
 over=0
-if [ "$hb" -lt 0 ] || [ "$hb" -gt "$HB_MAX" ] || [ "$disc" = -2 ] \
+if [ "$down" = 1 ] || [ "$hb" -lt 0 ] || [ "$hb" -gt "$HB_MAX" ] || [ "$disc" = -2 ] \
    || { [ "$disc" -ge 0 ] && [ "$disc" -gt "$DISC_MAX" ]; }; then
   over=1
 fi
@@ -161,7 +187,7 @@ while [ "$i" -lt "$count" ] && [ "$required" -lt 3600 ]; do
   required=$((required * 2)); i=$((i + 1))
 done
 [ "$required" -gt 3600 ] && required=3600
-if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$required" ]; then
+if [ "$down" = 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt "$required" ]; then
   echo "verdict=cooldown remaining_s=$((required - (now - last))) conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
   exit 0
 fi
@@ -206,11 +232,11 @@ while :; do
   conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
   if [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
      && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
-    echo "verdict=recovered proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb recoveries=$count"
+    echo "verdict=recovered proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb daemon_down=$down recoveries=$count"
     exit 0
   fi
   [ "$waited" -ge "$VERIFY_TIMEOUT" ] && break
   sleep "$VERIFY_POLL"; waited=$((waited + VERIFY_POLL))
 done
-echo "verdict=recovery-failed proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+echo "verdict=recovery-failed proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc daemon_down=$down recoveries=$count"
 exit 20
