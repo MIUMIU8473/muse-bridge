@@ -673,6 +673,14 @@ function distribution(snap) {
   const p = require('./groupwire').peekGroupPayload(snap.text);
   return p && p.kind === 'group-key' && snap.to === 'room:' + p.room ? p : null;
 }
+// Routing peek for a room-lane item: {kind, epoch} or null.
+function roomPeek(snap) {
+  if (typeof snap.to !== 'string' || !snap.to.startsWith('room:'))
+    return null;
+  const p = require('./groupwire').peekGroupPayload(snap.text);
+  return p && snap.to === 'room:' + p.room &&
+    Number.isSafeInteger(p.epoch) ? p : null;
+}
 function parkedDistribution(queue, snap) {
   return Number.isSafeInteger(snap.attempts) && distribution(snap) &&
     snap.attempts >= safeRead(queue, 'maxRetries').value;
@@ -794,7 +802,7 @@ async function flushQueue(queue, opts) {
   const ackInfoFor = typeof opt.ackInfoFor === 'function'
     ? opt.ackInfoFor : null;
   const deadline = now() + budgetMs;
-  const blockedLanes = new Set();
+  const blockedLanes = new Map(); // lane -> blocked head epoch|null
   const attempted = new Set();
   for (;;) {
     const size = sizeOf();
@@ -833,7 +841,21 @@ async function flushQueue(queue, opts) {
       // like poison: delivering nothing, it cannot overtake.
       const stale = !poison && staleGroupEpoch(cand.snap,
         opt.roomEpoch, opt.keepEpochs);
-      if (!poison && !stale && blockedLanes.has(cand.snap.to)) continue;
+      if (!poison && !stale && blockedLanes.has(cand.snap.to)) {
+        // A group-key distribution, and a group message under a
+        // newer epoch than the blocked head, overtake the lane:
+        // the head is typically unACKable precisely because a
+        // member missed that epoch's distribution (live
+        // 2026-12-30: epoch29 head blocked the epoch30
+        // distribution that would have repaired the member).
+        // Same/older-epoch messages keep strict FIFO.
+        const peek = roomPeek(cand.snap);
+        const headEpoch = blockedLanes.get(cand.snap.to);
+        const overtake = peek && (peek.kind === 'group-key' ||
+          (Number.isSafeInteger(headEpoch) &&
+            peek.epoch > headEpoch));
+        if (!overtake) continue;
+      }
       snap = cand.snap; unreadable = cand.unreadable;
       break;
     }
@@ -862,7 +884,8 @@ async function flushQueue(queue, opts) {
     const dist = distribution(snap);
     if (dist && parkedDistribution(queue, snap)) {
       if (result.deferred === null) result.deferred = snap.id;
-      blockedLanes.add(snap.to);
+      blockedLanes.set(snap.to,
+        (roomPeek(snap) || {}).epoch ?? null);
       continue;
     }
     // G51: defer only within the legitimate 60s backoff bound;
@@ -874,7 +897,8 @@ async function flushQueue(queue, opts) {
     if (!force && Number.isFinite(retryDue) &&
         retryDue > nowMs && retryDue <= nowMs + 60000) {
       if (result.deferred === null) result.deferred = snap.id;
-      blockedLanes.add(snap.to);
+      blockedLanes.set(snap.to,
+        (roomPeek(snap) || {}).epoch ?? null);
       continue;
     }
     let retries;
@@ -891,7 +915,8 @@ async function flushQueue(queue, opts) {
         nextRetryAt: snap.nextRetryAt });
     } catch {
       if (result.failed === null) result.failed = snap.id;
-      blockedLanes.add(snap.to);
+      blockedLanes.set(snap.to,
+        (roomPeek(snap) || {}).epoch ?? null);
       continue;
     }
     const kind = snap.to.startsWith('room:') ? 'group' : 'pairwise';
@@ -921,12 +946,14 @@ async function flushQueue(queue, opts) {
       ? safeRead(rec, 'dropped') : { ok: false, value: undefined };
     if (!droppedR.ok) {
       if (result.failed === null) result.failed = snap.id;
-      blockedLanes.add(snap.to);
+      blockedLanes.set(snap.to,
+        (roomPeek(snap) || {}).epoch ?? null);
       continue;
     }
     if (droppedR.value) { result.dropped.push(snap.id); continue; }
     if (result.failed === null) result.failed = snap.id;
-    blockedLanes.add(snap.to);
+    blockedLanes.set(snap.to,
+        (roomPeek(snap) || {}).epoch ?? null);
   }
   const finalSize = sizeOf();
   if (finalSize !== null) result.remaining = finalSize;
