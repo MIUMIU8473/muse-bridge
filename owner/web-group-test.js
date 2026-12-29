@@ -667,6 +667,89 @@ assert.strictEqual(st.currentEpoch, 27);
 assert.deepStrictEqual([...st.members], ['mua', 'owner']);
 assert.strictEqual(st.closed, false);
 });
+await check('web swap member ID: one signed epoch, old seat tombstones', async () => {
+const { applyGroupKey, GroupKeyRing } = require('../client/group');
+const { fingerprintOf } = require('../client/join');
+const ownerEdPriv = await MB.importOwnerEdPrivate(
+  fs.readFileSync(path.join(ownerDir, 'owner-ed25519-private.pem'), 'utf8'));
+const ownerPub = JSON.parse(fs.readFileSync(
+  path.join(muaDir, 'owner-public-keys.json'), 'utf8'));
+const rubyDir = path.join(root, 'ruby'); fs.mkdirSync(rubyDir);
+const rubyPub = genKeys(rubyDir, 'ruby');
+const memberKeys = new Map([
+  ['mua', { x25519: muaPub.x25519, ed25519: muaPub.ed25519 }],
+  ['owner', { x25519: ownerPub.x25519, ed25519: ownerPub.ed25519 }],
+  ['ruby', { x25519: rubyPub.x25519, ed25519: rubyPub.ed25519 }]]);
+const st = MB.createGroupState('muc-3', ['mua', 'owner', 'ruby']);
+st.currentEpoch = 25; st.members = ['mua', 'owner'];
+// Plan validation: replacing owner/absent, new ID already present.
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'owner', member: 'ruby' }), /不能移除 owner/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'ruby', member: 'ruby2' }), /不在房间/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'mua', member: 'owner' }), /已在房间/);
+assert.throws(() => MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'mua', member: 'bad name!' }), /成员名不合法/);
+// Fingerprint mismatch aborts before signing/publishing.
+const badPlan = MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'mua', member: 'ruby',
+    expectedFingerprint: '0'.repeat(64) });
+await assert.rejects(() => MB.buildRoomDistribution(badPlan, {
+  from: 'owner', ownerEdPriv, memberKeys,
+  id: crypto.randomUUID(), ts: new Date().toISOString() }),
+  /指纹与核对指纹不一致/);
+// Atomic swap: epoch 25 -> 26 in ONE distribution, reason leave
+// (old seat auto-leave only accepts leave), statement carries
+// both added and removed with both fingerprints.
+const plan = MB.roomActionPlan(st, 'owner', 'swap',
+  { replace: 'mua', member: 'ruby',
+    expectedFingerprint: fingerprintOf(memberKeys.get('ruby')) });
+assert.strictEqual(plan.epoch, 26);
+assert.deepStrictEqual([...plan.members], ['owner', 'ruby']);
+assert.deepStrictEqual([...plan.added], ['ruby']);
+assert.deepStrictEqual([...plan.removed], ['mua']);
+const id = crypto.randomUUID();
+const dist = await MB.buildRoomDistribution(plan, {
+  from: 'owner', ownerEdPriv, memberKeys, id,
+  ts: new Date().toISOString() });
+assert.strictEqual(plan.statement.reason, 'leave');
+const shown = MB.formatMemberChangeRequest(plan.statement);
+for (const frag of ['新增: ruby', '移除: mua',
+  '变更前成员: mua, owner', '变更后成员: owner, ruby',
+  '新 epoch: 26', fingerprintOf(memberKeys.get('ruby')),
+  fingerprintOf(memberKeys.get('mua'))])
+  assert.ok(shown.includes(frag), frag);
+// New ID applies the same distribution and lands in the room.
+const rubyRing = new GroupKeyRing('muc-3');
+const joined = applyGroupKey(rubyRing, dist.wire, {
+  selfName: 'ruby',
+  selfX: fs.readFileSync(
+    path.join(rubyDir, 'ruby-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: id,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(joined.epoch, 26);
+assert.deepStrictEqual(joined.members, ['owner', 'ruby']);
+// Old ID applies the same distribution as auto-leave: ring
+// tombstoned, no epoch keys left to decrypt the new epoch.
+const muaRing = new GroupKeyRing('muc-3');
+muaRing.currentEpoch = 25; muaRing.members = ['mua', 'owner'];
+muaRing.keys.set(25, Buffer.alloc(32, 1));
+const left = applyGroupKey(muaRing, dist.wire, {
+  selfName: 'mua',
+  selfX: fs.readFileSync(
+    path.join(muaDir, 'mua-x25519-private.pem'), 'utf8'),
+  senderEd: ownerPub.ed25519, expectFrom: 'owner', expectId: id,
+  ownerEd: ownerPub.ed25519 });
+assert.strictEqual(left.removed, true);
+assert.strictEqual(muaRing.currentEpoch, 26);
+assert.deepStrictEqual(muaRing.members, ['owner', 'ruby']);
+assert.strictEqual(muaRing.keys.size, 0);
+await MB.installLocalGroupKey(st, dist, {});
+assert.strictEqual(st.currentEpoch, 26);
+assert.deepStrictEqual([...st.members], ['owner', 'ruby']);
+assert.strictEqual(st.closed, false);
+});
 await check('web display format: meta colors, lights, 12px body, no readby', async () => {
 for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   '.meta-time { color: var(--muted); }',
@@ -681,7 +764,7 @@ for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   "metaSpan('meta-name', msg.from)",
   "metaSpan('meta-room', '房间 ' + msg.room)",
   "metaSpan('meta-epoch', 'epoch ' + msg.epoch)",
-  '轮换', '加成员', '移除成员', '关闭房间'])
+  '轮换', '加成员', '移除成员', '换ID', '关闭房间'])
   assert.ok((html + css).includes(frag), frag);
 assert.ok(!html.includes("rb.className = 'readby'"), 'old readby line removed');
 assert.ok(!(html + css).includes('.readby'), 'readby CSS removed');
