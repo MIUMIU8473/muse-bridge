@@ -100,7 +100,7 @@
         <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
         <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
         <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
-        <p class="note">群密钥只保存在本页内存（不落盘、刷新清除）。请先连接再请 agent 轮换一次群密钥，分发到达后即可看群明文；错过分发的旧 epoch 无法补解。</p>
+        <p class="note">群密钥只保存在本页内存（不落盘、刷新清除，私钥同样不落盘）。载入主人 Ed25519 私钥后，连接/重连会自动向成员请求当前 epoch 群密钥（owner 签名 resync，只补当前 epoch、不轮换）；15 秒无响应会提示手动轮换。错过分发的旧 epoch 无法补解。</p>
       </fieldset>
 
       <fieldset>
@@ -691,7 +691,11 @@ const MB = (() => {
     // close) — prevMembers + older epoch passes here, and
     // decryptGroupMsg then requires the inner type to be exactly
     // 'ack', so messages/read receipts from them stay refused.
-    const approved = group.currentEpoch ? group.members : group.approved;
+    // Resync may install the current key before any member table is
+    // known (members empty): fall back to the configured approved
+    // list, else imported-key signature checks alone gate senders.
+    const approved = group.currentEpoch && group.members.length
+      ? group.members : group.approved;
     const removedAck = payload.kind === 'group-msg' &&
       Number.isInteger(payload.epoch) &&
       payload.epoch < group.currentEpoch &&
@@ -774,17 +778,32 @@ const MB = (() => {
     return { type: 'msg', body: plain };
   }
   // envelope: {from,id,ts,text}; members: Map name->{x25519,ed25519}
-  async function decryptForOwner(envelope, ownerPriv, ownerName, members, group, isCurrent) {
+  async function decryptForOwner(envelope, ownerPriv, ownerName, members, group, isCurrent, resync) {
     const base = { from: envelope.from, id: envelope.id || null, ts: envelope.ts || null };
-    const sender = members.get(envelope.from);
-    if (!sender) return { ...base, status: 'unknown-sender' };
     const i = envelope.text.indexOf('payload=');
     if (i < 0) return { ...base, status: 'plaintext', inner: decodeInner(envelope.text) };
     let payload;
     try { payload = JSON.parse(envelope.text.slice(i + 8).trim()); }
     catch { return { ...base, status: 'error', error: 'malformed payload' }; }
+    // Own resync request echo: ignored before the sender lookup so
+    // it never renders as unknown-sender when ownerPub is absent.
+    if (payload && payload.kind === 'owner-resync-req')
+      return { ...base, status: 'owner-resync-ignored',
+        room: payload.room || null, epoch: payload.epoch || null };
+    const sender = members.get(envelope.from);
+    if (!sender) return { ...base, status: 'unknown-sender' };
     try {
       await verifySignature(payload, sender.ed25519);
+      if (payload.kind === 'owner-resync-resp') {
+        const state = !group ? null
+          : group instanceof Map ? group.get(payload.room) || null
+          : group.room === payload.room ? group : null;
+        if (!state) return { ...base, status: 'owner-resync-ignored',
+          room: payload.room || null, epoch: payload.epoch || null };
+        const r = await applyOwnerResyncResponse(payload, envelope,
+          ownerPriv, ownerName, state, resync, isCurrent);
+        return { ...base, ...r };
+      }
       if (payload.kind === 'group-key' || payload.kind === 'group-msg') {
         // Multi-room: route by exact payload.room to that room's
         // own ring state. A room the owner did not configure is a
@@ -822,6 +841,150 @@ const MB = (() => {
       return { ...base, status: 'error', error: e.message || String(e) };
     }
   }
+  // --- owner-signed resync v1 (PROTOCOL §8.1), mirror of
+  // client/owner-resync.js. On (re)connect with the owner Ed25519
+  // key unlocked, the page asks members for the CURRENT epoch key
+  // wrapped to the owner public key; the first valid response is
+  // installed in page memory only (never persisted, private keys
+  // never persisted either), later responses are ignored. No
+  // response within 15s only prompts a manual rotation — the page
+  // never auto-rotates an epoch.
+  const RESYNC_TS_WINDOW_MS = 120 * 1000;
+  const RESYNC_TIMEOUT_MS = 15 * 1000;
+  async function buildOwnerResyncRequest(groupState, ownerEdPriv,
+      ownerName, opts) {
+    const o = opts || {};
+    if (!groupState || !NAME_RE.test(groupState.room || '') ||
+        groupState.room === '-')
+      throw new Error('owner-resync 房间名不合法');
+    if (ownerName !== 'owner')
+      throw new Error('owner-resync 要求 owner 名为 owner（当前为 ' +
+        ownerName + '），成员端会拒绝该请求');
+    if (!ownerEdPriv)
+      throw new Error('缺少主人 Ed25519 私钥，无法签名 resync 请求');
+    const nonce = o.nonceBytes
+      ? new Uint8Array(o.nonceBytes)
+      : globalThis.crypto.getRandomValues(new Uint8Array(16));
+    if (nonce.length !== 16)
+      throw new Error('owner-resync nonce 必须是 16 字节');
+    const out = {
+      v: 1, kind: 'owner-resync-req', room: groupState.room,
+      epoch: groupState.currentEpoch || null, from: ownerName,
+      nonce_b64: bytesToB64(nonce),
+      ts: Math.floor(Number.isFinite(o.now) ? o.now : Date.now()),
+    };
+    const sigBuf = await subtle.sign({ name: 'Ed25519' }, ownerEdPriv,
+      enc.encode(JSON.stringify(out)));
+    out.sig_b64 = bytesToB64(new Uint8Array(sigBuf));
+    return { wire: 'payload=' + JSON.stringify(out),
+      room: out.room, epoch: out.epoch, nonce_b64: out.nonce_b64,
+      ts: out.ts };
+  }
+  // Pending-request tracker: one outstanding nonce per room; the
+  // first valid response settles it, later ones are ignored.
+  function createOwnerResyncSession() {
+    const pending = new Map(); // room -> {nonce_b64, epoch, ts, settled}
+    return {
+      begin(req) {
+        pending.set(req.room, { nonce_b64: req.nonce_b64,
+          epoch: req.epoch, ts: req.ts, settled: false });
+      },
+      pendingFor(room) { return pending.get(room) || null; },
+      // True only for the first matching response.
+      settle(room, nonceB64) {
+        const entry = pending.get(room);
+        if (!entry || entry.settled ||
+            entry.nonce_b64 !== nonceB64) return false;
+        entry.settled = true;
+        return true;
+      },
+      isSettled(room) {
+        const entry = pending.get(room);
+        return !!(entry && entry.settled);
+      },
+      clear() { pending.clear(); },
+    };
+  }
+  function checkResyncWrappedKey(w) {
+    if (!w || typeof w !== 'object' || Array.isArray(w))
+      throw new Error('owner-resync wrappedKey invalid');
+    const keys = Object.keys(w).sort();
+    const want = ['ephemeral_public_pem', 'nonce_b64', 'tag_b64',
+      'wrapped_key_b64'];
+    if (JSON.stringify(keys) !== JSON.stringify(want) ||
+        typeof w.ephemeral_public_pem !== 'string' ||
+        !w.ephemeral_public_pem)
+      throw new Error('owner-resync wrappedKey invalid');
+    if (b64ToBytes(w.nonce_b64).length !== 12 ||
+        b64ToBytes(w.wrapped_key_b64).length !== 32 ||
+        b64ToBytes(w.tag_b64).length !== 16)
+      throw new Error('owner-resync wrappedKey invalid');
+  }
+  // Validate + install one response. Returns a decryptForOwner
+  // result; 'owner-resync-ignored' for no-pending / settled /
+  // stale-epoch responses (caller does not display them).
+  async function applyOwnerResyncResponse(payload, envelope,
+      ownerPriv, ownerName, group, resync, isCurrent) {
+    const ignored = { status: 'owner-resync-ignored',
+      room: payload.room || null, epoch: payload.epoch || null };
+    const fields = Object.keys(payload).sort();
+    const want = ['epoch', 'from', 'kind', 'nonce_b64', 'room',
+      'sig_b64', 'ts', 'v', 'wrappedKey'];
+    if (JSON.stringify(fields) !== JSON.stringify(want))
+      throw new Error('owner-resync response fields invalid');
+    if (payload.from !== envelope.from || payload.from === ownerName)
+      throw new Error('owner-resync response from invalid');
+    if (!Number.isInteger(payload.epoch) || payload.epoch < 1 ||
+        payload.epoch > 1000000)
+      throw new Error('owner-resync response epoch invalid');
+    if (typeof payload.nonce_b64 !== 'string' ||
+        b64ToBytes(payload.nonce_b64).length !== 16)
+      throw new Error('owner-resync response nonce invalid');
+    const now = resync && Number.isFinite(resync.now)
+      ? resync.now : Date.now();
+    if (!Number.isSafeInteger(payload.ts) ||
+        Math.abs(now - payload.ts) > RESYNC_TS_WINDOW_MS)
+      throw new Error('owner-resync response ts outside ±120s window');
+    checkResyncWrappedKey(payload.wrappedKey);
+    const known = group.members.length ? group.members : group.approved;
+    if (known && !known.includes(payload.from))
+      throw new Error('owner-resync responder not an approved member: ' +
+        payload.from);
+    const session = resync && resync.session;
+    const pending = session && session.pendingFor(payload.room);
+    if (!pending || pending.settled ||
+        pending.nonce_b64 !== payload.nonce_b64) return ignored;
+    // A responder behind our held epoch cannot help; keep waiting
+    // for a current response instead of settling on a stale key.
+    if (payload.epoch < group.currentEpoch) return ignored;
+    const key = await unwrapGroupKey(payload.wrappedKey, ownerPriv);
+    if (isCurrent && !isCurrent()) return { status: 'cancelled' };
+    // First valid response wins; a concurrent second one that
+    // unwrapped in parallel loses here and changes nothing.
+    if (!session.settle(payload.room, payload.nonce_b64))
+      return ignored;
+    if (payload.epoch > group.currentEpoch ||
+        !group.keys.has(payload.epoch)) {
+      group.keys.set(payload.epoch, key);
+      if (payload.epoch > group.currentEpoch) {
+        group.prevMembers = [...(group.members || [])];
+        group.currentEpoch = payload.epoch;
+        // The response carries no member table (fixed v1 fields):
+        // keep the configured approved list when present, else the
+        // previous table; the next distribution refreshes it.
+        if (group.approved && group.approved.length)
+          group.members = [...group.approved].sort();
+        group.closed = false;
+        const floor = group.currentEpoch - 2; // keep last 3 epochs
+        for (const e of [...group.keys.keys()])
+          if (e < floor) group.keys.delete(e);
+      }
+    }
+    return { status: 'owner-resync', room: payload.room,
+      epoch: payload.epoch, members: [...(group.members || [])],
+      noncePrefix: payload.nonce_b64.slice(0, 8) };
+  }
+
   // Presence (PROTOCOL §6.6): per-member HMAC topic (epoch mixed in),
   // signed retained payload verified like every other payload.
   async function presenceTopic(baseTopic, room, epoch, member) {
@@ -944,6 +1107,8 @@ const MB = (() => {
            memberChangeStatement, formatMemberChangeRequest,
            signMemberChange, fingerprintOf, roomActionPlan,
            buildRoomDistribution, installLocalGroupKey,
+           buildOwnerResyncRequest, createOwnerResyncSession,
+           applyOwnerResyncResponse, RESYNC_TIMEOUT_MS,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker,
            isLoopbackHost, brokerUrlError, reconnectDelayMs };
 })();
@@ -2037,6 +2202,7 @@ async function collectInputs() {
     [...approvedByRoom.values()].flatMap((v) => v || []))];
   return { broker, topic, ownerName, ownerPriv, ownerEdPriv, ownerPub: configOwnerPub,
            members, group, rooms, room: rooms[0] || null,
+           resync: MB.createOwnerResyncSession(), resyncTimers: [],
            shellMembers: roomMembers.length ? roomMembers
              : [...new Set([...members.keys(), ownerName])] };
 }
@@ -2064,20 +2230,75 @@ async function onRawMessage(raw, ctx, socket, isCurrent) {
     inFlightIds.add(dedupKey);
   }
   try {
-    const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group, isCurrent);
+    const r = await MB.decryptForOwner(env, ctx.ownerPriv, ctx.ownerName, ctx.members, ctx.group, isCurrent,
+      { session: ctx.resync });
     if (!isCurrent()) return;
+    if (r.status === 'owner-resync-ignored' ||
+        r.status === 'cancelled') return;
     if (dedupKey && (r.status === 'ok' || r.status === 'group-key' ||
-        r.status === 'group-key-stale')) {
+        r.status === 'group-key-stale' || r.status === 'owner-resync')) {
       seenIds.add(dedupKey);
       if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
     }
     if (MBView.ingest(viewModel, r)) {
-      if (r.status === 'group-key' || r.status === 'group-key-stale') syncSendTargets();
+      if (r.status === 'group-key' || r.status === 'group-key-stale' ||
+          r.status === 'owner-resync') syncSendTargets();
       renderShell();
     }
   } finally {
     if (dedupKey) inFlightIds.delete(dedupKey);
   }
+}
+
+// Owner resync trigger (§8.1): after the owner Ed25519 key is
+// unlocked (collectInputs) and the socket (re)subscribes, ask each
+// room's members for the current epoch key. 15s without a valid
+// response only prompts a manual rotation — never auto-rotate.
+function auditResync(entry) {
+  viewModel.audit.push({ ts: new Date().toISOString(),
+    type: 'owner-resync', ...entry });
+  if (viewModel.audit.length > 10000)
+    viewModel.audit.splice(0, viewModel.audit.length - 10000);
+}
+async function sendOwnerResyncRequests(ctx, gen) {
+  if (!ctx.rooms.length) return;
+  if (!ctx.ownerEdPriv) {
+    setSendStatus('只读模式未载入主人 Ed25519 私钥，无法签名 resync 请求；' +
+      '群密钥缺失时请 agent 轮换一次，或载入私钥后重连自动补当前 epoch。', 'warn');
+    return;
+  }
+  for (const room of ctx.rooms) {
+    const st = ctx.group.get(room);
+    if (!st || st.closed) continue;
+    try {
+      const req = await MB.buildOwnerResyncRequest(
+        st, ctx.ownerEdPriv, ctx.ownerName);
+      if (gen !== connectGen || !isConnected || !client) return;
+      ctx.resync.begin(req);
+      auditResync({ result: 'requested', room, epoch: req.epoch,
+        noncePrefix: req.nonce_b64.slice(0, 8), from: ctx.ownerName });
+      await client.publish(ctx.topic, JSON.stringify({
+        from: ctx.ownerName, id: crypto.randomUUID(),
+        ts: new Date().toISOString(), text: req.wire }));
+      const timer = setTimeout(() => {
+        if (gen !== connectGen || ctx.resync.isSettled(room)) return;
+        auditResync({ result: 'timeout', room, epoch: req.epoch,
+          noncePrefix: req.nonce_b64.slice(0, 8), from: ctx.ownerName });
+        setStatus('房间 ' + room + ' resync 15 秒无响应：成员可能离线或未升级，' +
+          '请手动轮换一次群密钥（不会自动轮换 epoch）', 'warn');
+        setSendStatus('房间 ' + room + ' 尚未补到当前 epoch 群密钥，' +
+          '可请 agent 轮换一次，或稍后重连再试 resync。', 'warn');
+        renderShell();
+      }, MB.RESYNC_TIMEOUT_MS);
+      ctx.resyncTimers.push(timer);
+    } catch (e) {
+      auditResync({ result: 'rejected-send-failed', room,
+        epoch: st.currentEpoch || null, from: ctx.ownerName });
+      setSendStatus('房间 ' + room + ' resync 请求发送失败：' +
+        e.message + '；群密钥缺失时请 agent 轮换一次。', 'warn');
+    }
+  }
+  renderShell();
 }
 
 async function startConnect() {
@@ -2141,6 +2362,7 @@ async function startConnect() {
       renderShell();
     };
     let everSubscribed = false;
+    let resyncSocket = null;
     if (presenceTimer) clearInterval(presenceTimer);
     const inbound = MBView.createInboundQueue({
       onDrop: (n) => {
@@ -2181,6 +2403,12 @@ async function startConnect() {
           $('disconnectBtn').disabled = false;
           $('configPanel').open = false;
           updateComposerState();
+          // (Re)connect resync: once per socket (presence
+          // resubscribes also yield SUBACK on the same socket).
+          if (client && client.ws && client.ws !== resyncSocket) {
+            resyncSocket = client.ws;
+            sendOwnerResyncRequests(ctx, gen);
+          }
           return;
         }
         if (state === 'error') {
@@ -2247,6 +2475,8 @@ $('disconnectBtn').addEventListener('click', () => {
   // Explicit disconnect (only) clears ring keys and decrypted group
   // rows from page memory; reconnecting after it needs a fresh key
   // distribution. Transient drops auto-reconnect without clearing.
+  (activeCtx?.resyncTimers || []).forEach(clearTimeout);
+  activeCtx?.resync?.clear();
   MB.clearGroupStates(groupStates);
   MBView.clearRoomPlaintext(viewModel);
   syncSendTargets();

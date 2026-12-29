@@ -43,7 +43,8 @@ const MBView = (() => {
     if (ev.status === 'group-unknown-epoch' ||
         ev.status === 'group-unconfigured' ||
         ev.status === 'ok' || ev.status === 'group-key' ||
-        ev.status === 'group-key-stale') return null;
+        ev.status === 'group-key-stale' ||
+        ev.status === 'owner-resync') return null;
     const errText = String(ev.error || ev.status || 'unknown');
     return /signature|验签/i.test(errText)
       ? 'signature-verify-failed' : 'decrypt-failed';
@@ -274,15 +275,27 @@ const MBView = (() => {
       if (target && target.from !== ev.from &&
           target.readBy.length < MAX_VIEW_ACKERS &&
           !target.readBy.includes(ev.from)) target.readBy.push(ev.from);
-    } else if (ev.status === 'group-key' || ev.status === 'group-key-stale') {
+    } else if (ev.status === 'group-key' || ev.status === 'group-key-stale' ||
+               ev.status === 'owner-resync') {
       if (ev.epoch) { vm.epoch = ev.epoch;
         if (ev.room) vm.roomEpochs[ev.room] = ev.epoch; }
       for (const id of ev.members || []) ensureMember(vm, id);
+      if (ev.status === 'owner-resync')
+        vm.audit = pruneAudit([...vm.audit,
+          { ts: ev.ts || new Date().toISOString(),
+            type: 'owner-resync', result: 'responded',
+            room: ev.room || null, epoch: ev.epoch ?? null,
+            noncePrefix: ev.noncePrefix || null, from: ev.from }],
+          vm.auditRetentionDays);
       msg = { ...base, kind: 'system',
               body: '房间 ' + (ev.room || '?') + ' 群密钥 epoch ' +
                 (ev.epoch ?? '?') +
-                (ev.status === 'group-key' ? ' 已应用' : ' 已持有') +
-                (ev.members ? '，成员 ' + ev.members.join(',') : '') };
+                (ev.status === 'group-key' ? ' 已应用'
+                  : ev.status === 'owner-resync'
+                    ? ' 已通过 owner resync 补齐（当前 epoch，只存内存）'
+                    : ' 已持有') +
+                (ev.members && ev.members.length
+                  ? '，成员 ' + ev.members.join(',') : '') };
     } else if (ev.status === 'ok' && ev.inner &&
                (ev.inner.type === 'join-request' ||
                 ev.inner.type === 'join-decision')) {
@@ -428,7 +441,7 @@ const MBView = (() => {
                 ? 'unknown-epoch' : 'group-unconfigured',
               body: ev.status === 'group-unknown-epoch'
                 ? '[房间 ' + (ev.room || '?') + ' 群消息 epoch ' +
-                  (ev.epoch ?? '?') + ' 无密钥，错过分发，请 agent 轮换一次]'
+                  (ev.epoch ?? '?') + ' 无密钥，错过分发；重连 resync 只补当前 epoch，旧 epoch 请 agent 轮换后重发]'
                 : '[房间 ' + (ev.room || '?') +
                   ' 未配置，填入房间名单后重连可解明文]' };
     } else if (ev.status === 'not-for-owner') {

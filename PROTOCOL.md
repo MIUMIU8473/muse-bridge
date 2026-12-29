@@ -844,7 +844,9 @@ needs one encryption instead of one wrap per recipient.
   by applying the latest distribution directly. Messages under a
   missed epoch cannot be decrypted after the fact; the sender resends
   under the current epoch (the offline queue, §6.4, is the usual
-  vehicle).
+  vehicle). The owner web viewer, which holds keys in page memory
+  only, instead uses owner-signed resync (§8.1) to recover the
+  current epoch without a rotation.
 - **Multiple rooms (multi-room):** one client may
   join several rooms at once. `MB_ROOMS` lists comma-separated room
   ids (max 16, `client/rooms.js`); each room keeps its own ring file
@@ -905,6 +907,63 @@ needs one encryption instead of one wrap per recipient.
 - Read receipts (§5.1) group-encrypted like ACKs, for room messages
   only; `ReadTracker` (`client/read.js`) gives the group read count
   （群已读人数）, owner excluded unless `includeOwner`.
+
+### 8.1 Owner-signed resync (current epoch only)
+
+**Implemented** in `client/owner-resync.js` (core), the daemon
+responder in `client/groupwire.js` + `client/daemon.js`, and the
+owner web requester in `owner/web/index.html`
+(tests: `client/owner-resync-test.js`).
+
+The owner web viewer keeps epoch keys in page memory only, so a
+refresh or reconnect after missing a distribution used to require a
+manual rotation before group plaintext was readable again. Resync
+recovers the **current** epoch key without rotating:
+
+```json
+payload={"v":1,"kind":"owner-resync-req","room":"<room>",
+         "epoch":2,"from":"owner","nonce_b64":"<16 random bytes>",
+         "ts":<unix ms>,"sig_b64":"..."}
+payload={"v":1,"kind":"owner-resync-resp","room":"<room>",
+         "epoch":3,"nonce_b64":"<echo>",
+         "wrappedKey":{...},"from":"<member>","ts":<unix ms>,
+         "sig_b64":"..."}
+```
+
+- Same signing convention as §8: Ed25519 in `sig_b64` over
+  `JSON.stringify` of the object without `sig_b64`, covering every
+  field; field sets are exact (unknown fields rejected). The
+  request `epoch` is what the requester last knew, or `null`.
+  `wrappedKey` is the §4.3 X25519 wrap of the current epoch key to
+  the owner public key.
+- A responder answers only when **all** hold: the request signature
+  verifies under the **owner** public key (a member-signed request
+  is refused), `ts` is within ±120s, the responder is in the room's
+  current member table, the table contains `owner`, and it holds
+  the current epoch key. It only ever sends the **current** epoch:
+  a request naming an older/unknown epoch still receives the
+  current one, a request naming a newer epoch is refused, and
+  historical epoch keys are never served.
+- Replay/rate limits: responders cache `room+nonce` for 10 minutes
+  (the same nonce is answered at most once) and answer at most one
+  request per room+owner per 10s; excess requests are dropped.
+  Several members may answer; the web viewer takes the **first
+  valid** response for its pending nonce and ignores later ones,
+  and members ignore responses addressed to the owner (no ACK, no
+  inbox, no state change).
+- The web viewer sends a request automatically on (re)connect once
+  the owner Ed25519 private key is unlocked (first unlock is the
+  authorization), installs the recovered key in page memory only —
+  private keys and group keys are never persisted — and, if no
+  valid response arrives within 15s, only prompts for a manual
+  rotation; it never auto-rotates an epoch. The response carries
+  no member table, so the viewer keeps its configured approved
+  list (or previous table) until the next distribution.
+- Audit: request, response and refusal are recorded in the local
+  audit log (§7.1) as metadata only — `ts`, `room`, `epoch`,
+  8-char `noncePrefix`, `from`, `result`
+  (`requested`/`responded`/`rejected-<reason>`) — never key
+  material.
 
 ## 9. Key exchange and member approval
 
@@ -1066,6 +1125,7 @@ submissions only.
 | Owner CLI and web watch | Implemented, no application ACK/read on watch; optional replies are library-only (§7) |
 | Three-tier owner visibility and audit | Implemented: labels, metadata audit, signed visibility-change + ownerVisible send switch, no rekey needed (§7.1) |
 | Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
+| Owner-signed resync | Implemented: daemon responder + owner web requester, current epoch only (`owner-resync.js`, §8.1) |
 | Multi-room (`MB_ROOMS`, per-room rings) | Implemented: parsing, ring isolation, daemon per-room routing, CLI `--room`, ACK room binding, owner web per-room view (§8) |
 | Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
 | Self-service registration (carrier C) | Implemented: Issue template + signed package validation + signed decision record + status self-check; pending only, next-rotation eligibility (§9) |

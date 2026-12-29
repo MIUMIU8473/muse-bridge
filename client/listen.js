@@ -329,8 +329,24 @@ function handleGroup(d){
     if(entry&&entry.kind==='msg'){replyGroupDuplicate(d,entry);failLog.reset('listen-group|');return}
   }
   let r;
-  try{r=groupwire.handleGroupEnvelope(group,d)}
+  try{r=groupwire.handleGroupEnvelope(group,d,{audit:(entry)=>{
+    try{require('./audit').createAuditLog({}).record(entry)}
+    catch(e){console.error('警告：owner-resync 审计记录失败 (audit, result='+
+      entry.result+' room='+(entry.room||'-')+')（'+
+      require('./broker').brokerErrLabel(e)+'）')}}})}
   catch(e){fail('listen-group','群消息处理失败，不回 ACK',e);return}
+  // Owner resync (§8.1): publish the signed current-epoch response
+  // once and keep listening; another member's response is the
+  // owner's, ignored whole. Neither is delivered or ACKed.
+  if(r.kind==='owner-resync-resp'){
+    client.publish(topic,JSON.stringify({from:self,
+      id:crypto.randomUUID(),ts:new Date().toISOString(),
+      text:r.text}),{qos:1});
+    console.error('[owner-resync] 房间 '+r.room+
+      ' 已响应 owner 请求，当前 epoch '+r.epoch+'（只发当前 epoch，不轮换）');
+    failLog.reset('listen-group|');return;
+  }
+  if(r.kind==='owner-resync-resp-ignored')return;
   if(r.kind==='ack'||r.kind==='read'){
     // tracker normally consumes these first; never ACK either.
     if(r.kind==='read')onReadReceipt(r.read_id,r.from);
