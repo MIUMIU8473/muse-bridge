@@ -867,6 +867,25 @@ test('flush stale-epoch: unknown epoch or room mismatch never stale', async () =
   assert.deepEqual(res2.sent, [d], 'room mismatch: not judged stale');
 });
 
+test('flush lanes: distribution and newer-epoch msg overtake blocked head', async () => {
+  const q = makeQueue();
+  const head = c.randomUUID(), dist = c.randomUUID(),
+    body = c.randomUUID(), same = c.randomUUID();
+  const g = (kind, epoch) => ({ from: 'a', to: 'room:r1',
+    text: 'payload=' + JSON.stringify(
+      { v: 1, kind, room: 'r1', epoch }) });
+  enqueueMessage(q, { id: head, ...g('group-msg', 29) });
+  enqueueMessage(q, { id: dist, ...g('group-key', 30) });
+  enqueueMessage(q, { id: body, ...g('group-msg', 30) });
+  enqueueMessage(q, { id: same, ...g('group-msg', 29) });
+  const r = recorder([dist, body]);
+  const res = await flushQueue(q, { ...r, roomEpoch: () => 30 });
+  assert.deepEqual(res.sent, [dist, body],
+    'distribution then newer-epoch body delivered past blocked head');
+  assert.deepEqual(q.list().map((i) => i.id), [head, same],
+    'blocked head and same-epoch item keep FIFO');
+});
+
 (async () => {
   let failed = 0;
   try {
