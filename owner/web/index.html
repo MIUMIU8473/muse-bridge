@@ -719,6 +719,17 @@ const MB = (() => {
             '，核对指纹 ' + plan.expectedFingerprint +
             '，未发送任何分发');
       }
+      // Swap signs away the old ID in the same statement, so its
+      // fingerprint must be in the plaintext too -- never silently
+      // omitted just because the old public keys were not imported
+      // (Lua review note on #503). Plain remove/close keep the
+      // legacy best-effort behaviour.
+      if (plan.kind === 'swap')
+        for (const n of plan.removed || [])
+          if (!fingerprints[n])
+            throw new Error('被换掉的旧成员 ' + n +
+              ' 缺少完整公钥（x25519+ed25519），无法在明文里列出其指纹，' +
+              '未发送任何分发；请先导入旧ID公钥 JSON 并重新连接');
       const stmt = memberChangeStatement({
         room: plan.room, epoch: plan.epoch, reason,
         prevMembers: plan.prevMembers, members: plan.members,

@@ -699,6 +699,16 @@ await assert.rejects(() => MB.buildRoomDistribution(badPlan, {
   from: 'owner', ownerEdPriv, memberKeys,
   id: crypto.randomUUID(), ts: new Date().toISOString() }),
   /指纹与核对指纹不一致/);
+// Old ID fingerprint missing (old public keys not imported)
+// aborts too: the signed plaintext must carry both fingerprints.
+const noOldKeys = new Map(memberKeys);
+noOldKeys.set('mua', { x25519: muaPub.x25519 });
+await assert.rejects(() => MB.buildRoomDistribution(
+  MB.roomActionPlan(st, 'owner', 'swap',
+    { replace: 'mua', member: 'ruby' }),
+  { from: 'owner', ownerEdPriv, memberKeys: noOldKeys,
+    id: crypto.randomUUID(), ts: new Date().toISOString() }),
+  /被换掉的旧成员 mua 缺少完整公钥/);
 // Atomic swap: epoch 25 -> 26 in ONE distribution, reason leave
 // (old seat auto-leave only accepts leave), statement carries
 // both added and removed with both fingerprints.
