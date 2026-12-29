@@ -2044,8 +2044,34 @@ function serve() {
       // Digest miss: verify below; never reply on plaintext id.
     }
     let r;
-    try { r = groupwire.handleGroupEnvelope(ctx, d); }
+    try {
+      r = groupwire.handleGroupEnvelope(ctx, d, {
+        audit: (entry) => {
+          try { audit.record(entry); }
+          catch (e) { console.error('警告：owner-resync 审计记录失败 (audit, result=' +
+            entry.result + ' room=' + (entry.room || '-') + ')（' +
+            require('./broker').brokerErrLabel(e) + '）'); }
+        },
+      });
+    }
     catch (e) { fail('daemon-group', '群消息处理失败，不回 ACK', e); return; }
+    // Owner resync (§8.1): publish the signed response (current
+    // epoch key wrapped to owner) once; no ACK, no inbox notice.
+    // A response from another member is addressed to the owner and
+    // ignored whole. Neither moves the peer-binding tri-state.
+    if (r.kind === 'owner-resync-resp') {
+      try {
+        client.publish(topic, JSON.stringify({ from: self,
+          id: crypto.randomUUID(), ts: new Date().toISOString(),
+          text: r.text }), { qos: 1 });
+        console.error('[owner-resync] 房间 ' + r.room +
+          ' 已响应 owner 请求，当前 epoch ' + r.epoch +
+          '（只发当前 epoch，不轮换）');
+      } catch (e) { fail('daemon-group', '发送 owner-resync 响应失败', e); }
+      failLog.reset('daemon-group|');
+      return;
+    }
+    if (r.kind === 'owner-resync-resp-ignored') return;
     // Stale distribution is signature-verified but not unwrapped, so
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true, ctx);
@@ -2205,7 +2231,11 @@ function serve() {
     // signed payload + approved-member check in groupwire decide.
     const allowed = isGroup
       ? [...new Set([...peers,
-          ...(groupwire.approvedMembers(groupCtx) || [])])]
+          ...(groupwire.approvedMembers(groupCtx) || []),
+          // Owner resync request (§8.1): let the envelope reach
+          // groupwire even if the ring table is stale; groupwire
+          // still requires owner signature + owner in the table.
+          ...(peek.kind === 'owner-resync-req' ? ['owner'] : [])])]
       : peers;
     // S5: rate limit before envelope validation/verify/decrypt;
     // only approved names key a per-sender bucket. Over-limit:

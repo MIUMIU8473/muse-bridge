@@ -48,6 +48,7 @@ const {
   GroupKeyRing, rotateGroupKey, applyGroupKey, verifyMemberChange,
   encryptGroupMessage, decryptGroupMessage, MAX_MEMBERS,
 } = require('./group');
+const ownerResync = require('./owner-resync');
 
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
@@ -675,7 +676,9 @@ function peekGroupPayload(text) {
   if (i < 0) return null;
   let p;
   try { p = JSON.parse(text.slice(i + 8).trim()); } catch (e) { return null; }
-  if (!p || (p.kind !== 'group-msg' && p.kind !== 'group-key')) return null;
+  if (!p || (p.kind !== 'group-msg' && p.kind !== 'group-key' &&
+      p.kind !== ownerResync.REQ_KIND &&
+      p.kind !== ownerResync.RESP_KIND)) return null;
   return p;
 }
 
@@ -820,6 +823,94 @@ function groupReadId(ctx, d) {
   return ctl && ctl.kind === 'read' ? ctl.id : null;
 }
 
+// Owner resync responder (PROTOCOL §8.1): answer an owner-signed
+// request with the CURRENT epoch key wrapped to the owner public
+// key. Never a historical epoch, never a rotation. Every other
+// group validation stays as-is: this branch is reachable only for
+// kind owner-resync-req in this room, and it re-checks owner
+// signature, ts window, membership (self + owner in the ring table,
+// current key held), requested epoch not ahead of ours, replay
+// (room+nonce, 10 min) and rate (1/10s per room+owner) before any
+// key material is wrapped. Audit entries are metadata only and go
+// through opts.audit (daemon passes audit.record; tests collect).
+// Returns {kind:'owner-resync-resp', text, room, epoch, nonce_b64}
+// for the caller to publish, or throws with .resyncReason set.
+function handleOwnerResyncRequest(ctx, snap, env, peek, opts) {
+  const now = Number.isFinite(opts && opts.now) ? opts.now : Date.now();
+  const audit = opts && typeof opts.audit === 'function'
+    ? opts.audit : null;
+  const logAudit = (result, fields) => {
+    if (!audit) return;
+    try {
+      audit(ownerResync.ownerResyncAuditEntry(
+        { result, from: env.from, ...fields }));
+    } catch { /* audit failure must not leak key material or
+                 change the answer; daemon logs its own failures */ }
+  };
+  const reject = (reason, fields) => {
+    logAudit('rejected-' + reason, fields || {
+      room: peek.room, epoch: peek.epoch, nonce_b64: peek.nonce_b64 });
+    const e = new Error('owner-resync 请求被拒绝（' + reason + '）');
+    e.resyncReason = reason;
+    throw e;
+  };
+  refreshSnap(ctx, snap);
+  let ownerPub;
+  try { ownerPub = loadPublicKeysSnap(snap, 'owner'); }
+  catch { reject('missing-owner-key'); }
+  let req;
+  try {
+    req = ownerResync.parseOwnerResyncRequest(env.text,
+      { ownerEd: ownerPub.ed25519, now });
+  } catch (e) {
+    reject((e && e.resyncReason) || 'invalid-payload');
+  }
+  const fields = { room: req.room, epoch: req.epoch,
+    nonce_b64: req.nonce_b64 };
+  logAudit('requested', fields);
+  if (req.room !== snap.room) reject('room-mismatch', fields);
+  const epoch = ringEpoch(snap, 'handleOwnerResyncRequest');
+  const members = Array.isArray(snap.ring.members)
+    ? snap.ring.members : [];
+  let currentKey = null;
+  try {
+    const k = snap.ring.keys instanceof Map
+      ? snap.ring.keys.get(epoch) : null;
+    if (Buffer.isBuffer(k) && k.length === 32) currentKey = k;
+  } catch { currentKey = null; }
+  if (!epoch || !currentKey || !members.includes(snap.self) ||
+      !members.includes('owner'))
+    reject('not-a-member', { ...fields, epoch });
+  // Older/unknown requested epoch still only ever gets the current
+  // epoch; a request ahead of us is refused (we cannot invent it).
+  if (req.epoch !== null && req.epoch > epoch)
+    reject('epoch-ahead', { ...fields, epoch });
+  if (!snap._ownerResyncGate) {
+    const gate = ownerResync.createOwnerResyncGate();
+    setSnap(ctx, snap, '_ownerResyncGate', gate);
+  }
+  const gateReason = snap._ownerResyncGate.check(
+    snap.room, req.nonce_b64, now);
+  if (gateReason) reject(gateReason, { ...fields, epoch });
+  let resp;
+  try {
+    resp = ownerResync.buildOwnerResyncResponse({
+      room: snap.room, epoch, nonce_b64: req.nonce_b64,
+      from: snap.self, selfEd: snap.selfEd,
+      currentKey, ownerX: ownerPub.x25519, now });
+  } catch (e) {
+    reject((e && e.resyncReason) || 'wrap-failed',
+      { ...fields, epoch });
+  }
+  // Record only once a response exists: same nonce is never
+  // answered twice, and the rate slot starts at the answer.
+  snap._ownerResyncGate.record(snap.room, req.nonce_b64, now);
+  logAudit('responded', { ...fields, epoch, from: snap.self });
+  return { kind: ownerResync.RESP_KIND, from: snap.self,
+    room: snap.room, epoch, nonce_b64: req.nonce_b64,
+    text: resp.wire };
+}
+
 // Handle one inbound envelope in group mode. Envelope sanity/replay
 // (envelope.js) and dedup stay with the caller, as in pairwise mode.
 // Returns one of:
@@ -841,11 +932,12 @@ function groupReadId(ctx, d) {
 // owner-signed leave (leaver: do not ACK).
 // An applied distribution is persisted before returning, so the
 // caller can ACK only after the new key is safely on disk.
-function handleGroupEnvelope(ctx, d) {
+function handleGroupEnvelope(ctx, d, opts = {}) {
   // G41 action surface: ctx/d snapshot at entry, before refresh /
   // apply / persist; a throwing getter is a fixed TypeError with
   // zero side effects, never the original error.
-  const snap = snapshotCtx(ctx, [...INBOUND_CTX_FIELDS, 'selfX', 'selfEd'],
+  const snap = snapshotCtx(ctx,
+    [...INBOUND_CTX_FIELDS, 'selfX', 'selfEd', '_ownerResyncGate'],
     'handleGroupEnvelope');
   if (!safeIsObj(d)) throw new Error('信封缺少 from');
   const env = snapshotFields(d, ['from', 'text', 'id'],
@@ -853,9 +945,18 @@ function handleGroupEnvelope(ctx, d) {
   if (typeof env.from !== 'string' || !env.from) throw new Error('信封缺少 from');
   if (env.from === snap.self) throw new Error('自己的消息回声');
   const peek = peekGroupPayload(env.text);
-  if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key）');
+  if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key/owner-resync-req/owner-resync-resp）');
   if (peek.room !== snap.room) throw new Error('房间不匹配');
   if (peek.from !== env.from) throw new Error('信封 from 与签名内层 from 不一致');
+  // Owner resync (§8.1): a response addressed to the owner is not
+  // for members — ignore it whole (no ACK, no inbox, no state).
+  // A request goes through its own owner-signature/membership/
+  // replay/rate checks; it never widens group-msg/group-key rules.
+  if (peek.kind === ownerResync.RESP_KIND)
+    return { kind: 'owner-resync-resp-ignored', from: env.from,
+      room: snap.room, epoch: peek.epoch };
+  if (peek.kind === ownerResync.REQ_KIND)
+    return handleOwnerResyncRequest(ctx, snap, env, peek, opts);
   // Two-stage approval (batch 4d): in-memory list first so
   // unapproved envelopes trigger zero ring loads, refresh, then
   // recheck so a leaver in the adopted ring is refused at once.
@@ -1048,5 +1149,5 @@ module.exports = {
   openGroup, openGroups, groupForRoom, approvedMembers, isApproved, refresh, save,
   prepareGroupSend, peekGroupPayload, groupAckText, groupAckId,
   groupReadText, groupReadId, groupControl, groupControlText,
-  handleGroupEnvelope,
+  handleGroupEnvelope, handleOwnerResyncRequest,
 };

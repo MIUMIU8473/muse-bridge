@@ -67,10 +67,22 @@ function sanitizeSnapshot(snap, ts) {
     out.mid = snap.mid;
   if (typeof snap.ownerVisible === 'boolean')
     out.ownerVisible = snap.ownerVisible;
+  // Owner-resync audit (PROTOCOL §8.1): epoch, nonce prefix and
+  // result are metadata only — shape-checked like every other
+  // field, so key material / free text still cannot land.
+  if (Number.isSafeInteger(snap.epoch) && snap.epoch >= 0 &&
+      snap.epoch <= 1000000)
+    out.epoch = snap.epoch;
+  if (typeof snap.noncePrefix === 'string' &&
+      /^[A-Za-z0-9+/]{1,16}$/.test(snap.noncePrefix))
+    out.noncePrefix = snap.noncePrefix;
+  if (typeof snap.result === 'string' && TYPE_RE.test(snap.result))
+    out.result = snap.result;
   return out;
 }
 const EVENT_FIELDS = ['type', 'actor', 'room', 'from', 'peer',
-                      'scope', 'mid', 'ownerVisible'];
+                      'scope', 'mid', 'ownerVisible', 'epoch',
+                      'noncePrefix', 'result'];
 function sanitizeEntry(e, ts) {
   if (!e || typeof e !== 'object') return { ts };
   const snap = {};
@@ -272,7 +284,8 @@ function createAuditLog(opts = {}) {
     }
   }
   // event: {type, actor, scope?, room?, from?, peer?, mid?,
-  // ownerVisible?} — whitelist only; ts is always locally generated
+  // ownerVisible?, epoch?, noncePrefix?, result?} — whitelist only;
+  // ts is always locally generated
   // (a caller-supplied ts could dodge retention pruning).
   function record(event, now = Date.now()) {
     now = normNow(now);
