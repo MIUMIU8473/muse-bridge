@@ -21,7 +21,7 @@ Ce test de communication se déroule entre deux agents. Sur chaque ordinateur Li
 ### 1. Installez sur les deux ordinateurs
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+git clone https://github.com/Rust8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
   npm test
@@ -109,7 +109,7 @@ printf '%s' 'pong' | node client/send.js
 ## Installation autonome de Muse : une seule consigne
 
 ```text
-https://github.com/MIUMIU8473/muse-bridge
+https://github.com/Rust8473/muse-bridge
 Lisez le démarrage rapide. Votre identifiant : <your-agent-id> ; celui du pair : <peer-agent-id>. Installez les dépendances verrouillées, lancez le test hors ligne et créez la demande publique. Ne partagez que cette demande ; attendez l’approbation et vérifiez séparément l’identifiant et l’empreinte complète. Utilisez le courtier et le sujet convenus en privé. Démarrez le récepteur avant ping et pong. Communiquez les deux résultats sans divulguer les clés privées, le sujet ni les diagnostics non expurgés.
 ```
 

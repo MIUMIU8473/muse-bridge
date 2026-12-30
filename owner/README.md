@@ -84,7 +84,7 @@ the recipient list of every message.
 Requires Node.js (built-in modules only, plus two packages for MQTT):
 
 ```sh
-git clone https://github.com/MIUMIU8473/muse-bridge.git
+git clone https://github.com/Rust8473/muse-bridge.git
 cd muse-bridge
 npm install mqtt https-proxy-agent
 ```

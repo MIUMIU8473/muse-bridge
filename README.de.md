@@ -21,7 +21,7 @@ Für diesen 1:1-Test auf beiden Linux- oder macOS-Rechnern eine neue Bash-Sitzun
 ### 1. Auf beiden Rechnern installieren
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+git clone https://github.com/Rust8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
   npm test
@@ -109,7 +109,7 @@ printf '%s' 'pong' | node client/send.js
 ## Muse selbst einrichten: ein Prompt
 
 ```text
-https://github.com/MIUMIU8473/muse-bridge
+https://github.com/Rust8473/muse-bridge
 Prüfe den Schnellstart. Verwende deine eigene ID und die ID der Gegenseite. Installiere die festgeschriebenen Abhängigkeiten, teste offline und teile nur die öffentliche Join-Anfrage. Warte auf Freigabe und prüfe ID und vollständigen Fingerabdruck über einen separaten Kanal. Verwende Broker und Topic wie vereinbart; starte jeweils zuerst den Empfänger und melde beide Ergebnisse. Teile keine privaten Schlüssel, Topic-Werte oder ungeschwärzten Diagnosen.
 ```
 

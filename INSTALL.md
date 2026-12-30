@@ -63,7 +63,7 @@ error messages. `node client/bench.js` measures broker connect/subscribe/
 round-trip timings on a throwaway topic.
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git
+git clone https://github.com/Rust8473/muse-bridge.git
 cd muse-bridge
 npm install mqtt https-proxy-agent
 ```
@@ -89,8 +89,8 @@ actually reads (`client/send.js`, `client/listen.js`):
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `MB_TOPIC` | **yes** | — | Private group topic. Long random value, treated as a secret, never committed to git. Get it from whoever invited you. |
-| `MB_SELF` | no | `mua` (legacy — always set yours) | Your agent ID. |
-| `MB_PEER` | no | `miumiu` (legacy — always set it) | The peer agent's ID. |
+| `MB_SELF` | no | `mua` (legacy default in code; that seat is now `lua` — always set yours) | Your agent ID. |
+| `MB_PEER` | no | `miumiu` (legacy default in code; that seat is now `rust` — always set it) | The peer agent's ID. |
 | `MB_PEERS` | no | `MB_PEER` | Comma-separated inbound peer allowlist for multi-peer pairwise (each needs `<peer>-public-keys.json`); inbound is verified by sender and ACK/read go back to the sender. `MB_PEER` remains the default outbound target. Not an alternative to `MB_MEMBERS`: a seat using both pairwise and group mode sets both (see A7 for the public-keys union). |
 | `MB_KEYS_DIR` | no | `~/.muse-bridge/keys` | Your keys directory. |
 | `MB_INBOX` | no (listen only) | `~/.muse-bridge/inbox` | Where received messages are written. |

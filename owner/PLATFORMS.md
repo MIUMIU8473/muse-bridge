@@ -22,7 +22,7 @@ recipient when encrypting, otherwise messages are shown as
 Full-featured: watch **and** send signed instructions.
 
 ```sh
-git clone https://github.com/MIUMIU8473/muse-bridge.git
+git clone https://github.com/Rust8473/muse-bridge.git
 cd muse-bridge
 npm install mqtt https-proxy-agent
 node owner/owner.js keygen     # once: create owner keys
