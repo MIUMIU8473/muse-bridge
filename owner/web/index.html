@@ -575,8 +575,8 @@ const MB = (() => {
   }
   function roomActionPlan(groupState, ownerName, kind, opts) {
     const o = opts || {};
-    const verb = { close: '关闭', add: '加成员', remove: '移除成员' }[kind] ||
-      '轮换';
+    const verb = { close: '关闭', add: '加成员', remove: '移除成员',
+      swap: '换成员ID' }[kind] || '轮换';
     if (!groupState || !groupState.currentEpoch)
       throw new Error('房间 ' + (groupState ? groupState.room : '?') +
         ' 尚未收到群密钥，无法' + verb + '（等分发到达后再试）');
@@ -591,7 +591,8 @@ const MB = (() => {
       return { kind, room: groupState.room,
         prevEpoch: groupState.currentEpoch, epoch,
         prevMembers: members, members, added: [], removed: [] };
-    if (kind !== 'close' && kind !== 'add' && kind !== 'remove')
+    if (kind !== 'close' && kind !== 'add' && kind !== 'remove' &&
+        kind !== 'swap')
       throw new Error('未知房间操作：' + kind);
     // Member-table changes are owner-signed (S1): protocol owner
     // name is literally 'owner' (client/group.js OWNER_NAME), a
@@ -611,6 +612,35 @@ const MB = (() => {
     const member = typeof o.member === 'string' ? o.member.trim() : '';
     if (!member || member === '-' || !NAME_RE.test(member))
       throw new Error('成员名不合法：' + (o.member || '（空）'));
+    if (kind === 'swap') {
+      // Atomic ID rename: one owner-signed statement carries both
+      // added=[new] and removed=[old] in a single epoch, so the
+      // room never sits in a half-renamed table. member is the new
+      // ID, o.replace is the old ID leaving the table.
+      const old = typeof o.replace === 'string' ? o.replace.trim() : '';
+      if (!old || old === '-' || !NAME_RE.test(old))
+        throw new Error('成员名不合法：' + (o.replace || '（空）'));
+      if (old === ownerName)
+        throw new Error('不能移除 owner 本人');
+      if (!members.includes(old))
+        throw new Error(old + ' 不在房间 ' + groupState.room +
+          ' 当前成员列表中');
+      if (members.includes(member))
+        throw new Error(member + ' 已在房间 ' + groupState.room +
+          ' 成员列表中，无需重复添加');
+      const expected = typeof o.expectedFingerprint === 'string'
+        ? o.expectedFingerprint.trim().toLowerCase() : '';
+      if (expected && !/^[0-9a-f]{64}$/.test(expected))
+        throw new Error('核对指纹必须是 64 位十六进制（当前 ' +
+          expected.length + ' 位），未发送任何分发');
+      return { kind, room: groupState.room,
+        prevEpoch: groupState.currentEpoch, epoch,
+        prevMembers: members,
+        members: members.filter((n) => n !== old)
+          .concat(member).sort(),
+        added: [member], removed: [old],
+        ...(expected ? { expectedFingerprint: expected } : {}) };
+    }
     if (kind === 'add') {
       if (members.includes(member))
         throw new Error(member + ' 已在房间 ' + groupState.room +
@@ -656,8 +686,13 @@ const MB = (() => {
           ? '（owner 公钥需在配置 ownerPub 中）' : ''));
     if (!o.ownerEdPriv) throw new Error('缺少主人 Ed25519 私钥，无法签名');
     let ownerAuth = null;
+    // Swap must be 'leave', not 'join': the removed old seat only
+    // auto-leaves (tombstones its ring) on reason 'leave'
+    // (client/group.js applyGroupKey); 'join' would leave it
+    // throwing not-a-member with old epoch keys still live.
     const reason = plan.kind === 'add' ? 'join'
-      : (plan.kind === 'close' || plan.kind === 'remove') ? 'leave'
+      : (plan.kind === 'close' || plan.kind === 'remove' ||
+         plan.kind === 'swap') ? 'leave'
       : 'periodic';
     if (reason !== 'periodic') {
       // Owner-signed member change (S1): fingerprints of added and
@@ -684,6 +719,17 @@ const MB = (() => {
             '，核对指纹 ' + plan.expectedFingerprint +
             '，未发送任何分发');
       }
+      // Swap signs away the old ID in the same statement, so its
+      // fingerprint must be in the plaintext too -- never silently
+      // omitted just because the old public keys were not imported
+      // (Lua review note on #503). Plain remove/close keep the
+      // legacy best-effort behaviour.
+      if (plan.kind === 'swap')
+        for (const n of plan.removed || [])
+          if (!fingerprints[n])
+            throw new Error('被换掉的旧成员 ' + n +
+              ' 缺少完整公钥（x25519+ed25519），无法在明文里列出其指纹，' +
+              '未发送任何分发；请先导入旧ID公钥 JSON 并重新连接');
       const stmt = memberChangeStatement({
         room: plan.room, epoch: plan.epoch, reason,
         prevMembers: plan.prevMembers, members: plan.members,
@@ -1588,7 +1634,8 @@ function renderRooms() {
       st && st.currentEpoch && !st.closed &&
       Array.isArray(st.members) && st.members.length > 1;
     for (const [kind, label] of [['rotate', '轮换'], ['add', '加成员'],
-                                 ['remove', '移除成员'], ['close', '关闭房间']]) {
+                                 ['remove', '移除成员'], ['swap', '换ID'],
+                                 ['close', '关闭房间']]) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'small ' +
@@ -1599,6 +1646,7 @@ function renderRooms() {
         ? ({ close: '一键关闭房间 ' + r + '：明文确认后签名分发，成员自动退房',
              add: '给房间 ' + r + ' 加一个成员：先导入其公钥 JSON 并重连，明文确认指纹后签名分发（epoch+1）',
              remove: '从房间 ' + r + ' 移除一个成员：明文确认后签名分发（epoch+1），被移除者自动退房',
+             swap: '把房间 ' + r + ' 的一个成员ID原子换成新ID：先导入新ID公钥JSON并重连，明文确认指纹后一次签名分发（epoch+1），旧ID自动退房',
              rotate: '轮换房间 ' + r + ' 群密钥（epoch+1，成员不变）' }[kind])
         : '需连接、载入主人 Ed25519 私钥并收到该房间群密钥后可用';
       btn.addEventListener('click', () => roomAction(r, kind));
@@ -2621,7 +2669,7 @@ async function sendMessage() {
 // confirmation lists room, epoch before/after, member table
 // before/after and the added/removed member's fingerprint.
 const ROOM_ACTION_LABEL = { rotate: '轮换', add: '加成员',
-  remove: '移除成员', close: '关闭' };
+  remove: '移除成员', swap: '换ID', close: '关闭' };
 async function roomAction(room, kind) {
   if (!isConnected || !client || !activeCtx) {
     setSendStatus('尚未连接到 broker。', 'err');
@@ -2675,6 +2723,35 @@ async function roomAction(room, kind) {
         '\n输入要移除的成员 id：', '');
       if (!member) { setSendStatus('已取消移除成员，未发送任何分发。'); return; }
       planOpts.member = member.trim();
+    } else if (kind === 'swap') {
+      const current = (st && st.members) || [];
+      const candidates = [...activeCtx.members.keys()]
+        .filter((n) => n !== activeCtx.ownerName && !current.includes(n))
+        .sort();
+      if (!candidates.length) {
+        setSendStatus('没有可换入的已导入公钥：请先在「成员公钥」处导入' +
+          '新ID公钥 JSON 并重新连接，再点「换ID」。', 'err');
+        return;
+      }
+      const oldMember = window.prompt(
+        '给房间 ' + room + ' 换成员ID（epoch ' + st.currentEpoch +
+        ' → ' + (st.currentEpoch + 1) + '，一次签名原子换）\n当前成员: ' +
+        current.join(', ') + '\n输入要换掉的旧成员 id：', '');
+      if (!oldMember) { setSendStatus('已取消换ID，未发送任何分发。'); return; }
+      const member = window.prompt(
+        '可换入（已导入公钥）: ' + candidates.join(', ') +
+        '\n输入新成员 id：',
+        candidates.length === 1 ? candidates[0] : '');
+      if (!member) { setSendStatus('已取消换ID，未发送任何分发。'); return; }
+      planOpts.replace = oldMember.trim();
+      planOpts.member = member.trim();
+      const expected = window.prompt(
+        '核对指纹（可选）：粘贴新ID join fingerprint 原文，' +
+        '与导入公钥算出的指纹不一致将中止；留空则只在下一步明文确认框核对。', '');
+      if (expected === null) {
+        setSendStatus('已取消换ID，未发送任何分发。'); return;
+      }
+      if (expected.trim()) planOpts.expectedFingerprint = expected.trim();
     }
     const plan = MB.roomActionPlan(st, activeCtx.ownerName, kind, planOpts);
     const id = crypto.randomUUID();
@@ -2693,6 +2770,8 @@ async function roomAction(room, kind) {
         '\n\nepoch ' + plan.prevEpoch + ' → ' + plan.epoch +
         (kind === 'add'
           ? '；新成员将收到新 epoch 群密钥，旧 epoch 明文仍解不了。'
+          : kind === 'swap'
+          ? '；新ID将收到新 epoch 群密钥，旧ID自动退房；旧私钥等新ID读回确认后再销毁。'
           : '；被移除成员将自动退房并被提示删除配置，无需他们手动运行。') +
         '\n确定' + label + '？';
     if (!window.confirm(confirmText)) {
@@ -2713,9 +2792,10 @@ async function roomAction(room, kind) {
     // distribution echo and later epochs are not rejected as
     // unapproved members.
     if (Array.isArray(st.approved)) {
-      if (kind === 'add' && !st.approved.includes(plan.added[0]))
+      if ((kind === 'add' || kind === 'swap') &&
+          !st.approved.includes(plan.added[0]))
         st.approved = [...st.approved, plan.added[0]];
-      if ((kind === 'remove' || kind === 'close'))
+      if ((kind === 'remove' || kind === 'close' || kind === 'swap'))
         st.approved = st.approved.filter((n) => dist.members.includes(n));
     }
     viewModel.roomEpochs[room] = dist.epoch;
@@ -2735,6 +2815,10 @@ async function roomAction(room, kind) {
       : kind === 'remove'
       ? '房间 ' + room + ' 已移除 ' + plan.removed[0] + '（epoch ' +
         dist.epoch + '，成员：' + dist.members.join(', ') + '）。'
+      : kind === 'swap'
+      ? '房间 ' + room + ' 已换ID ' + plan.removed[0] + ' → ' +
+        plan.added[0] + '（epoch ' + dist.epoch + '，成员：' +
+        dist.members.join(', ') + '）。'
       : '房间 ' + room + ' 已轮换到 epoch ' + dist.epoch +
         '（成员不变：' + dist.members.join(', ') + '）。', 'ok');
   } catch (e) {
