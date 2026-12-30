@@ -2031,6 +2031,87 @@ function serve() {
         catch (e) { fail('daemon-group', '警告：发送群已读回执失败 (group read, duplicate)', e); }
     }
   }
+  // Member resync (§8.2) helpers, kept outside handleGroup.
+  function publishMemberResyncRequest(ctx) {
+    const req = groupwire.buildMemberResyncRequest(ctx);
+    client.publish(topic, JSON.stringify({ from: self,
+      id: crypto.randomUUID(), ts: new Date().toISOString(),
+      text: req.text }), { qos: 1 });
+    return req;
+  }
+  function maybeAutoMemberResync(ctx, d) {
+    // A group message from a newer epoch than ours means we
+    // missed a distribution: ask the room for the current key,
+    // at most once a minute per room.
+    try {
+      const peek = groupwire.peekGroupPayload(d.text);
+      const nowMs = Date.now();
+      if (peek && peek.kind === 'group-msg' &&
+          peek.room === ctx.room &&
+          Number.isSafeInteger(peek.epoch) &&
+          peek.epoch > ctx.ring.currentEpoch &&
+          (ctx.ring.members || []).includes(self) &&
+          nowMs - (ctx._memberResyncAutoAt || 0) >= 60000) {
+        ctx._memberResyncAutoAt = nowMs;
+        publishMemberResyncRequest(ctx);
+        console.error('[member-resync] 房间 ' + ctx.room +
+          ' 本地 epoch ' + ctx.ring.currentEpoch + ' 落后 ' +
+          peek.epoch + '，已自动请求当前 epoch 群密钥');
+      }
+    } catch (err) {
+      fail('daemon-group', '发送 member-resync 请求失败', err);
+    }
+  }
+  function handleMemberResyncResult(r) {
+    // Publish the signed response once; installed/current is
+    // local state only. No ACK/inbox. True = handled.
+    if (r.kind === 'member-resync-resp') {
+      try {
+        client.publish(topic, JSON.stringify({ from: self,
+          id: crypto.randomUUID(), ts: new Date().toISOString(),
+          text: r.text }), { qos: 1 });
+        console.error('[member-resync] 房间 ' + r.room +
+          ' 已响应成员请求，当前 epoch ' + r.epoch +
+          '（只发当前 epoch，不轮换）');
+      } catch (e) {
+        fail('daemon-group', '发送 member-resync 响应失败', e);
+      }
+      failLog.reset('daemon-group|');
+      return true;
+    }
+    if (r.kind === 'member-resync-resp-ignored') return true;
+    if (r.kind === 'member-resync-installed' ||
+        r.kind === 'member-resync-current') {
+      console.error('[member-resync] 房间 ' + r.room + ' ' +
+        (r.kind === 'member-resync-installed'
+          ? '已安装 epoch ' + r.epoch + ' 群密钥'
+          : '已是当前 epoch ' + r.epoch));
+      failLog.reset('daemon-group|');
+      return true;
+    }
+    return false;
+  }
+  function handleOwnerResyncResult(r) {
+    // Owner resync (§8.1): publish the signed response (current
+    // epoch key wrapped to owner) once; no ACK, no inbox notice.
+    // A response from another member is addressed to the owner
+    // and ignored whole. True = handled.
+    if (r.kind === 'owner-resync-resp') {
+      try {
+        client.publish(topic, JSON.stringify({ from: self,
+          id: crypto.randomUUID(), ts: new Date().toISOString(),
+          text: r.text }), { qos: 1 });
+        console.error('[owner-resync] 房间 ' + r.room +
+          ' 已响应 owner 请求，当前 epoch ' + r.epoch +
+          '（只发当前 epoch，不轮换）');
+      } catch (e) {
+        fail('daemon-group', '发送 owner-resync 响应失败', e);
+      }
+      failLog.reset('daemon-group|');
+      return true;
+    }
+    return r.kind === 'owner-resync-resp-ignored';
+  }
   function handleGroup(d, ctx = group) {
     const dedupKey = ctx.room + '|' + d.id;
     // Legacy plain-id entries (pre-multi-room) still count for the
@@ -2048,30 +2129,18 @@ function serve() {
       r = groupwire.handleGroupEnvelope(ctx, d, {
         audit: (entry) => {
           try { audit.record(entry); }
-          catch (e) { console.error('警告：owner-resync 审计记录失败 (audit, result=' +
+          catch (e) { console.error('警告：resync 审计记录失败 (audit, result=' +
             entry.result + ' room=' + (entry.room || '-') + ')（' +
             require('./broker').brokerErrLabel(e) + '）'); }
         },
       });
     }
-    catch (e) { fail('daemon-group', '群消息处理失败，不回 ACK', e); return; }
-    // Owner resync (§8.1): publish the signed response (current
-    // epoch key wrapped to owner) once; no ACK, no inbox notice.
-    // A response from another member is addressed to the owner and
-    // ignored whole. Neither moves the peer-binding tri-state.
-    if (r.kind === 'owner-resync-resp') {
-      try {
-        client.publish(topic, JSON.stringify({ from: self,
-          id: crypto.randomUUID(), ts: new Date().toISOString(),
-          text: r.text }), { qos: 1 });
-        console.error('[owner-resync] 房间 ' + r.room +
-          ' 已响应 owner 请求，当前 epoch ' + r.epoch +
-          '（只发当前 epoch，不轮换）');
-      } catch (e) { fail('daemon-group', '发送 owner-resync 响应失败', e); }
-      failLog.reset('daemon-group|');
-      return;
+    catch (e) {
+      maybeAutoMemberResync(ctx, d);
+      fail('daemon-group', '群消息处理失败，不回 ACK', e); return;
     }
-    if (r.kind === 'owner-resync-resp-ignored') return;
+    if (handleOwnerResyncResult(r)) return;
+    if (handleMemberResyncResult(r)) return;
     // Stale distribution is signature-verified but not unwrapped, so
     // it does not count as decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true, ctx);
@@ -2675,6 +2744,27 @@ function serve() {
           return reply({ ok: true,
             selfPresence: presencePub.currentState().state });
         }
+        if (req.cmd === 'member-resync') {
+          if (!group) return reply({ ok: false,
+            error: 'group mode not enabled' });
+          if (req.room !== undefined &&
+              (typeof req.room !== 'string' ||
+               !/^[A-Za-z0-9_-]{1,64}$/.test(req.room)))
+            return reply({ ok: false, error: 'room invalid' });
+          const ctx = req.room === undefined
+            ? group : groupwire.groupForRoom(openedRooms, req.room);
+          if (!ctx) return reply({ ok: false,
+            error: 'unknown room: ' + req.room });
+          const mreq = groupwire.buildMemberResyncRequest(ctx);
+          client.publish(topic, JSON.stringify({ from: self,
+            id: crypto.randomUUID(), ts: new Date().toISOString(),
+            text: mreq.text }), { qos: 1 });
+          console.error('[member-resync] 房间 ' + ctx.room +
+            ' 手动请求当前 epoch 群密钥（本地 epoch ' +
+            ctx.ring.currentEpoch + '）');
+          return reply({ ok: true, room: ctx.room,
+            epoch: ctx.ring.currentEpoch });
+        }
         if (req.cmd === 'send' || req.cmd === 'group-rotate') {
           const body = req.body === undefined ? '' : req.body;
           if (typeof body !== 'string' || body.length > 512 * 1024)
@@ -2907,7 +2997,8 @@ function parseSendArgs(args) {
 const DAEMON_USAGE = '用法: node client/daemon.js [supervise|ping|status|stop' +
   '|presence ready|working|blocked|transport-only [blockedReason]' +
   '|visibility on|off|status [peer]' +
-  '|send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' + ROTATE_REASONS.join('|') + ']]';
+  '|send [--autostart] [--to <peer>] [--group] [--room <room>] [--rotate ' + ROTATE_REASONS.join('|') + ']' +
+  '|resync [--room <room>]]';
 // Extra positional arguments are an error, never silently dropped:
 // checked before any action (in particular before supervise starts
 // a supervisor/serve process or stop reaches a running daemon).
@@ -2962,6 +3053,26 @@ async function cli() {
     const r = await request(socketPath, { cmd: 'visibility',
       ownerVisible: arg === 'on', peer: process.argv[4] || null }, 30000);
     console.log(JSON.stringify(r)); process.exit(r && r.ok ? 0 : 1);
+  }
+  if (cmd === 'resync') {
+    // Manual member resync (§8.2): ask the room for the current
+    // epoch key. Optional --room <room>; no body.
+    const args = process.argv.slice(3);
+    let room;
+    if (args.length === 2 && args[0] === '--room' &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(args[1])) room = args[1];
+    else if (args.length) {
+      console.error('错误：用法: daemon.js resync [--room <room>]');
+      process.exit(1);
+    }
+    try {
+      const r = await request(socketPath,
+        { cmd: 'member-resync', room }, 10000);
+      console.log(JSON.stringify(r));
+      process.exit(r && r.ok ? 0 : 1);
+    } catch (e) {
+      console.error('daemon 未运行：' + require('./broker').brokerErrLabel(e)); process.exit(1);
+    }
   }
   if (cmd === 'send') {
     let sendOpts;

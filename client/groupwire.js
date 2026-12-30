@@ -49,6 +49,9 @@ const {
   encryptGroupMessage, decryptGroupMessage, MAX_MEMBERS,
 } = require('./group');
 const ownerResync = require('./owner-resync');
+const memberResync = require('./member-resync');
+const { fingerprintOf } = require('./join');
+const { unwrapKey } = require('./crypto');
 
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
@@ -678,7 +681,9 @@ function peekGroupPayload(text) {
   try { p = JSON.parse(text.slice(i + 8).trim()); } catch (e) { return null; }
   if (!p || (p.kind !== 'group-msg' && p.kind !== 'group-key' &&
       p.kind !== ownerResync.REQ_KIND &&
-      p.kind !== ownerResync.RESP_KIND)) return null;
+      p.kind !== ownerResync.RESP_KIND &&
+      p.kind !== memberResync.REQ_KIND &&
+      p.kind !== memberResync.RESP_KIND)) return null;
   return p;
 }
 
@@ -911,6 +916,195 @@ function handleOwnerResyncRequest(ctx, snap, env, peek, opts) {
     text: resp.wire };
 }
 
+// Member resync (PROTOCOL §8.2): a member that missed a periodic
+// distribution asks the room for the CURRENT epoch key. Responder
+// checks mirror owner resync plus: env.from == req.from, requester
+// in the responder's ring table (removed members never answered),
+// signature under the locally stored requester public key, replay
+// room+from+nonce 10min, rate 1/10s per room+from. The response
+// binds room/epoch/nonce/to/members/fingerprints by signature and
+// wraps only the current key to the requester's X25519 key.
+function memberFingerprintsSnap(snap, members) {
+  const out = {};
+  for (const m of members)
+    out[m] = fingerprintOf(loadPublicKeysSnap(snap, m));
+  return out;
+}
+function resyncAudit(opts, entryFn, result, fields, from) {
+  const audit = opts && typeof opts.audit === 'function'
+    ? opts.audit : null;
+  if (!audit) return;
+  try { audit(entryFn({ result, from, ...fields })); }
+  catch { /* audit failure must not change the answer */ }
+}
+function handleMemberResyncRequest(ctx, snap, env, peek, opts) {
+  const now = Number.isFinite(opts && opts.now) ? opts.now : Date.now();
+  const logAudit = (result, fields, from) => resyncAudit(opts,
+    memberResync.memberResyncAuditEntry, result, fields,
+    from === undefined ? env.from : from);
+  const reject = (reason, fields) => {
+    logAudit('rejected-' + reason, fields || {
+      room: peek.room, epoch: peek.epoch, nonce_b64: peek.nonce_b64 });
+    const e = new Error('member-resync 请求被拒绝（' + reason + '）');
+    e.resyncReason = reason;
+    throw e;
+  };
+  refreshSnap(ctx, snap);
+  if (peek.from !== env.from) reject('from-mismatch');
+  let requesterPub;
+  try { requesterPub = loadPublicKeysSnap(snap, env.from); }
+  catch { reject('missing-requester-key'); }
+  let req;
+  try {
+    req = memberResync.parseMemberResyncRequest(env.text,
+      { senderEd: requesterPub.ed25519, now });
+  } catch (e) {
+    reject((e && e.resyncReason) || 'invalid-payload');
+  }
+  const fields = { room: req.room, epoch: req.epoch,
+    nonce_b64: req.nonce_b64 };
+  logAudit('requested', fields);
+  if (req.room !== snap.room) reject('room-mismatch', fields);
+  if (req.from === snap.self) reject('self-request', fields);
+  const epoch = ringEpoch(snap, 'handleMemberResyncRequest');
+  const members = Array.isArray(snap.ring.members)
+    ? [...snap.ring.members].sort() : [];
+  let currentKey = null;
+  try {
+    const k = snap.ring.keys instanceof Map
+      ? snap.ring.keys.get(epoch) : null;
+    if (Buffer.isBuffer(k) && k.length === 32) currentKey = k;
+  } catch { currentKey = null; }
+  if (!epoch || !currentKey || !members.includes(snap.self))
+    reject('not-a-member', { ...fields, epoch });
+  if (!members.includes(req.from))
+    reject('requester-not-member', { ...fields, epoch });
+  if (req.epoch !== null && req.epoch > epoch)
+    reject('epoch-ahead', { ...fields, epoch });
+  if (!snap._memberResyncGate) {
+    setSnap(ctx, snap, '_memberResyncGate',
+      memberResync.createMemberResyncGate());
+  }
+  const gateReason = snap._memberResyncGate.check(
+    snap.room, req.from, req.nonce_b64, now);
+  if (gateReason) reject(gateReason, { ...fields, epoch });
+  let resp;
+  try {
+    resp = memberResync.buildMemberResyncResponse({
+      room: snap.room, epoch, nonce_b64: req.nonce_b64,
+      from: snap.self, to: req.from, selfEd: snap.selfEd,
+      currentKey, requesterX: requesterPub.x25519,
+      members, fingerprints: memberFingerprintsSnap(snap, members),
+      now });
+  } catch (e) {
+    reject((e && e.resyncReason) || 'wrap-failed',
+      { ...fields, epoch });
+  }
+  snap._memberResyncGate.record(snap.room, req.from, req.nonce_b64, now);
+  logAudit('responded', { ...fields, epoch }, snap.self);
+  return { kind: memberResync.RESP_KIND, from: snap.self,
+    room: snap.room, epoch, nonce_b64: req.nonce_b64, text: resp.wire };
+}
+
+// Requester side: build + remember a pending request (one per room
+// ctx; a new request replaces the old nonce). Caller publishes.
+function buildMemberResyncRequest(ctx, opts = {}) {
+  const snap = snapshotCtx(ctx,
+    ['ring', 'self', 'room', 'file', '_ringStamp', 'selfEd',
+     '_memberResyncPending'], 'buildMemberResyncRequest');
+  refreshSnap(ctx, snap);
+  const now = Number.isFinite(opts && opts.now) ? opts.now : Date.now();
+  const epoch = ringEpoch(snap, 'buildMemberResyncRequest');
+  const req = memberResync.buildMemberResyncRequest({
+    room: snap.room, epoch: epoch || null, from: snap.self,
+    selfEd: snap.selfEd, now,
+    nonce: opts && opts.nonce });
+  setSnap(ctx, snap, '_memberResyncPending', {
+    nonce_b64: req.nonce_b64, epoch,
+    expiresAt: now + memberResync.RESPONSE_TIMEOUT_MS });
+  return { kind: memberResync.REQ_KIND, from: snap.self,
+    room: snap.room, epoch, nonce_b64: req.nonce_b64, text: req.wire };
+}
+
+// Requester install: first valid response wins. Responder must be
+// in the local table, nonce must echo the pending request, epoch
+// never downgrades (equal epoch installs only when the key is
+// missing), members+fingerprints must match the local table
+// exactly or the response is refused member-table-diverged.
+function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
+  const now = Number.isFinite(opts && opts.now) ? opts.now : Date.now();
+  const logAudit = (result, fields, from) => resyncAudit(opts,
+    memberResync.memberResyncAuditEntry, result, fields,
+    from === undefined ? env.from : from);
+  const reject = (reason, fields) => {
+    logAudit('rejected-' + reason, fields || {
+      room: peek.room, epoch: peek.epoch, nonce_b64: peek.nonce_b64 });
+    const e = new Error('member-resync 响应被拒绝（' + reason + '）');
+    e.resyncReason = reason;
+    throw e;
+  };
+  refreshSnap(ctx, snap);
+  if (peek.to !== snap.self)
+    return { kind: 'member-resync-resp-ignored', from: env.from,
+      room: snap.room, epoch: peek.epoch };
+  const pending = snap._memberResyncPending;
+  if (!pending || pending.expiresAt < now)
+    return { kind: 'member-resync-resp-ignored', from: env.from,
+      room: snap.room, epoch: peek.epoch };
+  let responderPub;
+  try { responderPub = loadPublicKeysSnap(snap, env.from); }
+  catch { reject('missing-responder-key'); }
+  let resp;
+  try {
+    resp = memberResync.parseMemberResyncResponse(env.text,
+      { senderEd: responderPub.ed25519, now });
+  } catch (e) {
+    reject((e && e.resyncReason) || 'invalid-payload');
+  }
+  const fields = { room: resp.room, epoch: resp.epoch,
+    nonce_b64: resp.nonce_b64 };
+  if (resp.room !== snap.room) reject('room-mismatch', fields);
+  if (resp.from !== env.from) reject('from-mismatch', fields);
+  if (resp.nonce_b64 !== pending.nonce_b64)
+    reject('nonce-mismatch', fields);
+  const epoch = ringEpoch(snap, 'handleMemberResyncResponse');
+  const members = Array.isArray(snap.ring.members)
+    ? [...snap.ring.members].sort() : [];
+  if (!members.includes(resp.from) || !members.includes(snap.self))
+    reject('responder-not-member', fields);
+  if (resp.epoch < epoch) reject('epoch-downgrade', fields);
+  let hasKey = false;
+  try {
+    const k = snap.ring.keys instanceof Map
+      ? snap.ring.keys.get(resp.epoch) : null;
+    hasKey = Buffer.isBuffer(k) && k.length === 32;
+  } catch { hasKey = false; }
+  if (resp.epoch === epoch && hasKey) {
+    setSnap(ctx, snap, '_memberResyncPending', null);
+    logAudit('already-current', fields);
+    return { kind: 'member-resync-current', from: env.from,
+      room: snap.room, epoch };
+  }
+  let localFps;
+  try { localFps = memberFingerprintsSnap(snap, members); }
+  catch { reject('missing-member-key', fields); }
+  if (JSON.stringify(resp.members) !== JSON.stringify(members) ||
+      JSON.stringify(resp.fingerprints) !== JSON.stringify(localFps))
+    reject('member-table-diverged', fields);
+  let key;
+  try { key = unwrapKey(resp.wrappedKey, snap.selfX); }
+  catch { reject('unwrap-failed', fields); }
+  if (!Buffer.isBuffer(key) || key.length !== 32)
+    reject('unwrap-failed', fields);
+  const saveFn = ringSaveFn(snap, 'handleMemberResyncResponse');
+  snap.ring.install(resp.epoch, key, members, now);
+  saveSnap(ctx, snap, saveFn);
+  setSnap(ctx, snap, '_memberResyncPending', null);
+  logAudit('installed', fields, snap.self);
+  return { kind: 'member-resync-installed', from: env.from,
+    room: snap.room, epoch: resp.epoch, members };
+}
+
 // Handle one inbound envelope in group mode. Envelope sanity/replay
 // (envelope.js) and dedup stay with the caller, as in pairwise mode.
 // Returns one of:
@@ -937,7 +1131,8 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
   // apply / persist; a throwing getter is a fixed TypeError with
   // zero side effects, never the original error.
   const snap = snapshotCtx(ctx,
-    [...INBOUND_CTX_FIELDS, 'selfX', 'selfEd', '_ownerResyncGate'],
+    [...INBOUND_CTX_FIELDS, 'selfX', 'selfEd', '_ownerResyncGate',
+     '_memberResyncGate', '_memberResyncPending'],
     'handleGroupEnvelope');
   if (!safeIsObj(d)) throw new Error('信封缺少 from');
   const env = snapshotFields(d, ['from', 'text', 'id'],
@@ -945,7 +1140,7 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
   if (typeof env.from !== 'string' || !env.from) throw new Error('信封缺少 from');
   if (env.from === snap.self) throw new Error('自己的消息回声');
   const peek = peekGroupPayload(env.text);
-  if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key/owner-resync-req/owner-resync-resp）');
+  if (!peek) throw new Error('不是群模式 payload（MB_ROOM 已设置，只接受 group-msg/group-key/owner-resync-req/owner-resync-resp/member-resync-req/member-resync-resp）');
   if (peek.room !== snap.room) throw new Error('房间不匹配');
   if (peek.from !== env.from) throw new Error('信封 from 与签名内层 from 不一致');
   // Owner resync (§8.1): a response addressed to the owner is not
@@ -957,6 +1152,10 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
       room: snap.room, epoch: peek.epoch };
   if (peek.kind === ownerResync.REQ_KIND)
     return handleOwnerResyncRequest(ctx, snap, env, peek, opts);
+  if (peek.kind === memberResync.REQ_KIND)
+    return handleMemberResyncRequest(ctx, snap, env, peek, opts);
+  if (peek.kind === memberResync.RESP_KIND)
+    return handleMemberResyncResponse(ctx, snap, env, peek, opts);
   // Two-stage approval (batch 4d): in-memory list first so
   // unapproved envelopes trigger zero ring loads, refresh, then
   // recheck so a leaver in the adopted ring is refused at once.
@@ -1150,4 +1349,6 @@ module.exports = {
   prepareGroupSend, peekGroupPayload, groupAckText, groupAckId,
   groupReadText, groupReadId, groupControl, groupControlText,
   handleGroupEnvelope, handleOwnerResyncRequest,
+  handleMemberResyncRequest, handleMemberResyncResponse,
+  buildMemberResyncRequest,
 };
