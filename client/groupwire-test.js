@@ -1235,6 +1235,14 @@ test('per-room dual identity: each room signs/verifies as its own identity', () 
     { keysDir: keysDirs.a, self: 'a' });
   assert.equal(legacy.groups.get('dual-old').self, 'a');
   assert.deepEqual(legacy.selfIdentities, ['a']);
+  // Self not in the room's member set (hearing dual-old as 'a'):
+  // ack/read skip quietly (null), never throw into the handler.
+  const alien = openGroup({ MB_ROOM: 'dual-old' },
+    { keysDir: keysDirs.a, self: 'a' });
+  const someMsg = { id: c.randomUUID() };
+  assert.equal(groupAckText(alien, someMsg), null);
+  assert.equal(groupReadText(alien, someMsg), null);
+  assert.equal(groupControlText(alien, 'ack', someMsg), null);
 });
 
 

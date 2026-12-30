@@ -707,6 +707,15 @@ function groupControlText(ctx, kind, d, envId) {
   const id = readStrict(d, 'id', 'groupControlText d');
   if (typeof id !== 'string' || !id)
     throw new TypeError('groupControlText d 必须是带 id 的信封对象');
+  // Self not in this room's current member set (e.g. dual-identity
+  // seat hearing a room under its other name, or rotated out):
+  // skip ack/read quietly -- never throw into the daemon's message
+  // handler (that crash-looped a seat on 2026-12-30). Callers treat
+  // null as "publish nothing".
+  const ringMembers = snap.ring && Array.isArray(snap.ring.members)
+    ? snap.ring.members : null;
+  if (ringMembers && ringMembers.length &&
+      !ringMembers.includes(snap.self)) return null;
   const saveFn = ringSaveFn(snap, 'groupControlText');
   const ts = new Date().toISOString();
   const inner = JSON.stringify(kind === 'read'

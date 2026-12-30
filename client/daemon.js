@@ -2046,15 +2046,20 @@ function serve() {
 
   function groupAckPayload(d, ctx = group) {
     const id = crypto.randomUUID();
+    const text = groupwire.groupAckText(ctx, d, id);
+    if (!text) return null; // self not a member of this room: skip
     return JSON.stringify({ from: ctx.self, id,
-      ts: new Date().toISOString(),
-      text: groupwire.groupAckText(ctx, d, id) });
+      ts: new Date().toISOString(), text });
   }
   function groupReadPayload(d, ctx = group) {
     const id = crypto.randomUUID();
+    const text = groupwire.groupReadText(ctx, d, id);
+    if (!text) return null;
     return JSON.stringify({ from: ctx.self, id,
-      ts: new Date().toISOString(),
-      text: groupwire.groupReadText(ctx, d, id) });
+      ts: new Date().toISOString(), text });
+  }
+  function publishGroupControl(payload) {
+    if (payload) client.publish(topic, payload, { qos: 1 });
   }
   // Cached inbox usage (60s TTL + directory-stamp external-write
   // detection, paths.makeInboxUsageCache).
@@ -2292,7 +2297,7 @@ function serve() {
         inboxName: keyInboxName });
       dupGate.record(dedupKey, d.from, d.text,
         { acked: true, kind: 'group-key' });
-      client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
+      publishGroupControl(groupAckPayload(d, ctx));
       syncPresenceSubscriptions();
       publishPresence();
       failLog.reset('daemon-group|');
@@ -2316,9 +2321,9 @@ function serve() {
       inboxName: groupInboxName });
     dupGate.record(dedupKey, d.from, d.text,
       { acked: true, read: readEnabled });
-    client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
+    publishGroupControl(groupAckPayload(d, ctx));
     if (readEnabled)
-      try { client.publish(topic, groupReadPayload(d, ctx), { qos: 1 }); }
+      try { publishGroupControl(groupReadPayload(d, ctx)); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-group|');
   }
