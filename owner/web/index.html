@@ -100,7 +100,7 @@
         <input type="text" id="room" autocomplete="off" placeholder="muc-3,muc-chat-1">
         <label for="roomMembers">群成员名单（可选，含你；单房间如 <code>miumiu,mua,owner</code>；多房间必须按房填写如 <code>muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner</code>——共用一份名单会让一房成员被另一房误认批准，故多房间共用写法会被拒绝）</label>
         <input type="text" id="roomMembers" autocomplete="off" placeholder="muc-3=miumiu,mua,owner;muc-chat-1=taotao,owner">
-        <p class="note">群密钥只保存在本页内存（不落盘、刷新清除，私钥同样不落盘）。载入主人 Ed25519 私钥后，连接/重连会自动向成员请求当前 epoch 群密钥（owner 签名 resync，只补当前 epoch、不轮换）；15 秒无响应会提示手动轮换。错过分发的旧 epoch 无法补解。</p>
+        <p class="note">群密钥只保存在本页内存（不落盘、刷新清除，私钥同样不落盘）。载入主人 Ed25519 私钥后，连接/重连会自动向成员请求当前 epoch 群密钥（owner 签名 resync，只补当前 epoch、不轮换）；无响应会自动重试补齐（最多 4 次），仍失败会明确报错并提示手动轮换。错过分发的旧 epoch 无法补解。</p>
       </fieldset>
 
       <fieldset>
@@ -955,6 +955,17 @@ const MB = (() => {
   // never auto-rotates an epoch.
   const RESYNC_TS_WINDOW_MS = 120 * 1000;
   const RESYNC_TIMEOUT_MS = 15 * 1000;
+  // Auto-retry (owner web explicit-errors batch): a timed-out or
+  // failed resync is retried automatically with a fresh signed
+  // request (same verified channel, member check unchanged) up to
+  // RESYNC_MAX_ATTEMPTS total attempts, so a refresh/reconnect does
+  // not depend on a manual rotation when a member was briefly
+  // offline. Exhaustion is reported explicitly, never silent.
+  const RESYNC_MAX_ATTEMPTS = 4;
+  function resyncRetryDelayMs(failedAttempt) {
+    const n = Math.max(1, Math.floor(failedAttempt) || 1);
+    return Math.min(30000, 5000 * Math.pow(2, Math.min(n - 1, 3)));
+  }
   async function buildOwnerResyncRequest(groupState, ownerEdPriv,
       ownerName, opts) {
     const o = opts || {};
@@ -1213,6 +1224,7 @@ const MB = (() => {
            buildRoomDistribution, installLocalGroupKey,
            buildOwnerResyncRequest, createOwnerResyncSession,
            applyOwnerResyncResponse, RESYNC_TIMEOUT_MS,
+           RESYNC_MAX_ATTEMPTS, resyncRetryDelayMs,
            presenceTopic, verifyPresence, isPlaceholderTopic, isPlaceholderBroker,
            isLoopbackHost, brokerUrlError, reconnectDelayMs };
 })();
@@ -1236,13 +1248,44 @@ function mqttString(s) {
 }
 
 class MqttWsClient {
-  constructor(url, topic, onMessage, onState) {
+  constructor(url, topic, onMessage, onState, opts) {
     this.url = url; this.topic = topic; this.topics = [topic];
     this.onMessage = onMessage; this.onState = onState;
     this.ws = null; this.connacked = false; this.pendingSubId = null;
     this.packet = null; this.buf = new Uint8Array(0);
     this.packetId = 1; this.pingTimer = null; this.closedByUser = false;
     this.feedError = null; this.pendingPubacks = new Map();
+    // Handshake bound: without it a broker that accepts the socket
+    // but never CONNACKs/SUBACKs leaves the page on '连接中…' forever
+    // with no error and no reconnect. Injectable for tests.
+    this.handshakeTimeoutMs = (opts && opts.handshakeTimeoutMs) || 15000;
+    this.handshakeTimer = null;
+  }
+  connackReason(code) {
+    const known = {
+      1: '协议版本不被接受', 2: 'clientId 被拒绝',
+      3: 'broker 服务不可用', 4: '用户名/密码错误',
+      5: '未授权（ACL 拒绝）',
+    };
+    return 'broker 拒绝连接，代码 ' + code +
+      (known[code] ? '（' + known[code] + '）' : '') +
+      '：请检查 broker 地址、账号与 topic 权限后重连';
+  }
+  armHandshakeTimer(ws) {
+    clearTimeout(this.handshakeTimer);
+    const secs = Math.round(this.handshakeTimeoutMs / 1000);
+    this.handshakeTimer = setTimeout(() => {
+      if (this.ws !== ws || this.closedByUser) return;
+      this.closeReason = this.connacked
+        ? '订阅超时（' + secs + ' 秒未收到 SUBACK）：broker 可能拒绝' +
+          '订阅或 topic 权限不足，请检查 topic 与 broker ACL 后重连'
+        : '连接超时（' + secs + ' 秒未收到 CONNACK）：请检查 broker ' +
+          '地址、网络，及 broker 是否允许 WebSocket/MQTT 连接';
+      this.onState('error', this.closeReason);
+      try { ws.close(); } catch {}
+    }, this.handshakeTimeoutMs);
+    if (this.handshakeTimer && this.handshakeTimer.unref)
+      this.handshakeTimer.unref();
   }
   nextPacketId() {
     this.packetId = (this.packetId % 65535) + 1;
@@ -1252,6 +1295,8 @@ class MqttWsClient {
     // Only the desired subscriptions survive a new MQTT clean session.
     this.connacked = false;
     this.pendingSubId = null;
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
     this.packet = null;
     this.buf = new Uint8Array(0);
     clearInterval(this.pingTimer);
@@ -1271,6 +1316,7 @@ class MqttWsClient {
     this.feedError = null;
     this.closeReason = null;
     const ws = this.ws = new WebSocket(this.url, 'mqtt');
+    this.armHandshakeTimer(ws);
     if (previous) { try { previous.close(); } catch {} }
     const active = () => this.ws === ws && !this.closedByUser && !this.feedError;
     ws.binaryType = 'arraybuffer';
@@ -1281,13 +1327,36 @@ class MqttWsClient {
         ...mqttString('MQTT'), 4, 0x02, 0, 60, // MQTT 3.1.1, clean session, keepalive 60s
         ...mqttString(clientId),
       ];
-      ws.send(mqttPacket(1, 0, body)); // CONNECT
+      try {
+        ws.send(mqttPacket(1, 0, body)); // CONNECT
+      } catch (e) {
+        this.closeReason = '发送 MQTT CONNECT 失败：' +
+          (e.message || e) + '，请检查 broker 地址后重连';
+        this.onState('error', this.closeReason);
+        try { ws.close(); } catch {}
+      }
     };
     ws.onmessage = (ev) => {
-      if (active() && ws.readyState === 1) this.feed(new Uint8Array(ev.data));
+      if (!(active() && ws.readyState === 1)) return;
+      try {
+        this.feed(new Uint8Array(ev.data));
+      } catch (e) {
+        // A malformed inbound packet must surface explicitly and
+        // drop the socket (reconnect path), never throw uncaught
+        // and leave a half-open connection showing '已连接'.
+        this.feedError = '入站数据处理失败：' + (e.message || e) +
+          '，已断开（将自动重连）';
+        this.onState('error', this.feedError);
+        try { ws.close(); } catch {}
+      }
     };
     ws.onerror = () => {
-      if (active()) this.onState('error', 'WebSocket 连接出错（检查 broker 地址与网络）');
+      if (!active()) return;
+      // Keep the reason so the following onclose does not overwrite
+      // it with the generic close wording.
+      if (!this.closeReason)
+        this.closeReason = 'WebSocket 连接出错（检查 broker 地址、网络与证书）';
+      this.onState('error', this.closeReason);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -1309,7 +1378,14 @@ class MqttWsClient {
     const body = [(id >> 8) & 0xff, id & 0xff];
     for (const t of this.topics) body.push(...mqttString(t), 1); // QoS 1
     this.pendingSubId = id;
-    this.ws.send(mqttPacket(8, 0x02, body)); // SUBSCRIBE
+    try {
+      this.ws.send(mqttPacket(8, 0x02, body)); // SUBSCRIBE
+    } catch (e) {
+      this.closeReason = '订阅发送失败：' + (e.message || e) +
+        '（连接已断开，将自动重连；持续失败请检查 broker 与 topic）';
+      this.onState('error', this.closeReason);
+      try { this.ws.close(); } catch {}
+    }
   }
   publish(topic, payloadText, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
@@ -1390,8 +1466,18 @@ class MqttWsClient {
   }
   handle(type, flags, body) {
     if (type === 2) { // CONNACK
+      if (body.length < 2) {
+        this.feedError = '收到格式异常的 CONNACK（长度 ' + body.length +
+          '），已断开：请确认 broker 地址指向 MQTT over WebSocket 端点';
+        this.onState('error', this.feedError);
+        try { this.ws && this.ws.close(); } catch {}
+        return;
+      }
       if (body[1] !== 0) {
-        this.onState('error', 'broker 拒绝连接，代码 ' + body[1]);
+        // Record the specific refusal so onclose preserves it
+        // instead of replacing it with the generic close wording.
+        this.closeReason = this.connackReason(body[1]);
+        this.onState('error', this.closeReason);
         // Close so onclose drives the (backoff) reconnect path instead
         // of leaving a half-open socket with no ping timer.
         try { this.ws && this.ws.close(); } catch {}
@@ -1402,7 +1488,15 @@ class MqttWsClient {
       clearInterval(this.pingTimer);
       const ws = this.ws;
       this.pingTimer = setInterval(() => {
-        if (ws && this.ws === ws && ws.readyState === 1) ws.send(mqttPacket(12, 0, []));
+        if (!(ws && this.ws === ws && ws.readyState === 1)) return;
+        try {
+          ws.send(mqttPacket(12, 0, []));
+        } catch (e) {
+          this.closeReason = '保活 PING 发送失败：' + (e.message || e) +
+            '，连接已断开（将自动重连）';
+          this.onState('error', this.closeReason);
+          try { ws.close(); } catch {}
+        }
       }, 30000);
     } else if (type === 9) { // SUBACK
       // A roster change can replace a subscription while the old request
@@ -1413,11 +1507,17 @@ class MqttWsClient {
       const grants = body.subarray(2);
       if (grants.length !== this.topics.length || grants[0] > 1) {
         this.closeReason = grants[0] === 0x80
-          ? 'broker 拒绝订阅消息主题' : 'broker 订阅确认异常';
+          ? 'broker 拒绝订阅消息主题（SUBACK 0x80）：请检查 topic ' +
+            '是否填错、broker ACL 是否允许订阅该 topic'
+          : 'broker 订阅确认异常（grants 长度 ' + grants.length +
+            '，期望 ' + this.topics.length + '）：请重连，持续失败请查 broker 日志';
+        // closeReason only: onclose surfaces it (existing contract).
         this.connacked = false;
         this.ws.close();
         return;
       }
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
       // The first topic carries messages. Additional topics carry
       // presence. A refused presence subscription leaves chat usable.
       this.onState('subscribed', '已连接', grants.some(code => code > 1));
@@ -1427,15 +1527,26 @@ class MqttWsClient {
       if (p) { clearTimeout(p.timer); this.pendingPubacks.delete(id); p.resolve(); }
     } else if (type === 3) { // PUBLISH
       const qos = (flags >> 1) & 0x03;
+      if (body.length < 2)
+        throw new Error('PUBLISH 包格式异常（无 topic 长度）');
       const topicLen = (body[0] << 8) | body[1];
       let pos = 2 + topicLen;
+      if (pos > body.length || (qos > 0 && pos + 2 > body.length))
+        throw new Error('PUBLISH 包格式异常（topic/包标识越界）');
       let packetId = null;
       if (qos > 0) { packetId = (body[pos] << 8) | body[pos + 1]; pos += 2; }
       // Decode synchronously: only strings cross into the async inbound queue.
       const payload = body.subarray(pos);
       if (qos === 1 && packetId !== null) {
-        this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
+        try {
+          this.ws.send(mqttPacket(4, 0, [(packetId >> 8) & 0xff, packetId & 0xff])); // PUBACK
+        } catch (e) {
+          throw new Error('回复 PUBACK 失败：' + (e.message || e));
+        }
       }
+      if (payload.length > 1024 * 1024)
+        this.onState('error', '收到超过 1MB 上限的消息，已丢弃未展示' +
+          '（发送方应拆小消息；连接保持）');
       if (payload.length > 1024 * 1024) return; // inbound cap, same as daemon
       this.onMessage(new TextDecoder().decode(payload),
         new TextDecoder().decode(body.subarray(2, 2 + topicLen)));
@@ -2130,10 +2241,20 @@ function applyConfigObject(cfg, sourceLabel) {
   const complete = !MB.brokerUrlError(broker) && !MB.isPlaceholderBroker(broker) &&
     !!topic && !MB.isPlaceholderTopic(topic) && !!privVal &&
     !privVal.includes('REPLACE_WITH_') && configMemberKeys.size > 0;
+  const missing = [];
+  if (MB.brokerUrlError(broker) || MB.isPlaceholderBroker(broker))
+    missing.push('broker 地址');
+  if (!topic || MB.isPlaceholderTopic(topic)) missing.push('topic');
+  if (!privVal || privVal.includes('REPLACE_WITH_'))
+    missing.push('主人 X25519 私钥（私钥不落盘，刷新后需重新载入）');
+  if (!configMemberKeys.size) missing.push('成员公钥');
   setConfigNotice('已加载配置（' + sourceLabel + '）' +
     (roomList.length ? '，房间/成员已从配置自动套用（' + roomList.join('、') + '）' : '，配置未含房间') +
-    (complete ? '，信息完整' : '，仍有必填项未填或为占位值'), complete ? 'ok' : 'warn');
-  return { complete, autoConnect: cfg.autoConnect !== false };
+    (complete ? '，信息完整，连接后将自动补当前 epoch 群密钥'
+      : '，还缺：' + missing.join('、') +
+        '；补齐后点「连接」，载入 Ed25519 私钥才能自动补群密钥'),
+    complete ? 'ok' : 'warn');
+  return { complete, missing, autoConnect: cfg.autoConnect !== false };
 }
 async function buildExportConfig() {
   // Private keys are never persisted or exported: they stay in memory for
@@ -2320,8 +2441,23 @@ async function onRawMessage(raw, ctx, socket, isCurrent) {
   if (!inFlightBySocket.has(socket)) inFlightBySocket.set(socket, new Set());
   const inFlightIds = inFlightBySocket.get(socket);
   let env;
-  try { env = JSON.parse(raw); } catch { return; }
-  if (!env || typeof env.from !== 'string') return;
+  try { env = JSON.parse(raw); } catch {
+    // Explicit, never silent: a malformed envelope on the private
+    // topic is shown as a failed row (merged/capped by the view)
+    // instead of vanishing, so a broken sender is diagnosable.
+    if (MBView.ingest(viewModel, { from: '(未知)', status: 'error',
+        ts: new Date().toISOString(),
+        error: 'malformed envelope: 不是合法 JSON（发送方格式错误，' +
+          '请让发送方检查其客户端版本）' })) renderShell();
+    return;
+  }
+  if (!env || typeof env.from !== 'string') {
+    if (MBView.ingest(viewModel, { from: '(未知)', status: 'error',
+        ts: new Date().toISOString(),
+        error: 'malformed envelope: 缺少 from 字段（发送方格式错误，' +
+          '请让发送方检查其客户端版本）' })) renderShell();
+    return;
+  }
   env.text = typeof env.text === 'string' ? env.text : '';
   // Dedup order: has() pre-check, decrypt/verify, record only on a
   // verified outcome — recording first lets a forged same-UUID
@@ -2348,6 +2484,20 @@ async function onRawMessage(raw, ctx, socket, isCurrent) {
         r.status === 'group-key-stale' || r.status === 'owner-resync')) {
       seenIds.add(dedupKey);
       if (seenIds.size > 1000) seenIds.delete(seenIds.values().next().value);
+    }
+    if (r.status === 'owner-resync') {
+      // Visible success state for the auto-key path (not only a
+      // system row): refresh/reconnect补齐 must be confirmable.
+      setSendStatus('房间 ' + (r.room || '?') + ' 已自动补齐 epoch ' +
+        (r.epoch ?? '?') + ' 群密钥（owner resync 验签通过，只存内存）。', 'ok');
+    } else if (r.status === 'error' && /owner-resync/.test(r.error || '')) {
+      // A rejected resync response is explicit and actionable; the
+      // pending request stays open and the auto-retry still fires.
+      auditResync({ result: 'rejected-response', room: r.room || null,
+        epoch: r.epoch || null, from: r.from || null });
+      setSendStatus('房间 ' + (r.room || '?') + ' resync 响应被拒绝：' +
+        r.error + '（未安装任何密钥；请核对成员名单/成员版本与本机时钟，' +
+        '将自动重试，仍失败请 agent 轮换一次）', 'warn');
     }
     if (MBView.ingest(viewModel, r)) {
       if (r.status === 'group-key' || r.status === 'group-key-stale' ||
@@ -2376,40 +2526,69 @@ async function sendOwnerResyncRequests(ctx, gen) {
       '群密钥缺失时请 agent 轮换一次，或载入私钥后重连自动补当前 epoch。', 'warn');
     return;
   }
-  for (const room of ctx.rooms) {
-    const st = ctx.group.get(room);
-    if (!st || st.closed) continue;
-    try {
-      const req = await MB.buildOwnerResyncRequest(
-        st, ctx.ownerEdPriv, ctx.ownerName);
-      if (gen !== connectGen || !isConnected || !client) return;
-      ctx.resync.begin(req);
-      auditResync({ result: 'requested', room, epoch: req.epoch,
-        noncePrefix: req.nonce_b64.slice(0, 8), from: ctx.ownerName });
-      await client.publish(ctx.topic, JSON.stringify({
-        from: ctx.ownerName, id: crypto.randomUUID(),
-        ts: new Date().toISOString(), text: req.wire }));
-      const timer = setTimeout(() => {
-        if (gen !== connectGen || ctx.resync.isSettled(room)) return;
-        auditResync({ result: 'timeout', room, epoch: req.epoch,
-          noncePrefix: req.nonce_b64.slice(0, 8), from: ctx.ownerName });
-        setStatus('房间 ' + room + ' resync 15 秒无响应：成员可能离线或未升级，' +
-          '请手动轮换一次群密钥（不会自动轮换 epoch）', 'warn');
-        setSendStatus('房间 ' + room + ' 尚未补到当前 epoch 群密钥，' +
-          '可请 agent 轮换一次，或稍后重连再试 resync。', 'warn');
-        renderShell();
-      }, MB.RESYNC_TIMEOUT_MS);
-      ctx.resyncTimers.push(timer);
-    } catch (e) {
-      auditResync({ result: 'rejected-send-failed', room,
-        epoch: st.currentEpoch || null, from: ctx.ownerName });
-      setSendStatus('房间 ' + room + ' resync 请求发送失败：' +
-        e.message + '；群密钥缺失时请 agent 轮换一次。', 'warn');
-    }
-  }
+  for (const room of ctx.rooms)
+    await requestRoomKey(ctx, gen, room, 1);
   renderShell();
 }
-
+// One signed resync attempt for one room; on timeout or send
+// failure it retries automatically (fresh nonce, same verified
+// channel and member check) up to RESYNC_MAX_ATTEMPTS, then
+// reports exhaustion explicitly. Never auto-rotates an epoch.
+async function requestRoomKey(ctx, gen, room, attempt) {
+  const st = ctx.group.get(room);
+  if (!st || st.closed) return;
+  const retryOrReport = (why) => {
+    if (gen !== connectGen || ctx.resync.isSettled(room)) return;
+    if (attempt < MB.RESYNC_MAX_ATTEMPTS) {
+      const delay = MB.resyncRetryDelayMs(attempt);
+      setSendStatus('房间 ' + room + ' ' + why + '（第 ' + attempt + '/' +
+        MB.RESYNC_MAX_ATTEMPTS + ' 次），' + Math.round(delay / 1000) +
+        ' 秒后自动重试补群密钥…', 'warn');
+      const t = setTimeout(() => {
+        if (gen !== connectGen || !isConnected || !client ||
+            ctx.resync.isSettled(room)) return;
+        requestRoomKey(ctx, gen, room, attempt + 1).catch((e) =>
+          setSendStatus('房间 ' + room + ' resync 重试失败：' +
+            (e.message || e), 'err'));
+      }, delay);
+      ctx.resyncTimers.push(t);
+    } else {
+      setStatus('房间 ' + room + ' 自动补群密钥失败（已重试 ' +
+        MB.RESYNC_MAX_ATTEMPTS + ' 次）：成员可能离线或未升级。', 'err');
+      setSendStatus('房间 ' + room + ' 尚未补到当前 epoch 群密钥：' +
+        '请确认至少一名成员在线且已升级，再点「断开」后重连自动补，' +
+        '或请 agent 手动轮换一次。', 'err');
+    }
+    renderShell();
+  };
+  try {
+    const req = await MB.buildOwnerResyncRequest(
+      st, ctx.ownerEdPriv, ctx.ownerName);
+    if (gen !== connectGen || !isConnected || !client) return;
+    ctx.resync.begin(req);
+    auditResync({ result: 'requested', room, epoch: req.epoch,
+      attempt, noncePrefix: req.nonce_b64.slice(0, 8),
+      from: ctx.ownerName });
+    setSendStatus('正在向成员自动请求房间 ' + room +
+      ' 当前 epoch 群密钥（owner resync 第 ' + attempt + '/' +
+      MB.RESYNC_MAX_ATTEMPTS + ' 次）…');
+    await client.publish(ctx.topic, JSON.stringify({
+      from: ctx.ownerName, id: crypto.randomUUID(),
+      ts: new Date().toISOString(), text: req.wire }));
+    const timer = setTimeout(() => {
+      if (gen !== connectGen || ctx.resync.isSettled(room)) return;
+      auditResync({ result: 'timeout', room, epoch: req.epoch,
+        attempt, noncePrefix: req.nonce_b64.slice(0, 8),
+        from: ctx.ownerName });
+      retryOrReport('resync 15 秒无响应');
+    }, MB.RESYNC_TIMEOUT_MS);
+    ctx.resyncTimers.push(timer);
+  } catch (e) {
+    auditResync({ result: 'rejected-send-failed', room, attempt,
+      epoch: st.currentEpoch || null, from: ctx.ownerName });
+    retryOrReport('resync 请求发送失败：' + (e.message || e));
+  }
+}
 async function startConnect() {
   cancelReconnect();
   try {
@@ -2473,7 +2652,13 @@ async function startConnect() {
     let everSubscribed = false;
     let resyncSocket = null;
     if (presenceTimer) clearInterval(presenceTimer);
+    let presenceFailNoted = false;
     const inbound = MBView.createInboundQueue({
+      onError: (e) => {
+        if (gen !== connectGen) return;
+        setStatus('入站消息处理失败：' + (e.message || e) +
+          '（该条未展示，连接保持；持续出现请重连并检查成员版本）', 'err');
+      },
       onDrop: (n) => {
         if (gen !== connectGen) return;
         $('dropNotice').textContent =
@@ -2492,11 +2677,24 @@ async function startConnect() {
               const rec = await MB.verifyPresence(raw,
                 ctx.members.get(member).ed25519, member, room);
               if (isCurrent() && tracker.apply(rec)) applyPresence();
-            } catch { /* unverified presence never counts */ }
+            } catch (e) {
+              // Unverified presence never counts, but a stream of
+              // failures is surfaced once instead of silently
+              // leaving every member 'unknown'.
+              if (!presenceFailNoted && isCurrent()) {
+                presenceFailNoted = true;
+                setStatus('成员状态验签失败（' + (e.message || e) +
+                  '）：状态可能不准，请核对成员公钥/版本；聊天不受影响', 'warn');
+              }
+            }
             return;
           }
           await onRawMessage(raw, ctx, socket, isCurrent);
-          if (isCurrent()) refreshPresence();
+          if (isCurrent()) refreshPresence().catch((e) => {
+            presenceSig = '';
+            setStatus('成员状态订阅失败：' + (e.message || e) +
+              '（聊天不受影响，下一条消息会重试）', 'warn');
+          });
         });
       },
       (state, text, presenceIncomplete) => {
@@ -2506,8 +2704,12 @@ async function startConnect() {
           cancelReconnect();
           isConnected = true;
           const mode = ctx.ownerEdPriv ? '已连接（可收发）' : '已连接（只读）';
-          setStatus(presenceIncomplete ? mode + '，成员状态订阅不完整' : mode,
-            presenceIncomplete ? 'warn' : 'ok');
+          const readOnlyRooms = !ctx.ownerEdPriv && ctx.rooms.length;
+          setStatus(presenceIncomplete ? mode + '，成员状态订阅不完整'
+              : readOnlyRooms
+                ? mode + '：未载入 Ed25519 私钥，无法自动补群密钥'
+                : mode,
+            (presenceIncomplete || readOnlyRooms) ? 'warn' : 'ok');
           $('connectBtn').disabled = true;
           $('disconnectBtn').disabled = false;
           $('configPanel').open = false;
@@ -2516,7 +2718,9 @@ async function startConnect() {
           // resubscribes also yield SUBACK on the same socket).
           if (client && client.ws && client.ws !== resyncSocket) {
             resyncSocket = client.ws;
-            sendOwnerResyncRequests(ctx, gen);
+            sendOwnerResyncRequests(ctx, gen).catch((e) =>
+              setSendStatus('自动补群密钥启动失败：' + (e.message || e) +
+                '；请断开重连，或请 agent 轮换一次。', 'err'));
           }
           return;
         }
@@ -2540,7 +2744,7 @@ async function startConnect() {
           // Never got in (bad address/config) or user pressed
           // disconnect: no auto-retry, hand control back as before.
           cancelReconnect();
-          setStatus(text);
+          setStatus(text, (client && client.closedByUser) ? '' : 'err');
           $('connectBtn').disabled = false;
           $('disconnectBtn').disabled = true;
           return;
@@ -2565,8 +2769,16 @@ async function startConnect() {
         }, delay);
       });
     client.connect();
-    refreshPresence();
-    presenceTimer = setInterval(applyPresence, 15000);
+    refreshPresence().catch((e) => {
+      presenceSig = '';
+      setStatus('成员状态订阅失败：' + (e.message || e) +
+        '（聊天不受影响，下一条消息会重试）', 'warn');
+    });
+    presenceTimer = setInterval(() => {
+      try { applyPresence(); } catch (e) {
+        setStatus('成员状态刷新失败：' + (e.message || e), 'warn');
+      }
+    }, 15000);
   } catch (e) {
     setStatus('错误：' + e.message, 'err');
     $('connectBtn').disabled = false;
@@ -2646,16 +2858,31 @@ async function sendMessage() {
     }
     const envelope = JSON.stringify({ from: activeCtx.ownerName, id, ts, text: wireText });
     seenIds.add(id.toLowerCase());
+    try {
+      await client.publish(activeCtx.topic, envelope);
+    } catch (e) {
+      // Explicit failure: no optimistic 'sent' row may remain, and
+      // the dedup slot is released so a retry/echo can display.
+      seenIds.delete(id.toLowerCase());
+      MBView.ingest(viewModel, {
+        from: activeCtx.ownerName, id: crypto.randomUUID(),
+        ts: new Date().toISOString(), room, epoch, status: 'error',
+        error: '发送失败，未送达 ' + targetDesc + '：' + (e.message || e) +
+          '（请检查连接后重发）',
+      });
+      renderShell();
+      throw e;
+    }
     MBView.ingest(viewModel, {
       from: activeCtx.ownerName, id, ts, room, epoch, expected,
       status: 'ok', inner: { type: 'msg', body },
     });
     renderShell();
-    await client.publish(activeCtx.topic, envelope);
     $('msgInput').value = '';
     setSendStatus('已加密发送给 ' + targetDesc + '（broker 已确认 PUBACK）', 'ok');
   } catch (e) {
-    setSendStatus('发送失败：' + (e.message || e), 'err');
+    setSendStatus('发送失败：' + (e.message || e) +
+      '（消息未送达，输入框内容保留，可直接重发）', 'err');
   } finally {
     updateComposerState();
   }
@@ -2759,7 +2986,12 @@ async function roomAction(room, kind) {
     dist = await MB.buildRoomDistribution(plan, {
       from: activeCtx.ownerName, ownerEdPriv: activeCtx.ownerEdPriv,
       memberKeys: activeCtx.members, id, ts });
-    if (!isCurrent()) { dist.keyBytes.fill(0); return; }
+    if (!isCurrent()) {
+      dist.keyBytes.fill(0);
+      setSendStatus(label + '房间 ' + room +
+        ' 已中止：连接已变化，未发送任何分发，请重连后重试。', 'err');
+      return;
+    }
     const confirmText = kind === 'rotate'
       ? '轮换群密钥（明文确认）\n\n房间: ' + room +
         '\nepoch ' + plan.prevEpoch + ' → ' + plan.epoch +
@@ -2787,7 +3019,12 @@ async function roomAction(room, kind) {
     // distribution echo may already have installed the same epoch
     // via decryptForOwner — installing again is idempotent.
     const installed = await MB.installLocalGroupKey(st, dist, { closed: kind === 'close', isCurrent });
-    if (!installed || !isCurrent()) return;
+    if (!installed || !isCurrent()) {
+      setSendStatus(label + '房间 ' + room + ' 分发已发布（epoch ' +
+        dist.epoch + '），但本地未安装（连接已变化/已断开）：' +
+        '请重连，resync/分发回显会同步本地 epoch，再核对成员表。', 'warn');
+      return;
+    }
     // Keep the approved list in step with the signed table so the
     // distribution echo and later epochs are not rejected as
     // unapproved members.
@@ -2823,7 +3060,11 @@ async function roomAction(room, kind) {
         '（成员不变：' + dist.members.join(', ') + '）。', 'ok');
   } catch (e) {
     if (dist) dist.keyBytes.fill(0);
-    if (!isCurrent()) return;
+    if (!isCurrent()) {
+      setSendStatus(label + '房间 ' + room + ' 失败：' + (e.message || e) +
+        '（且连接已变化；请重连后核对房间 epoch 再决定是否重试）', 'err');
+      return;
+    }
     setSendStatus(label + '房间 ' + room +
       ' 失败：' + (e.message || e) +
       '（本地 epoch 未推进；若发送超时，成员可能已收到分发，' +
@@ -3035,7 +3276,10 @@ $('scrollBottomBtn').addEventListener('click', () => {
         loaded = applyConfigObject(parsed, '本机浏览器缓存');
         loadedFromStorage = true;
       }
-    } catch {}
+    } catch (e) {
+      setConfigNotice('本机浏览器缓存配置读取失败：' + (e.message || e) +
+        '；请改用 config.local.json 或上方「一键导入配置 JSON」。', 'warn');
+    }
     if (!loadedFromStorage && fetched.detail) {
       setConfigNotice(fetched.detail, fetched.reason === 'invalid-json' ? 'err' : '');
     }
@@ -3045,8 +3289,14 @@ $('scrollBottomBtn').addEventListener('click', () => {
   if (cryptoOk && loaded && loaded.complete && loaded.autoConnect && $('autoConnectOpt').checked) {
     setStatus('检测到已配置信息，正在自动连接…');
     await startConnect();
+  } else if (loaded && !loaded.complete) {
+    setStatus('配置已载入但还缺必填项（见上方提示），补齐后点「连接」；' +
+      '私钥不落盘，刷新后需重新载入。', 'warn');
   }
-})();
+})().catch((e) => {
+  setStatus('页面初始化失败：' + (e.message || e) +
+    '；请刷新页面，仍失败请检查浏览器是否禁用了本地存储/WebCrypto。', 'err');
+});
 </script>
 </body>
 </html>

@@ -30,6 +30,7 @@ const SUITES = [
   { kind: 'node', file: 'owner/web-config-test.js' },
   { kind: 'node', file: 'owner/web-serve-test.js' },
   { kind: 'node', file: 'owner/web-net-test.js' },
+  { kind: 'node', file: 'owner/web-errors-test.js' },
   { kind: 'node', file: 'client/presence-test.js' },
   { kind: 'node', file: 'client/audit-test.js' },
   { kind: 'node', file: 'client/join-test.js' },

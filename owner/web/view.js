@@ -49,6 +49,21 @@ const MBView = (() => {
     return /signature|验签/i.test(errText)
       ? 'signature-verify-failed' : 'decrypt-failed';
   }
+  // Actionable next step per failure class (owner web explicit-
+  // errors batch): a bare error string is not enough for the
+  // owner to act on.
+  function decryptErrorGuidance(errText) {
+    const t = String(errText || '');
+    if (/owner-resync/.test(t))
+      return '建议：核对成员名单/成员版本与本机时钟，将自动重试补密钥，仍失败请 agent 轮换一次';
+    if (/signature|验签/i.test(t))
+      return '建议：核对该成员公钥是否最新（换ID后需重新导入公钥并重连），不要信任此消息';
+    if (/malformed/i.test(t))
+      return '建议：发送方格式错误，请让发送方升级/检查客户端，不要信任此消息';
+    if (/epoch|group key|群密钥/i.test(t))
+      return '建议：重连后将自动 resync 补当前 epoch，旧 epoch 请 agent 轮换后重发';
+    return '建议：重连后仍失败，请让发送方确认密钥/版本，不要信任此消息';
+  }
   function mergedLabel(msg) {
     return '[未验 ×' + (msg.count || 1) + '·' +
       (msg.failureCategory || 'failed') + '·' + (msg.ts || '?') +
@@ -151,7 +166,11 @@ const MBView = (() => {
           return false;
         }
         pending++; bytes += size;
-        chain = chain.then(task).catch(() => {}).finally(() => {
+        chain = chain.then(task).catch((e) => {
+          // Never swallow silently: the caller surfaces the failure
+          // (a throwing task still never breaks the chain).
+          if (o.onError) try { o.onError(e); } catch {}
+        }).finally(() => {
           pending--; bytes -= size;
         });
         return true;
@@ -456,7 +475,8 @@ const MBView = (() => {
       msg = { ...base, decrypt: 'failed',
               failureCategory: /signature|验签/i.test(errText)
                 ? 'signature-verify-failed' : 'decrypt-failed',
-              body: '[解密/验签失败：' + errText + ']' };
+              body: '[解密/验签失败：' + errText + '；' +
+                decryptErrorGuidance(errText) + ']' };
     }
     if (upgrade) {
       const ackBy = upgrade.ackBy, readBy = upgrade.readBy;
@@ -978,6 +998,6 @@ const MBView = (() => {
            visibilityLabel, pruneAudit, supervisorLabel, presenceLabel,
            bindingLabel, pendingJoins, joinLabel,
            aggregate, aggregateLabel, filterMessages, guardianSourceOf,
-           mergedLabel };
+           mergedLabel, decryptErrorGuidance };
 })();
 /* MB-VIEWMODEL-END */
