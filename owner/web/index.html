@@ -1215,12 +1215,43 @@ const MB = (() => {
     const n = Math.max(1, Math.floor(attempt) || 1);
     return Math.min(30000, 1000 * Math.pow(2, Math.min(n - 1, 5)));
   }
+  // Parse an applicant join package pasted into the add-member
+  // dialog: the public-keys JSON ({from,x25519,ed25519}), optionally
+  // carrying its join fingerprint for cross-checking. Every defect
+  // throws a specific error — never a silent no-op.
+  function parseJoinPackage(text) {
+    let d;
+    try { d = JSON.parse(String(text || '').trim()); }
+    catch { throw new Error('申请包不是合法 JSON，未导入、未发送任何分发'); }
+    if (!d || typeof d !== 'object' || Array.isArray(d))
+      throw new Error('申请包必须是 JSON 对象，未导入、未发送任何分发');
+    const keys = (d.publicKeys && typeof d.publicKeys === 'object')
+      ? d.publicKeys : d;
+    const name = [d.from, d.name, d.member, d.id]
+      .find((v) => typeof v === 'string' && v.trim());
+    if (!name || !NAME_RE.test(name.trim()) || name.trim() === '-')
+      throw new Error('申请包缺少合法成员 id（from 字段），未导入、未发送任何分发');
+    for (const t of ['x25519', 'ed25519']) {
+      if (typeof keys[t] === 'string' && /PRIVATE KEY/.test(keys[t]))
+        throw new Error('申请包里是 ' + t + ' 私钥，拒绝导入（只要公钥）');
+      if (typeof keys[t] !== 'string' || !keys[t].includes('PUBLIC KEY'))
+        throw new Error('申请包缺少 ' + t + ' 公钥 PEM，未导入、未发送任何分发');
+    }
+    const fpRaw = [d.fingerprint, d.joinFingerprint, d.expectedFingerprint]
+      .find((v) => typeof v === 'string' && v.trim());
+    const fingerprint = fpRaw ? fpRaw.trim().toLowerCase() : null;
+    if (fingerprint && !/^[0-9a-f]{64}$/.test(fingerprint))
+      throw new Error('申请包指纹必须是 64 位十六进制，未导入、未发送任何分发');
+    return { name: name.trim(),
+      keys: { x25519: keys.x25519, ed25519: keys.ed25519 },
+      fingerprint };
+  }
   return { subtle, b64ToBytes, bytesToB64, pemToBytes, rawKeyBytes, importOwnerPrivate,
            importOwnerEdPrivate, encryptForRecipients, encryptGroupMessage,
            decryptForOwner, decodeInner, createGroupState, createGroupStates, parseRoomMembers,
            clearGroupStates, parseRoomList,
            memberChangeStatement, formatMemberChangeRequest,
-           signMemberChange, fingerprintOf, roomActionPlan,
+           signMemberChange, fingerprintOf, parseJoinPackage, roomActionPlan,
            buildRoomDistribution, installLocalGroupKey,
            buildOwnerResyncRequest, createOwnerResyncSession,
            applyOwnerResyncResponse, RESYNC_TIMEOUT_MS,
@@ -2897,101 +2928,200 @@ async function sendMessage() {
 // before/after and the added/removed member's fingerprint.
 const ROOM_ACTION_LABEL = { rotate: '轮换', add: '加成员',
   remove: '移除成员', swap: '换ID', close: '关闭' };
+// Every room-action outcome is loud (Bibby 2026-12-30: remove
+// silently failed twice with no error): status line AND alert,
+// for success (with the new epoch) and for every failure/cancel.
+function roomActionAlert(text, cls) {
+  setSendStatus(text, cls);
+  window.alert(text);
+}
+// Modal picker: dropdowns instead of hand-typed member ids, plus
+// a paste box for the applicant join package on add/swap. Resolves
+// {values} on submit, null on cancel. Fields: {id,label,type:
+// 'select'|'textarea',options:[{value,label}],placeholder}.
+function roomActionDialog(title, fields) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);' +
+      'display:flex;align-items:center;justify-content:center;z-index:9999';
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#1c1c22;color:#eee;padding:18px;' +
+      'border-radius:10px;max-width:min(560px,92vw);width:100%;' +
+      'max-height:90vh;overflow:auto;font-size:14px';
+    const h = document.createElement('div');
+    h.textContent = title;
+    h.style.cssText = 'font-weight:700;margin-bottom:12px;white-space:pre-wrap';
+    box.appendChild(h);
+    const inputs = {};
+    for (const f of fields) {
+      const lab = document.createElement('label');
+      lab.textContent = f.label;
+      lab.style.cssText = 'display:block;margin:10px 0 4px';
+      box.appendChild(lab);
+      let el;
+      if (f.type === 'select') {
+        el = document.createElement('select');
+        for (const o of f.options) {
+          const opt = document.createElement('option');
+          opt.value = o.value; opt.textContent = o.label;
+          el.appendChild(opt);
+        }
+      } else {
+        el = document.createElement('textarea');
+        el.rows = 6; el.placeholder = f.placeholder || '';
+      }
+      el.style.cssText = 'width:100%;box-sizing:border-box;padding:8px;' +
+        'border-radius:6px;border:1px solid #555;background:#111;color:#eee';
+      inputs[f.id] = el;
+      box.appendChild(el);
+    }
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;margin-top:16px';
+    const cancel = document.createElement('button');
+    cancel.textContent = '取消';
+    const ok = document.createElement('button');
+    ok.textContent = '下一步：明文确认';
+    for (const b of [cancel, ok])
+      b.style.cssText = 'padding:8px 16px;border-radius:6px;cursor:pointer';
+    row.append(cancel, ok);
+    box.appendChild(row);
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    const done = (v) => { overlay.remove(); resolve(v); };
+    cancel.onclick = () => done(null);
+    overlay.onclick = (e) => { if (e.target === overlay) done(null); };
+    ok.onclick = () => {
+      const values = {};
+      for (const [id, el] of Object.entries(inputs)) values[id] = el.value;
+      done(values);
+    };
+    (Object.values(inputs)[0] || ok).focus();
+  });
+}
+// Import a pasted join package into the live member map (no
+// reconnect needed), verifying its fingerprint. Returns
+// {member, fingerprint}; throws a specific error on any defect.
+async function importJoinPackage(text, currentMembers) {
+  const pkg = MB.parseJoinPackage(text);
+  if (pkg.name === activeCtx.ownerName)
+    throw new Error('申请包成员 id 是 owner 本人，未导入、未发送任何分发');
+  if (currentMembers.includes(pkg.name))
+    throw new Error(pkg.name + ' 已在房间成员列表中，未导入、未发送任何分发');
+  const computed = await MB.fingerprintOf(pkg.keys);
+  if (pkg.fingerprint && pkg.fingerprint !== computed)
+    throw new Error('申请包指纹与公钥算出的指纹不一致：包内 ' +
+      pkg.fingerprint + '，算出 ' + computed + '，未导入、未发送任何分发');
+  const existing = activeCtx.members.get(pkg.name);
+  if (existing && (existing.x25519 !== pkg.keys.x25519 ||
+      existing.ed25519 !== pkg.keys.ed25519))
+    throw new Error(pkg.name + ' 已导入过不同的公钥，拒绝覆盖，未发送任何分发');
+  activeCtx.members.set(pkg.name, pkg.keys);
+  return { member: pkg.name, fingerprint: computed };
+}
 async function roomAction(room, kind) {
+  const label = ROOM_ACTION_LABEL[kind] || kind;
+  const fail = (msg) => roomActionAlert(label + '房间 ' + room + ' 失败：' + msg, 'err');
   if (!isConnected || !client || !activeCtx) {
-    setSendStatus('尚未连接到 broker。', 'err');
-    return;
+    fail('尚未连接到 broker，未发送任何分发。'); return;
   }
   if (!activeCtx.ownerEdPriv) {
-    setSendStatus('缺少主人 Ed25519 私钥，无法签名。', 'err');
-    return;
+    fail('缺少主人 Ed25519 私钥，无法签名，未发送任何分发。'); return;
   }
   const st = groupStates.get(room);
-  let dist = null;
+  if (!st || !st.currentEpoch) {
+    fail('本页尚未收到该房间群密钥（epoch 未知），未发送任何分发；' +
+      '等 resync/分发到达后再试。'); return;
+  }
+  let dist = null, published = false;
   const gen = connectGen, socket = client.ws;
   const isCurrent = () => gen === connectGen && isConnected && client.ws === socket &&
     socket?.readyState === 1 && !client.closedByUser && !client.feedError &&
     groupStates.get(room) === st;
-  const label = ROOM_ACTION_LABEL[kind] || kind;
+  const startEpoch = st.currentEpoch;
   try {
     const planOpts = {};
+    const current = [...(st.members || [])].sort();
+    const candidates = [...activeCtx.members.keys()]
+      .filter((n) => n !== activeCtx.ownerName && !current.includes(n))
+      .sort();
+    const memberField = {
+      id: 'member', type: 'select', label: '选择已导入公钥的成员（或在下方粘贴申请包）',
+      options: [{ value: '', label: '— 不选，改粘贴申请包 —' },
+        ...candidates.map((n) => ({ value: n, label: n }))] };
+    const packageField = {
+      id: 'package', type: 'textarea',
+      label: '粘贴申请人申请包（public-keys JSON，自动导入并校验指纹，无需预导入/重连）',
+      placeholder: '{"from":"ada","x25519":"-----BEGIN PUBLIC KEY-----…","ed25519":"…"}' };
+    const pickNewMember = async (values) => {
+      if (values.package && values.package.trim()) {
+        const imp = await importJoinPackage(values.package, current);
+        planOpts.member = imp.member;
+        planOpts.expectedFingerprint = imp.fingerprint;
+      } else if (values.member) {
+        planOpts.member = values.member;
+      } else {
+        throw new Error('没有选择成员、也没有粘贴申请包，未发送任何分发');
+      }
+    };
     if (kind === 'add') {
-      // Candidates: imported public keys not yet in the room. The
-      // applicant's public-keys JSON is imported via memberFiles /
-      // memberText at connect time, so import first, then reconnect.
-      const current = (st && st.members) || [];
-      const candidates = [...activeCtx.members.keys()]
-        .filter((n) => n !== activeCtx.ownerName && !current.includes(n))
-        .sort();
-      if (!candidates.length) {
-        setSendStatus('没有可添加的已导入公钥：请先在「成员公钥」处导入' +
-          '申请人公钥 JSON 并重新连接，再点「加成员」。', 'err');
-        return;
+      const values = await roomActionDialog(
+        '给房间 ' + room + ' 加成员（epoch ' + startEpoch + ' → ' +
+        (startEpoch + 1) + '）', [memberField, packageField]);
+      if (!values) {
+        roomActionAlert('已取消加成员，未发送任何分发。', 'warn'); return;
       }
-      const member = window.prompt(
-        '给房间 ' + room + ' 加成员（epoch ' + st.currentEpoch + ' → ' +
-        (st.currentEpoch + 1) + '）\n可添加（已导入公钥）: ' +
-        candidates.join(', ') + '\n输入要添加的成员 id：',
-        candidates.length === 1 ? candidates[0] : '');
-      if (!member) { setSendStatus('已取消加成员，未发送任何分发。'); return; }
-      planOpts.member = member.trim();
-      const expected = window.prompt(
-        '核对指纹（可选）：粘贴申请人 join fingerprint 原文，' +
-        '与导入公钥算出的指纹不一致将中止；留空则只在下一步明文确认框核对。', '');
-      if (expected === null) {
-        setSendStatus('已取消加成员，未发送任何分发。'); return;
-      }
-      if (expected.trim()) planOpts.expectedFingerprint = expected.trim();
+      await pickNewMember(values);
     } else if (kind === 'remove') {
-      const member = window.prompt(
-        '从房间 ' + room + ' 移除成员（epoch ' + st.currentEpoch + ' → ' +
-        (st.currentEpoch + 1) + '）\n当前成员: ' +
-        ((st && st.members) || []).join(', ') +
-        '\n输入要移除的成员 id：', '');
-      if (!member) { setSendStatus('已取消移除成员，未发送任何分发。'); return; }
-      planOpts.member = member.trim();
+      const removable = current.filter((n) => n !== activeCtx.ownerName);
+      if (!removable.length) {
+        fail('房间只剩 owner，没有可移除成员，未发送任何分发。'); return;
+      }
+      const values = await roomActionDialog(
+        '从房间 ' + room + ' 移除成员（epoch ' + startEpoch + ' → ' +
+        (startEpoch + 1) + '）\n当前成员: ' + current.join(', '),
+        [{ id: 'member', type: 'select', label: '选择要移除的成员',
+           options: removable.map((n) => ({ value: n, label: n })) }]);
+      if (!values) {
+        roomActionAlert('已取消移除成员，未发送任何分发。', 'warn'); return;
+      }
+      if (!values.member || !current.includes(values.member))
+        throw new Error('所选成员不在当前成员列表中，未发送任何分发');
+      planOpts.member = values.member;
     } else if (kind === 'swap') {
-      const current = (st && st.members) || [];
-      const candidates = [...activeCtx.members.keys()]
-        .filter((n) => n !== activeCtx.ownerName && !current.includes(n))
-        .sort();
-      if (!candidates.length) {
-        setSendStatus('没有可换入的已导入公钥：请先在「成员公钥」处导入' +
-          '新ID公钥 JSON 并重新连接，再点「换ID」。', 'err');
-        return;
+      const removable = current.filter((n) => n !== activeCtx.ownerName);
+      const values = await roomActionDialog(
+        '给房间 ' + room + ' 换成员ID（epoch ' + startEpoch + ' → ' +
+        (startEpoch + 1) + '，一次签名原子换）\n当前成员: ' +
+        current.join(', '),
+        [{ id: 'replace', type: 'select', label: '选择要换掉的旧成员',
+           options: removable.map((n) => ({ value: n, label: n })) },
+         memberField, packageField]);
+      if (!values) {
+        roomActionAlert('已取消换ID，未发送任何分发。', 'warn'); return;
       }
-      const oldMember = window.prompt(
-        '给房间 ' + room + ' 换成员ID（epoch ' + st.currentEpoch +
-        ' → ' + (st.currentEpoch + 1) + '，一次签名原子换）\n当前成员: ' +
-        current.join(', ') + '\n输入要换掉的旧成员 id：', '');
-      if (!oldMember) { setSendStatus('已取消换ID，未发送任何分发。'); return; }
-      const member = window.prompt(
-        '可换入（已导入公钥）: ' + candidates.join(', ') +
-        '\n输入新成员 id：',
-        candidates.length === 1 ? candidates[0] : '');
-      if (!member) { setSendStatus('已取消换ID，未发送任何分发。'); return; }
-      planOpts.replace = oldMember.trim();
-      planOpts.member = member.trim();
-      const expected = window.prompt(
-        '核对指纹（可选）：粘贴新ID join fingerprint 原文，' +
-        '与导入公钥算出的指纹不一致将中止；留空则只在下一步明文确认框核对。', '');
-      if (expected === null) {
-        setSendStatus('已取消换ID，未发送任何分发。'); return;
-      }
-      if (expected.trim()) planOpts.expectedFingerprint = expected.trim();
+      if (!values.replace || !current.includes(values.replace))
+        throw new Error('所选旧成员不在当前成员列表中，未发送任何分发');
+      planOpts.replace = values.replace;
+      await pickNewMember(values);
     }
+    if (!isCurrent())
+      throw new Error('连接已断开或已重连（broker 断线），未发送任何分发；' +
+        '重新连接后再试');
+    if (st.currentEpoch !== startEpoch)
+      throw new Error('epoch 冲突：操作期间房间已从 epoch ' + startEpoch +
+        ' 变到 ' + st.currentEpoch + '，未发送任何分发；按新 epoch 重做');
     const plan = MB.roomActionPlan(st, activeCtx.ownerName, kind, planOpts);
     const id = crypto.randomUUID();
     const ts = new Date().toISOString();
     dist = await MB.buildRoomDistribution(plan, {
       from: activeCtx.ownerName, ownerEdPriv: activeCtx.ownerEdPriv,
       memberKeys: activeCtx.members, id, ts });
-    if (!isCurrent()) {
-      dist.keyBytes.fill(0);
-      setSendStatus(label + '房间 ' + room +
-        ' 已中止：连接已变化，未发送任何分发，请重连后重试。', 'err');
-      return;
-    }
+    if (!isCurrent())
+      throw new Error('签名期间连接已断开或已重连，未发送任何分发；' +
+        '重新连接后再试');
+    if (st.currentEpoch !== plan.prevEpoch)
+      throw new Error('epoch 冲突：签名期间房间已从 epoch ' + plan.prevEpoch +
+        ' 变到 ' + st.currentEpoch + '，未发送任何分发；按新 epoch 重做');
     const confirmText = kind === 'rotate'
       ? '轮换群密钥（明文确认）\n\n房间: ' + room +
         '\nepoch ' + plan.prevEpoch + ' → ' + plan.epoch +
@@ -3007,22 +3137,32 @@ async function roomAction(room, kind) {
           : '；被移除成员将自动退房并被提示删除配置，无需他们手动运行。') +
         '\n确定' + label + '？';
     if (!window.confirm(confirmText)) {
-      dist.keyBytes.fill(0);
-      setSendStatus('已取消' + label + '房间 ' + room + '，未发送任何分发。');
+      dist.keyBytes.fill(0); dist = null;
+      roomActionAlert('已取消' + label + '房间 ' + room + '，未发送任何分发。', 'warn');
       return;
     }
+    if (!isCurrent())
+      throw new Error('确认期间连接已断开，未发送任何分发；重新连接后再试');
+    if (st.currentEpoch !== plan.prevEpoch)
+      throw new Error('epoch 冲突：确认期间房间已从 epoch ' + plan.prevEpoch +
+        ' 变到 ' + st.currentEpoch + '，未发送任何分发；按新 epoch 重做');
     setSendStatus(label + '房间 ' + room + ' 分发发送中…');
     await client.publish(activeCtx.topic,
       JSON.stringify({ from: activeCtx.ownerName, id, ts,
         text: dist.wire }));
+    published = true;
     // Publish confirmed by broker PUBACK; now install locally. The
     // distribution echo may already have installed the same epoch
     // via decryptForOwner — installing again is idempotent.
     const installed = await MB.installLocalGroupKey(st, dist, { closed: kind === 'close', isCurrent });
     if (!installed || !isCurrent()) {
-      setSendStatus(label + '房间 ' + room + ' 分发已发布（epoch ' +
-        dist.epoch + '），但本地未安装（连接已变化/已断开）：' +
-        '请重连，resync/分发回显会同步本地 epoch，再核对成员表。', 'warn');
+      // Published but local install refused (disconnect / epoch
+      // already past ours). Say so loudly with both epochs.
+      roomActionAlert(label + '房间 ' + room + '：分发已发布（epoch ' +
+        dist.epoch + '），但本页本地安装未完成（连接已变化/已断开，本页当前 epoch ' +
+        st.currentEpoch + '，成员：' + (st.members || []).join(', ') +
+        '）。成员端可能已应用；重新连接触发 resync 后核对 epoch。', 'warn');
+      renderShell();
       return;
     }
     // Keep the approved list in step with the signed table so the
@@ -3042,33 +3182,30 @@ async function roomAction(room, kind) {
       status: 'group-key', members: dist.members });
     syncSendTargets();
     renderShell();
-    setSendStatus(kind === 'close'
+    roomActionAlert(kind === 'close'
       ? '房间 ' + room + ' 已关闭（epoch ' + dist.epoch +
-        '）：分发已发布，被移除成员将自动退房并收到删除配置提示。' +
-        '本页保留该房间的已关闭标记；如不再使用，可从配置中删除该房间。'
+        '）：分发已发布，被移除成员将自动退房并收到删除配置提示。'
       : kind === 'add'
-      ? '房间 ' + room + ' 已加入 ' + plan.added[0] + '（epoch ' +
+      ? '成功：房间 ' + room + ' 已加入 ' + plan.added[0] + '（新 epoch ' +
         dist.epoch + '，成员：' + dist.members.join(', ') + '）。'
       : kind === 'remove'
-      ? '房间 ' + room + ' 已移除 ' + plan.removed[0] + '（epoch ' +
+      ? '成功：房间 ' + room + ' 已移除 ' + plan.removed[0] + '（新 epoch ' +
         dist.epoch + '，成员：' + dist.members.join(', ') + '）。'
       : kind === 'swap'
-      ? '房间 ' + room + ' 已换ID ' + plan.removed[0] + ' → ' +
-        plan.added[0] + '（epoch ' + dist.epoch + '，成员：' +
+      ? '成功：房间 ' + room + ' 已换ID ' + plan.removed[0] + ' → ' +
+        plan.added[0] + '（新 epoch ' + dist.epoch + '，成员：' +
         dist.members.join(', ') + '）。'
-      : '房间 ' + room + ' 已轮换到 epoch ' + dist.epoch +
+      : '成功：房间 ' + room + ' 已轮换到 epoch ' + dist.epoch +
         '（成员不变：' + dist.members.join(', ') + '）。', 'ok');
   } catch (e) {
     if (dist) dist.keyBytes.fill(0);
-    if (!isCurrent()) {
-      setSendStatus(label + '房间 ' + room + ' 失败：' + (e.message || e) +
-        '（且连接已变化；请重连后核对房间 epoch 再决定是否重试）', 'err');
-      return;
-    }
-    setSendStatus(label + '房间 ' + room +
-      ' 失败：' + (e.message || e) +
-      '（本地 epoch 未推进；若发送超时，成员可能已收到分发，' +
-      '请看房间 epoch 是否已更新，必要时再轮换一次同步）', 'err');
+    // Never swallow: even when the socket died mid-action (the
+    // exact silent-failure Bibby hit), the error is alerted.
+    fail((e.message || e) +
+      (published
+        ? '（分发已发布，本页当前 epoch ' + st.currentEpoch +
+          '；成员端可能已应用，重新连接后核对）'
+        : '（未发送任何分发，本地 epoch 仍为 ' + st.currentEpoch + '）'));
     renderShell();
   }
 }
