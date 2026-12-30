@@ -760,6 +760,120 @@ assert.strictEqual(st.currentEpoch, 26);
 assert.deepStrictEqual([...st.members], ['owner', 'ruby']);
 assert.strictEqual(st.closed, false);
 });
+
+await check('rename lights: new-ID distribution + old-ID ack/read attach', async () => {
+// Bibby 2026-12-30: after add-new/remove-old rename the lights stayed
+// gray. Stale approved config (old IDs) refused distributions
+// carrying new IDs, and old-ID read receipts were refused outright.
+const { applyGroupKey, encryptGroupMessage } = require('../client/group');
+const viewSrc = fs.readFileSync(path.join(__dirname, 'web', 'view.js'), 'utf8');
+const vmMatch = viewSrc.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
+const vsb = { console }; vm.createContext(vsb);
+vm.runInContext(vmMatch[1] + '\n;globalThis.__V = MBView;', vsb);
+const MBView = vsb.__V;
+const dirs = {};
+for (const n of ['owner2', 'mua2', 'lua2']) {
+  dirs[n] = path.join(root, n); fs.mkdirSync(dirs[n]);
+  genKeys(dirs[n], n.replace('2', ''));
+}
+for (const n of ['owner2', 'mua2', 'lua2'])
+  for (const o of ['owner', 'mua', 'lua'])
+    fs.copyFileSync(path.join(dirs[o + '2'], o + '-public-keys.json'),
+      path.join(dirs[n], o + '-public-keys.json'));
+const pub = (n) => JSON.parse(fs.readFileSync(
+  path.join(dirs.owner2, n + '-public-keys.json'), 'utf8'));
+const memberKeys = new Map(['owner', 'mua', 'lua'].map((n) =>
+  [n, { x25519: pub(n).x25519, ed25519: pub(n).ed25519 }]));
+const ownerPriv2 = await MB.importOwnerPrivate(fs.readFileSync(
+  path.join(dirs.owner2, 'owner-x25519-private.pem'), 'utf8'));
+const ownerEd2 = await MB.importOwnerEdPrivate(fs.readFileSync(
+  path.join(dirs.owner2, 'owner-ed25519-private.pem'), 'utf8'));
+const muaCtx = groupwire.openGroup(
+  { MB_ROOM: 'muc-3', MB_MEMBERS: 'mua,owner' },
+  { keysDir: dirs.mua2, self: 'mua' });
+const init = groupwire.prepareGroupSend(muaCtx,
+  JSON.stringify({ type: 'msg', body: 'hi' }),
+  { rotate: 'init', members: ['mua', 'owner'] });
+// Page config still lists only the old IDs.
+const st = MB.createGroupState('muc-3', ['mua', 'owner']);
+const feed = (env) => MB.decryptForOwner(
+  env, ownerPriv2, 'owner', memberKeys, st);
+let r = await feed({ from: 'mua', id: init.distributionIds[0],
+  ts: new Date().toISOString(), text: init.distributions[0] });
+assert.strictEqual(r.status, 'group-key');
+const ownerDist = async (kind, opts) => {
+  const plan = MB.roomActionPlan(st, 'owner', kind, opts || {});
+  const id = crypto.randomUUID();
+  const dist = await MB.buildRoomDistribution(plan, {
+    from: 'owner', ownerEdPriv: ownerEd2, memberKeys, id,
+    ts: new Date().toISOString() });
+  const echo = await feed({ from: 'owner', id,
+    ts: new Date().toISOString(), text: dist.wire });
+  return { plan, dist, echo };
+};
+// Add new ID lua: outside stale approved, owner-signed -> applies.
+let step = await ownerDist('add', { member: 'lua' });
+assert.strictEqual(step.echo.status, 'group-key', step.echo.error);
+assert.deepStrictEqual([...st.members], ['lua', 'mua', 'owner']);
+applyGroupKey(muaCtx.ring, step.dist.wire, { selfName: 'mua',
+  selfX: fs.readFileSync(path.join(dirs.mua2, 'mua-x25519-private.pem'), 'utf8'),
+  senderEd: pub('owner').ed25519, ownerEd: pub('owner').ed25519 });
+// In-flight old-ID ack/read at epoch 2 for an owner message.
+const msgId = crypto.randomUUID();
+const muaEd = fs.readFileSync(
+  path.join(dirs.mua2, 'mua-ed25519-private.pem'), 'utf8');
+const receipt = (type, key) => {
+  const envId = crypto.randomUUID();
+  return { from: 'mua', id: envId, ts: new Date().toISOString(),
+    text: encryptGroupMessage(muaCtx.ring, JSON.stringify(
+      { from: 'mua', type, [key]: msgId, ts: new Date().toISOString() }),
+      { from: 'mua', selfEd: muaEd, id: envId,
+        ts: new Date().toISOString() }) };
+};
+const ackEnv = receipt('ack', 'ack_id');
+const readEnv = receipt('read', 'read_id');
+// Remove old ID, then rotate: prevMembers no longer names mua.
+step = await ownerDist('remove', { member: 'mua' });
+assert.strictEqual(step.echo.status, 'group-key', step.echo.error);
+step = await ownerDist('rotate');
+assert.strictEqual(step.echo.status, 'group-key', step.echo.error);
+assert.deepStrictEqual([...st.members], ['lua', 'owner']);
+assert.ok(!st.prevMembers.includes('mua'));
+// Old-ID ack AND read still decrypt and attach to the lights.
+const vm2 = MBView.createViewModel({});
+MBView.ingest(vm2, { from: 'owner', id: msgId, room: 'muc-3',
+  epoch: 4, expected: ['lua', 'owner'], status: 'ok',
+  ts: new Date().toISOString(), inner: { type: 'msg', body: 'hi' } });
+for (const env of [ackEnv, readEnv]) {
+  const rr = await feed(env);
+  assert.strictEqual(rr.status, 'ok', rr.error);
+  MBView.ingest(vm2, rr);
+}
+const msg = vm2.messages.find((x) => x.mid === msgId);
+assert.deepStrictEqual([...msg.ackBy], ['mua']);
+assert.deepStrictEqual([...msg.readBy], ['mua']);
+const lights = MBView.deliveryLights(msg);
+assert.deepStrictEqual([...lights.map((l) => [l.name, l.state])],
+  [['lua', 'pending'], ['mua', 'read']]);
+// A plain message from the removed old ID stays refused.
+const forged = { from: 'mua', id: crypto.randomUUID(),
+  ts: new Date().toISOString(),
+  text: encryptGroupMessage(muaCtx.ring,
+    JSON.stringify({ type: 'msg', body: 'still here' }),
+    { from: 'mua', selfEd: muaEd, id: crypto.randomUUID(),
+      ts: new Date().toISOString() }) };
+// envelope id must equal payload mid for the refusal to be the
+// approved-sender one, not mid mismatch: rebuild with matching id.
+const forgedId = crypto.randomUUID();
+forged.id = forgedId;
+forged.text = encryptGroupMessage(muaCtx.ring,
+  JSON.stringify({ type: 'msg', body: 'still here' }),
+  { from: 'mua', selfEd: muaEd, id: forgedId,
+    ts: new Date().toISOString() });
+const fr = await feed(forged);
+assert.strictEqual(fr.status, 'error');
+assert.match(fr.error, /not an approved room member/);
+});
 await check('web display format: meta colors, lights, 12px body, no readby', async () => {
 for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   '.meta-time { color: var(--muted); }',

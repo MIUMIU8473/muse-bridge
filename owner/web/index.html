@@ -334,7 +334,8 @@ const MB = (() => {
     if (approved) for (const n of approved)
       if (!NAME_RE.test(n)) throw new Error('成员名不合法：' + n);
     return { room, approved, keys: new Map(), currentEpoch: 0, members: [],
-             prevMembers: [], closed: false };
+             prevMembers: [], memberHistory: [...(approved || [])],
+             closed: false };
   }
   const MAX_ROOMS = 16; // mirrors client/rooms.js
   // Room list input mirrors MB_ROOMS parsing: comma-separated,
@@ -414,7 +415,8 @@ const MB = (() => {
   function clearGroupStates(states, room) {
     const clearOne = (st) => { if (!st) return;
       st.keys.clear(); st.currentEpoch = 0; st.members = [];
-      st.prevMembers = []; st.closed = false; };
+      st.prevMembers = []; st.memberHistory = [...(st.approved || [])];
+      st.closed = false; };
     if (room) { clearOne(states.get(room)); states.delete(room); }
     else for (const st of states.values()) clearOne(st);
   }
@@ -763,6 +765,17 @@ const MB = (() => {
   // (publish-then-install: a failed publish must not advance the
   // local epoch past the members). Keeps last 3 epoch keys so
   // in-flight old-epoch messages/ACKs still decrypt after close.
+  // Union of every member table seen this session (bounded): after a
+  // rename (add new IDs, then remove old IDs step by step) an old-ID
+  // ack/read under its old epoch must still attach to the message
+  // lights; prevMembers alone only remembers the last step, so the
+  // first removed old ID's receipts were refused as unapproved.
+  function noteMemberHistory(group, names) {
+    if (!Array.isArray(group.memberHistory)) group.memberHistory = [];
+    for (const n of names || [])
+      if (n && !group.memberHistory.includes(n) &&
+          group.memberHistory.length < 256) group.memberHistory.push(n);
+  }
   async function installLocalGroupKey(groupState, dist, opts) {
     const key = await subtle.importKey('raw', dist.keyBytes,
       { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
@@ -772,6 +785,8 @@ const MB = (() => {
       return dist.epoch === groupState.currentEpoch
         ? { epoch: dist.epoch, members: groupState.members } : null;
     groupState.keys.set(dist.epoch, key);
+    noteMemberHistory(groupState,
+      [...(groupState.members || []), ...(dist.members || [])]);
     groupState.prevMembers = [...(groupState.members || [])];
     groupState.currentEpoch = dist.epoch;
     groupState.members = [...dist.members].sort();
@@ -791,10 +806,12 @@ const MB = (() => {
       throw new Error('invalid epoch: ' + payload.epoch);
     // Approved senders: ring members once joined, else the configured
     // list; with neither, any sender whose public key was imported.
-    // Exception: a removed member's ACK under the old epoch (owner
-    // close) — prevMembers + older epoch passes here, and
+    // Exception: a removed/renamed member's ack/read under the old
+    // epoch — memberHistory (every table seen, not just the last
+    // prevMembers step) + older epoch passes here, and
     // decryptGroupMsg then requires the inner type to be exactly
-    // 'ack', so messages/read receipts from them stay refused.
+    // 'ack' or 'read', so messages from them stay refused while
+    // their receipts still light the delivery dots.
     // Resync may install the current key before any member table is
     // known (members empty): fall back to the configured approved
     // list, else imported-key signature checks alone gate senders.
@@ -803,13 +820,15 @@ const MB = (() => {
     const removedAck = payload.kind === 'group-msg' &&
       Number.isInteger(payload.epoch) &&
       payload.epoch < group.currentEpoch &&
-      Array.isArray(group.prevMembers) &&
-      group.prevMembers.includes(envelope.from);
+      ((Array.isArray(group.prevMembers) &&
+        group.prevMembers.includes(envelope.from)) ||
+       (Array.isArray(group.memberHistory) &&
+        group.memberHistory.includes(envelope.from)));
     if (approved && !approved.includes(envelope.from) && !removedAck)
       throw new Error('sender not an approved room member: ' + envelope.from);
     return removedAck && !(approved && approved.includes(envelope.from));
   }
-  async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group, isCurrent) {
+  async function applyGroupKey(payload, envelope, ownerPriv, ownerName, group, isCurrent, members) {
     checkGroupCommon(payload, envelope, group);
     if (!GROUP_REASONS.includes(payload.reason))
       throw new Error('invalid rotation reason: ' + payload.reason);
@@ -824,10 +843,40 @@ const MB = (() => {
       throw new Error('group-key wraps do not match member list');
     if (!payload.members.includes(ownerName))
       throw new Error('not a member of epoch ' + payload.epoch);
-    if (group.approved)
-      for (const n of payload.members)
-        if (!group.approved.includes(n))
-          throw new Error('group-key member not in approved list: ' + n);
+    if (group.approved) {
+      const outside = payload.members.filter(
+        (n) => !group.approved.includes(n));
+      if (outside.length) {
+        // Rename: the configured approved list still names the old
+        // IDs, so every distribution carrying the new IDs was
+        // refused and the page member table never refreshed (new-ID
+        // ack/read then failed the approved-sender check, lights
+        // stayed gray). A member change the owner signed (ownerAuth
+        // statement matching this distribution, verified against
+        // the imported owner Ed25519 key) is the authority, not the
+        // stale config list; without it the refusal stands.
+        const auth = payload.ownerAuth;
+        const ownerEntry = members && members.get(ownerName);
+        // The owner's own signed distribution (signature already
+        // verified against the imported owner key above) likewise
+        // outranks the stale config list, periodic rotations incl.
+        let authorized = envelope.from === ownerName;
+        if (auth && ownerEntry && ownerEntry.ed25519 &&
+            auth.v === 1 && auth.kind === 'member-change' &&
+            auth.room === payload.room && auth.epoch === payload.epoch &&
+            auth.reason === payload.reason &&
+            JSON.stringify([...(auth.members || [])].sort()) ===
+              JSON.stringify([...payload.members].sort())) {
+          try {
+            await verifySignature(auth, ownerEntry.ed25519);
+            authorized = true;
+          } catch { authorized = false; }
+        }
+        if (!authorized)
+          throw new Error('group-key member not in approved list: ' +
+            outside[0]);
+      }
+    }
     if (payload.epoch <= group.currentEpoch) {
       if (group.keys.has(payload.epoch))
         return { status: 'group-key-stale', epoch: payload.epoch };
@@ -840,6 +889,8 @@ const MB = (() => {
     if (payload.epoch <= group.currentEpoch)
       return { status: 'group-key-stale', epoch: payload.epoch };
     group.keys.set(payload.epoch, key);
+    noteMemberHistory(group,
+      [...(group.members || []), ...payload.members]);
     group.prevMembers = [...(group.members || [])];
     group.currentEpoch = payload.epoch;
     group.members = [...payload.members].sort();
@@ -861,7 +912,7 @@ const MB = (() => {
     const plain = await aesGcmDecrypt(
       key, payload.nonce_b64, payload.ciphertext_b64, payload.tag_b64, aad);
     const inner = decodeInner(dec.decode(plain));
-    if (ackOnly && inner.type !== 'ack')
+    if (ackOnly && inner.type !== 'ack' && inner.type !== 'read')
       throw new Error('sender not an approved room member: ' + envelope.from);
     return { status: 'ok', epoch: payload.epoch,
              members: [...(group.members || [])], inner };
@@ -921,7 +972,7 @@ const MB = (() => {
                    room: payload.room || null, epoch: payload.epoch || null };
         }
         const r = payload.kind === 'group-key'
-          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, state, isCurrent)
+          ? await applyGroupKey(payload, envelope, ownerPriv, ownerName, state, isCurrent, members)
           : await decryptGroupMsg(payload, envelope, state);
         return { ...base, room: payload.room, ...r };
       }
@@ -1085,10 +1136,15 @@ const MB = (() => {
         group.prevMembers = [...(group.members || [])];
         group.currentEpoch = payload.epoch;
         // The response carries no member table (fixed v1 fields):
-        // keep the configured approved list when present, else the
-        // previous table; the next distribution refreshes it.
-        if (group.approved && group.approved.length)
+        // keep the table already known; only fall back to the
+        // configured approved list when no table is known yet.
+        // Overwriting a known (post-rename) table with the stale
+        // approved old IDs made every new-ID ack/read/msg fail the
+        // approved-sender check after a reconnect.
+        if (!group.members.length && group.approved &&
+            group.approved.length)
           group.members = [...group.approved].sort();
+        noteMemberHistory(group, group.members);
         group.closed = false;
         const floor = group.currentEpoch - 2; // keep last 3 epochs
         for (const e of [...group.keys.keys()])
