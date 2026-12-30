@@ -39,7 +39,7 @@
 // distinct members who read a message (群已读人数).
 const c = require('crypto'), fs = require('fs'), path = require('path');
 const { envBool } = require('./env-int');
-const { parseRooms } = require('./rooms');
+const { parseRooms, parseRoomIdentities } = require('./rooms');
 const { UUID_RE, innerMaxAgeFromEnv, ackTsFresh, maxAgeFromEnv,
   requireBindingFromEnv } = require('./envelope');
 const { checkName } = require('./crypto');
@@ -254,7 +254,8 @@ function groupFileFromEnv(env, keysDir, room) {
 function openGroup(env, opts) {
   if (!isObj(env)) throw new TypeError('openGroup env 必须是对象');
   if (!isObj(opts)) throw new TypeError('openGroup 第二参必须是对象');
-  const { keysDir, self } = opts;
+  const { keysDir } = opts;
+  let { self } = opts;
   const room = env.MB_ROOM;
   // A non-string truthy room is a config error, not group mode off:
   // silently disabling the room is more dangerous than failing loud.
@@ -262,6 +263,10 @@ function openGroup(env, opts) {
     throw new TypeError('MB_ROOM 必须是字符串');
   if (!room) return null;
   requireKeysDir(keysDir, 'openGroup');
+  // Per-room identity also applies to single-room callers
+  // (send.js/listen.js): MB_ROOM_IDENTITIES naming this room
+  // overrides opts.self for this ctx only.
+  self = parseRoomIdentities(env, [room]).get(room) || self;
   checkName(self);
   const { selfX, selfEd } = loadSelfKeys(keysDir, self);
   const file = groupFileFromEnv(env, keysDir, room);
@@ -702,6 +707,15 @@ function groupControlText(ctx, kind, d, envId) {
   const id = readStrict(d, 'id', 'groupControlText d');
   if (typeof id !== 'string' || !id)
     throw new TypeError('groupControlText d 必须是带 id 的信封对象');
+  // Self not in this room's current member set (e.g. dual-identity
+  // seat hearing a room under its other name, or rotated out):
+  // skip ack/read quietly -- never throw into the daemon's message
+  // handler (that crash-looped a seat on 2026-12-30). Callers treat
+  // null as "publish nothing".
+  const ringMembers = snap.ring && Array.isArray(snap.ring.members)
+    ? snap.ring.members : null;
+  if (ringMembers && ringMembers.length &&
+      !ringMembers.includes(snap.self)) return null;
   const saveFn = ringSaveFn(snap, 'groupControlText');
   const ts = new Date().toISOString();
   const inner = JSON.stringify(kind === 'read'
@@ -1316,6 +1330,11 @@ function openGroups(env, opts) {
   if (!isObj(env)) throw new TypeError('openGroups env 必须是对象');
   if (!isObj(opts)) throw new TypeError('openGroups 第二参必须是对象');
   const { source, rooms } = parseRooms(env);
+  // Per-room identity (dual sign/verify): each room ctx carries
+  // its own self/selfX/selfEd, so group send, distribution wraps,
+  // ACK/read and resync in that room sign/verify with that
+  // identity's keys. Unlisted rooms keep opts.self (MB_SELF).
+  const identities = parseRoomIdentities(env, rooms);
   if (source === 'MB_ROOMS' && typeof env.MB_GROUP_FILE === 'string' &&
       env.MB_GROUP_FILE)
     throw new Error('MB_ROOMS 多房间不能用单个 MB_GROUP_FILE（每房独立 ring 文件）');
@@ -1323,14 +1342,18 @@ function openGroups(env, opts) {
   for (const room of rooms) {
     const roomEnv = { ...env, MB_ROOM: room };
     delete roomEnv.MB_ROOMS;
+    delete roomEnv.MB_ROOM_IDENTITIES; // resolved above per room
     if (source === 'MB_ROOMS') {
       delete roomEnv.MB_MEMBERS;
       delete roomEnv.MB_GROUP_FILE;
       delete roomEnv.MB_GROUP_ROTATE;
     }
-    groups.set(room, openGroup(roomEnv, opts));
+    groups.set(room, openGroup(roomEnv,
+      { ...opts, self: identities.get(room) || opts.self }));
   }
-  return { source, rooms, groups,
+  return { source, rooms, groups, identities,
+    selfIdentities: [...new Set([opts.self,
+      ...identities.values()])],
     primary: rooms.length ? groups.get(rooms[0]) : null };
 }
 

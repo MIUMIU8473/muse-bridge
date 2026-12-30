@@ -1186,6 +1186,66 @@ test('owner close: member auto-leaves, tombstone persisted, old-epoch ACK', () =
   assert.ok(a2.ring.keys.size > 0);
 });
 
+test('per-room dual identity: each room signs/verifies as its own identity', () => {
+  // One seat, two identities: 'a' (new name) + 'd' (original name),
+  // both private key sets in the seat's keys dir.
+  for (const kind of ['x25519', 'ed25519'])
+    fs.copyFileSync(path.join(keysDirs.d, 'd-' + kind + '-private.pem'),
+      path.join(keysDirs.a, 'd-' + kind + '-private.pem'));
+  const opened = openGroups(
+    { MB_ROOMS: 'dual-new,dual-old',
+      MB_ROOM_IDENTITIES: 'dual-new:a,dual-old:d' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.deepEqual(opened.selfIdentities.sort(), ['a', 'd']);
+  const newCtx = opened.groups.get('dual-new');
+  const oldCtx = opened.groups.get('dual-old');
+  assert.equal(newCtx.self, 'a');
+  assert.equal(oldCtx.self, 'd');
+  assert.notEqual(newCtx.selfEd, oldCtx.selfEd);
+  // Peer b in both rooms (member sets differ per room identity).
+  const bNew = openGroup({ MB_ROOM: 'dual-new', MB_MEMBERS: 'a,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  const bOld = openGroup({ MB_ROOM: 'dual-old', MB_MEMBERS: 'd,b' },
+    { keysDir: keysDirs.b, self: 'b' });
+  const pNew = prepareGroupSend(newCtx, 'new room hi',
+    { rotate: 'init', members: 'a,b' });
+  handleGroupEnvelope(bNew, envelope('a', pNew.distributions[0]));
+  assert.equal(handleGroupEnvelope(bNew,
+    envelope('a', pNew.text)).plain, 'new room hi');
+  const pOld = prepareGroupSend(oldCtx, 'old room hi',
+    { rotate: 'init', members: 'd,b' });
+  handleGroupEnvelope(bOld, envelope('d', pOld.distributions[0]));
+  const oldMsg = handleGroupEnvelope(bOld, envelope('d', pOld.text));
+  assert.equal(oldMsg.plain, 'old room hi');
+  assert.equal(oldMsg.from, 'd');
+  // Cross-room: old-room envelope must not verify in new room,
+  // and signing as the wrong identity for a room is refused.
+  assert.throws(() => handleGroupEnvelope(bNew,
+    envelope('d', pOld.text)));
+  assert.throws(() => openGroups(
+    { MB_ROOMS: 'dual-new', MB_ROOM_IDENTITIES: 'nope:d' },
+    { keysDir: keysDirs.a, self: 'a' }), /未配置/);
+  // Single-room caller (send.js/listen.js) resolves identity too.
+  const single = openGroup(
+    { MB_ROOM: 'dual-old', MB_ROOM_IDENTITIES: 'dual-old:d' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.equal(single.self, 'd');
+  // Backward compatible: no MB_ROOM_IDENTITIES -> MB_SELF everywhere.
+  const legacy = openGroups({ MB_ROOMS: 'dual-new,dual-old' },
+    { keysDir: keysDirs.a, self: 'a' });
+  assert.equal(legacy.groups.get('dual-old').self, 'a');
+  assert.deepEqual(legacy.selfIdentities, ['a']);
+  // Self not in the room's member set (hearing dual-old as 'a'):
+  // ack/read skip quietly (null), never throw into the handler.
+  const alien = openGroup({ MB_ROOM: 'dual-old' },
+    { keysDir: keysDirs.a, self: 'a' });
+  const someMsg = { id: c.randomUUID() };
+  assert.equal(groupAckText(alien, someMsg), null);
+  assert.equal(groupReadText(alien, someMsg), null);
+  assert.equal(groupControlText(alien, 'ack', someMsg), null);
+});
+
+
 (async () => {
   let failed = 0;
   try {

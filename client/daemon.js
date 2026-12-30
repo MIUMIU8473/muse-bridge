@@ -1307,6 +1307,11 @@ function serve() {
     { keysDir, self }); }
   catch (e) { console.error('错误：群模式配置/密钥加载失败：' + e.message); process.exit(1); }
   const group = openedRooms.primary;
+  // Dual identity (MB_ROOM_IDENTITIES): `self` (MB_SELF) stays the
+  // primary/pairwise-outbound identity; each room may sign/verify
+  // as its own identity, and pairwise inbound accepts every one.
+  const identities = openedRooms.selfIdentities || [self];
+  const isSelfIdentity = (name) => identities.includes(name);
   const ensureDistribution = (room, item) =>
     groupwire.ensureDistribution(groupwire.groupForRoom(openedRooms, room), item, queue);
   // Current epoch per room for flushQueue stale-epoch judgment
@@ -1326,6 +1331,14 @@ function serve() {
   let keys;
   try { keys = loadKeysMulti(keysDir, self, peers); }
   catch (e) { console.error('错误：无法加载密钥：' + e.message); process.exit(1); }
+  const keysByIdentity = new Map([[self, keys]]);
+  for (const id of identities) {
+    if (id === self) continue;
+    try { keysByIdentity.set(id, loadKeysMulti(keysDir, id, peers)); }
+    catch (e) { console.error('错误：无法加载身份 ' + id +
+      ' 的密钥：' + require('./broker').brokerErrLabel(e));
+      process.exit(1); }
+  }
   // Owner public key (optional until ownerVisible is switched on;
   // encryptPrivateMessage fails loud then if it is missing).
   const visibility = require('./visibility');
@@ -1410,7 +1423,7 @@ function serve() {
   const currentPresenceMembers = () => [...new Set([...peers,
     ...[...openedRooms.groups.values()].flatMap(g =>
       groupwire.approvedMembers(g) || [])])]
-    .filter(m => m !== self);
+    .filter(m => !isSelfIdentity(m));
   let rosterMembers = currentPresenceMembers();
   const presenceTracker = new presenceLib.PresenceTracker(presenceCfg);
   const presencePub = new presenceLib.PresencePublisher({
@@ -1423,17 +1436,46 @@ function serve() {
     guardianSource: presenceCfg.guardianSource,
     health: () => health.snapshot(),
     heartbeatMs: presenceCfg.heartbeatMs });
-  const presenceTopicFor = (member, epoch) => presenceLib.presenceTopic(
-    topic, group ? group.room : null, epoch, member);
+  const presenceTopicFor = (member, epoch, ctx = group) =>
+    presenceLib.presenceTopic(topic, ctx ? ctx.room : null, epoch,
+      member);
+  // One presence publisher per room identity (dual sign/verify):
+  // muc-3 presence signs as lua, muc-chat-1 as mua. The primary
+  // publisher stays `presencePub` for LWT/agent-state surfaces;
+  // MQTT carries a single will, so only the primary identity
+  // gets an LWT — secondary identities go stale by heartbeat age.
+  const presencePubs = [];
+  if (openedRooms.groups.size) {
+    for (const ctx of openedRooms.groups.values()) {
+      presencePubs.push({ ctx, identity: ctx.self,
+        pub: ctx === group ? presencePub :
+          new presenceLib.PresencePublisher({
+            self: ctx.self, room: ctx.room,
+            epoch: ctx.ring.currentEpoch, selfEd: ctx.selfEd,
+            queuePending: () => queue ? queue.size : null,
+            supervisor: () =>
+              readSupervisorStatus(socketPath, process.env),
+            peerBinding: () => lastPeerBinding,
+            endpoint: presenceCfg.endpoint,
+            guardianSource: presenceCfg.guardianSource,
+            health: () => health.snapshot(),
+            heartbeatMs: presenceCfg.heartbeatMs }) });
+    }
+  } else {
+    presencePubs.push({ ctx: null, identity: self, pub: presencePub });
+  }
   let presenceTopics = new Map(); // topic -> member
   function refreshPresenceTopics() {
-    if (group) groupwire.refresh(group);
+    for (const { ctx, pub } of presencePubs) {
+      if (ctx) { groupwire.refresh(ctx); pub.epoch = ctx.ring.currentEpoch; }
+    }
     const epoch = group ? group.ring.currentEpoch : 0;
-    presencePub.epoch = epoch;
     // LWT topic must follow epoch too (takes effect next CONNECT;
-    // the live connection's will cannot be changed).
+    // the live connection's will cannot be changed). The will
+    // belongs to the primary room identity.
     if (client && client.options && client.options.will)
-      client.options.will.topic = presenceTopicFor(self, epoch);
+      client.options.will.topic =
+        presenceTopicFor(group ? group.self : self, epoch);
     const members = currentPresenceMembers();
     // Leave: drop only the presence tracker record (a rejoin's
     // fresh heartbeat must not be rejected against the stale
@@ -1445,11 +1487,35 @@ function serve() {
     if (groupReadTracker && group)
       groupReadTracker.setMembers(groupwire.approvedMembers(group) || []);
     const next = new Map();
+    // Per room: subscribe that room's members on that room's
+    // presence topics (identity sets differ per room). Peers who
+    // are in no room keep the legacy primary-room topic.
+    const roomCtxs = openedRooms.groups.size
+      ? [...openedRooms.groups.values()] : [null];
+    const covered = new Set();
+    for (const ctx of roomCtxs) {
+      const roomEpoch = ctx ? ctx.ring.currentEpoch : 0;
+      const roomMembers = ctx
+        ? (groupwire.approvedMembers(ctx) || [])
+            .filter(m => !isSelfIdentity(m))
+        : members;
+      for (const m of roomMembers) {
+        covered.add(m);
+        next.set(presenceTopicFor(m, roomEpoch, ctx),
+          { member: m, ctx });
+        // Transition: keep previous-epoch topic subscribed until
+        // a current-epoch record cuts it over (tracker).
+        if (ctx && roomEpoch > 1)
+          next.set(presenceTopicFor(m, roomEpoch - 1, ctx),
+            { member: m, ctx });
+      }
+    }
     for (const m of members) {
-      next.set(presenceTopicFor(m, epoch), m);
-      // Transition: keep previous-epoch topic subscribed until a
-      // current-epoch record for that member cuts it over (tracker).
-      if (group && epoch > 1) next.set(presenceTopicFor(m, epoch - 1), m);
+      if (covered.has(m)) continue;
+      next.set(presenceTopicFor(m, epoch), { member: m, ctx: group });
+      if (group && epoch > 1)
+        next.set(presenceTopicFor(m, epoch - 1),
+          { member: m, ctx: group });
     }
     presenceTopics = next;
     return [...next.keys()];
@@ -1555,7 +1621,8 @@ function serve() {
     const opts = { connectTimeout: 8000, reconnectPeriod: 0,
       keepalive: 30 };
     if (presenceCfg.enabled) opts.will = {
-      topic: presenceTopicFor(self, presencePub.epoch),
+      topic: presenceTopicFor(group ? group.self : self,
+        presencePub.epoch),
       payload: presencePub.willPayload(), qos: 1, retain: true };
     if (proxyState.proxy) {
       const { HttpsProxyAgent } = require('https-proxy-agent');
@@ -1635,7 +1702,7 @@ function serve() {
       if (ctx && groupReadIds.delete(room + '|' + readId)) {
         let rt = groupReadTrackers.get(room);
         if (!rt) { rt = new ReadTracker(
-          groupwire.approvedMembers(ctx) || [], { self });
+          groupwire.approvedMembers(ctx) || [], { self: ctx.self });
           groupReadTrackers.set(room, rt); }
         else rt.setMembers(groupwire.approvedMembers(ctx) || []);
         const st = rt.record(from, readId);
@@ -1659,11 +1726,14 @@ function serve() {
   function publishPresence() {
     if (!presenceCfg.enabled || !health.brokerConnected || !client)
       return;
-    try { client.publish(presenceTopicFor(self, presencePub.epoch),
-      presencePub.payload(), { qos: 1, retain: true },
-      (e) => { if (!e) health.onPresencePublished(); }); }
-    catch (e) { console.error(' [daemon] presence publish failed (' +
-      require('./broker').brokerErrLabel(e) + ')'); }
+    for (const { ctx, identity, pub } of presencePubs) {
+      try { client.publish(
+        presenceTopicFor(identity, pub.epoch, ctx),
+        pub.payload(), { qos: 1, retain: true },
+        (e) => { if (!e) health.onPresencePublished(); }); }
+      catch (e) { console.error(' [daemon] presence publish failed (' +
+        require('./broker').brokerErrLabel(e) + ')'); }
+    }
   }
   if (presenceCfg.enabled) {
     const t = setInterval(publishPresence, presenceCfg.heartbeatMs);
@@ -1729,7 +1799,8 @@ function serve() {
   // sync + publishPresence + runFlush).
   function rebuildClient(candidate) {
     refreshPresenceTopics(); // epoch/roster current for LWT topic
-    if (presenceCfg.enabled) presencePub.newConnection();
+    if (presenceCfg.enabled)
+      for (const { pub } of presencePubs) pub.newConnection();
     let opts;
     try { opts = buildClientOpts(candidate.state); }
     catch (e) {
@@ -1854,7 +1925,7 @@ function serve() {
       // will and this connection's heartbeats share the new connId
       // and the previous connection's LWT stops matching trackers.
       if (presenceCfg.enabled && client.options.will) {
-        presencePub.newConnection();
+        for (const { pub } of presencePubs) pub.newConnection();
         client.options.will.payload = presencePub.willPayload();
       }
       try { client.reconnect(); } catch (e) { scheduleBrokerReconnect(); }
@@ -1953,28 +2024,42 @@ function serve() {
     };
   }
 
-  function ackPayload(d) {
+  // Pairwise ACK/read sign as the identity the message was
+  // addressed to (dual identity: a mua-addressed DM is ACKed by
+  // mua, never by lua).
+  function ackPayload(d, identity = self) {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
-    const inner = JSON.stringify({ from: self, type: 'ack', ack_id: d.id, ts });
-    return JSON.stringify({ from: self, id, ts,
-      text: encryptText(inner, keysForPeer(keys, d.from), self, d.from, { id, ts }) });
+    const idKeys = keysByIdentity.get(identity) || keys;
+    const inner = JSON.stringify(
+      { from: identity, type: 'ack', ack_id: d.id, ts });
+    return JSON.stringify({ from: identity, id, ts,
+      text: encryptText(inner, keysForPeer(idKeys, d.from),
+        identity, d.from, { id, ts }) });
   }
-  function readPayload(d) {
+  function readPayload(d, identity = self) {
     const id = crypto.randomUUID(), ts = new Date().toISOString();
-    return JSON.stringify({ from: self, id, ts,
-      text: pairwiseReadText({ keys: keysForPeer(keys, d.from), self,
-        peer: d.from, readId: d.id, id, ts }) });
+    const idKeys = keysByIdentity.get(identity) || keys;
+    return JSON.stringify({ from: identity, id, ts,
+      text: pairwiseReadText({ keys: keysForPeer(idKeys, d.from),
+        self: identity, peer: d.from, readId: d.id, id, ts }) });
   }
 
   function groupAckPayload(d, ctx = group) {
     const id = crypto.randomUUID();
-    return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
-      text: groupwire.groupAckText(ctx, d, id) });
+    const text = groupwire.groupAckText(ctx, d, id);
+    if (!text) return null; // self not a member of this room: skip
+    return JSON.stringify({ from: ctx.self, id,
+      ts: new Date().toISOString(), text });
   }
   function groupReadPayload(d, ctx = group) {
     const id = crypto.randomUUID();
-    return JSON.stringify({ from: self, id, ts: new Date().toISOString(),
-      text: groupwire.groupReadText(ctx, d, id) });
+    const text = groupwire.groupReadText(ctx, d, id);
+    if (!text) return null;
+    return JSON.stringify({ from: ctx.self, id,
+      ts: new Date().toISOString(), text });
+  }
+  function publishGroupControl(payload) {
+    if (payload) client.publish(topic, payload, { qos: 1 });
   }
   // Cached inbox usage (60s TTL + directory-stamp external-write
   // detection, paths.makeInboxUsageCache).
@@ -2034,7 +2119,7 @@ function serve() {
   // Member resync (§8.2) helpers, kept outside handleGroup.
   function publishMemberResyncRequest(ctx) {
     const req = groupwire.buildMemberResyncRequest(ctx);
-    client.publish(topic, JSON.stringify({ from: self,
+    client.publish(topic, JSON.stringify({ from: ctx.self,
       id: crypto.randomUUID(), ts: new Date().toISOString(),
       text: req.text }), { qos: 1 });
     return req;
@@ -2050,7 +2135,7 @@ function serve() {
           peek.room === ctx.room &&
           Number.isSafeInteger(peek.epoch) &&
           peek.epoch > ctx.ring.currentEpoch &&
-          (ctx.ring.members || []).includes(self) &&
+          (ctx.ring.members || []).includes(ctx.self) &&
           nowMs - (ctx._memberResyncAutoAt || 0) >= 60000) {
         ctx._memberResyncAutoAt = nowMs;
         publishMemberResyncRequest(ctx);
@@ -2067,7 +2152,7 @@ function serve() {
     // local state only. No ACK/inbox. True = handled.
     if (r.kind === 'member-resync-resp') {
       try {
-        client.publish(topic, JSON.stringify({ from: self,
+        client.publish(topic, JSON.stringify({ from: r.from,
           id: crypto.randomUUID(), ts: new Date().toISOString(),
           text: r.text }), { qos: 1 });
         console.error('[member-resync] 房间 ' + r.room +
@@ -2098,7 +2183,7 @@ function serve() {
     // and ignored whole. True = handled.
     if (r.kind === 'owner-resync-resp') {
       try {
-        client.publish(topic, JSON.stringify({ from: self,
+        client.publish(topic, JSON.stringify({ from: r.from,
           id: crypto.randomUUID(), ts: new Date().toISOString(),
           text: r.text }), { qos: 1 });
         console.error('[owner-resync] 房间 ' + r.room +
@@ -2172,7 +2257,7 @@ function serve() {
         { acked: true, kind: r.kind });
       if (r.ackText && r.ackId) {
         try {
-          client.publish(topic, JSON.stringify({ from: self,
+          client.publish(topic, JSON.stringify({ from: ctx.self,
             id: r.ackId, ts: new Date().toISOString(),
             text: r.ackText }), { qos: 1 });
         } catch (e) { fail('daemon-group', '发送退房 ACK 失败', e); }
@@ -2212,7 +2297,7 @@ function serve() {
         inboxName: keyInboxName });
       dupGate.record(dedupKey, d.from, d.text,
         { acked: true, kind: 'group-key' });
-      client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
+      publishGroupControl(groupAckPayload(d, ctx));
       syncPresenceSubscriptions();
       publishPresence();
       failLog.reset('daemon-group|');
@@ -2236,9 +2321,9 @@ function serve() {
       inboxName: groupInboxName });
     dupGate.record(dedupKey, d.from, d.text,
       { acked: true, read: readEnabled });
-    client.publish(topic, groupAckPayload(d, ctx), { qos: 1 });
+    publishGroupControl(groupAckPayload(d, ctx));
     if (readEnabled)
-      try { client.publish(topic, groupReadPayload(d, ctx), { qos: 1 }); }
+      try { publishGroupControl(groupReadPayload(d, ctx)); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-group|');
   }
@@ -2253,7 +2338,7 @@ function serve() {
     try {
       const p = parsePayload(d.text);
       if (p.from !== d.from) return;
-      if (!isGroup && p.to !== self) return;
+      if (!isGroup && !isSelfIdentity(p.to)) return;
       let senderEd = null;
       try {
         senderEd = isGroup
@@ -2271,23 +2356,25 @@ function serve() {
   function onClientMessage(c, t, m) {
     if (c !== client) return; // stale client (proxy rebuild)
     if (presenceTopics.has(t)) {
-      const member = presenceTopics.get(t);
+      const entry = presenceTopics.get(t);
+      const member = typeof entry === 'string' ? entry : entry.member;
+      const pctx = typeof entry === 'string' ? group : entry.ctx;
       // S5: length check before toString()/verify; over-limit
       // presence is dropped, never applied.
       if (m.length > inboundLimit.MAX_PRESENCE_BYTES) return;
       if (!inboundLimiter.allowPresence(member)) return;
       try {
-        const pub = group ? groupwire.loadPublicKeys(group, member)
+        const pub = pctx ? groupwire.loadPublicKeys(pctx, member)
           : keys.peers[member];
         const rec = presenceLib.parsePresence(m.toString(), pub.ed25519,
-          { expectFrom: member, room: group ? group.room : null });
+          { expectFrom: member, room: pctx ? pctx.room : null });
         presenceTracker.apply(rec);
       } catch (e) { /* unverified presence never counts */ }
       return;
     }
     if (m.length > 1024 * 1024) return;
     let d; try { d = JSON.parse(m.toString()); } catch (e) { return; }
-    if (d && d.from === self) return;
+    if (d && isSelfIdentity(d.from)) return;
     const peek = openedRooms.rooms.length
       ? groupwire.peekGroupPayload(d && d.text) : null;
     const groupCtx = groupwire.groupForRoom(openedRooms,
@@ -2320,15 +2407,24 @@ function serve() {
     if (isGroup) return handleGroup(d, groupCtx);
     // Pairwise payload addressed to another peer on the shared topic:
     // not ours, ignore silently instead of logging a decrypt failure.
+    let identity = self;
     try {
       const p = parsePayload(d.text);
-      if (p && p.to && p.to !== self) return;
-      if (p && p.wraps && !p.wraps[self]) return; // not for us
+      if (p && p.to) {
+        if (!isSelfIdentity(p.to)) return;
+        identity = p.to;
+      }
+      if (p && p.wraps && !identities.some(id => p.wraps[id]))
+        return; // not for us
+      if (p && p.wraps && p.wraps[identity] === undefined &&
+          identities.some(id => p.wraps[id]))
+        identity = identities.find(id => p.wraps[id]);
     } catch (e) { /* decrypt below reports it */ }
     let plain;
     try {
       plain = visibility.decryptPrivateMessage(d.text,
-        { keys, self, from: d.from,
+        { keys: keysByIdentity.get(identity) || keys,
+          self: identity, from: d.from,
           meta: { id: d.id, requireBinding: requireBindingFromEnv(),
             maxAgeMs: innerMaxAgeFromEnv() } });
     } catch (e) {
@@ -2346,7 +2442,7 @@ function serve() {
           console.error('[daemon] 重复 visibility-change mid=' + d.id +
             ' from=' + d.from + '，re-ACK 不重复应用');
           let payload = null;
-          try { payload = ackPayload(d); }
+          try { payload = ackPayload(d, identity); }
           catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (visibility duplicate)', e); }
           if (payload && dupGate.allow('ack', d.id, d.from, peers))
             client.publish(topic, payload, { qos: 1 });
@@ -2363,7 +2459,7 @@ function serve() {
             'stale') {
           dedup.check(d.id, { from: d.from,
             kind: 'visibility-change' });
-          client.publish(topic, ackPayload(d), { qos: 1 });
+          client.publish(topic, ackPayload(d, identity), { qos: 1 });
           return;
         }
         visibility.saveVisibilityState(visibilityFile, state);
@@ -2373,7 +2469,7 @@ function serve() {
           d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
         dedup.check(d.id, { from: d.from,
           kind: 'visibility-change' });
-        client.publish(topic, ackPayload(d), { qos: 1 });
+        client.publish(topic, ackPayload(d, identity), { qos: 1 });
         return;
       }
       if (inner && inner.type === 'msg') plain = inner.body;
@@ -2414,12 +2510,12 @@ function serve() {
         (dupMeta && dupMeta.inboxName
           ? ' inbox=' + dupMeta.inboxName : ' inbox=-'));
       let ackP = null, readP = null;
-      try { ackP = ackPayload(d); }
+      try { ackP = ackPayload(d, identity); }
       catch (e) { fail('daemon-pairwise', '警告：发送 ACK 失败 (pairwise duplicate)', e); }
       if (ackP && dupGate.allow('ack', d.id, d.from, peers))
         client.publish(topic, ackP, { qos: 1 });
       if (readEnabled) {
-        try { readP = readPayload(d); }
+        try { readP = readPayload(d, identity); }
         catch (e) { fail('daemon-pairwise', '警告：发送已读回执失败 (pairwise read, duplicate)', e); }
         if (readP && dupGate.allow('read', d.id, d.from, peers))
           try { client.publish(topic, readP, { qos: 1 }); }
@@ -2434,9 +2530,9 @@ function serve() {
     try { inboxName = writeInbox(d.from, plain, null, d.id); }
     catch (e) { fail('daemon-pairwise', '消息写 inbox 失败，不回 ACK', e); return; }
     dedup.check(d.id, { from: d.from, kind: 'msg', inboxName });
-    client.publish(topic, ackPayload(d), { qos: 1 });
+    client.publish(topic, ackPayload(d, identity), { qos: 1 });
     if (readEnabled)
-      try { client.publish(topic, readPayload(d), { qos: 1 }); }
+      try { client.publish(topic, readPayload(d, identity), { qos: 1 }); }
       catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-pairwise|');
   }
@@ -2525,7 +2621,7 @@ function serve() {
     for (const item of items) {
       const itemT0 = Date.now();
       const r = await sendWithRetry({ id: item.id, text: item.text,
-        from: self, timeoutMs: ackTimeoutMs, publish, waitAck,
+        from: item.from || self, timeoutMs: ackTimeoutMs, publish, waitAck,
         expectFrom: item.to,
         kind: item.to.startsWith('room:') ? 'group' : 'pairwise',
         room: item.to.startsWith('room:') ? item.to.slice(5) : null,
@@ -2710,8 +2806,11 @@ function serve() {
             members: group.ring.members,
             approved: groupwire.approvedMembers(group) } : null,
           roomsSource: openedRooms.source,
+          identities,
+          roomIdentities: Object.fromEntries(
+            openedRooms.identities || []),
           rooms: [...openedRooms.groups.values()].map(g => ({
-            room: g.room,
+            room: g.room, identity: g.self,
             epoch: (groupwire.refresh(g), g.ring.currentEpoch),
             members: g.ring.members,
             approved: groupwire.approvedMembers(g) })) });
@@ -2738,8 +2837,9 @@ function serve() {
           finally { queued.release(); }
         }
         if (req.cmd === 'presence') {
-          presencePub.setAgent(req.state || null,
-            { blockedReason: req.blockedReason, ttlMs: req.ttlMs });
+          for (const { pub } of presencePubs)
+            pub.setAgent(req.state || null,
+              { blockedReason: req.blockedReason, ttlMs: req.ttlMs });
           publishPresence();
           return reply({ ok: true,
             selfPresence: presencePub.currentState().state });
@@ -2756,7 +2856,7 @@ function serve() {
           if (!ctx) return reply({ ok: false,
             error: 'unknown room: ' + req.room });
           const mreq = groupwire.buildMemberResyncRequest(ctx);
-          client.publish(topic, JSON.stringify({ from: self,
+          client.publish(topic, JSON.stringify({ from: ctx.self,
             id: crypto.randomUUID(), ts: new Date().toISOString(),
             text: mreq.text }), { qos: 1 });
           console.error('[member-resync] 房间 ' + ctx.room +
@@ -2860,13 +2960,17 @@ function serve() {
       ? { ...readSupervisorStatus(socketPath),
           intentionalStop: true, stopReason: 'ipc-stop' } : undefined;
     publishWithTimeout((cb) => {
-      client.publish(presenceTopicFor(self, presencePub.epoch),
-        presencePub.offlinePayload(Date.now(), supOverride),
-        { qos: 1, retain: true }, (e) => {
-          if (e) console.error('警告：发送离线 presence 失败 (offline presence)（' +
-            require('./broker').brokerErrLabel(e) + '）');
-          cb();
-        });
+      let pending = presencePubs.length;
+      if (!pending) return cb();
+      for (const { ctx, identity, pub } of presencePubs) {
+        client.publish(presenceTopicFor(identity, pub.epoch, ctx),
+          pub.offlinePayload(Date.now(), supOverride),
+          { qos: 1, retain: true }, (e) => {
+            if (e) console.error('警告：发送离线 presence 失败 (offline presence)（' +
+              require('./broker').brokerErrLabel(e) + '）');
+            if (--pending === 0) cb();
+          });
+      }
     }).then((how) => {
       if (how === 'timeout')
         console.error('警告：离线 presence publish 回调超时 ' +

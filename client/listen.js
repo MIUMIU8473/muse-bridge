@@ -39,7 +39,7 @@ const crypto=require('crypto');
 const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
 if(process.argv.length>3){console.error('错误：listen.js 多余参数 '+(process.argv.length-3)+' 个。用法: node client/listen.js [timeout-seconds]');process.exit(1)}
 const {cliInt}=require('./env-int');const secs=cliInt(process.argv[2]||'240',{min:1,max:86400});if(secs===null){console.error('错误：监听秒数必须是1-86400的整数');process.exit(1)}
-const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+const topic=process.env.MB_TOPIC,peer=process.env.MB_PEER||'miumiu';let self=process.env.MB_SELF||'mua';
 // Multi-peer pairwise: MB_PEERS allowlist (verify by sender,
 // ACK/read back to sender); MB_PEER is the default peer.
 let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
@@ -57,6 +57,7 @@ const _te=require('./topic').topicError(topic);if(_te){console.error('错误：'
 let group=null;
 try{group=groupwire.openGroup(process.env,{keysDir,self})}
 catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.message);process.exit(1)}
+if(group)self=group.self; // per-room identity (MB_ROOM_IDENTITIES)
 let keys;
 if(group)keys={selfX:group.selfX,selfEd:group.selfEd,peer:{}};
 else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
@@ -68,13 +69,15 @@ function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
   return JSON.stringify({from:self,id,ts,text:encryptText(inner,keysForPeer(keys,d.from),self,d.from,{id,ts})})}
 function groupAckPayload(d){const id=crypto.randomUUID();
-  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupAckText(group,d,id)})}
+  const text=groupwire.groupAckText(group,d,id);if(!text)return null;
+  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text})}
 const readEnabled=readReceiptsEnabled(process.env);
 function readPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   return JSON.stringify({from:self,id,ts,
     text:pairwiseReadText({keys:keysForPeer(keys,d.from),self,peer:d.from,readId:d.id,id,ts})})}
 function groupReadPayload(d){const id=crypto.randomUUID();
-  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text:groupwire.groupReadText(group,d,id)})}
+  const text=groupwire.groupReadText(group,d,id);if(!text)return null;
+  return JSON.stringify({from:self,id,ts:new Date().toISOString(),text})}
 // Group read count for receipts seen while listening (per message id).
 let readTracker=null;
 function onReadReceipt(readId,from){
@@ -292,10 +295,10 @@ function deliver(from,plain,makeAck,makeRead,onWritten,mid){
   let pending=makeRead?2:1,settled=false;
   const proceed=()=>{if(--pending<=0&&!settled){settled=true;exitOnce(0)}};
   setTimeout(()=>{if(!settled){settled=true;exitOnce(0)}},5000);
-  client.publish(topic,makeAck(),{qos:1},proceed);
+  const ackP=makeAck();if(ackP)client.publish(topic,ackP,{qos:1},proceed);else proceed();
   if(makeRead){
     // A receipt failure must not fail an already-delivered message.
-    try{client.publish(topic,makeRead(),{qos:1},proceed)}
+    try{const rp=makeRead();if(rp)client.publish(topic,rp,{qos:1},proceed);else proceed()}
     catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）');proceed()}
   }
 }
@@ -339,7 +342,7 @@ function handleGroup(d){
   // once and keep listening; another member's response is the
   // owner's, ignored whole. Neither is delivered or ACKed.
   if(r.kind==='owner-resync-resp'){
-    client.publish(topic,JSON.stringify({from:self,
+    client.publish(topic,JSON.stringify({from:r.from,
       id:crypto.randomUUID(),ts:new Date().toISOString(),
       text:r.text}),{qos:1});
     console.error('[owner-resync] 房间 '+r.room+
@@ -362,7 +365,7 @@ function handleGroup(d){
     dedup.check(d.id,{from:d.from,kind:r.kind});
     dupGate.record(d.id,d.from,d.text,{acked:true,kind:r.kind});
     if(r.ackText&&r.ackId)
-      client.publish(topic,JSON.stringify({from:self,id:r.ackId,
+      client.publish(topic,JSON.stringify({from:group.self,id:r.ackId,
         ts:new Date().toISOString(),text:r.ackText}),{qos:1});
     failLog.reset('listen-group|');
     return;
@@ -381,7 +384,7 @@ function handleGroup(d){
       :'已持有 epoch '+r.epoch+' 群密钥，重复分发'));
     dedup.check(d.id,{from:d.from,kind:'group-key'});
     dupGate.record(d.id,d.from,d.text,{acked:true,kind:'group-key'});
-    client.publish(topic,groupAckPayload(d),{qos:1});
+    const gap=groupAckPayload(d);if(gap)client.publish(topic,gap,{qos:1});
     failLog.reset('listen-group|');
     return;
   }

@@ -864,6 +864,16 @@ needs one encryption instead of one wrap per recipient.
   viewer the approved-member list is per room (one shared list
   across rooms is rejected), presence is shown per room, and
   disconnecting clears ring keys and decrypted group rows.
+- **Per-room dual identity:** `MB_ROOM_IDENTITIES=muc-3:lua,muc-chat-1:mua`
+  gives each room its own sign/verify identity (two key sets in one
+  keys dir). Group send, distribution wraps, ACK/read, resync and
+  presence in a room use that room's identity; pairwise inbound
+  accepts every listed identity and ACKs as the addressed one.
+  Unlisted rooms fall back to `MB_SELF` (fully backward compatible).
+  Unknown rooms, duplicates and bad shapes are hard config errors —
+  a typo must never silently sign with the wrong keys. MQTT carries
+  one last-will, so only the primary room identity gets an LWT;
+  secondary identities go stale by heartbeat age.
 - Local state (`GroupKeyRing`: epoch keys, member set, rotation
   counters) persists as JSON with private-key hygiene — directory
   `0700`, file `0600`, atomic rename — and must be protected like a
