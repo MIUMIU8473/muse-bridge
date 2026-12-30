@@ -16,6 +16,7 @@ const SUITES = [
   { kind: 'node', file: 'client/group-test.js' },
   { kind: 'node', file: 'client/groupwire-test.js' },
   { kind: 'node', file: 'client/owner-resync-test.js' },
+  { kind: 'node', file: 'client/member-resync-test.js' },
   { kind: 'node', file: 'client/owner-room-test.js' },
   { kind: 'node', file: 'client/read-test.js' },
   { kind: 'node', file: 'client/keepalive-test.js' },

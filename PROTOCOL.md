@@ -965,6 +965,58 @@ payload={"v":1,"kind":"owner-resync-resp","room":"<room>",
   (`requested`/`responded`/`rejected-<reason>`) — never key
   material.
 
+### 8.2 Member resync (current epoch only)
+
+**Implemented** in `client/member-resync.js` (core) and the daemon
+requester/responder in `client/groupwire.js` + `client/daemon.js`
+(tests: `client/member-resync-test.js`). Distinct kinds from
+§8.1; the owner-only invariant there is untouched.
+
+A member offline during a periodic rotation misses the
+distribution and cannot decrypt the current epoch. It asks the
+room for the **current** epoch key without rotating:
+
+```json
+payload={"v":1,"kind":"member-resync-req","room":"<room>",
+         "epoch":2,"from":"<member>","nonce_b64":"<16 random bytes>",
+         "ts":<unix ms>,"sig_b64":"..."}
+payload={"v":1,"kind":"member-resync-resp","room":"<room>",
+         "epoch":3,"nonce_b64":"<echo>","wrappedKey":{...},
+         "members":["..."],"fingerprints":{"<member>":"<sha256 hex>"},
+         "from":"<member>","to":"<requester>","ts":<unix ms>,
+         "sig_b64":"..."}
+```
+
+- Same signing convention as §8: Ed25519 `sig_b64` over
+  `JSON.stringify` without `sig_b64`, exact field sets. The
+  response signature binds room/epoch/nonce/to/members/
+  fingerprints; `wrappedKey` is the §4.3 X25519 wrap of the
+  current epoch key to the requester's public key.
+- A responder answers only when **all** hold: envelope `from`
+  equals the signed `from`, the request signature verifies under
+  the locally stored requester public key, `ts` within ±120s,
+  the requester is in the responder's current member table (a
+  removed member is never answered), the responder is in the
+  table and holds the current key, and the requested epoch is
+  not ahead of the responder's. Only the current epoch is ever
+  served; historical keys are never sent.
+- Replay/rate: responders cache `room+from+nonce` for 10 minutes
+  and answer at most one request per room+from per 10s.
+- The requester triggers automatically when a group message
+  from a newer epoch cannot be decrypted (at most once a minute
+  per room), or manually via `daemon.js resync [--room <room>]`.
+  It takes the **first valid** response for its pending nonce:
+  responder in the local table, nonce echo, epoch never
+  downgrades (equal epoch installs only when the key is
+  missing), and `members` + `fingerprints` must match the local
+  table exactly (same set, same public keys) before an atomic
+  install. A diverged member table is refused
+  (`member-table-diverged`) — resync is never a
+  membership-change channel (S1); that case goes through
+  owner-signed rotation.
+- Audit entries are metadata only (room/epoch/nonce prefix/
+  from/result), never key material.
+
 ## 9. Key exchange and member approval
 
 **Implemented locally:** [the `mb` CLI](cli/README.md) provides
@@ -1126,6 +1178,7 @@ submissions only.
 | Three-tier owner visibility and audit | Implemented: labels, metadata audit, signed visibility-change + ownerVisible send switch, no rekey needed (§7.1) |
 | Group rooms + key rotation | Implemented in one-shot clients and daemon (`groupwire.js`, §8) |
 | Owner-signed resync | Implemented: daemon responder + owner web requester, current epoch only (`owner-resync.js`, §8.1) |
+| Member resync | Implemented: daemon requester (auto + `daemon.js resync`) + responder, current epoch only, same-table install (`member-resync.js`, §8.2) |
 | Multi-room (`MB_ROOMS`, per-room rings) | Implemented: parsing, ring isolation, daemon per-room routing, CLI `--room`, ACK room binding, owner web per-room view (§8) |
 | Key exchange / approval | Local CLI implemented; trusted exchange, rollout and revocation remain operator-managed (§9) |
 | Self-service registration (carrier C) | Implemented: Issue template + signed package validation + signed decision record + status self-check; pending only, next-rotation eligibility (§9) |
