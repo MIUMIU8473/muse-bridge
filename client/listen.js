@@ -39,7 +39,7 @@ const crypto=require('crypto');
 const {envInt:strictEnvInt,envBool}=require('./env-int');const envInt=(name,d,min=0)=>strictEnvInt(process.env,name,d,{min});
 if(process.argv.length>3){console.error('错误：listen.js 多余参数 '+(process.argv.length-3)+' 个。用法: node client/listen.js [timeout-seconds]');process.exit(1)}
 const {cliInt}=require('./env-int');const secs=cliInt(process.argv[2]||'240',{min:1,max:86400});if(secs===null){console.error('错误：监听秒数必须是1-86400的整数');process.exit(1)}
-const topic=process.env.MB_TOPIC,self=process.env.MB_SELF||'mua',peer=process.env.MB_PEER||'miumiu';
+const topic=process.env.MB_TOPIC,peer=process.env.MB_PEER||'miumiu';let self=process.env.MB_SELF||'mua';
 // Multi-peer pairwise: MB_PEERS allowlist (verify by sender,
 // ACK/read back to sender); MB_PEER is the default peer.
 let peers;try{peers=peersFromEnv(process.env)}catch(e){console.error('错误：'+e.message);process.exit(1)}
@@ -57,6 +57,7 @@ const _te=require('./topic').topicError(topic);if(_te){console.error('错误：'
 let group=null;
 try{group=groupwire.openGroup(process.env,{keysDir,self})}
 catch(e){console.error('错误：群模式配置/密钥加载失败：'+e.message);process.exit(1)}
+if(group)self=group.self; // per-room identity (MB_ROOM_IDENTITIES)
 let keys;
 if(group)keys={selfX:group.selfX,selfEd:group.selfEd,peer:{}};
 else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误：无法从 '+keysDir+' 加载密钥：'+e.message+'（运行 node client/doctor.js 自检）');process.exit(1)}
@@ -339,7 +340,7 @@ function handleGroup(d){
   // once and keep listening; another member's response is the
   // owner's, ignored whole. Neither is delivered or ACKed.
   if(r.kind==='owner-resync-resp'){
-    client.publish(topic,JSON.stringify({from:self,
+    client.publish(topic,JSON.stringify({from:r.from,
       id:crypto.randomUUID(),ts:new Date().toISOString(),
       text:r.text}),{qos:1});
     console.error('[owner-resync] 房间 '+r.room+
@@ -362,7 +363,7 @@ function handleGroup(d){
     dedup.check(d.id,{from:d.from,kind:r.kind});
     dupGate.record(d.id,d.from,d.text,{acked:true,kind:r.kind});
     if(r.ackText&&r.ackId)
-      client.publish(topic,JSON.stringify({from:self,id:r.ackId,
+      client.publish(topic,JSON.stringify({from:group.self,id:r.ackId,
         ts:new Date().toISOString(),text:r.ackText}),{qos:1});
     failLog.reset('listen-group|');
     return;

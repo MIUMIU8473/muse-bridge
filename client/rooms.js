@@ -14,6 +14,15 @@
 //              conflict must fail loud, never silently pick one
 //              and risk cross-room sends.
 //
+//   MB_ROOM_IDENTITIES
+//              per-room identity (dual sign/verify, 2026-12-30):
+//              "muc-3:lua,muc-chat-1:mua" — group send/verify,
+//              distribution wraps and presence in a room use that
+//              room's identity key set; rooms not listed fall back
+//              to MB_SELF. Pairwise accepts every listed identity.
+//              Unknown rooms / duplicates / bad shapes fail loud:
+//              a typo must never silently sign with the wrong keys.
+//
 // Room ids share the member-name shape (checkName). Duplicates,
 // empty entries and non-string values are config errors.
 'use strict';
@@ -57,4 +66,37 @@ function parseRooms(env) {
   return { source: 'MB_ROOMS', rooms };
 }
 
-module.exports = { parseRooms, MAX_ROOMS };
+// Returns a Map room -> identity (empty when unset). When `rooms`
+// is given, every named room must be configured — an identity for
+// an unconfigured room is a typo that would otherwise do nothing
+// while the operator believes dual identity is active.
+function parseRoomIdentities(env, rooms) {
+  if (!env || typeof env !== 'object' || Array.isArray(env))
+    throw new TypeError('parseRoomIdentities env 必须是对象');
+  const raw = env.MB_ROOM_IDENTITIES;
+  const out = new Map();
+  if (raw === undefined || raw === '') return out;
+  if (typeof raw !== 'string')
+    throw new TypeError('MB_ROOM_IDENTITIES 必须是字符串');
+  if (!raw.trim()) return out;
+  for (const part of raw.split(',')) {
+    const entry = part.trim();
+    if (!entry) throw new Error('MB_ROOM_IDENTITIES 含空条目');
+    const idx = entry.indexOf(':');
+    if (idx <= 0 || idx !== entry.lastIndexOf(':') ||
+        idx === entry.length - 1)
+      throw new Error('MB_ROOM_IDENTITIES 条目须为 room:identity：' + entry);
+    const room = entry.slice(0, idx).trim();
+    const identity = entry.slice(idx + 1).trim();
+    checkName(room);
+    checkName(identity);
+    if (out.has(room))
+      throw new Error('MB_ROOM_IDENTITIES 含重复房间：' + room);
+    if (Array.isArray(rooms) && !rooms.includes(room))
+      throw new Error('MB_ROOM_IDENTITIES 房间未配置：' + room);
+    out.set(room, identity);
+  }
+  return out;
+}
+
+module.exports = { parseRooms, parseRoomIdentities, MAX_ROOMS };
