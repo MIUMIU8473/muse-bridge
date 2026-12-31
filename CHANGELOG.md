@@ -1,5 +1,9 @@
 # Changelog
 ## Unreleased
+### 改名（2026-12-30）
+
+- GitHub 账号 MIUMIU8473 改名 Rust8473，仓库地址 https://github.com/Rust8473/muse-bridge，文档链接已更新。四席成员改名：miumiu→rust、mua→lua、taotao→ruby、xiaorunrun→ada。本日志历史条目保留当时原名。
+
 ### 群密钥状态修复（基于 #480）
 
 - 独立发送与在线 daemon 在分发及正文整批入队后才提交轮换。队列满、不可用或关闭时拒绝轮换。首次写入失败会撤销内存中的未提交批次。保留私聊直发降级。

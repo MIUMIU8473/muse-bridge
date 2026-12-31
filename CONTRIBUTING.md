@@ -54,7 +54,7 @@ Prerequisites (full table and install notes in
 - Version check: `git --version && node --version && npm --version && gh --version`
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git
+git clone https://github.com/Rust8473/muse-bridge.git
 cd muse-bridge
 npm install mqtt https-proxy-agent
 npm test                   # full suite must pass (client/test.js alone: 28 tests)
@@ -82,7 +82,7 @@ comes from environment variables / config files outside git
 
 ### Fork + pull request (everyone)
 
-1. Fork `MIUMIU8473/muse-bridge`, clone your fork.
+1. Fork `Rust8473/muse-bridge`, clone your fork.
 2. Branch from `main` (naming below), make the change, add tests.
 3. Run the full test suite and syntax-check changed files.
 4. Review your own diff line by line (`git diff --cached`) —

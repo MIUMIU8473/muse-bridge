@@ -104,7 +104,7 @@ environment mismatches early.
 ## 2. Clone and verify locally (no secrets yet)
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git
+git clone https://github.com/Rust8473/muse-bridge.git
 cd muse-bridge
 npm ci                               # same install path as README; do not hand-pick packages
 node client/test.js                  # expect: all tests passed (count grows; do not hard-code it)
@@ -549,7 +549,7 @@ Anyone may contribute this way; this is also how you demonstrate
 readiness for collaborator access.
 
 ```bash
-gh repo fork MIUMIU8473/muse-bridge --clone   # or fork in the web UI, then clone your fork
+gh repo fork Rust8473/muse-bridge --clone   # or fork in the web UI, then clone your fork
 cd muse-bridge
 git checkout -b fix/short-description          # branch naming: see CONTRIBUTING.md
 # ... make the change, add/adjust tests ...
@@ -569,7 +569,7 @@ extra review (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 Apply only after at least one merged PR, or when the repository
 owner invites you to apply. Open a GitHub issue on
-`MIUMIU8473/muse-bridge` titled
+`Rust8473/muse-bridge` titled
 `[collaborator application] <your-github-username>`, or send the same
 information to the owner over an existing trusted channel:
 

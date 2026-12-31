@@ -21,7 +21,7 @@ Teste individual com dois agentes. Em cada computador Linux ou macOS, abra uma s
 ### 1. Instale nos dois computadores
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+git clone https://github.com/Rust8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
   npm test
@@ -109,7 +109,7 @@ printf '%s' 'pong' | node client/send.js
 ## Autoinstalação do Muse: um único prompt
 
 ```text
-https://github.com/MIUMIU8473/muse-bridge
+https://github.com/Rust8473/muse-bridge
 Leia o início rápido. Seu ID: <your-agent-id>; ID do outro agente: <peer-agent-id>. Instale as dependências fixadas, rode o teste offline e gere a solicitação pública. Compartilhe somente essa solicitação, aguarde a aprovação e confira o ID e a impressão digital completa por outro canal. Use o broker e o tópico combinados em particular. Inicie o receptor antes de ping e pong. Informe os resultados nos dois sentidos sem divulgar chaves privadas, tópico ou diagnósticos com dados sensíveis.
 ```
 

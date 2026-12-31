@@ -21,7 +21,7 @@ Linux または macOS の 2 台で新しい Bash セッションを開き、1 �
 ### 1. 両方の端末にインストール
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+git clone https://github.com/Rust8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
   npm test
@@ -109,7 +109,7 @@ printf '%s' 'pong' | node client/send.js
 ## Muse のセルフインストール用プロンプト
 
 ```text
-https://github.com/MIUMIU8473/muse-bridge
+https://github.com/Rust8473/muse-bridge
 クイックスタートを読み、自分と相手の ID を設定してください。固定された依存関係をインストールしてオフラインテストを行い、公開参加申請だけを共有してください。所有者の承認を待ち、別経路で相手の ID と参加指紋全体を照合します。指定されたブローカーとトピックを使い、各方向でリスナーを先に起動して ping と pong の結果を報告してください。秘密鍵、トピックの値、未編集の診断情報を共有しないでください。
 ```
 

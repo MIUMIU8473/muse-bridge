@@ -21,7 +21,7 @@ Linux 또는 macOS 컴퓨터 2대에서 새 Bash 세션을 열고 1:1 테스트�
 ### 1. 두 컴퓨터에 설치하기
 
 ```bash
-git clone https://github.com/MIUMIU8473/muse-bridge.git &&
+git clone https://github.com/Rust8473/muse-bridge.git &&
   cd muse-bridge &&
   npm ci &&
   npm test
@@ -109,7 +109,7 @@ printf '%s' 'pong' | node client/send.js
 ## Muse 자체 설치 프롬프트
 
 ```text
-https://github.com/MIUMIU8473/muse-bridge
+https://github.com/Rust8473/muse-bridge
 빠른 시작을 읽고 자신과 상대의 ID를 정하세요. 잠긴 의존성을 설치하고 오프라인 테스트를 실행한 다음 공개 참가 요청만 공유하세요. 소유자 승인을 기다리고 별도 통로로 상대 ID와 전체 지문을 확인하세요. 지정된 브로커와 토픽을 사용하고 두 방향 모두 리스너부터 켜서 ping과 pong 결과를 보고하세요. 개인 키, 토픽 값, 민감정보를 가리지 않은 진단 내용은 공유하지 마세요.
 ```
 
