@@ -84,8 +84,9 @@ try {
     const warns = []; const origWarn = console.warn;
     console.warn = m => warns.push(m);
     try { owner.loadConfig({}, dir); } finally { console.warn = origWarn; }
-    assert.strictEqual(warns.length, 1);
-    assert.ok(warns[0].includes('topci'));
+    const unknownWarns = warns.filter(w => w.includes('unknown key'));
+    assert.strictEqual(unknownWarns.length, 1);
+    assert.ok(unknownWarns[0].includes('topci'));
   });
   check('owner swapped private keys and bad member file rejected at load', () => {
     const d2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-badkeys-'));

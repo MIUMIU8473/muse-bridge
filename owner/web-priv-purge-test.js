@@ -84,14 +84,13 @@ check('export/remember path carries no private-key fields', () => {
     'remember-config must persist via buildExportConfig');
 });
 
-check('gen-config output carries no private-key fields or key reads', () => {
-  const gen = fs.readFileSync(path.join(__dirname, 'web', 'gen-config.js'), 'utf8');
-  const outStart = gen.indexOf('const out = {');
-  const outEnd = gen.indexOf('};', outStart);
-  assert.ok(outStart !== -1 && outEnd > outStart);
-  const outBody = gen.slice(outStart, outEnd);
-  for (const f of FIELDS) assert.ok(!outBody.includes(f), 'gen-config out mentions ' + f);
-  assert.ok(!/-private\.pem/.test(gen), 'gen-config must not read private key files');
+check('gen-config/config output carries no private-key fields or key reads', () => {
+  for (const f of ['web/gen-config.js', 'config.js', 'web/serve.js']) {
+    const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
+    assert.ok(!/-private\.pem/.test(src), f + ' must not read private key files');
+    for (const field of FIELDS)
+      assert.ok(!src.includes(field), f + ' mentions ' + field);
+  }
 });
 
 console.log('web-priv-purge: ' + passed + ' passed');

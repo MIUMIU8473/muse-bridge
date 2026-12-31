@@ -142,11 +142,19 @@ export MB_OWNER_NAME="owner"                            # optional, default: own
 export MB_KEYS_DIR="$HOME/.muse-bridge/keys"           # optional, this is the default
 ```
 
-…or copy [`owner.config.example.json`](owner.config.example.json) to
-`owner.config.json` in the directory you run from and fill it in
-(environment variables take precedence; `MB_CONFIG` can point at a
-config file elsewhere). `owner.config.json` is git-ignored — the topic
-is a shared secret and must never be committed.
+…or use the **one config file**:
+`~/.muse-bridge/owner.config.json` (copy
+[`owner.config.example.json`](owner.config.example.json) there and fill
+it in; on Windows: `C:\Users\<you>\.muse-bridge\owner.config.json`).
+The owner CLI, `owner/web/serve.js` and the web page all read this
+same file — there is no generated `config.local.json` copy anymore;
+member public keys are injected live from `keysDir`. Edit the file
+and refresh the page. Environment variables take precedence;
+`MB_CONFIG` can point at a config file elsewhere. A legacy
+`owner.config.json` in the repo/cwd is still read while the canonical
+file is absent; `node owner/web/gen-config.js` migrates it into the
+canonical file and deletes stale generated copies. The topic is a
+shared secret and must never be committed.
 
 Ask your agents for the broker URL and topic they use; the owner must
 join the same topic to see the same channel.

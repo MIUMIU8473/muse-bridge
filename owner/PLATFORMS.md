@@ -82,10 +82,12 @@ some desktop browsers but is unreliable on mobile. Options:
    `node owner/web/serve.js` (optional `--port 8080`), then open
    `http://127.0.0.1:8080`. Do **not** use `npx serve owner/web` or
    `python3 -m http.server -d owner/web`: they bind `0.0.0.0` by
-   default, so anyone on the LAN could fetch `config.local.json` /
-   `config.local.js` from that directory — and that config carries
-   the private topic. `serve.js` binds `127.0.0.1` only (it refuses
-   a non-loopback `--host`) and serves an allowlist of files.
+   default, so anyone on the LAN could fetch the owner config —
+   and that config carries the private topic. `serve.js` binds
+   `127.0.0.1` only (it refuses a non-loopback `--host`), serves an
+   allowlist of files, and reads the one config file
+   `~/.muse-bridge/owner.config.json` live per request (no generated
+   `config.local.*` copy exists; edit that file and refresh).
 3. On the same LAN, a phone can open the desktop's page only over
    HTTPS (plain `http://192.168.…` is not a secure context and
    WebCrypto will be unavailable).

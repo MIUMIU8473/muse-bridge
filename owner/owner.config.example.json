@@ -2,5 +2,11 @@
   "broker": "wss://broker.example.com:8084/mqtt",
   "topic": "replace-with-your-private-group-topic",
   "ownerName": "owner",
-  "keysDir": "/home/you/.muse-bridge/keys"
+  "keysDir": "/home/you/.muse-bridge/keys",
+  "rooms": ["muc-3", "muc-chat-1"],
+  "roomMembers": {
+    "muc-3": ["rust", "lua", "ruby", "ada", "owner"],
+    "muc-chat-1": ["miumiu", "mua", "taotao", "xiaorunrun", "owner"]
+  },
+  "autoConnect": false
 }

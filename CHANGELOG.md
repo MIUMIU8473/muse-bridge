@@ -1,5 +1,9 @@
 # Changelog
 ## Unreleased
+### Owner 配置统一到一个文件（2026-12-31）
+
+- Owner CLI、`owner/web/serve.js` 与网页统一只读 `~/.muse-bridge/owner.config.json`（`MB_CONFIG` 可覆盖），解析共用 `owner/config.js`。废除生成的 `owner/web/config.local.json/.js` 副本：serve 每次请求实时读唯一文件并注入 keysDir 公钥，改配置刷新即生效。`gen-config.js` 改为迁移/校验工具（旧 repo/cwd 配置迁入唯一文件、删除过期副本）。两份 example 合并为 `owner/owner.config.example.json`。Owner 私钥仍不落盘，broker/topic 只在该文件。
+
 ### 改名（2026-12-30）
 
 - GitHub 账号 MIUMIU8473 改名 Rust8473，仓库地址 https://github.com/Rust8473/muse-bridge，文档链接已更新。四席成员改名：miumiu→rust、mua→lua、taotao→ruby、xiaorunrun→ada。本日志历史条目保留当时原名。

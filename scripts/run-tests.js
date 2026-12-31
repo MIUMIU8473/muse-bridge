@@ -29,6 +29,7 @@ const SUITES = [
   { kind: 'node', file: 'owner/web-priv-purge-test.js' },
   { kind: 'node', file: 'owner/web-config-test.js' },
   { kind: 'node', file: 'owner/web-serve-test.js' },
+  { kind: 'node', file: 'owner/config-test.js' },
   { kind: 'node', file: 'owner/web-net-test.js' },
   { kind: 'node', file: 'owner/web-errors-test.js' },
   { kind: 'node', file: 'owner/web-room-action-ux-test.js' },

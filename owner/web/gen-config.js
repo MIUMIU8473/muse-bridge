@@ -1,119 +1,69 @@
 #!/usr/bin/env node
-// Generate git-ignored owner/web/config.local.json and owner/web/config.local.js
-// from existing owner.config.json / MB_* env vars and ~/.muse-bridge/keys.
-// Private keys are never read or written: the owner re-selects the private
-// key file in the page each session (in-memory only). Never prints secrets.
+// Migrate/validate the ONE owner config file.
+//
+// Historically this generated owner/web/config.local.json + .js copies
+// of owner.config.json, and the copies went stale (edit one file, the
+// page reads the other). That is gone: the owner CLI, serve.js and the
+// web page all read ~/.muse-bridge/owner.config.json (MB_CONFIG to
+// override) through ../config.js, with member public keys injected
+// live from keysDir. This tool now only:
+//   1. migrates a legacy owner.config.json (repo root / owner/ / cwd)
+//      into the canonical file if that does not exist yet,
+//   2. deletes the stale generated config.local.json/.js copies,
+//   3. validates the result and prints a secret-free summary.
+// Private keys are never read or written. Never prints secrets.
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const { canonicalConfigPath, resolveOwnerConfig, readOwnerConfigFile,
+  buildWebConfig } = require('../config');
 
 const webDir = __dirname;
-const repoRoot = path.resolve(webDir, '..', '..');
+const resolved = resolveOwnerConfig({});
 
-function readJsonIfExists(file) {
-  if (!file || !fs.existsSync(file)) return null;
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
+if (resolved.source === 'none') {
+  console.error('未找到 owner 配置。请把配置写到这一个文件：' +
+    canonicalConfigPath());
+  console.error('字段示例见 owner/owner.config.example.json' +
+    '（broker/topic/ownerName/keysDir/rooms/roomMembers）。');
+  process.exit(1);
 }
 
-const configCandidates = [
-  process.env.MB_CONFIG,
-  path.join(process.cwd(), 'owner.config.json'),
-  path.join(repoRoot, 'owner.config.json'),
-  path.join(repoRoot, 'owner', 'owner.config.json'),
-  path.join(os.homedir(), '.muse-bridge', 'owner.config.json'),
-].filter(Boolean);
+let configPath = resolved.path;
+if (resolved.source === 'legacy') {
+  const canonical = canonicalConfigPath();
+  fs.mkdirSync(path.dirname(canonical), { recursive: true });
+  fs.copyFileSync(resolved.path, canonical);
+  try { fs.chmodSync(canonical, 0o600); } catch { /* Windows */ }
+  console.log('已迁移旧配置到唯一文件：' + canonical);
+  console.log('旧文件保留未删，确认无误后可手动删除：' + resolved.path);
+  configPath = canonical;
+}
+if (resolved.ignored.length)
+  console.log('注意：以下同名配置文件不会被读取，可删除：' +
+    resolved.ignored.join(', '));
 
-let fileCfg = {};
-let usedConfigPath = null;
-for (const p of configCandidates) {
-  if (fs.existsSync(p)) {
-    fileCfg = readJsonIfExists(p) || {};
-    usedConfigPath = p;
-    break;
+// Remove stale generated copies so nothing can read them again.
+for (const name of ['config.local.json', 'config.local.js']) {
+  const stale = path.join(webDir, name);
+  if (fs.existsSync(stale)) {
+    fs.unlinkSync(stale);
+    console.log('已删除过期生成副本：' + stale);
   }
 }
 
-const ownerName = (process.env.MB_OWNER_NAME || process.env.MB_SELF || fileCfg.ownerName || 'owner').trim();
-const keysDir = process.env.MB_KEYS_DIR || fileCfg.keysDir || path.join(os.homedir(), '.muse-bridge', 'keys');
-const broker = (process.env.MB_BROKER || fileCfg.broker || '').trim();
-const topic = (process.env.MB_TOPIC || fileCfg.topic || '').trim();
-const rawRooms = process.env.MB_ROOMS !== undefined ? process.env.MB_ROOMS
-  : (fileCfg.rooms !== undefined ? fileCfg.rooms
-    : (process.env.MB_ROOM !== undefined ? process.env.MB_ROOM : (fileCfg.room || '')));
-const rooms = Array.isArray(rawRooms)
-  ? rawRooms.map((x) => String(x).trim()).filter(Boolean)
-  : typeof rawRooms === 'string'
-    ? rawRooms.split(',').map((x) => x.trim()).filter(Boolean)
-    : [];
-
-const rawMembers = process.env.MB_MEMBERS !== undefined ? process.env.MB_MEMBERS
-  : (fileCfg.roomMembers !== undefined ? fileCfg.roomMembers : fileCfg.members);
-let roomMembers;
-if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) {
-  roomMembers = rawMembers;
-} else {
-  const list = Array.isArray(rawMembers)
-    ? rawMembers.map((x) => String(x).trim()).filter(Boolean)
-    : typeof rawMembers === 'string'
-      ? rawMembers.split(',').map((x) => x.trim()).filter(Boolean)
-      : [];
-  roomMembers = rooms.length > 1 ? '' : list;
+const fileCfg = readOwnerConfigFile(configPath) || {};
+const out = buildWebConfig(fileCfg, {});
+console.log('唯一配置文件：' + configPath);
+console.log('Summary: broker=' + (out.broker ? 'set' : 'MISSING') +
+  ', topic=' + (out.topic ? 'set' : 'MISSING') +
+  ', rooms=' + ((out.rooms || [out.room]).filter(Boolean).join(',') || 'MISSING') +
+  ', private-key=not-written' +
+  ', memberKeys=' + out.memberKeys.length +
+  ' (' + out.memberKeys.map((m) => m.from).join(', ') + ')');
+if (!out.broker || !out.topic) {
+  console.error('配置不完整：broker/topic 必填，改完刷新网页即可，不用再生成。');
+  process.exit(1);
 }
-
-const ownerPubPath = path.join(keysDir, ownerName + '-public-keys.json');
-let ownerPub = null;
-if (fs.existsSync(ownerPubPath)) {
-  try {
-    const p = JSON.parse(fs.readFileSync(ownerPubPath, 'utf8'));
-    if (p && typeof p.x25519 === 'string' && typeof p.ed25519 === 'string') {
-      ownerPub = { from: ownerName, x25519: p.x25519, ed25519: p.ed25519 };
-    }
-  } catch { /* ignore */ }
-}
-
-const memberKeys = [];
-if (fs.existsSync(keysDir)) {
-  for (const name of fs.readdirSync(keysDir).sort()) {
-    if (!name.endsWith('-public-keys.json')) continue;
-    try {
-      const d = JSON.parse(fs.readFileSync(path.join(keysDir, name), 'utf8'));
-      if (d && typeof d.x25519 === 'string' && typeof d.ed25519 === 'string') {
-        const from = (typeof d.from === 'string' && d.from.trim())
-          ? d.from.trim()
-          : name.replace(/-public-keys\.json$/, '');
-        if (from === ownerName) continue;
-        memberKeys.push({ from, x25519: d.x25519, ed25519: d.ed25519 });
-      }
-    } catch { /* skip malformed public key file */ }
-  }
-}
-
-const out = {
-  broker,
-  topic,
-  ownerName,
-  ...(rooms.length > 1 ? { rooms } : { room: rooms[0] || '' }),
-  roomMembers: (Array.isArray(roomMembers) && !roomMembers.length && rooms.length <= 1)
-    ? [...memberKeys.map((m) => m.from), ownerName]
-    : roomMembers,
-  ...(ownerPub ? { ownerPub } : {}),
-  memberKeys,
-  autoConnect: false,
-};
-
-const jsonPath = path.join(webDir, 'config.local.json');
-const jsPath = path.join(webDir, 'config.local.js');
-fs.writeFileSync(jsonPath, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
-fs.writeFileSync(jsPath, 'window.MB_OWNER_CONFIG = ' + JSON.stringify(out) + ';\n', { mode: 0o600 });
-
-console.log('Generated:');
-console.log('  - ' + jsonPath);
-console.log('  - ' + jsPath);
-console.log('Summary: config=' + (usedConfigPath || '(env/default)') +
-  ', keysDir=' + keysDir +
-  ', broker=' + (broker ? 'set' : 'MISSING') +
-  ', topic=' + (topic ? 'set' : 'MISSING') +
-  ', privPem=not-written' +
-  ', memberKeys=' + memberKeys.length + ' (' + memberKeys.map((m) => m.from).join(', ') + ')');
+console.log('网页与程序都读这一个文件；以后改配置只改它，刷新生效。');
