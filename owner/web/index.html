@@ -2084,6 +2084,24 @@ function purgeStoredPrivateKeys(storage, key) {
     for (const k of MB_PRIVATE_KEY_FIELDS) {
       if (k in parsed) { delete parsed[k]; hadPriv = true; }
     }
+    // Same for a private PEM pasted into a public-key field of an
+    // already-stored config: drop that entry and rewrite, so the
+    // material does not stay in localStorage (new saves refuse it
+    // outright in normalizePersistedConfig below).
+    const hasPrivPem = (item) => !!item && typeof item === 'object' &&
+      ['x25519', 'ed25519'].some((k) => typeof item[k] === 'string' &&
+        /PRIVATE KEY/i.test(item[k]));
+    if (hasPrivPem(parsed.ownerPub)) { delete parsed.ownerPub; hadPriv = true; }
+    for (const field of ['memberKeys', 'publicKeys', 'members']) {
+      const raw = parsed[field];
+      if (Array.isArray(raw)) {
+        const kept = raw.filter((item) => !hasPrivPem(item));
+        if (kept.length !== raw.length) { parsed[field] = kept; hadPriv = true; }
+      } else if (raw && typeof raw === 'object') {
+        for (const name of Object.keys(raw))
+          if (hasPrivPem(raw[name])) { delete raw[name]; hadPriv = true; }
+      }
+    }
     if (hadPriv) { try { storage.setItem(key, JSON.stringify(parsed)); } catch {} }
     return parsed;
   } catch { return null; }
@@ -2125,12 +2143,35 @@ function formatRoomMembersInput(rm, rooms) {
   }
   return '';
 }
+// A private PEM in a public-key field is refused before import,
+// persistence (localStorage) or export -- never saved, never echoed
+// (the error names only the field). Remove it and rotate that pair.
+function assertNoPrivatePemInPublicEntry(label, item) {
+  if (!item || typeof item !== 'object') return;
+  for (const kind of ['x25519', 'ed25519']) {
+    if (typeof item[kind] === 'string' && /PRIVATE KEY/i.test(item[kind]))
+      throw new Error(label + '.' + kind +
+        ' 公钥字段里是私钥 PEM，拒绝导入/保存（只要公钥；请删除并轮换该密钥对）');
+  }
+}
+function assertNoPrivatePemInPublicFields(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return;
+  assertNoPrivatePemInPublicEntry('ownerPub', cfg.ownerPub);
+  for (const field of ['memberKeys', 'publicKeys', 'members']) {
+    const raw = cfg[field];
+    const entries = Array.isArray(raw) ? raw
+      : (raw && typeof raw === 'object' ? Object.values(raw) : []);
+    entries.forEach((item, i) =>
+      assertNoPrivatePemInPublicEntry(field + '[' + i + ']', item));
+  }
+}
 function roomsMembersFromConfig(cfg) {
   const rooms = configRoomList(cfg);
   return { rooms, roomMembersText: formatRoomMembersInput(configRoomMembersRaw(cfg), rooms) };
 }
 function normalizePersistedConfig(cfg) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return null;
+  assertNoPrivatePemInPublicFields(cfg);
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
   const out = { broker: str(cfg.broker), topic: str(cfg.topic),
     ownerName: str(cfg.ownerName) || 'owner', rooms: configRoomList(cfg) };
@@ -2327,6 +2368,7 @@ function applyConfigObject(cfg, sourceLabel) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     throw new Error('配置文件必须是 JSON 对象');
   }
+  assertNoPrivatePemInPublicFields(cfg);
   if (typeof cfg.broker === 'string') $('broker').value = cfg.broker.trim();
   if (typeof cfg.topic === 'string') $('topic').value = cfg.topic.trim();
   if (typeof cfg.ownerName === 'string' && cfg.ownerName.trim())
@@ -2384,6 +2426,7 @@ async function buildExportConfig() {
     let d;
     try { d = JSON.parse(jsonText); }
     catch { throw new Error(label + ' 不是合法 JSON'); }
+    assertNoPrivatePemInPublicEntry(label, d);
     if (d && typeof d.x25519 === 'string' && typeof d.ed25519 === 'string') {
       membersMap.set(typeof d.from === 'string' && d.from ? d.from : label,
         { x25519: d.x25519, ed25519: d.ed25519 });
@@ -2391,6 +2434,9 @@ async function buildExportConfig() {
   };
   for (const f of $('memberFiles').files) addFromText(await readFileText(f), f.name);
   if ($('memberText').value.trim()) addFromText($('memberText').value.trim(), 'pasted');
+  assertNoPrivatePemInPublicEntry('ownerPub', configOwnerPub);
+  for (const [from, k] of membersMap)
+    assertNoPrivatePemInPublicEntry('memberKeys.' + from, k);
   const rooms = $('room').value.split(',').map((x) => x.trim()).filter(Boolean);
   return {
     broker: $('broker').value.trim(),
@@ -2509,6 +2555,7 @@ async function collectInputs() {
     let d;
     try { d = JSON.parse(jsonText); }
     catch { throw new Error(label + ' 不是合法 JSON'); }
+    assertNoPrivatePemInPublicEntry(label, d);
     if (!d || typeof d.x25519 !== 'string' || typeof d.ed25519 !== 'string') {
       throw new Error(label + ' 缺少 x25519/ed25519 公钥');
     }

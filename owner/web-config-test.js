@@ -97,4 +97,43 @@ check('page wiring: import persists, reconnect refills, no switch buttons', () =
     'incomplete config does not overwrite saved config');
 });
 
+check('private PEM in a public-key field is refused before saving', () => {
+  const fakePriv = '-----BEGIN PRIVATE KEY-----\nFAKE-KEY-MATERIAL-MARKER\n' +
+    '-----END PRIVATE KEY-----\n';
+  const pub = { x25519: '-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----',
+    ed25519: '-----BEGIN PUBLIC KEY-----\ne\n-----END PUBLIC KEY-----' };
+  const refused = (cfg, label) => {
+    let err = null;
+    try { normalizePersistedConfig(cfg); } catch (e) { err = e; }
+    assert.ok(err, label + ' must throw (nothing is persisted)');
+    assert.ok(!err.message.includes('FAKE-KEY-MATERIAL-MARKER'),
+      label + ' echoes key material');
+    assert.ok(!err.message.includes('BEGIN'), label + ' echoes PEM header');
+  };
+  refused({ broker: 'wss://x', topic: 't',
+    ownerPub: { ...pub, x25519: fakePriv } }, 'ownerPub.x25519');
+  refused({ broker: 'wss://x', topic: 't',
+    memberKeys: [{ from: 'lua', ...pub, ed25519: fakePriv }] },
+    'memberKeys[0].ed25519');
+  refused({ broker: 'wss://x', topic: 't',
+    publicKeys: { lua: { ...pub, x25519: fakePriv } } }, 'publicKeys');
+  refused({ broker: 'wss://x', topic: 't',
+    members: [{ from: 'lua', ...pub, x25519: fakePriv }] }, 'members');
+  // Normal public keys still normalize/persist unchanged.
+  const out = normalizePersistedConfig({ broker: 'wss://x', topic: 't',
+    ownerPub: pub, memberKeys: [{ from: 'lua', ...pub }] });
+  assert.deepStrictEqual(plain(out.ownerPub), pub);
+  assert.deepStrictEqual(plain(out.memberKeys), [{ from: 'lua', ...pub }]);
+  // Import and export paths guard before mutating / downloading.
+  const applyAt = html.indexOf('function applyConfigObject');
+  const guardAt = html.indexOf('assertNoPrivatePemInPublicFields(cfg);', applyAt);
+  const mutateAt = html.indexOf("$('broker').value", applyAt);
+  assert.ok(guardAt !== -1 && mutateAt !== -1 && guardAt < mutateAt,
+    'applyConfigObject must refuse before applying any field');
+  const exportBody = html.slice(html.indexOf('async function buildExportConfig()'),
+    html.indexOf('async function maybePersistConfig()'));
+  assert.ok(exportBody.includes('assertNoPrivatePemInPublicEntry'),
+    'buildExportConfig must refuse private material before export');
+});
+
 console.log('web-config-test: ' + passed + ' passed');

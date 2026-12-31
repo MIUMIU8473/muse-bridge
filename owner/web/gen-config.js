@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const { canonicalConfigPath, resolveOwnerConfig, readOwnerConfigFile,
-  buildWebConfig } = require('../config');
+  buildWebConfig, assertNoPrivatePemInPublicFields } = require('../config');
 
 const webDir = __dirname;
 const resolved = resolveOwnerConfig({});
@@ -32,6 +32,14 @@ if (resolved.source === 'none') {
 
 let configPath = resolved.path;
 if (resolved.source === 'legacy') {
+  // Validate BEFORE the copy lands: a legacy file with private
+  // material in a public-key field is refused, never migrated.
+  try {
+    assertNoPrivatePemInPublicFields(readOwnerConfigFile(resolved.path) || {});
+  } catch (e) {
+    console.error('错误：' + e.message);
+    process.exit(1);
+  }
   const canonical = canonicalConfigPath();
   fs.mkdirSync(path.dirname(canonical), { recursive: true });
   fs.copyFileSync(resolved.path, canonical);
@@ -54,7 +62,13 @@ for (const name of ['config.local.json', 'config.local.js']) {
 }
 
 const fileCfg = readOwnerConfigFile(configPath) || {};
-const out = buildWebConfig(fileCfg, {});
+let out;
+try {
+  out = buildWebConfig(fileCfg, {});
+} catch (e) {
+  console.error('错误：' + e.message);
+  process.exit(1);
+}
 console.log('唯一配置文件：' + configPath);
 console.log('Summary: broker=' + (out.broker ? 'set' : 'MISSING') +
   ', topic=' + (out.topic ? 'set' : 'MISSING') +

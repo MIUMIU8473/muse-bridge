@@ -97,6 +97,26 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
       });
       assert.strictEqual(status, 403);
     });
+    await check('private PEM in a public field is 500, never served', async () => {
+      const good = fs.readFileSync(canonical, 'utf8');
+      const fakePriv = '-----BEGIN PRIVATE KEY-----\\nFAKE-MARKER\\n' +
+        '-----END PRIVATE KEY-----';
+      const c = JSON.parse(good);
+      c.memberKeys = [{ from: 'lua', x25519: fakePriv, ed25519: 'ep' }];
+      fs.writeFileSync(canonical, JSON.stringify(c));
+      try {
+        const res = await fetch(base + '/config.local.json');
+        assert.strictEqual(res.status, 500);
+        const body = await res.text();
+        assert.ok(!body.includes('FAKE-MARKER'), 'material must not be served');
+        assert.ok(!body.includes('BEGIN'), 'PEM header must not be served');
+        assert.match(body, /public-key field/);
+      } finally {
+        fs.writeFileSync(canonical, good);
+      }
+      const ok = await fetch(base + '/config.local.json');
+      assert.strictEqual(ok.status, 200, 'server survives the refusal');
+    });
     await check('non-GET is 405', async () => {
       const r = await fetch(base + '/', { method: 'POST' });
       assert.strictEqual(r.status, 405);

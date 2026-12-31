@@ -1,5 +1,9 @@
 # Changelog
 ## Unreleased
+### 公钥字段误填私钥 PEM 拒绝保存（2027-01-01）
+
+- 私钥 PEM 误填进公钥字段（`ownerPub` / `memberKeys` / `publicKeys` / `members` 的 `x25519`/`ed25519`，或 `*-public-keys.json`）时不再原样透传：owner 配置构建（serve 注入网页）、gen-config 旧配置迁移（落盘前）、owner CLI 读配置、网页导入/记住配置（localStorage）/导出配置一律 fail-closed 拒绝，报错只点字段名、不回显密钥材料，并提示删除后轮换该密钥对。已存浏览器配置里公钥字段内的私钥 PEM 由 purge 清除并回写。正常公钥不受影响。
+
 ### Owner 配置统一到一个文件（2026-12-31）
 
 - Owner CLI、`owner/web/serve.js` 与网页统一只读 `~/.muse-bridge/owner.config.json`（`MB_CONFIG` 可覆盖），解析共用 `owner/config.js`。废除生成的 `owner/web/config.local.json/.js` 副本：serve 每次请求实时读唯一文件并注入 keysDir 公钥，改配置刷新即生效。`gen-config.js` 改为迁移/校验工具（旧 repo/cwd 配置迁入唯一文件、删除过期副本）。两份 example 合并为 `owner/owner.config.example.json`。Owner 私钥仍不落盘，broker/topic 只在该文件。
