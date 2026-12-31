@@ -416,6 +416,7 @@ const MB = (() => {
     const clearOne = (st) => { if (!st) return;
       st.keys.clear(); st.currentEpoch = 0; st.members = [];
       st.prevMembers = []; st.memberHistory = [...(st.approved || [])];
+      st.approvedStale = false;
       st.closed = false; };
     if (room) { clearOne(states.get(room)); states.delete(room); }
     else for (const st of states.values()) clearOne(st);
@@ -790,6 +791,7 @@ const MB = (() => {
     groupState.prevMembers = [...(groupState.members || [])];
     groupState.currentEpoch = dist.epoch;
     groupState.members = [...dist.members].sort();
+    groupState.approvedStale = false;
     groupState.closed = !!(opts && opts.closed);
     const floor = groupState.currentEpoch - 2;
     for (const e of [...groupState.keys.keys()])
@@ -815,8 +817,18 @@ const MB = (() => {
     // Resync may install the current key before any member table is
     // known (members empty): fall back to the configured approved
     // list, else imported-key signature checks alone gate senders.
+    // Exception: a verified resync response from a responder outside
+    // the configured list proves that list stale (rename: config
+    // still names old IDs, responder uses a new ID whose public key
+    // the owner imported and whose signature decryptForOwner already
+    // verified). approvedStale then drops the config list as a
+    // sender gate until a distribution installs a real member
+    // table; applyGroupKey still requires an owner-signed
+    // member-change for members outside the stale list, so a member
+    // cannot self-add through this opening.
     const approved = group.currentEpoch && group.members.length
-      ? group.members : group.approved;
+      ? group.members
+      : group.approvedStale ? null : group.approved;
     const removedAck = payload.kind === 'group-msg' &&
       Number.isInteger(payload.epoch) &&
       payload.epoch < group.currentEpoch &&
@@ -894,6 +906,7 @@ const MB = (() => {
     group.prevMembers = [...(group.members || [])];
     group.currentEpoch = payload.epoch;
     group.members = [...payload.members].sort();
+    group.approvedStale = false;
     group.closed = payload.reason === 'leave' &&
       group.members.length === 1 && group.members[0] === ownerName;
     const floor = group.currentEpoch - 2; // keep last 3 epochs, as desktop
@@ -1112,8 +1125,17 @@ const MB = (() => {
         Math.abs(now - payload.ts) > RESYNC_TS_WINDOW_MS)
       throw new Error('owner-resync response ts outside ±120s window');
     checkResyncWrappedKey(payload.wrappedKey);
-    const known = group.members.length ? group.members : group.approved;
-    if (known && !known.includes(payload.from))
+    // Membership gate: a known member table is authoritative. With
+    // no table yet, the configured approved list is only a config
+    // hint and goes stale across a rename (old IDs), while the
+    // responder's signature was already verified in decryptForOwner
+    // against the public key the owner imported for payload.from
+    // (unknown senders never reach here, bad signatures throw
+    // there), and the pending-nonce + ts checks below bind the
+    // response to the owner-signed request. Mirroring the #507
+    // group-key handling, that verified response outranks the
+    // stale list; an unsigned or unimported responder stays refused.
+    if (group.members.length && !group.members.includes(payload.from))
       throw new Error('owner-resync responder not an approved member: ' +
         payload.from);
     const session = resync && resync.session;
@@ -1132,19 +1154,30 @@ const MB = (() => {
     if (payload.epoch > group.currentEpoch ||
         !group.keys.has(payload.epoch)) {
       group.keys.set(payload.epoch, key);
+      // A verified responder outside the configured list (and no
+      // known table) proves the list stale: remember that so the
+      // sender gate stops refusing new-ID messages, without
+      // adopting either list as the member table.
+      if (!group.members.length && group.approved &&
+          group.approved.length &&
+          !group.approved.includes(payload.from))
+        group.approvedStale = true;
       if (payload.epoch > group.currentEpoch) {
         group.prevMembers = [...(group.members || [])];
         group.currentEpoch = payload.epoch;
         // The response carries no member table (fixed v1 fields):
         // keep the table already known; only fall back to the
-        // configured approved list when no table is known yet.
-        // Overwriting a known (post-rename) table with the stale
-        // approved old IDs made every new-ID ack/read/msg fail the
-        // approved-sender check after a reconnect.
+        // configured approved list when no table is known yet and
+        // the responder is on it. Overwriting a known (post-rename)
+        // table with the stale approved old IDs made every new-ID
+        // ack/read/msg fail the approved-sender check after a
+        // reconnect; adopting the stale list when the responder is
+        // a new ID would do the same.
         if (!group.members.length && group.approved &&
-            group.approved.length)
+            group.approved.length && !group.approvedStale)
           group.members = [...group.approved].sort();
-        noteMemberHistory(group, group.members);
+        noteMemberHistory(group,
+          [...group.members, payload.from]);
         group.closed = false;
         const floor = group.currentEpoch - 2; // keep last 3 epochs
         for (const e of [...group.keys.keys()])

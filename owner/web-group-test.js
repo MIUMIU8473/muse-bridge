@@ -874,6 +874,97 @@ const fr = await feed(forged);
 assert.strictEqual(fr.status, 'error');
 assert.match(fr.error, /not an approved room member/);
 });
+await check('resync: stale approved old IDs do not block new-ID responder', async () => {
+// Bibby 2026-12-31: after the rename the owner page config still
+// listed old IDs (mua) and no member table was known yet, so the
+// verified resync response from the new ID (lua) was refused as
+// "responder not an approved member" and muc-3 never displayed.
+const { buildOwnerResyncResponse } = require('../client/owner-resync');
+const dirs = {};
+for (const n of ['owner3', 'lua3']) {
+  dirs[n] = path.join(root, n); fs.mkdirSync(dirs[n]);
+  genKeys(dirs[n], n.replace('3', ''));
+}
+for (const n of ['owner3', 'lua3'])
+  for (const o of ['owner', 'lua'])
+    fs.copyFileSync(path.join(dirs[o + '3'], o + '-public-keys.json'),
+      path.join(dirs[n], o + '-public-keys.json'));
+const pub = (n) => JSON.parse(fs.readFileSync(
+  path.join(dirs.owner3, n + '-public-keys.json'), 'utf8'));
+const memberKeys = new Map(['owner', 'lua'].map((n) =>
+  [n, { x25519: pub(n).x25519, ed25519: pub(n).ed25519 }]));
+const ownerPriv3 = await MB.importOwnerPrivate(fs.readFileSync(
+  path.join(dirs.owner3, 'owner-x25519-private.pem'), 'utf8'));
+const luaCtx = groupwire.openGroup(
+  { MB_ROOM: 'muc-3', MB_MEMBERS: 'lua,owner' },
+  { keysDir: dirs.lua3, self: 'lua' });
+const init = groupwire.prepareGroupSend(luaCtx,
+  JSON.stringify({ type: 'msg', body: '新ID群明文' }),
+  { rotate: 'init', members: ['lua', 'owner'] });
+const nonce = crypto.randomBytes(16).toString('base64');
+const resp = buildOwnerResyncResponse({
+  room: 'muc-3', epoch: luaCtx.ring.currentEpoch, nonce_b64: nonce,
+  from: 'lua',
+  selfEd: fs.readFileSync(
+    path.join(dirs.lua3, 'lua-ed25519-private.pem'), 'utf8'),
+  currentKey: luaCtx.ring.keys.get(luaCtx.ring.currentEpoch),
+  ownerX: pub('owner').x25519 });
+const respEnv = { from: 'lua', id: crypto.randomUUID(),
+  ts: new Date().toISOString(), text: resp.wire };
+const freshState = () => MB.createGroupState('muc-3', ['mua', 'owner']);
+const freshSession = () => {
+  const s = MB.createOwnerResyncSession();
+  s.begin({ room: 'muc-3', nonce_b64: nonce, epoch: null,
+    ts: Date.now() });
+  return { session: s };
+};
+// Unsigned/forged response: signature check refuses it.
+const forged = JSON.parse(resp.wire.slice('payload='.length));
+forged.sig_b64 = crypto.randomBytes(64).toString('base64');
+let r = await MB.decryptForOwner(
+  { ...respEnv, text: 'payload=' + JSON.stringify(forged) },
+  ownerPriv3, 'owner', memberKeys, freshState(), null, freshSession());
+assert.strictEqual(r.status, 'error');
+// Responder whose public key was never imported: unknown sender.
+r = await MB.decryptForOwner(respEnv, ownerPriv3, 'owner',
+  new Map([['owner', memberKeys.get('owner')]]),
+  freshState(), null, freshSession());
+assert.strictEqual(r.status, 'unknown-sender');
+// Known member table without the responder: still refused.
+const known = freshState();
+known.members = ['mua', 'owner']; known.currentEpoch = 1;
+r = await MB.decryptForOwner(respEnv, ownerPriv3, 'owner',
+  memberKeys, known, null, freshSession());
+assert.strictEqual(r.status, 'error');
+assert.match(r.error, /responder not an approved member/);
+// Verified new-ID response with only the stale list: applies, the
+// stale list is not adopted as the member table, and new-ID group
+// messages decrypt afterwards.
+const st = freshState();
+r = await MB.decryptForOwner(respEnv, ownerPriv3, 'owner',
+  memberKeys, st, null, freshSession());
+assert.strictEqual(r.status, 'owner-resync', r.error);
+assert.strictEqual(st.currentEpoch, 1);
+assert.deepStrictEqual([...st.members], []);
+assert.strictEqual(st.approvedStale, true);
+r = await MB.decryptForOwner(
+  { from: 'lua', id: init.id, ts: new Date().toISOString(),
+    text: init.text },
+  ownerPriv3, 'owner', memberKeys, st);
+assert.strictEqual(r.status, 'ok', r.error);
+assert.strictEqual(r.inner.body, '新ID群明文');
+// Member self-add stays refused: a periodic distribution carrying
+// members outside the stale list without ownerAuth is not applied.
+const rot = groupwire.prepareGroupSend(luaCtx, '',
+  { rotate: 'periodic' });
+r = await MB.decryptForOwner(
+  { from: 'lua', id: rot.distributionIds[0],
+    ts: new Date().toISOString(), text: rot.distributions[0] },
+  ownerPriv3, 'owner', memberKeys, st);
+assert.strictEqual(r.status, 'error');
+assert.match(r.error, /group-key member not in approved list/);
+assert.strictEqual(st.currentEpoch, 1);
+});
 await check('web display format: meta colors, lights, 12px body, no readby', async () => {
 for (const frag of ['--meta-name:', '--meta-room:', '--meta-epoch:',
   '.meta-time { color: var(--muted); }',
