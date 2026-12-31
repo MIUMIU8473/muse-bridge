@@ -2146,6 +2146,30 @@ const run = (args, env, input) => new Promise((resolve) => {
     assert.ok(lw >= 0 && lc > lw, 'listen dedup callback after write');
   });
 
+  check('group-key-fork: daemon alerts, never ACKs the fork', () => {
+    const daemon = fs.readFileSync(path.join(__dirname, 'daemon.js'), 'utf8');
+    const start = daemon.indexOf('function reportGroupKeyFork');
+    assert.ok(start >= 0, 'fork handler present');
+    const end = daemon.indexOf('function handleGroup(d', start);
+    assert.ok(end > start, 'fork handler ends before handleGroup');
+    const branch = daemon.slice(start, end);
+    // Call site: fork error routes to the handler and returns
+    // before any ACK path in handleGroup.
+    const call = daemon.indexOf("e.code === 'group-key-fork'");
+    assert.ok(call > end, 'fork call site in handleGroup catch');
+    const callSeg = daemon.slice(call, call + 200);
+    assert.ok(callSeg.includes('reportGroupKeyFork(ctx, d, dedupKey') &&
+      callSeg.includes('return;'), 'fork call returns, no fallthrough');
+    assert.ok(branch.includes('[group-key-fork]'), 'fork logged as alert');
+    assert.ok(branch.includes('writeInbox(d.from,'), 'fork inbox notice');
+    assert.ok(branch.includes("kind: 'group-key-fork'"),
+      'fork dedup-recorded so retries do not re-notify');
+    assert.ok(!branch.includes('publishGroupControl') &&
+      !branch.includes('groupAckPayload') &&
+      !branch.includes('replyGroupDuplicate'),
+      'fork branch publishes no ACK of any kind');
+  });
+
   check('daemon.log rotation: size cap, bounded retention', () => {
     const { rotateLogFile } = require('./daemon');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-logrot-'));

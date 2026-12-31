@@ -2197,6 +2197,33 @@ function serve() {
     }
     return r.kind === 'owner-resync-resp-ignored';
   }
+  // Same-epoch rotation fork: verified distribution, divergent
+  // key/member table. Alert loudly (log + one inbox notice per
+  // envelope id), never ACK -- a stale ACK would tell the rotator
+  // the fork converged and stop its retries. Local ring untouched;
+  // resolution is a coordinated rotation to a higher epoch on one
+  // branch, not an automatic merge.
+  function reportGroupKeyFork(ctx, d, dedupKey, wasDuplicate, e) {
+    const epoch = Number.isSafeInteger(e.epoch) ? e.epoch : '?';
+    console.error('[group-key-fork] 房间 ' + ctx.room + ' epoch ' +
+      epoch + ' 收到 ' + d.from + ' 与本地同 epoch 但 key/成员表' +
+      '不同的分发（疑似并发轮换分叉），未应用、不回 ACK，本地 ring' +
+      '未改动。需协调选定一支后轮换到更高 epoch。');
+    if (!wasDuplicate) {
+      try {
+        const noticeName = writeInbox(d.from,
+          '[group-key-fork] room=' + ctx.room + ' epoch=' + epoch +
+          ' from=' + d.from + '：同 epoch 分发与本地 key/成员表不同' +
+          '（疑似并发轮换分叉），未应用、未回 ACK。需协调选定一支' +
+          '后轮换到更高 epoch，不要把任一支当 stale 忽略。',
+          ctx.room, d.id);
+        dedup.check(dedupKey, { from: d.from,
+          kind: 'group-key-fork', inboxName: noticeName });
+      } catch (err) {
+        fail('daemon-group', 'fork 通知写 inbox 失败，不回 ACK', err);
+      }
+    }
+  }
   function handleGroup(d, ctx = group) {
     const dedupKey = ctx.room + '|' + d.id;
     // Legacy plain-id entries (pre-multi-room) still count for the
@@ -2221,13 +2248,18 @@ function serve() {
       });
     }
     catch (e) {
+      if (e && e.code === 'group-key-fork') {
+        reportGroupKeyFork(ctx, d, dedupKey, wasDuplicate, e);
+        return;
+      }
       maybeAutoMemberResync(ctx, d);
       fail('daemon-group', '群消息处理失败，不回 ACK', e); return;
     }
     if (handleOwnerResyncResult(r)) return;
     if (handleMemberResyncResult(r)) return;
-    // Stale distribution is signature-verified but not unwrapped, so
-    // it does not count as decrypted for the binding tri-state.
+    // Stale distribution is signature-verified and key-compared
+    // (same epoch) but not applied, so it does not count as
+    // decrypted for the binding tri-state.
     if (r.kind !== 'group-key-stale') notePeerBinding(d, true, true, ctx);
     if (r.kind === 'ack' || r.kind === 'read') return; // tracker consumed
     if (r.kind === 'group-closed' || r.kind === 'group-removed') {

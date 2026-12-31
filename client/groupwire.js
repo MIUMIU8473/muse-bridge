@@ -951,6 +951,20 @@ function resyncAudit(opts, entryFn, result, fields, from) {
   try { audit(entryFn({ result, from, ...fields })); }
   catch { /* audit failure must not change the answer */ }
 }
+// Same-epoch rotation fork (group.js groupKeyForkError): audit the
+// detection (metadata only -- room/epoch/from, never key material)
+// and let the error propagate, so no caller can mistake it for a
+// stale distribution and ACK it. Detection only, no recovery.
+const isGroupKeyFork = (e) => !!e && typeof e === 'object' &&
+  safeRead(e, 'code').value === 'group-key-fork';
+function auditGroupKeyFork(opts, room, epoch, from) {
+  const audit = opts && typeof opts.audit === 'function'
+    ? opts.audit : null;
+  if (!audit) return;
+  try {
+    audit({ type: 'group-key-fork', result: 'detected', room, epoch, from });
+  } catch { /* audit failure must not change the answer */ }
+}
 function handleMemberResyncRequest(ctx, snap, env, peek, opts) {
   const now = Number.isFinite(opts && opts.now) ? opts.now : Date.now();
   const logAudit = (result, fields, from) => resyncAudit(opts,
@@ -1087,13 +1101,33 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
   if (!members.includes(resp.from) || !members.includes(snap.self))
     reject('responder-not-member', fields);
   if (resp.epoch < epoch) reject('epoch-downgrade', fields);
-  let hasKey = false;
+  let localKey = null;
   try {
     const k = snap.ring.keys instanceof Map
       ? snap.ring.keys.get(resp.epoch) : null;
-    hasKey = Buffer.isBuffer(k) && k.length === 32;
-  } catch { hasKey = false; }
-  if (resp.epoch === epoch && hasKey) {
+    if (Buffer.isBuffer(k) && k.length === 32) localKey = k;
+  } catch { localKey = null; }
+  if (resp.epoch === epoch && localKey) {
+    // Same epoch is already-current only when the responder's key
+    // is OUR key: unwrap and compare (constant-time) before
+    // answering, or a forked branch would be confirmed as current
+    // and the rotation fork would stay invisible. A divergent
+    // member table keeps its member-table-diverged answer; a
+    // divergent key is group-key-fork. Pending stays open on
+    // reject so another responder can still answer.
+    let fps;
+    try { fps = memberFingerprintsSnap(snap, members); }
+    catch { reject('missing-member-key', fields); }
+    if (JSON.stringify(resp.members) !== JSON.stringify(members) ||
+        JSON.stringify(resp.fingerprints) !== JSON.stringify(fps))
+      reject('member-table-diverged', fields);
+    let key;
+    try { key = unwrapKey(resp.wrappedKey, snap.selfX); }
+    catch { reject('unwrap-failed', fields); }
+    if (!Buffer.isBuffer(key) || key.length !== 32)
+      reject('unwrap-failed', fields);
+    if (!c.timingSafeEqual(key, localKey))
+      reject('group-key-fork', fields);
     setSnap(ctx, snap, '_memberResyncPending', null);
     logAudit('already-current', fields);
     return { kind: 'member-resync-current', from: env.from,
@@ -1125,8 +1159,14 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
 //   {kind:'ack', from, ack_id}        verified group ACK (never re-ACK)
 //   {kind:'read', from, read_id}      verified read receipt (never ACK)
 //   {kind:'group-key', from, epoch, reason, members, applied:true}
-//   {kind:'group-key-stale', from, epoch}  already hold this/older epoch:
-//                                     caller may ACK so retries stop
+//   {kind:'group-key-stale', from, epoch}  already hold this/older epoch
+//                                     with the SAME key/member table:
+//                                     caller may ACK so retries stop.
+//                                     A same-epoch distribution whose
+//                                     key or member table diverges
+//                                     throws group-key-fork instead
+//                                     (audited, zero mutation): the
+//                                     caller must NOT ACK it.
 //   {kind:'group-closed'|'group-removed', from, epoch, members,
 //     ackText, ackId}  verified owner-signed leave removing self:
 //     ring tombstoned+persisted; ackText is a group ACK under the
@@ -1213,9 +1253,10 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
         has.call(snap.ring, peek.epoch)) {
       // Duplicate/replayed distribution for an epoch we already hold:
       // verify the signature before letting the caller ACK it, by
-      // attempting the apply on a throwaway check of the signature
-      // path — applyGroupKey rejects stale before unwrapping, but
-      // only after parseSigned verifies. Reuse that ordering.
+      // attempting the apply — parseSigned verifies first, then a
+      // same-epoch distribution must match our key/member table
+      // exactly (group-key-fork otherwise) before it may read as
+      // stale. Reuse that ordering.
       try {
         applyGroupKey(snap.ring, env.text, {
           selfName: snap.self, selfX: snap.selfX, senderEd,
@@ -1225,6 +1266,13 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
           ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
         });
       } catch (e) {
+        // Fork first: a divergent same-epoch distribution is not
+        // stale, however the message reads. Audit + propagate so
+        // the caller never ACKs it and retries stay visible.
+        if (isGroupKeyFork(e)) {
+          auditGroupKeyFork(opts, snap.room, peek.epoch, env.from);
+          throw e;
+        }
         const msgR = e && typeof e === 'object'
           ? safeRead(e, 'message') : { ok: false };
         if (msgR.ok && typeof msgR.value === 'string' &&
@@ -1257,13 +1305,22 @@ function handleGroupEnvelope(ctx, d, opts = {}) {
         ? snap.ring.keys.get(oldEpoch) : null;
       if (Buffer.isBuffer(k) && k.length === 32) oldKey = Buffer.from(k);
     } catch { oldKey = null; }
-    const applied = applyGroupKey(snap.ring, env.text, {
-      selfName: snap.self, selfX: snap.selfX, senderEd,
-      expectFrom: env.from, expectId: env.id,
-      requireBinding: requireBindingFromEnv(),
-      maxAgeMs: innerMaxAgeFromEnv(),
-      ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
-    });
+    let applied;
+    try {
+      applied = applyGroupKey(snap.ring, env.text, {
+        selfName: snap.self, selfX: snap.selfX, senderEd,
+        expectFrom: env.from, expectId: env.id,
+        requireBinding: requireBindingFromEnv(),
+        maxAgeMs: innerMaxAgeFromEnv(),
+        ownerEd: ownerEdSnap(snap, [snap.ring.members, peek.members]),
+      });
+    } catch (e) {
+      // Same-epoch fork reaching the main apply path (local key
+      // missing, member table divergent): audit, never ACK.
+      if (isGroupKeyFork(e))
+        auditGroupKeyFork(opts, snap.room, peek.epoch, env.from);
+      throw e;
+    }
     saveSnap(ctx, snap, saveFn);
     if (applied.removed) {
       let ackText = null, ackId = null;

@@ -958,6 +958,100 @@ test('owner close forged/non-owner/stale: rejected, zero mutation', () => {
   }
 });
 
+test('same-epoch rotation fork: concurrent periodic rotations detected, not stale', () => {
+  // a/b/d share epoch 1; a and b both rotate periodic to epoch 2
+  // with different random keys. Cross-apply and a third seat that
+  // took one branch must all report group-key-fork (never stale,
+  // so no stale ACK), with zero ring mutation.
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1'),
+    rd = new GroupKeyRing('room1');
+  const init = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'd'), reason: 'init' });
+  apply(rb, init, 'b'); apply(rd, init, 'd');
+  const distA = rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'd'), reason: 'periodic' });
+  const distB = rotateGroupKey(rb, { from: 'b', selfEd: members.b.edPriv,
+    members: xPubs('a', 'b', 'd'), reason: 'periodic' });
+  assert.equal(ra.currentEpoch, 2); assert.equal(rb.currentEpoch, 2);
+  const snap = (ring) => JSON.stringify(ring.toJSON());
+  const isFork = (fn) => {
+    try { fn(); } catch (e) {
+      assert.equal(e.code, 'group-key-fork');
+      assert.equal(e.epoch, 2);
+      assert.ok(!/stale group-key epoch/.test(e.message),
+        'fork must not match the stale pattern callers ACK on');
+      return e;
+    }
+    assert.fail('expected group-key-fork');
+  };
+  let before = snap(ra);
+  const err = isFork(() => apply(ra, distB, 'a', 'b'));
+  assert.equal(snap(ra), before, 'a ring untouched by b branch');
+  assert.ok(!err.message.includes(ra.keys.get(2).toString('base64')),
+    'fork error carries no key material');
+  before = snap(rb);
+  isFork(() => apply(rb, distA, 'b', 'a'));
+  assert.equal(snap(rb), before, 'b ring untouched by a branch');
+  // Third seat takes a's branch, then b's distribution is a fork;
+  // a's identical distribution again is still plain stale.
+  apply(rd, distA, 'd', 'a');
+  before = snap(rd);
+  isFork(() => apply(rd, distB, 'd', 'b'));
+  assert.equal(snap(rd), before, 'd ring untouched by fork');
+  assert.throws(() => apply(rd, distA, 'd', 'a'),
+    /stale group-key epoch 2/, 'identical distribution stays stale');
+  assert.equal(snap(rd), before);
+});
+
+test('member-table fork: owner removal vs retained member, both orders', () => {
+  // Epoch 1: a,b,d,owner. Branch 1 (owner-signed leave): d removed
+  // at epoch 2. Branch 2 (periodic): d retained at epoch 2. A seat
+  // on either branch must report group-key-fork for the other --
+  // including order 2, where the ownerAuth prevMembers names the
+  // other branch's table (mapped to fork, not a generic ownerAuth
+  // failure and never stale).
+  const applyO = (ring, wire, self, sender) => applyGroupKey(ring, wire, {
+    selfName: self, selfX: members[self].xPriv,
+    senderEd: members[sender].edPub, expectFrom: sender,
+    ownerEd: members.owner.edPub });
+  const clone = (ring) => GroupKeyRing.fromJSON(
+    JSON.parse(JSON.stringify(ring.toJSON())));
+  const setup = () => {
+    const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+    const init = rotateGroupKey(ra, { from: 'a',
+      selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+      reason: 'init' });
+    applyO(rb, init, 'b', 'a');
+    const auth = signMemberChange(memberChangeStatement({
+      room: 'room1', epoch: 2, reason: 'leave',
+      prevMembers: ['a', 'b', 'd', 'owner'],
+      members: ['a', 'b', 'owner'] }), members.owner.edPriv);
+    const removed = rotateGroupKey(clone(ra), { from: 'a',
+      selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+      reason: 'leave', ownerAuth: auth, ownerEd: members.owner.edPub });
+    const retained = rotateGroupKey(clone(rb), { from: 'b',
+      selfEd: members.b.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+      reason: 'periodic' });
+    return { rb, removed, retained };
+  };
+  const snap = (ring) => JSON.stringify(ring.toJSON());
+  for (const order of ['removed-first', 'retained-first']) {
+    const { rb, removed, retained } = setup();
+    const [first, firstFrom, second, secondFrom] =
+      order === 'removed-first'
+        ? [removed, 'a', retained, 'b'] : [retained, 'b', removed, 'a'];
+    applyO(rb, first, 'b', firstFrom);
+    assert.equal(rb.currentEpoch, 2, order);
+    const before = snap(rb);
+    assert.throws(() => applyO(rb, second, 'b', secondFrom),
+      (e) => e.code === 'group-key-fork' && e.epoch === 2, order);
+    assert.equal(snap(rb), before, order + ': ring untouched');
+    // Identical branch again: still stale, not fork.
+    assert.throws(() => applyO(rb, first, 'b', firstFrom),
+      /stale group-key epoch 2/, order + ': duplicate stays stale');
+  }
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
