@@ -1,8 +1,8 @@
 // owner/config.js: one config file for CLI, serve.js and the web page.
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
-const { canonicalConfigPath, resolveOwnerConfig, buildWebConfig } =
-  require('./config');
+const { canonicalConfigPath, resolveOwnerConfig, buildWebConfig,
+  assertNoPrivatePemInPublicFields } = require('./config');
 
 let passed = 0;
 const check = (n, fn) => { fn(); passed++; console.log('ok - ' + n); };
@@ -87,6 +87,66 @@ check('owner CLI loadConfig reads the same file and roomMembers', () => {
     write(cfg, { roomMembers: { 'muc-3': 'rust,owner' } });
     loadConfig({ MB_CONFIG: cfg }, cwd);
   }, /roomMembers/);
+});
+
+check('private PEM in a public-key field is refused, never echoed', () => {
+  const crypto = require('crypto');
+  const home = tmp();
+  const x = crypto.generateKeyPairSync('x25519');
+  const ed = crypto.generateKeyPairSync('ed25519');
+  const privPem = x.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const pub = { x25519: x.publicKey.export({ type: 'spki', format: 'pem' }),
+    ed25519: ed.publicKey.export({ type: 'spki', format: 'pem' }) };
+  const body = privPem.split('\n')[1];
+  const refused = (fn, label) => {
+    let err = null;
+    try { fn(); } catch (e) { err = e; }
+    assert.ok(err, label + ' must throw');
+    assert.ok(!err.message.includes(body), label + ' echoes key material');
+    assert.ok(!err.message.includes('BEGIN'), label + ' echoes PEM header');
+    assert.match(err.message, /public-key field/);
+  };
+  // ownerPub, memberKeys, and the other public containers.
+  refused(() => buildWebConfig({ ownerPub: { ...pub, x25519: privPem } },
+    { env: {}, home }), 'ownerPub.x25519');
+  refused(() => buildWebConfig({
+    memberKeys: [{ from: 'lua', x25519: pub.x25519, ed25519: privPem }] },
+    { env: {}, home }), 'memberKeys[0].ed25519');
+  refused(() => assertNoPrivatePemInPublicFields(
+    { publicKeys: { lua: { ...pub, x25519: privPem } } }), 'publicKeys');
+  refused(() => assertNoPrivatePemInPublicFields(
+    { members: [{ from: 'lua', ...pub, ed25519: privPem }] }), 'members');
+  // Shadowed by a disk key file: still alarms, never silently dropped.
+  const keys = path.join(home, '.muse-bridge', 'keys');
+  write(path.join(keys, 'lua-public-keys.json'),
+    { from: 'lua', x25519: pub.x25519, ed25519: pub.ed25519 });
+  refused(() => buildWebConfig({
+    memberKeys: [{ from: 'lua', x25519: privPem, ed25519: pub.ed25519 }] },
+    { env: {}, home }), 'shadowed memberKeys');
+  // A disk *-public-keys.json holding private material alarms too.
+  write(path.join(keys, 'mallory-public-keys.json'),
+    { from: 'mallory', x25519: privPem, ed25519: pub.ed25519 });
+  refused(() => buildWebConfig({}, { env: {}, home }), 'disk public file');
+  fs.rmSync(path.join(keys, 'mallory-public-keys.json'));
+  // Normal public keys pass through unchanged.
+  const out = buildWebConfig({ broker: 'wss://b.example.com/mqtt',
+    topic: 'topic-123456', ownerPub: pub,
+    memberKeys: [{ from: 'ada', ...pub }] }, { env: {}, home });
+  assert.deepStrictEqual(out.ownerPub, pub);
+  assert.ok(out.memberKeys.some((m) => m.from === 'ada' &&
+    m.x25519 === pub.x25519 && m.ed25519 === pub.ed25519));
+  // Owner CLI loadConfig alarms on the same file shape.
+  const cfg = canonicalConfigPath(home);
+  write(cfg, { memberKeys: [{ from: 'lua', x25519: privPem,
+    ed25519: pub.ed25519 }] });
+  const { loadConfig } = require('./owner');
+  refused(() => loadConfig({ MB_CONFIG: cfg }, home), 'loadConfig');
+  // gen-config validates before the migration copy can land.
+  const gen = fs.readFileSync(path.join(__dirname, 'web', 'gen-config.js'), 'utf8');
+  const guardAt = gen.indexOf('assertNoPrivatePemInPublicFields');
+  const copyAt = gen.indexOf('fs.copyFileSync');
+  assert.ok(guardAt !== -1 && copyAt !== -1 && guardAt < copyAt,
+    'gen-config must validate before copying the legacy config');
 });
 
 console.log('config-test: ' + passed + ' passed');

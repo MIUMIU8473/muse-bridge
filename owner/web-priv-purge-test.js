@@ -93,4 +93,24 @@ check('gen-config/config output carries no private-key fields or key reads', () 
   }
 });
 
+check('purge drops private PEM stored inside public-key fields', () => {
+  const fakePriv = '-----BEGIN PRIVATE KEY-----\nFAKE-MARKER\n' +
+    '-----END PRIVATE KEY-----';
+  const pub = { x25519: 'xp', ed25519: 'ep' };
+  const st = fakeStorage(JSON.stringify({
+    broker: 'wss://x', room: 'r1',
+    ownerPub: { ...pub, x25519: fakePriv },
+    memberKeys: [{ from: 'lua', ...pub },
+      { from: 'mallory', ...pub, ed25519: fakePriv }],
+    publicKeys: { ada: { ...pub }, eve: { ...pub, x25519: fakePriv } } }));
+  const out = purge(st, 'k');
+  assert.strictEqual(out.ownerPub, undefined);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(out.memberKeys)),
+    [{ from: 'lua', ...pub }]);
+  assert.deepStrictEqual([...Object.keys(out.publicKeys)], ['ada']);
+  assert.strictEqual(st.writes, 1);
+  assert.ok(!st.raw.includes('FAKE-MARKER'),
+    'rewritten storage still holds the private material');
+});
+
 console.log('web-priv-purge: ' + passed + ' passed');

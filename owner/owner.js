@@ -52,7 +52,8 @@ function needOwnerName(v) {
   if (typeof v !== 'string' || !v.trim() || /[\/\\\0]/.test(v))
     throw badArg('ownerName');
 }
-const { resolveOwnerConfig, readOwnerConfigFile } = require('./config');
+const { resolveOwnerConfig, readOwnerConfigFile,
+  assertNoPrivatePemInPublicFields } = require('./config');
 const warnedConfigPaths = new Set();
 function readConfigFile(env, cwd) {
   const resolved = resolveOwnerConfig({ env, cwd });
@@ -77,6 +78,9 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
       'MB_KEYS_DIR','MB_ROOM','MB_ROOMS','MB_MEMBERS','MB_AUDIT_FILE'])
     if (env[k] != null && typeof env[k] !== 'string') throw badArg(k);
   const file = readConfigFile(env, cwd);
+  // Private material in a public-key field alarms here too, even
+  // though the CLI itself does not consume memberKeys/ownerPub.
+  assertNoPrivatePemInPublicFields(file);
   // Config-file values can be any JSON type; validate string fields here
   // so a numeric members/room/keysDir fails clearly (field name only,
   // never the value) instead of obscurely at .split/path use sites.

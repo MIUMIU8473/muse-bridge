@@ -74,6 +74,35 @@ function readOwnerConfigFile(file) {
   return parsed;
 }
 
+// A private PEM pasted into a public-key field (ownerPub /
+// memberKeys / publicKeys / members entries, or a *-public-keys.json
+// file) must never pass through to the web page, a saved/exported
+// config, or a migrated config file: fail closed before any of
+// those, with fixed wording that names only the field, never the
+// material. The owner should remove it and rotate that keypair --
+// it has been copied somewhere it never belonged.
+function assertNoPrivatePemInPublicEntry(label, item) {
+  if (!item || typeof item !== 'object') return;
+  for (const kind of ['x25519', 'ed25519']) {
+    if (typeof item[kind] === 'string' && /PRIVATE KEY/i.test(item[kind]))
+      throw new Error(`${label}.${kind} contains private key material ` +
+        'in a public-key field; refusing to use or save it -- ' +
+        'remove it and rotate that keypair');
+  }
+}
+
+function assertNoPrivatePemInPublicFields(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return;
+  assertNoPrivatePemInPublicEntry('ownerPub', cfg.ownerPub);
+  for (const field of ['memberKeys', 'publicKeys', 'members']) {
+    const raw = cfg[field];
+    const entries = Array.isArray(raw) ? raw
+      : (raw && typeof raw === 'object' ? Object.values(raw) : []);
+    entries.forEach((item, i) =>
+      assertNoPrivatePemInPublicEntry(`${field}[${i}]`, item));
+  }
+}
+
 // Public keys only, from <keysDir>/<name>-public-keys.json.
 function scanPublicKeys(keysDir, ownerName) {
   let ownerPub = null;
@@ -81,15 +110,19 @@ function scanPublicKeys(keysDir, ownerName) {
   if (!keysDir || !fs.existsSync(keysDir)) return { ownerPub, memberKeys };
   for (const name of fs.readdirSync(keysDir).sort()) {
     if (!name.endsWith('-public-keys.json')) continue;
+    let d;
     try {
-      const d = JSON.parse(fs.readFileSync(path.join(keysDir, name), 'utf8'));
-      if (!d || typeof d.x25519 !== 'string' || typeof d.ed25519 !== 'string')
-        continue;
-      const from = (typeof d.from === 'string' && d.from.trim())
-        ? d.from.trim() : name.replace(/-public-keys\.json$/, '');
-      if (from === ownerName) ownerPub = { x25519: d.x25519, ed25519: d.ed25519 };
-      else memberKeys.push({ from, x25519: d.x25519, ed25519: d.ed25519 });
-    } catch { /* skip malformed public key file */ }
+      d = JSON.parse(fs.readFileSync(path.join(keysDir, name), 'utf8'));
+    } catch { continue; /* skip malformed public key file */ }
+    if (!d || typeof d.x25519 !== 'string' || typeof d.ed25519 !== 'string')
+      continue;
+    // Not malformed-but-skippable: private material in a public file
+    // is an alarm, not a silent skip (same rule as owner loadMembers).
+    assertNoPrivatePemInPublicEntry(name, d);
+    const from = (typeof d.from === 'string' && d.from.trim())
+      ? d.from.trim() : name.replace(/-public-keys\.json$/, '');
+    if (from === ownerName) ownerPub = { x25519: d.x25519, ed25519: d.ed25519 };
+    else memberKeys.push({ from, x25519: d.x25519, ed25519: d.ed25519 });
   }
   return { ownerPub, memberKeys };
 }
@@ -100,6 +133,8 @@ const str = (v) => (typeof v === 'string' ? v.trim() : '');
 // plus live public keys. Whitelist-built: no private-key field can
 // pass through even if someone pasted one into the config file.
 function buildWebConfig(fileCfg = {}, { env = process.env, home = os.homedir() } = {}) {
+  // Even entries that disk keys would shadow: alarm, never pass on.
+  assertNoPrivatePemInPublicFields(fileCfg);
   const ownerName = str(env.MB_OWNER_NAME || env.MB_SELF) ||
     str(fileCfg.ownerName) || 'owner';
   const keysDir = str(env.MB_KEYS_DIR) || str(fileCfg.keysDir) ||
@@ -157,4 +192,5 @@ function buildWebConfig(fileCfg = {}, { env = process.env, home = os.homedir() }
 module.exports = {
   canonicalConfigPath, legacyConfigCandidates, resolveOwnerConfig,
   readOwnerConfigFile, scanPublicKeys, buildWebConfig, CONFIG_MAX_BYTES,
+  assertNoPrivatePemInPublicFields, assertNoPrivatePemInPublicEntry,
 };

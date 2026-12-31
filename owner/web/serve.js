@@ -83,10 +83,14 @@ function createServer(webDir, configOpts) {
     // ~/.muse-bridge/owner.config.json take effect on refresh, and
     // member public keys are injected from keysDir at request time.
     if (pathname === '/config.local.json' || pathname === '/config.local.js') {
-      let resolved, fileCfg;
+      let resolved, fileCfg, web;
       try {
         resolved = resolveOwnerConfig(cfgOpts);
         fileCfg = readOwnerConfigFile(resolved.path);
+        // buildWebConfig refuses private material in public-key
+        // fields; that refusal is a 500 with field-only wording,
+        // never a crashed handler or a served copy of the material.
+        if (fileCfg) web = buildWebConfig(fileCfg, cfgOpts);
       } catch (e) {
         return send(500, 'owner config error: ' + e.message,
           'text/plain; charset=utf-8', { 'Cache-Control': 'no-store' });
@@ -95,7 +99,6 @@ function createServer(webDir, configOpts) {
         return send(404, 'owner config not found: ' + resolved.path +
           '（把配置写到这一个文件，或运行 node owner/web/gen-config.js 迁移旧配置）',
           'text/plain; charset=utf-8', { 'Cache-Control': 'no-store' });
-      const web = buildWebConfig(fileCfg, cfgOpts);
       if (pathname.endsWith('.js'))
         return send(200, 'window.MB_OWNER_CONFIG = ' +
           JSON.stringify(web) + ';\n',
