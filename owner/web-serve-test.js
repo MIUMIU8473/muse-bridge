@@ -1,6 +1,7 @@
-// owner/web/serve.js: loopback-only static server for the owner viewer.
-// The directory holds config.local.* with the private topic, so the
-// server must refuse non-loopback binds and serve an allowlist only.
+// owner/web/serve.js: loopback-only server for the owner viewer.
+// The one config file (~/.muse-bridge/owner.config.json) carries the
+// private topic and is served live; generated config.local.* copies
+// in the web dir must be ignored. Non-loopback binds are refused.
 const fs = require('fs'), os = require('os'), path = require('path');
 const assert = require('assert');
 const { createServer, parseArgs } = require('./web/serve');
@@ -11,13 +12,26 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-web-serve-'));
   fs.writeFileSync(path.join(dir, 'index.html'), '<html>viewer</html>');
-  fs.writeFileSync(path.join(dir, 'config.local.json'), '{"topic":"x"}');
-  fs.writeFileSync(path.join(dir, 'config.local.js'), 'window.MB_OWNER_CONFIG={};');
+  // Stale generated copies: must never be served again.
+  fs.writeFileSync(path.join(dir, 'config.local.json'), '{"topic":"STALE"}');
+  fs.writeFileSync(path.join(dir, 'config.local.js'),
+    'window.MB_OWNER_CONFIG={topic:"STALE"};');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-owner-home-'));
+  fs.mkdirSync(path.join(home, '.muse-bridge', 'keys'), { recursive: true });
+  const canonical = path.join(home, '.muse-bridge', 'owner.config.json');
+  fs.writeFileSync(canonical, JSON.stringify({
+    broker: 'wss://broker.example.com:8084/mqtt', topic: 'live-topic-123456',
+    rooms: ['muc-3', 'muc-chat-1'],
+    roomMembers: { 'muc-3': ['rust', 'owner'], 'muc-chat-1': ['miumiu', 'owner'] },
+    privPem: 'SECRET-PRIVATE' }));
+  fs.writeFileSync(path.join(home, '.muse-bridge', 'keys',
+    'rust-public-keys.json'),
+    JSON.stringify({ from: 'rust', x25519: 'xp', ed25519: 'ep' }));
   fs.writeFileSync(path.join(dir, 'style.css'), 'body{}');
   fs.writeFileSync(path.join(dir, 'view.js'), 'const MBView={};');
   fs.writeFileSync(path.join(dir, 'gen-config.js'), 'secret-script');
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'do not serve');
-  const server = createServer(dir);
+  const server = createServer(dir, { env: {}, cwd: dir, repoRoot: dir, home });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = 'http://127.0.0.1:' + server.address().port;
   try {
@@ -40,15 +54,32 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
       assert.strictEqual(cfg.status, 200);
       assert.strictEqual(cfg.headers.get('cache-control'), 'no-store');
       assert.strictEqual(cfg.headers.get('x-content-type-options'), 'nosniff');
+      const cfgBody = await cfg.clone().text();
+      assert.ok(cfgBody.includes('live-topic-123456'), 'canonical topic served');
+      assert.ok(!cfgBody.includes('STALE'), 'stale copy ignored');
+      assert.ok(!cfgBody.includes('SECRET-PRIVATE'), 'private field stripped');
+      const parsed = JSON.parse(cfgBody);
+      assert.deepStrictEqual(parsed.rooms, ['muc-3', 'muc-chat-1']);
+      assert.deepStrictEqual(parsed.memberKeys,
+        [{ from: 'rust', x25519: 'xp', ed25519: 'ep' }]);
       const js = await fetch(base + '/config.local.js');
       assert.strictEqual(js.status, 200);
       assert.strictEqual(js.headers.get('cache-control'), 'no-store');
+      assert.ok((await js.text()).includes('live-topic-123456'));
       const css = await fetch(base + '/style.css');
       assert.strictEqual(css.status, 200);
       assert.match(css.headers.get('content-type'), /text\/css/);
       const view = await fetch(base + '/view.js');
       assert.strictEqual(view.status, 200);
       assert.match(view.headers.get('content-type'), /text\/javascript/);
+    });
+    await check('editing the one file takes effect without regeneration', async () => {
+      const c = JSON.parse(fs.readFileSync(canonical, 'utf8'));
+      c.rooms = ['muc-3'];
+      fs.writeFileSync(canonical, JSON.stringify(c));
+      const parsed = await (await fetch(base + '/config.local.json')).json();
+      assert.strictEqual(parsed.room, 'muc-3');
+      assert.strictEqual(parsed.rooms, undefined);
     });
     await check('allowlist only: scripts, notes, listing, traversal are 404', async () => {
       for (const p of ['/gen-config.js', '/notes.txt', '/serve.js',
@@ -73,6 +104,7 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   }
   console.log('web-serve-test: ' + passed + ' passed');
 })().catch((e) => { console.error(e); process.exit(1); });

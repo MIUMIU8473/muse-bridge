@@ -24,8 +24,10 @@
 // adds no new crypto. mqtt / https-proxy-agent are required lazily, so
 // `keygen`, `members` and `--help` work before `npm install`.
 //
-// Config: environment variables win over an optional JSON config file
-// (MB_CONFIG, else ./owner.config.json if present). See owner/README.md.
+// Config: environment variables win over the one JSON config file
+// (~/.muse-bridge/owner.config.json, MB_CONFIG to override; legacy
+// repo/cwd owner.config.json is a migration fallback). Resolution is
+// shared with the web viewer via ./config.js. See owner/README.md.
 // Nothing secret is hardcoded: broker and topic must be configured.
 'use strict';
 
@@ -50,28 +52,20 @@ function needOwnerName(v) {
   if (typeof v !== 'string' || !v.trim() || /[\/\\\0]/.test(v))
     throw badArg('ownerName');
 }
-const CONFIG_MAX_BYTES = 1024 * 1024;
+const { resolveOwnerConfig, readOwnerConfigFile } = require('./config');
+const warnedConfigPaths = new Set();
 function readConfigFile(env, cwd) {
-  if (env.MB_CONFIG != null && typeof env.MB_CONFIG !== 'string')
-    throw badArg('MB_CONFIG');
-  const explicit = env.MB_CONFIG;
-  const file = explicit || path.join(cwd, 'owner.config.json');
-  if (!fs.existsSync(file)) {
-    if (explicit) throw new Error(`MB_CONFIG file not found: ${explicit}`);
-    return {};
+  const resolved = resolveOwnerConfig({ env, cwd });
+  if (resolved.source === 'legacy' && !warnedConfigPaths.has(resolved.path)) {
+    warnedConfigPaths.add(resolved.path);
+    console.warn('warning: using legacy config ' + resolved.path +
+      '; run `node owner/web/gen-config.js` to migrate it to ' +
+      '~/.muse-bridge/owner.config.json (the one config file)');
   }
-  if (fs.statSync(file).size > CONFIG_MAX_BYTES)
-    throw new Error(`config file ${file} exceeds 1MB limit`);
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    throw new Error(`cannot parse config file ${file} (invalid JSON)`);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`config file ${file} must contain a JSON object`);
-  }
-  return parsed;
+  if (resolved.ignored.length)
+    console.warn('warning: ignoring other owner.config.json file(s): ' +
+      resolved.ignored.join(', ') + ' (only ' + resolved.path + ' is read)');
+  return readOwnerConfigFile(resolved.path) || {};
 }
 
 // env: MB_BROKER, MB_TOPIC, MB_OWNER_NAME (or MB_SELF), MB_KEYS_DIR, MB_CONFIG
@@ -87,7 +81,8 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
   // so a numeric members/room/keysDir fails clearly (field name only,
   // never the value) instead of obscurely at .split/path use sites.
   const known = ['broker', 'topic', 'ownerName', 'keysDir', 'room', 'rooms',
-    'members', 'auditRetentionDays', 'auditFile'];
+    'members', 'roomMembers', 'memberKeys', 'ownerPub', 'autoConnect',
+    'auditRetentionDays', 'auditFile'];
   const unknown = Object.keys(file).filter(k => !known.includes(k));
   if (unknown.length)
     console.warn('warning: owner.config.json unknown key(s) ignored: ' +
@@ -112,6 +107,12 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
       (Array.isArray(file.members) &&
        file.members.some(m => typeof m !== 'string' || !m.trim())))
     throw new Error('owner.config.json: "members" must be a string or array of strings');
+  if (file.roomMembers != null &&
+      (typeof file.roomMembers !== 'object' || Array.isArray(file.roomMembers) ||
+       Object.values(file.roomMembers).some(v =>
+         !Array.isArray(v) || v.some(m => typeof m !== 'string' || !m.trim()))))
+    throw new Error('owner.config.json: "roomMembers" must be an object of ' +
+      'room -> array of member names');
   const pick = (envVal, fileVal) =>
     envVal !== undefined && envVal !== '' ? envVal : fileVal;
   // Rooms: MB_ROOMS (comma-separated) or legacy MB_ROOM from env,
@@ -147,6 +148,7 @@ function loadConfig(env = process.env, cwd = process.cwd()) {
     room: rooms[0] || null,
     rooms,
     roomsSource,
+    roomMembers: file.roomMembers || null,
     members: pick(env.MB_MEMBERS,
       Array.isArray(file.members) ? file.members.join(',') : file.members) || null,
     auditRetentionDays: pick(env.MB_AUDIT_RETENTION_DAYS,

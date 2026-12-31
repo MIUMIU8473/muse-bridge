@@ -75,7 +75,7 @@
         一键导入配置 JSON：
         <input type="file" id="configFile" accept=".json">
       </label>
-      <button id="reloadConfigBtn" type="button" class="secondary small">读取 config.local.json</button>
+      <button id="reloadConfigBtn" type="button" class="secondary small">读取 owner.config.json</button>
       <button id="exportConfigBtn" type="button" class="secondary small">导出当前配置 JSON</button>
       <button id="clearSavedBtn" type="button" class="secondary small">清除本机保存</button>
       <label class="check-label">
@@ -117,7 +117,7 @@
         <input type="file" id="memberFiles" accept=".json" multiple>
         <label for="memberText">…或粘贴一个公钥 JSON（<code>{"from":…,"x25519":…,"ed25519":…}</code>）</label>
         <textarea id="memberText" autocomplete="off" spellcheck="false"></textarea>
-        <p class="note" id="memberKeyStatus">私钥只用于在本页内存加解密与签名，不会保存到浏览器或配置文件；<code>config.local.json</code> 不含私钥，打开页面后需导入或粘贴私钥。旧版 config.local 若含私钥，请删除后重新生成。</p>
+        <p class="note" id="memberKeyStatus">私钥只用于在本页内存加解密与签名，不会保存到浏览器或配置文件；配置只有一个文件 <code>~/.muse-bridge/owner.config.json</code>，网页与程序都读它，不含私钥，打开页面后需导入或粘贴私钥。</p>
       </fieldset>
     </div>
   </div>
@@ -2450,8 +2450,9 @@ function loadUiPrefs() {
   catch { return {}; }
 }
 async function tryFetchLocalConfig() {
-  // Prefer fresh config.local.json over HTTP/HTTPS so edits to config.local.json
-  // take effect immediately; fall back to config.local.js (especially on file://).
+  // The one config file (~/.muse-bridge/owner.config.json) is served
+  // live by serve.js at ./config.local.json; edits take effect on
+  // refresh. config.local.js is the same live config as a script.
   if (location.protocol === 'http:' || location.protocol === 'https:') {
     try {
       const res = await fetch('./config.local.json', { cache: 'no-store' });
@@ -2459,33 +2460,33 @@ async function tryFetchLocalConfig() {
         const text = await res.text();
         let parsed;
         try { parsed = JSON.parse(text); }
-        catch { return { ok: false, reason: 'invalid-json', detail: 'config.local.json 不是合法 JSON，请检查逗号/引号或换行转义。' }; }
-        return { ok: true, data: parsed, source: 'config.local.json' };
+        catch { return { ok: false, reason: 'invalid-json', detail: 'owner.config.json 不是合法 JSON，请检查逗号/引号或换行转义。' }; }
+        return { ok: true, data: parsed, source: 'owner.config.json' };
       }
       if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
-        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'owner.config.json' };
       }
       return {
         ok: false,
         reason: 'http-' + res.status,
         detail: res.status === 404
-          ? '未找到同目录 config.local.json（HTTP 404）。请复制 config.example.json 为 config.local.json，或运行 node owner/web/gen-config.js 生成。'
-          : '读取 config.local.json 失败（HTTP ' + res.status + '）。',
+          ? '未找到唯一配置文件 ~/.muse-bridge/owner.config.json（HTTP 404）。请按 owner/owner.config.example.json 把配置写到该文件，或运行 node owner/web/gen-config.js 迁移旧配置。'
+          : '读取 owner.config.json 失败（HTTP ' + res.status + '）。',
       };
     } catch (e) {
       if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
-        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+        return { ok: true, data: window.MB_OWNER_CONFIG, source: 'owner.config.json' };
       }
-      return { ok: false, reason: 'fetch-error', detail: '无法读取 config.local.json：' + (e && e.message ? e.message : String(e)) };
+      return { ok: false, reason: 'fetch-error', detail: '无法读取 owner.config.json：' + (e && e.message ? e.message : String(e)) };
     }
   }
   if (window.MB_OWNER_CONFIG && typeof window.MB_OWNER_CONFIG === 'object') {
-    return { ok: true, data: window.MB_OWNER_CONFIG, source: 'config.local.js' };
+    return { ok: true, data: window.MB_OWNER_CONFIG, source: 'owner.config.json' };
   }
   return {
     ok: false,
     reason: 'file-protocol',
-    detail: '当前通过 file:// 打开，浏览器禁止读取 config.local.json；请改用本地服务（node owner/web/serve.js，仅绑 127.0.0.1；勿用 npx serve / python http.server，它们默认绑 0.0.0.0 会把含 topic 的 config.local 暴露给局域网）或使用同目录 config.local.js / 上方「一键导入配置 JSON」。',
+    detail: '当前通过 file:// 打开，浏览器读不到唯一配置文件 ~/.muse-bridge/owner.config.json；请改用本地服务（node owner/web/serve.js，仅绑 127.0.0.1；勿用 npx serve / python http.server，它们默认绑 0.0.0.0 会把含 topic 的配置暴露给局域网），或用上方「一键导入配置 JSON」。',
   };
 }
 
@@ -3378,9 +3379,9 @@ $('exportConfigBtn').addEventListener('click', async () => {
     const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = 'config.local.json'; a.click();
+    a.href = url; a.download = 'owner.config.json'; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setConfigNotice('已导出 config.local.json（不含私钥；仍含私密 topic，请妥善保管，切勿提交到仓库）', 'ok');
+    setConfigNotice('已导出 owner.config.json（不含私钥；仍含私密 topic，请妥善保管，切勿提交到仓库；放到 ~/.muse-bridge/ 即为唯一配置）', 'ok');
   } catch (e) {
     setConfigNotice('导出失败：' + e.message, 'err');
   }
@@ -3485,7 +3486,7 @@ $('scrollBottomBtn').addEventListener('click', () => {
   }
 
   // Purge private keys persisted by older versions unconditionally, even
-  // when config.local exists, so no private key stays in localStorage.
+  // unconditionally, so no private key stays in localStorage.
   purgeStoredPrivateKeys(localStorage, CONFIG_STORAGE_KEY);
 
   let loaded = null;
@@ -3504,7 +3505,7 @@ $('scrollBottomBtn').addEventListener('click', () => {
       }
     } catch (e) {
       setConfigNotice('本机浏览器缓存配置读取失败：' + (e.message || e) +
-        '；请改用 config.local.json 或上方「一键导入配置 JSON」。', 'warn');
+        '；请改用 ~/.muse-bridge/owner.config.json 或上方「一键导入配置 JSON」。', 'warn');
     }
     if (!loadedFromStorage && fetched.detail) {
       setConfigNotice(fetched.detail, fetched.reason === 'invalid-json' ? 'err' : '');

@@ -2,9 +2,12 @@
 // Local static server for the owner web viewer.
 //
 // Why not `npx serve owner/web` / `python3 -m http.server -d owner/web`?
-// Those bind 0.0.0.0 by default, so anyone on the LAN could fetch
-// config.local.json / config.local.js from this directory — and that
-// config carries the private topic. This server therefore:
+// Those bind 0.0.0.0 by default, so anyone on the LAN could fetch the
+// owner config — and that config carries the private topic. The one
+// config file is ~/.muse-bridge/owner.config.json (see ../config.js);
+// this server reads it live per request and serves it, with public
+// keys injected, at /config.local.json. No generated copy exists.
+// This server therefore:
 //   - binds loopback only (127.0.0.1; a non-loopback --host is refused),
 //   - serves an allowlist of files only (no directory listing, no
 //     traversal, gen-config.js and anything else is 404),
@@ -18,16 +21,15 @@ const http = require('http');
 const path = require('path');
 
 const WEB_DIR = __dirname;
+const { resolveOwnerConfig, readOwnerConfigFile, buildWebConfig } =
+  require('../config');
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 // pathname -> { file, type, noStore }
 const ALLOWLIST = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', type: 'text/html; charset=utf-8' }],
-  ['/config.local.json', { file: 'config.local.json', type: 'application/json; charset=utf-8', noStore: true }],
-  ['/config.local.js', { file: 'config.local.js', type: 'text/javascript; charset=utf-8', noStore: true }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/view.js', { file: 'view.js', type: 'text/javascript; charset=utf-8' }],
-  ['/config.example.json', { file: 'config.example.json', type: 'application/json; charset=utf-8' }],
 ]);
 
 function parseArgs(argv) {
@@ -47,12 +49,13 @@ function parseArgs(argv) {
   }
   if (!LOOPBACK_HOSTS.has(out.host))
     throw new Error('拒绝绑定非回环地址 ' + out.host +
-      '：owner/web 目录含带私密 topic 的 config.local，只能绑 127.0.0.1');
+      '：owner 配置含私密 topic，只能绑 127.0.0.1');
   return out;
 }
 
-function createServer(webDir) {
+function createServer(webDir, configOpts) {
   const dir = webDir || WEB_DIR;
+  const cfgOpts = configOpts || {};
   return http.createServer((req, res) => {
     const send = (code, body, type, extra) => {
       res.writeHead(code, {
@@ -75,6 +78,30 @@ function createServer(webDir) {
       pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
     } catch {
       return send(400, 'bad request');
+    }
+    // The one config file, read live: edits to
+    // ~/.muse-bridge/owner.config.json take effect on refresh, and
+    // member public keys are injected from keysDir at request time.
+    if (pathname === '/config.local.json' || pathname === '/config.local.js') {
+      let resolved, fileCfg;
+      try {
+        resolved = resolveOwnerConfig(cfgOpts);
+        fileCfg = readOwnerConfigFile(resolved.path);
+      } catch (e) {
+        return send(500, 'owner config error: ' + e.message,
+          'text/plain; charset=utf-8', { 'Cache-Control': 'no-store' });
+      }
+      if (!fileCfg)
+        return send(404, 'owner config not found: ' + resolved.path +
+          '（把配置写到这一个文件，或运行 node owner/web/gen-config.js 迁移旧配置）',
+          'text/plain; charset=utf-8', { 'Cache-Control': 'no-store' });
+      const web = buildWebConfig(fileCfg, cfgOpts);
+      if (pathname.endsWith('.js'))
+        return send(200, 'window.MB_OWNER_CONFIG = ' +
+          JSON.stringify(web) + ';\n',
+          'text/javascript; charset=utf-8', { 'Cache-Control': 'no-store' });
+      return send(200, JSON.stringify(web),
+        'application/json; charset=utf-8', { 'Cache-Control': 'no-store' });
     }
     const entry = ALLOWLIST.get(pathname);
     if (!entry) return send(404, 'not found');
@@ -109,7 +136,7 @@ if (require.main === module) {
     console.log('owner web 已启动（仅回环）: http://' +
       (addr.family === 'IPv6' ? '[' + addr.address + ']' : addr.address) +
       ':' + addr.port + '/');
-    console.log('config.local 只对本机可见；Ctrl+C 停止。');
+    console.log('配置只读 ~/.muse-bridge/owner.config.json（MB_CONFIG 可覆盖），只对本机可见；Ctrl+C 停止。');
   });
 }
 
