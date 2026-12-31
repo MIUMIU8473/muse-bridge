@@ -269,6 +269,21 @@ function checkOwnerAuth(prev, next, ctx) {
     { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
       prevMembers: prev, members: next }, ctx.ownerEd);
 }
+// Same-epoch rotation fork: two seats rotated from the same base
+// epoch and both minted epoch N with different random keys (and/or
+// member tables). Detection only -- the divergent distribution is
+// never applied and never stale-ACKed, so the sender's queue keeps
+// retrying and the fork stays visible until the room converges on
+// one branch and rotates to a higher epoch. The error carries the
+// epoch only, never key material.
+function groupKeyForkError(epoch) {
+  const e = new Error('group-key-fork epoch ' + epoch +
+    ': same-epoch distribution diverges from local key/member table' +
+    ' (concurrent rotation?); not applied, must not be ACKed');
+  e.code = 'group-key-fork';
+  e.epoch = epoch;
+  return e;
+}
 
 function sign(obj, selfEdPem) {
   obj.sig_b64 = c.sign(null, Buffer.from(JSON.stringify(obj)), selfEdPem).toString('base64');
@@ -721,6 +736,35 @@ function applyGroupKey(ring, text, params) {
       removed: true, closed: sameSet(sorted, [OWNER_NAME]) };
   }
   checkEpoch(p.epoch);
+  // Same-epoch fork detection, BEFORE the ownerAuth/stale checks:
+  // a distribution for the epoch we already hold is a duplicate
+  // (stale) only when its member table AND its wrapped key match
+  // ours exactly. A divergent table is a fork even when the
+  // distribution is owner-signed -- its ownerAuth prevMembers
+  // names the other branch's table, which is exactly the fork
+  // signature, so it must not surface as a generic ownerAuth
+  // failure (and must not be stale-ACKed). Higher epochs keep the
+  // full ownerAuth check below, unchanged. Zero mutation either
+  // way; the key comparison is constant-time and nothing about
+  // either key is echoed. If we hold no local key for the current
+  // epoch (member-resync recovery state) there is nothing to
+  // compare: a divergent table is still a fork, an identical table
+  // keeps the historical stale answer.
+  if (p.epoch === snap.currentEpoch && snap.currentEpoch > 0) {
+    const prev = Array.isArray(snap.members) ? snap.members : [];
+    if (!sameSet(prev, sorted)) throw groupKeyForkError(p.epoch);
+    let localKey = null;
+    try {
+      const k = snap.keys.get(p.epoch);
+      if (Buffer.isBuffer(k) && k.length === 32) localKey = k;
+    } catch { localKey = null; }
+    if (localKey) {
+      const key = unwrapKey(p.wraps[o.selfName], o.selfX);
+      if (!Buffer.isBuffer(key) || key.length !== 32 ||
+          !c.timingSafeEqual(key, localKey))
+        throw groupKeyForkError(p.epoch);
+    }
+  }
   // S1: reject member-table changes without a valid owner
   // signature (fixed wording, no secret echo), before unwrap/install.
   checkOwnerAuth(Array.isArray(snap.members) ? snap.members : [],

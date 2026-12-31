@@ -205,6 +205,33 @@ await check('equal epoch with key -> already current', () => {
   assert.strictEqual(r.kind, 'member-resync-current');
 });
 
+await check('equal epoch, different key -> group-key-fork, not current', () => {
+  // Responder is on a forked branch of epoch 5 (different key):
+  // must be reported as fork, never already-current, ring and
+  // pending request untouched so another responder can answer.
+  const ada2 = ctxFor('ada', 5, K5);
+  const req = groupwire.buildMemberResyncRequest(ada2);
+  const fps = {};
+  for (const m of MEMBERS) fps[m] = fingerprintOf(pubs[m]);
+  const resp = resync.buildMemberResyncResponse({ room: ROOM, epoch: 5,
+    nonce_b64: req.nonce_b64, from: 'mua', to: 'ada',
+    selfEd: priv(dirs.mua, 'mua', 'ed25519'), currentKey: K3,
+    requesterX: pubs.ada.x25519, members: MEMBERS, fingerprints: fps });
+  assert.strictEqual(reason(() => groupwire.handleGroupEnvelope(ada2,
+    envOf('mua', resp.wire), { audit })), 'group-key-fork');
+  assert.strictEqual(ada2.ring.currentEpoch, 5);
+  assert.ok(ada2.ring.keys.get(5).equals(K5), 'local key unchanged');
+  assert.ok(auditEntries.some((e) => e.result === 'rejected-group-key-fork'),
+    'fork audited');
+  // Pending survived: a same-key response still answers current.
+  const good = resync.buildMemberResyncResponse({ room: ROOM, epoch: 5,
+    nonce_b64: req.nonce_b64, from: 'mua', to: 'ada',
+    selfEd: priv(dirs.mua, 'mua', 'ed25519'), currentKey: K5,
+    requesterX: pubs.ada.x25519, members: MEMBERS, fingerprints: fps });
+  assert.strictEqual(groupwire.handleGroupEnvelope(ada2,
+    envOf('mua', good.wire), { audit }).kind, 'member-resync-current');
+});
+
 await check('response addressed to another member ignored', () => {
   const taotao = ctxFor('taotao', 5, K5);
   const r = groupwire.handleGroupEnvelope(taotao,

@@ -814,11 +814,17 @@ needs one encryption instead of one wrap per recipient.
   where the new table is exactly `[owner]`; the owner web viewer can
   rotate a room (periodic, members unchanged) or close it this way
   after showing the plaintext member-change statement for
-  confirmation. Distributions with `epoch` less than or equal to the
-  current epoch are rejected as stale, so a replayed distribution
-  cannot roll a member back to an old key (a verified duplicate of
-  the close that tombstoned the ring is recognised as a duplicate,
-  not re-applied).
+  confirmation. Distributions with `epoch` below the current epoch
+  are rejected as stale, so a replayed distribution cannot roll a
+  member back to an old key (a verified duplicate of the close that
+  tombstoned the ring is recognised as a duplicate, not re-applied).
+  A distribution for the **current** epoch is stale only when its
+  member table and wrapped key match the local ring exactly; a
+  same-epoch distribution whose key or member table diverges is a
+  rotation fork (two seats rotated concurrently from the same base)
+  and is rejected as `group-key-fork` with zero mutation, audited,
+  and never ACKed as stale — detection only, no automatic merge;
+  the room converges by rotating one branch to a higher epoch.
 - **Rotation on membership change:** whenever a member **joins** or
   **leaves** (or is removed), a new epoch key is generated and wrapped
   only for the new member set. A joining member therefore cannot read
@@ -1018,7 +1024,10 @@ payload={"v":1,"kind":"member-resync-resp","room":"<room>",
   It takes the **first valid** response for its pending nonce:
   responder in the local table, nonce echo, epoch never
   downgrades (equal epoch installs only when the key is
-  missing), and `members` + `fingerprints` must match the local
+  missing; equal epoch with the key held is already-current only
+  when the unwrapped response key matches the local key — a
+  different key at the same epoch is refused `group-key-fork`),
+  and `members` + `fingerprints` must match the local
   table exactly (same set, same public keys) before an atomic
   install. A diverged member table is refused
   (`member-table-diverged`) — resync is never a

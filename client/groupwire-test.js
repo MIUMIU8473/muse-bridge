@@ -192,6 +192,62 @@ test('stale distribution is ACKable, tampered/unapproved/wrong-room rejected', (
     /不是群模式 payload/);
 });
 
+test('same-epoch rotation fork: throws group-key-fork, audited, never stale', () => {
+  // a and b concurrently rotate epoch 1 -> 2 with different keys.
+  // Cross-handling and a third seat on one branch must throw
+  // group-key-fork (the daemon ACKs only group-key/group-key-stale
+  // results, so a throw is never ACKed), audit the detection with
+  // metadata only, and leave every ring untouched. The identical
+  // distribution again still returns group-key-stale.
+  const room = { MB_ROOM: 'room-fork' };
+  const a = openGroup(room, { keysDir: keysDirs.a, self: 'a' });
+  const b = openGroup({ ...room, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.b, self: 'b' });
+  const owner = openGroup({ ...room, MB_MEMBERS: 'a,b,owner' },
+    { keysDir: keysDirs.owner, self: 'owner' });
+  const init = prepareGroupSend(a, '', { rotate: 'init', members: 'a,b,owner' });
+  handleGroupEnvelope(b, envelope('a', init.distributions[0]));
+  handleGroupEnvelope(owner, envelope('a', init.distributions[0]));
+  const distA = prepareGroupSend(a, '',
+    { rotate: 'periodic', members: 'a,b,owner' }).distributions[0];
+  const distB = prepareGroupSend(b, '',
+    { rotate: 'periodic', members: 'a,b,owner' }).distributions[0];
+  assert.equal(a.ring.currentEpoch, 2); assert.equal(b.ring.currentEpoch, 2);
+  const audits = [];
+  const audit = (e) => audits.push(e);
+  const snap = (ctx) => JSON.stringify(ctx.ring.toJSON());
+  const isFork = (fn) => assert.throws(fn,
+    (e) => e.code === 'group-key-fork' && e.epoch === 2);
+  let before = snap(a);
+  isFork(() => handleGroupEnvelope(a, envelope('b', distB), { audit }));
+  assert.equal(snap(a), before, 'a ring untouched');
+  before = snap(b);
+  isFork(() => handleGroupEnvelope(b, envelope('a', distA), { audit }));
+  assert.equal(snap(b), before, 'b ring untouched');
+  // Owner takes a's branch: identical retry is stale (ACKable),
+  // b's branch is a fork.
+  assert.equal(handleGroupEnvelope(owner, envelope('a', distA)).kind,
+    'group-key');
+  assert.equal(handleGroupEnvelope(owner, envelope('a', distA)).kind,
+    'group-key-stale', 'identical distribution stays stale');
+  before = snap(owner);
+  isFork(() => handleGroupEnvelope(owner, envelope('b', distB), { audit }));
+  assert.equal(snap(owner), before, 'owner ring untouched');
+  assert.equal(audits.length, 3);
+  for (const e of audits) {
+    assert.deepEqual(Object.keys(e).sort(),
+      ['epoch', 'from', 'result', 'room', 'type']);
+    assert.equal(e.type, 'group-key-fork');
+    assert.equal(e.result, 'detected');
+    assert.equal(e.room, 'room-fork');
+    assert.equal(e.epoch, 2);
+  }
+  const blob = JSON.stringify(audits);
+  assert.ok(!blob.includes(a.ring.keys.get(2).toString('base64')) &&
+    !blob.includes(b.ring.keys.get(2).toString('base64')),
+    'audit carries no key material');
+});
+
 test('auto periodic rotation before send; MB_GROUP_AUTO_ROTATE=0 disables', () => {
   const a = ctx('a'), b = ctx('b');
   a.ring.lastRotatedAt = Date.now() - 8 * 24 * 3600 * 1000;
