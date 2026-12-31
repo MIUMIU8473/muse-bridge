@@ -31,6 +31,8 @@ write_state() {
       JSON.stringify({health:h,updatedAt:h.updatedAt}));'
 }
 echo '{"items":[1,2]}' > "$TMP/queue.json"
+# Queue file stale by default: flush not active, no deferral.
+touch -d "@$((NOW-3600))" "$TMP/queue.json"
 cat > "$TMP/refresh-stub.sh" <<EOF
 #!/usr/bin/env bash
 echo x >> "$TMP/refresh.count"
@@ -74,9 +76,9 @@ out="$(run)"; code=$?
   && [ "$(count_of "$TMP/restart.count")" = 0 ]
 ok "transient disconnect watches, no restart" $?
 
-# ② over threshold (disconnected 300s): refresh + one restart,
+# ② over threshold (disconnected 400s > 300 default): refresh + one restart,
 # read-back recovered with recoveries=1.
-write_state 5 0 0 300
+write_state 5 0 0 400
 out="$(run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && printf '%s' "$out" | grep -q 'conn=1 sub=1 queue=2' \
@@ -86,7 +88,7 @@ out="$(run)"; code=$?
 ok "over threshold recovers once, restart cmd gets no flock fd9" $?
 
 # Immediate re-wake while unhealthy again: cooldown, no 2nd restart.
-write_state 5 0 0 300
+write_state 5 0 0 400
 out="$(run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=cooldown ' \
   && printf '%s' "$out" | grep -q 'remaining_s=300' \
@@ -107,7 +109,7 @@ ok "stale heartbeat recovers despite conn/sub flags" $?
 rm -f "$TMP/recover.state"
 printf 'HTTPS_PROXY=http://127.0.0.1:18080\n' > "$TMP/proxy.env"
 cp "$TMP/proxy.env" "$TMP/proxy.before"
-write_state 5 0 0 300
+write_state 5 0 0 400
 out="$(MB_SUPERVISOR_STATE="$TMP/state.json" \
   MB_QUEUE_FILE="$TMP/queue.json" \
   MB_RECOVER_STATE="$TMP/recover.state" \
@@ -145,18 +147,78 @@ out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
 ok "daemon down overrides fresh healthy state" $?
 
 # Daemon down also bypasses cooldown: immediate re-wake recovers.
-write_state 5 0 0 300
+write_state 5 0 0 400
 out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && [ "$(count_of "$TMP/restart.count")" = 5 ]
 ok "daemon down bypasses cooldown" $?
 
 # Alive check passing keeps cooldown gating (no restart loop).
-write_state 5 0 0 300
+write_state 5 0 0 400
 out="$(MB_DAEMON_ALIVE_CMD=true run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=cooldown ' \
   && [ "$(count_of "$TMP/restart.count")" = 5 ]
 ok "daemon alive keeps cooldown gate" $?
+
+# Disconnect 180s: under the raised 300s threshold (the old
+# 120s restarted into the daemon's own reconnect ladder and
+# dropped in-flight acks) -> watching, no restart.
+rm -f "$TMP/recover.state"
+write_state 5 0 0 180
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "disconnect 180s watches under raised threshold" $?
+
+# Heartbeat unknown (state missing): watch, never restart on
+# first sighting.
+rm -f "$TMP/recover.state" "$TMP/state.json"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ] \
+  && grep -q "^unknown_since=$NOW" "$TMP/recover.state"
+ok "heartbeat unknown watches, first-seen persisted" $?
+
+# Heartbeat unknown persisting past 300s: recover.
+printf 'last=0\ncount=0\nunknown_since=%s\n' "$((NOW-400))" \
+  > "$TMP/recover.state"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "heartbeat unknown over 300s recovers" $?
+
+# Queue/flush deferral: over threshold but queue non-empty and
+# freshly written (flush active) -> deferred, no restart, no
+# cooldown consumed.
+rm -f "$TMP/recover.state"
+write_state 5 0 0 400
+touch -d "@$((NOW-10))" "$TMP/queue.json"
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=deferred-queue ' \
+  && printf '%s' "$out" | grep -q 'queue=2' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ] \
+  && [ ! -f "$TMP/recover.state" ]
+ok "active queue defers restart, cooldown untouched" $?
+
+# Deferral is bounded: disconnect past twice the threshold
+# restarts despite the active queue.
+write_state 5 0 0 700
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "disconnect over 2x threshold overrides queue deferral" $?
+
+# Vanished process bypasses queue deferral too.
+rm -f "$TMP/recover.state"
+write_state 10 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "daemon down bypasses queue deferral" $?
+touch -d "@$((NOW-3600))" "$TMP/queue.json"
 
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?

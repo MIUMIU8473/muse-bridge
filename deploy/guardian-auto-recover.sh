@@ -12,7 +12,13 @@
 #             proxy (the daemon re-reads proxy.env on reconnect),
 #             never restart.
 #   recover   heartbeat age > 90 OR disconnectedSince older than
-#             MB_DISCONNECTED_MAX_S (120): in THIS exec session,
+#             MB_DISCONNECTED_MAX_S (300 -- above the daemon's own
+#             60s-capped reconnect ladder plus the 5min proxy
+#             rebuild rate limit, so guardian never restarts a
+#             daemon that is still self-healing; a restart
+#             mid-flush drops the in-flight ack, the queue head
+#             never clears and re-sends pile up behind it,
+#             2026-12-30 ack/queue audit): in THIS exec session,
 #             first refresh proxy (probe-verified, atomic, probe
 #             failure keeps the old proxy.env and never prints the
 #             value — deploy/proxy-env-refresh.sh), then restart
@@ -33,7 +39,24 @@
 # systemctl is-active check) and it says the daemon process/unit
 # is down, the state file is not trusted -- verdict is never
 # healthy/watching and the cooldown does not gate the restart.
-# No liveness check configured: behaviour unchanged.
+# No liveness check configured: behaviour unchanged. The
+# daemon-down bypass also skips the queue deferral below: a
+# vanished process has no flush to protect.
+#
+# Heartbeat unknown (state file missing/unparseable, hb=-1) is
+# NOT over threshold by itself: one unreadable wake must not
+# restart a daemon that may be mid-flush. Unknown persisting
+# past MB_DISCONNECTED_MAX_S across wakes (first-seen persisted
+# in the recover state) does recover -- a state file that never
+# comes back is a hung supervisor, not a transient read error.
+#
+# Queue/flush deferral: before restarting a live daemon, if the
+# outbox queue is non-empty AND flush looks active (queue file
+# written within MB_QUEUE_ACTIVE_S (90), or connected with an
+# ack that fresh), verdict deferred-queue: refresh proxy, do
+# not restart, do not consume cooldown. Bounded: a disconnect
+# older than twice MB_DISCONNECTED_MAX_S restarts anyway, so a
+# stuck queue cannot defer recovery forever.
 #
 # Anti-loop: single-instance flock (a concurrent wake verdicts
 # locked and does nothing) plus a persisted cooldown: after a
@@ -50,7 +73,8 @@
 # MB_PROXY_REFRESH_CMD, MB_RESTART_CMD, MB_SYSTEMCTL, MB_UNIT_NAME,
 # MB_RECOVER_STATE, MB_RECOVER_LOCK, MB_NOW_S, MB_HEARTBEAT_MAX_S,
 # MB_DAEMON_ALIVE_CMD (exit 0 = daemon process alive),
-# MB_DISCONNECTED_MAX_S, MB_COOLDOWN_S, MB_VERIFY_TIMEOUT_S,
+# MB_DISCONNECTED_MAX_S, MB_QUEUE_ACTIVE_S, MB_COOLDOWN_S,
+# MB_VERIFY_TIMEOUT_S,
 # MB_VERIFY_POLL_S.
 set -u
 if [ "$#" -gt 0 ]; then
@@ -64,11 +88,12 @@ REFRESH_CMD="${MB_PROXY_REFRESH_CMD:-bash $REPO/deploy/proxy-env-refresh.sh}"
 RECOVER_STATE="${MB_RECOVER_STATE:-$HOME/.muse-bridge/guardian-auto-recover.state}"
 LOCK_FILE="${MB_RECOVER_LOCK:-$HOME/.muse-bridge/guardian-auto-recover.lock}"
 HB_MAX="${MB_HEARTBEAT_MAX_S:-90}"
-DISC_MAX="${MB_DISCONNECTED_MAX_S:-120}"
+DISC_MAX="${MB_DISCONNECTED_MAX_S:-300}"
+QUEUE_ACTIVE="${MB_QUEUE_ACTIVE_S:-90}"
 COOLDOWN="${MB_COOLDOWN_S:-300}"
 VERIFY_TIMEOUT="${MB_VERIFY_TIMEOUT_S:-20}"
 VERIFY_POLL="${MB_VERIFY_POLL_S:-2}"
-for v in "$HB_MAX" "$DISC_MAX" "$COOLDOWN" "$VERIFY_TIMEOUT" "$VERIFY_POLL"; do
+for v in "$HB_MAX" "$DISC_MAX" "$QUEUE_ACTIVE" "$COOLDOWN" "$VERIFY_TIMEOUT" "$VERIFY_POLL"; do
   case "$v" in ''|*[!0-9]*)
     echo "错误：阈值配置须为非负整数" >&2; exit 2 ;;
   esac
@@ -89,19 +114,36 @@ if ! flock -n 9; then
 fi
 
 # Recovery history: last=<epoch> count=<n>, digits only trusted.
-last=0; count=0
+last=0; count=0; unknown_since=0
 if [ -f "$RECOVER_STATE" ]; then
   while IFS='=' read -r k v; do
     case "$v" in ''|*[!0-9]*) continue ;; esac
-    case "$k" in last) last="$v" ;; count) count="$v" ;; esac
+    case "$k" in
+      last) last="$v" ;; count) count="$v" ;;
+      unknown_since) unknown_since="$v" ;;
+    esac
   done < "$RECOVER_STATE"
 fi
+write_recover_state() {
+  tmp="$(mktemp "$(dirname "$RECOVER_STATE")/.auto-recover.XXXXXX")" \
+    && printf 'last=%s\ncount=%s\nunknown_since=%s\n' \
+      "$last" "$count" "$unknown_since" > "$tmp" \
+    && chmod 600 "$tmp" && mv -f "$tmp" "$RECOVER_STATE"
+}
 
 queue_len() {
   node -e 'try{const d=require("fs").readFileSync(process.argv[1],"utf8");
     const q=JSON.parse(d);const n=Array.isArray(q.items)?q.items.length:-1;
     console.log(n>=0?n:"-")}catch(e){console.log("-")}' \
     "$QUEUE_FILE" 2>/dev/null || echo -
+}
+
+queue_age_s() {
+  MB_QUEUE_FILE="$QUEUE_FILE" MB_NOW_S="$(now_s)" node -e '
+    try{const m=require("fs").statSync(process.env.MB_QUEUE_FILE).mtimeMs;
+      console.log(Math.max(0,Math.round(
+        Number(process.env.MB_NOW_S)-m/1000)))}
+    catch(e){console.log(-1)}' 2>/dev/null || echo -1
 }
 
 # daemon_down: 0 only when a configured liveness check positively
@@ -119,14 +161,15 @@ daemon_down() {
   return 1
 }
 
-# One parse of the supervisor state: "conn sub hb_age_s disc_age_s"
-# with -1 for unknown ages. Heartbeat is health.updatedAt, falling
-# back to the state file mtime; a missing/unparseable state is
-# heartbeat-unknown, which is over threshold by construction.
+# One parse of the supervisor state:
+# "conn sub hb_age_s disc_age_s ack_age_s" with -1 for unknown
+# ages. Heartbeat is health.updatedAt, falling back to the state
+# file mtime; a missing/unparseable state is heartbeat-unknown
+# (watch first, recover only if it persists -- see header).
 read_health() {
   MB_STATE_FILE="$STATE_FILE" MB_NOW_S="$(now_s)" node -e '
     const fs=require("fs");
-    let conn=0,sub=0,hb=-1,disc=-1;
+    let conn=0,sub=0,hb=-1,disc=-1,ack=-1;
     try{
       const raw=fs.readFileSync(process.env.MB_STATE_FILE,"utf8");
       const d=JSON.parse(raw), h=d.health||{};
@@ -137,13 +180,15 @@ read_health() {
       if(!Number.isFinite(t))
         t=fs.statSync(process.env.MB_STATE_FILE).mtimeMs;
       hb=Math.max(0,Math.round((now-t)/1000));
+      const at=Date.parse(h.lastAckAt||"");
+      if(Number.isFinite(at)) ack=Math.max(0,Math.round((now-at)/1000));
       if(h.disconnectedSince){
         const dt=Date.parse(h.disconnectedSince);
         disc=Number.isFinite(dt)?Math.max(0,Math.round((now-dt)/1000)):-2;
       }
     }catch(e){}
-    console.log([conn,sub,hb,disc].join(" "));' 2>/dev/null \
-    || echo "0 0 -1 -1"
+    console.log([conn,sub,hb,disc,ack].join(" "));' 2>/dev/null \
+    || echo "0 0 -1 -1 -1"
 }
 
 refresh_code=0; proxy=error
@@ -158,6 +203,7 @@ refresh_proxy() {
 
 set -- $(read_health)
 conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
+ack_age="${5:--1}"
 now="$(now_s)"
 
 down=0; daemon_down && down=1
@@ -166,9 +212,22 @@ if [ "$down" = 0 ] && [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
    && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
   healthy=1
 fi
+# Heartbeat-unknown persistence: stamp first sighting, clear on
+# any readable heartbeat. Unknown alone never restarts; unknown
+# older than DISC_MAX does.
+unknown_age=-1
+if [ "$hb" -lt 0 ]; then
+  if [ "$unknown_since" = 0 ] || [ "$unknown_since" -gt "$now" ]; then
+    unknown_since="$now"; write_recover_state
+  fi
+  unknown_age=$((now - unknown_since))
+elif [ "$unknown_since" != 0 ]; then
+  unknown_since=0; write_recover_state
+fi
 over=0
-if [ "$down" = 1 ] || [ "$hb" -lt 0 ] || [ "$hb" -gt "$HB_MAX" ] || [ "$disc" = -2 ] \
-   || { [ "$disc" -ge 0 ] && [ "$disc" -gt "$DISC_MAX" ]; }; then
+if [ "$down" = 1 ] || [ "$hb" -gt "$HB_MAX" ] || [ "$disc" = -2 ] \
+   || { [ "$disc" -ge 0 ] && [ "$disc" -gt "$DISC_MAX" ]; } \
+   || { [ "$unknown_age" -ge 0 ] && [ "$unknown_age" -gt "$DISC_MAX" ]; }; then
   over=1
 fi
 
@@ -178,6 +237,28 @@ if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
   echo "verdict=$verdict proxy=$proxy conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
   if [ "$healthy" = 1 ] && [ "$refresh_code" = 3 ]; then exit 3; fi
   exit 0
+fi
+
+# Queue/flush deferral (live daemon only; vanished process
+# bypasses): non-empty queue + active flush -> do not restart
+# into the ack wait. Bounded by twice the disconnect threshold.
+if [ "$down" = 0 ]; then
+  qlen="$(queue_len)"; qage="$(queue_age_s)"
+  flush_active=0
+  if [ "$qage" -ge 0 ] && [ "$qage" -le "$QUEUE_ACTIVE" ]; then
+    flush_active=1
+  fi
+  if [ "$conn" = 1 ] && [ "$ack_age" -ge 0 ] \
+     && [ "$ack_age" -le "$QUEUE_ACTIVE" ]; then
+    flush_active=1
+  fi
+  case "$qlen" in ''|*[!0-9]*) qlen=0 ;; esac
+  if [ "$qlen" -gt 0 ] && [ "$flush_active" = 1 ] \
+     && ! { [ "$disc" -ge 0 ] && [ "$disc" -gt $((DISC_MAX * 2)) ]; }; then
+    refresh_proxy
+    echo "verdict=deferred-queue proxy=$proxy conn=$conn sub=$sub queue=$qlen queue_age_s=$qage ack_age_s=$ack_age heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+    exit 0
+  fi
 fi
 
 # Over threshold: cooldown gate before touching anything.
@@ -219,9 +300,7 @@ if [ "$last" -gt 0 ] && [ $((now - last)) -gt 3600 ]; then
 else
   count=$((count + 1))
 fi
-tmp="$(mktemp "$(dirname "$RECOVER_STATE")/.auto-recover.XXXXXX")" \
-  && printf 'last=%s\ncount=%s\n' "$now" "$count" > "$tmp" \
-  && chmod 600 "$tmp" && mv -f "$tmp" "$RECOVER_STATE"
+last="$now"; write_recover_state
 
 # Read-back poll: conn/sub true with a fresh heartbeat is proof;
 # anything else after the bounded wait is recovery-failed (the
