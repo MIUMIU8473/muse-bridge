@@ -198,7 +198,10 @@ client.on('message',(t,m)=>{
   // members, pairwise: peers). Over-limit: silent drop.
   const _approved=group?(groupwire.approvedMembers(group)||[]):peers;
   if(!inboundLimiter.allow(d&&_approved.includes(d.from)?d.from:null))return;
-  const bad=validateEnvelope(d,group?{maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
+  // Group: anySender opt-out -- groupwire decides (approved list,
+  // owner-signed bootstrap init, removed-member ACK); pairwise
+  // passes the approved peers list and fails closed without it.
+  const bad=validateEnvelope(d,group?{anySender:true,maxAgeMs:maxAgeFromEnv()}:{peers,maxAgeMs:maxAgeFromEnv()});
   if(bad){failLog.report('listen-envelope|'+bad,'丢弃不合法信封：'+bad);return}
   if(tracker.handle(d))return; // encrypted ACK/read receipt: consumed, never ACKed
   // G49①: terminal latch — after deliver/exit begins, only ACK/read

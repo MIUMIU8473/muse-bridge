@@ -346,8 +346,11 @@ class AckTracker {
       ? self.extraAck : null;
     let ackId = null, readId = null, readFrom = null, readRoom = null;
     let ackFrom = null, ackKind = null, ackRoom = null;
+    // anySender opt-out: extraControl (groupControl) applies the
+    // approved-member check itself; the envelope gate here only
+    // sanity/replay-filters before that downstream decision.
     if ((extraControl || extraAck) &&
-        !validateEnvelope(env, { maxAgeMs: maxAgeFromEnv() })) {
+        !validateEnvelope(env, { anySender: true, maxAgeMs: maxAgeFromEnv() })) {
       try {
         if (extraControl) {
           const ctl = extraControl(env);

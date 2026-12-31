@@ -48,25 +48,40 @@ function validateEnvelope(d, opts = {}) {
   const { o, now, maxAgeMs, futureSkewMs } = normWindowOpts(opts);
   const peerR = safeRead(o, 'peer');
   const peersR = safeRead(o, 'peers');
-  if (!peerR.ok || !peersR.ok) return '信封 peers 列表不合法';
+  const anySenderR = safeRead(o, 'anySender');
+  if (!peerR.ok || !peersR.ok || !anySenderR.ok)
+    return '信封 peers 列表不合法';
   const peer = peerR.value, peers = peersR.value;
   if (!d || typeof d !== 'object' || Array.isArray(d)) return '信封不是 JSON 对象';
   const fromR = safeRead(d, 'from');
   if (!fromR.ok || typeof fromR.value !== 'string' || !fromR.value)
     return '信封缺少 from';
   const from = fromR.value;
-  // peers undefined/[] = unrestricted; a non-array truthy peers
-  // (e.g. 'alice') fails closed instead of silently unrestricted.
-  // G36: length/includes/element reads that throw (Proxy array)
-  // also fail closed, never leak into unrestricted.
-  if (peers && !Array.isArray(peers)) return '信封 peers 列表不合法';
-  if (Array.isArray(peers)) {
+  // Sender gate fails closed: the caller must supply a non-empty
+  // approved list (peers), a single expected peer, or explicitly
+  // opt out with anySender:true when a downstream check decides
+  // (groupwire approved/bootstrap, groupControl). A missing or
+  // empty approved list (peers undefined/null/[] with no peer and
+  // no opt-out) rejects every sender instead of opening the gate
+  // to anyone; a present-but-invalid peers/peer likewise fails
+  // closed. G36: length/includes/element reads that throw (Proxy
+  // array) also fail closed, never leak into unrestricted.
+  if (peers !== undefined) {
+    if (!Array.isArray(peers)) return '信封 peers 列表不合法';
     let len, included;
-    try { len = peers.length; included = len ? peers.includes(from) : true; }
+    try { len = peers.length; included = len ? peers.includes(from) : false; }
     catch { return '信封 peers 列表不合法'; }
-    if (len && !included) return '信封 from 不在预期对方列表';
+    if (!len) return '信封 peers 列表不合法';
+    if (!included) return '信封 from 不在预期对方列表';
   }
-  if (peer && from !== peer) return '信封 from 不是预期对方';
+  if (peer !== undefined) {
+    if (typeof peer !== 'string' || !peer)
+      return '信封 peers 列表不合法';
+    if (from !== peer) return '信封 from 不是预期对方';
+  }
+  if (peers === undefined && peer === undefined &&
+      anySenderR.value !== true)
+    return '信封 peers 列表不合法';
   const idR = safeRead(d, 'id');
   if (!idR.ok || typeof idR.value !== 'string' || !UUID_RE.test(idR.value))
     return '信封 id 不是 UUID';
