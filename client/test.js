@@ -439,7 +439,7 @@ test('G36 envelope judgment getters fail closed, read once', () => {
   Object.defineProperty(elemBoom, '0', boom);
   assert.match(validateEnvelope(good, { peers: elemBoom, now }), /peers|from/);
   // ts non-string / Symbol / throwing toString: invalid, no throw.
-  assert.match(validateEnvelope({ ...good, ts: Symbol('s') }, { now }), /ts/);
+  assert.match(validateEnvelope({ ...good, ts: Symbol('s') }, { peer: 'b', now }), /ts/);
   assert.equal(ackTsFresh(Symbol('s')), false);
   assert.equal(ackTsFresh({ toString() { throw new Error('boom'); } }), false);
   // Window opts read exactly once (changing getter cannot flip).
@@ -447,6 +447,29 @@ test('G36 envelope judgment getters fail closed, read once', () => {
   const flip = { peer: 'b', get now() { reads++; return reads === 1 ? now : now + 99999999; } };
   assert.equal(validateEnvelope(good, flip), null);
   assert.equal(reads, 1);
+});
+
+test('approved list missing/empty fails closed (sender gate)', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const good = { from: 'b', id: c.randomUUID(), ts: new Date(now).toISOString(), text: 'x', attempt: 0 };
+  // Missing/empty approved list: every sender rejected, never
+  // silently unrestricted.
+  for (const opts of [{ now }, { peers: [], now }, { peers: null, now },
+      { peer: '', now }, { peer: null, now }, { anySender: false, now }])
+    assert.match(validateEnvelope(good, opts), /peers/, JSON.stringify(opts));
+  // Normal list: member passes, outsider rejected.
+  assert.equal(validateEnvelope(good, { peers: ['b', 'c'], now }), null);
+  assert.match(validateEnvelope(good, { peers: ['c'], now }), /from/);
+  assert.equal(validateEnvelope(good, { peer: 'b', now }), null);
+  // Explicit opt-out only for downstream-checked paths.
+  assert.equal(validateEnvelope(good, { anySender: true, now }), null);
+  // Stale (replay-window) envelopes do not bypass either gate:
+  // approved sender still stale-rejected, empty list still
+  // sender-rejected even with the window disabled.
+  const stale = { ...good, ts: new Date(now - 11 * 60 * 1000).toISOString() };
+  assert.match(validateEnvelope(stale, { peers: ['b'], now }), /重放/);
+  assert.match(validateEnvelope(stale, { peers: [], now, maxAgeMs: 0 }), /peers/);
+  assert.match(validateEnvelope(stale, { anySender: true, now }), /重放/);
 });
 
 

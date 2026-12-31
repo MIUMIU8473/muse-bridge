@@ -302,19 +302,29 @@ test('G12: envelope/read/checkBinding direct-call guards', () => {
   const old = new Date(now - 3600000).toISOString();
   const env = { from: 'alice', id: c.randomUUID(), text: 'x', ts: old };
   // Old envelope/ACK still rejected under NaN params.
-  assert.match(validateEnvelope(env, { now: NaN, maxAgeMs: NaN }), /重放/);
-  assert.match(validateEnvelope(env, { maxAgeMs: Infinity }), /重放/);
+  assert.match(validateEnvelope(env, { peers: ['alice'], now: NaN, maxAgeMs: NaN }), /重放/);
+  assert.match(validateEnvelope(env, { peers: ['alice'], maxAgeMs: Infinity }), /重放/);
   assert.equal(ackTsFresh(old, { now: NaN, maxAgeMs: NaN }), false);
   // maxAgeMs=0 still disables; fresh passes; opts null safe.
-  assert.equal(validateEnvelope(env, { maxAgeMs: 0 }), null);
+  assert.equal(validateEnvelope(env, { peers: ['alice'], maxAgeMs: 0 }), null);
   assert.equal(ackTsFresh(old, { maxAgeMs: 0 }), true);
-  assert.match(validateEnvelope(env, null), /重放/);
-  // peers non-array truthy fails closed with error string;
-  // undefined/[] unrestricted.
+  assert.match(validateEnvelope(env, null), /peers/);
+  // Sender gate fails closed: a missing/empty approved list
+  // rejects every sender (no silent unrestricted); only an
+  // explicit anySender opt-out (downstream check decides) or a
+  // non-empty list containing the sender passes.
   const fresh = { ...env, ts: new Date(now).toISOString() };
   assert.match(validateEnvelope(fresh, { peers: 'alice' }), /peers/);
-  assert.equal(validateEnvelope(fresh, { peers: [] }), null);
-  assert.equal(validateEnvelope(fresh, {}), null);
+  assert.match(validateEnvelope(fresh, { peers: [] }), /peers/);
+  assert.match(validateEnvelope(fresh, { peers: null }), /peers/);
+  assert.match(validateEnvelope(fresh, {}), /peers/);
+  assert.equal(validateEnvelope(fresh, { peers: ['alice'] }), null);
+  assert.match(validateEnvelope(fresh, { peers: ['bob'] }), /from/);
+  assert.equal(validateEnvelope(fresh, { anySender: true }), null);
+  // Stale window never bypasses the sender gate, and an approved
+  // sender does not bypass the replay window.
+  assert.match(validateEnvelope(env, { peers: [] }), /peers/);
+  assert.match(validateEnvelope(env, { anySender: true }), /重放/);
   // parseReadInner: opts non-object, stale under NaN maxAgeMs.
   const rid = c.randomUUID();
   assert.equal(parseReadInner(
