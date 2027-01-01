@@ -59,9 +59,24 @@
 # stuck queue cannot defer recovery forever.
 #
 # Anti-loop: single-instance flock (a concurrent wake verdicts
-# locked and does nothing) plus a persisted cooldown: after a
-# recovery, the next one waits MB_COOLDOWN_S (300) doubling per
-# consecutive recovery (cap 3600); a quiet hour resets the count.
+# locked and does nothing) plus a persisted cooldown, mapped to
+# the three daemon states (Rust 定版 2027-01-02):
+#   ① healthy (process alive, conn/sub=true): clear the
+#      recovery count and cooldown anchor (count=0, last=0,
+#      persisted; written only when non-zero so a healthy wake
+#      every ~30s does not rewrite the state file), no restart.
+#      This includes healthy with a failed proxy probe (exit 3).
+#   ② alive-unhealthy (process alive, conn/sub=false, over
+#      threshold): the next recovery waits MB_COOLDOWN_S (300)
+#      doubling per consecutive recovery, capped at 3600; once
+#      health is observed again ① clears the count (a quiet
+#      hour also resets it at the next recovery). Watching
+#      (alive-unhealthy under threshold) does not clear it.
+#   ③ dead (process gone): bypasses the cooldown and restarts
+#      immediately (daemon-down bypass above).
+# The recovered verdict itself does not decay the count -- it
+# keeps recoveries=<n> as evidence of the restart; the next
+# wake that observes healthy clears it via ①.
 # Every path prints exactly one verdict line carrying
 # conn/sub/queue/recoveries so a hook log line is the read-back.
 #
@@ -233,7 +248,16 @@ fi
 
 if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
   refresh_proxy
-  if [ "$healthy" = 1 ]; then verdict=healthy; else verdict=watching; fi
+  if [ "$healthy" = 1 ]; then
+    verdict=healthy
+    # ① healthy clears the recovery count/cooldown anchor before
+    # the verdict (so recoveries=0), including the proxy-probe-
+    # failed exit-3 path below. Write only when non-zero.
+    # Watching (alive-unhealthy under threshold) never clears.
+    if [ "$count" != 0 ] || [ "$last" != 0 ]; then
+      count=0; last=0; write_recover_state
+    fi
+  else verdict=watching; fi
   echo "verdict=$verdict proxy=$proxy conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
   if [ "$healthy" = 1 ] && [ "$refresh_code" = 3 ]; then exit 3; fi
   exit 0
