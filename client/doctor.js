@@ -136,7 +136,7 @@ if(!self){
     // EACCES/ENOTDIR is not mistaken for "no keys yet".
     self='mua';
     warn('MB_SELF 未设置且推断失败','读取 keys 目录 '+safeEcho(keysDir)+' 失败（'+
-      require('./broker').brokerErrLabel(inferErr)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
+      require('./err-label').brokerErrLabel(inferErr)+'），无法推断 MB_SELF，当前按默认 mua 检查可能误报；先修目录权限/路径或设置 MB_SELF=<你的ID>');
   }else if(inferred.length===1){
     self=inferred[0];
     warn('MB_SELF 未设置','已从 keys 目录唯一私钥推断为 '+safeEcho(self)+'；正式运行先 source env.sh 或设置 MB_SELF='+safeEcho(self));
@@ -307,7 +307,7 @@ if(peer===self)
   else if(proxyFileHasKey)ok('代理来源 proxy.env（env 无静态残留）',true);
   else if(proxyFileErr)
     warn('proxy.env 读取失败','读取 proxy.env 失败（'+
-      require('./broker').brokerErrLabel(proxyFileErr)+
+      require('./err-label').brokerErrLabel(proxyFileErr)+
       '），daemon 冷启动将回退 env 代理；检查 MB_PROXY_ENV 路径/权限（只报错误类不打值）');
   if(!proxyFileHasKey&&proxy&&!process.env.NODE_USE_ENV_PROXY)
     warn('代理变量不齐','HTTPS_PROXY 已设但 NODE_USE_ENV_PROXY 未设；env 静态代理仅作 proxy.env 缺失/无代理键时的回退，活代理应写入 proxy.env（guardian 钩子刷新），不要只靠 unit EnvironmentFile 静态值');
@@ -328,10 +328,10 @@ if(peer===self)
           warn('inbox 配额水位高 ('+u.files+'/'+lim.maxFiles+' 文件, '+
             u.bytes+'/'+lim.maxBytes+' 字节)','超限将拒收新消息（不删旧、不回 ACK）；请归档/清理已读 inbox 或调 MB_INBOX_MAX_FILES/MB_INBOX_MAX_BYTES');
         else ok('inbox 配额水位 ('+u.files+'/'+lim.maxFiles+' 文件)',true);
-      }catch(e){warn('inbox 配额检查失败','错误码 '+require('./broker').brokerErrLabel(e))}
+      }catch(e){warn('inbox 配额检查失败','错误码 '+require('./err-label').brokerErrLabel(e))}
     }
     ok('MB_INBOX 可写 ('+safeEcho(inbox)+')',writable,'运行 mkdir -p '+shellQuote(inbox)+' 并确认可写（或设置 MB_INBOX 到可写目录）'+
-      (inboxErr?'（错误码 '+require('./broker').brokerErrLabel(inboxErr)+'）':
+      (inboxErr?'（错误码 '+require('./err-label').brokerErrLabel(inboxErr)+'）':
         notDir?'（该路径不是目录）':''));
   }
   if(process.env.MB_ROOM){
@@ -354,7 +354,7 @@ for(const [label,dir] of [['keys 目录',keysDir],
     // ENOENT already named by key/inbox checks; anything else must
     // not silently skip the permission check.
     if(e&&e.code!=='ENOENT')
-      warn(label+' stat 失败','stat '+safeEcho(dir)+' 失败（'+require('./broker').brokerErrLabel(e)+
+      warn(label+' stat 失败','stat '+safeEcho(dir)+' 失败（'+require('./err-label').brokerErrLabel(e)+
         '），已跳过权限检查；修好路径/权限后重跑 doctor');
   }
   if(st&&st.isDirectory()&&(st.mode&0o077)!==0)
@@ -380,7 +380,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     try{
       require('./crypto').loadPeerPublic(keysDir,name);
       ok('成员公钥 '+safeEcho(name)+' 可解析',true);
-    }catch(e){ok('成员公钥 '+safeEcho(name)+' 可解析',false,require('./broker').brokerErrLabel(e)+'（重新向 '+safeEcho(name)+' 索取 public-keys.json）')}
+    }catch(e){ok('成员公钥 '+safeEcho(name)+' 可解析',false,require('./err-label').brokerErrLabel(e)+'（重新向 '+safeEcho(name)+' 索取 public-keys.json）')}
   }
   const selfPub=path.join(keysDir,self+'-public-keys.json');
   if(!fs.existsSync(selfPub))warn('自己 public-keys.json 缺失','把自己的公钥文件发给成员/owner 才能被验签；install.sh --id 会生成');
@@ -388,7 +388,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
     try{
       require('./crypto').loadPeerPublic(keysDir,self);
       ok('自己 public-keys.json 可解析',true);
-    }catch(e){ok('自己 public-keys.json 可解析',false,require('./broker').brokerErrLabel(e)+'（检查 '+safeEcho(keysDir)+' 下自己的 public-keys.json）')}
+    }catch(e){ok('自己 public-keys.json 可解析',false,require('./err-label').brokerErrLabel(e)+'（检查 '+safeEcho(keysDir)+' 下自己的 public-keys.json）')}
   }
   // G46: own private keys must parse, hold the right type, and
   // derive exactly the public keys in own public-keys.json.
@@ -450,7 +450,7 @@ for(const f of [self+'-x25519-private.pem',self+'-ed25519-private.pem',peer+'-pu
         }
         const mode=fs.statSync(file).mode&0o777;
         ok('群 ring 文件权限 0600',mode===0o600,'运行 chmod 600 '+shellQuote(file)+'（含 epoch 密钥，按私钥保护）');
-      }catch(e){ok('群 ring 可读',false,require('./broker').brokerErrLabel(e)+'（检查 MB_GROUP_FILE 路径/权限）')}
+      }catch(e){ok('群 ring 可读',false,require('./err-label').brokerErrLabel(e)+'（检查 MB_GROUP_FILE 路径/权限）')}
     }
   }
 }
@@ -472,14 +472,14 @@ try{
   }
   const wire=encryptText('doctor',loadKeys(dir,'a','b'),'a','b');
   ok('crypto roundtrip',decryptText(wire,loadKeys(dir,'b','a'))==='doctor','重装依赖 / 检查 Node 版本');
-}catch(e){ok('crypto roundtrip',false,require('./broker').brokerErrLabel(e)+'（重装依赖 / 检查 Node 版本）')}
+}catch(e){ok('crypto roundtrip',false,require('./err-label').brokerErrLabel(e)+'（重装依赖 / 检查 Node 版本）')}
 finally{ // throwaway private keys must not linger on failure either;
   // a silent rmSync failure would leave private keys in tmp, so warn
   // with path + error code (ENOENT = already gone, silent).
   if(doctorTmpDir)try{fs.rmSync(doctorTmpDir,{recursive:true,force:true})}
   catch(e){if(e&&e.code!=='ENOENT')
     warn('doctor throwaway tmp 清理失败',
-      safeEcho(doctorTmpDir)+' '+require('./broker').brokerErrLabel(e)+'，含一次性私钥，请手动删除该目录')}
+      safeEcho(doctorTmpDir)+' '+require('./err-label').brokerErrLabel(e)+'，含一次性私钥，请手动删除该目录')}
 }
 // Offline queue: backlog/dead-letter counts, perms. Contents are
 // ciphertext and are never printed. G46: doctor is read-only --
@@ -518,7 +518,7 @@ try{
       ok('queue file perms 0600',mode===0o600,'运行 chmod 600 '+shellQuote(file));
     }
   }
-}catch(e){ok('offline queue opens',false,require('./broker').brokerErrLabel(e)+'（queue 文件损坏或不可读，doctor 只读未隔离/未改动；检查 MB_QUEUE_FILE 路径/权限，人工处理后重跑）')}
+}catch(e){ok('offline queue opens',false,require('./err-label').brokerErrLabel(e)+'（queue 文件损坏或不可读，doctor 只读未隔离/未改动；检查 MB_QUEUE_FILE 路径/权限，人工处理后重跑）')}
 // G46: dedup likewise read-only (no Dedup construction); a corrupt
 // dedup file FAILs instead of the old construct-and-report-ok.
 try{
@@ -541,7 +541,7 @@ try{
     ok('dedup persistence opens ('+count+' ids remembered)',true);
     if(fs.existsSync(dedupFile))ok('dedup file perms 0600',(fs.statSync(dedupFile).mode&0o777)===0o600,'运行 chmod 600 '+shellQuote(dedupFile));
   }
-}catch(e){ok('dedup persistence opens',false,require('./broker').brokerErrLabel(e)+'（dedup 文件损坏，doctor 只读未改动；检查 MB_DEDUP_FILE 路径/权限，人工处理后重跑）')}
+}catch(e){ok('dedup persistence opens',false,require('./err-label').brokerErrLabel(e)+'（dedup 文件损坏，doctor 只读未改动；检查 MB_DEDUP_FILE 路径/权限，人工处理后重跑）')}
 // --- visibility / audit state files parseable ---
 // Corrupt visibility = ownerVisible switch silently back to default
 // off; corrupt audit lines are dropped on next write. Both must be
@@ -561,9 +561,9 @@ try{
         Object.values(d.peers).every(v=>typeof v==='boolean'));
       ok('visibility 状态文件可解析',peersOk,
         '结构不识别（peers 须为对象且值须为 boolean），ownerVisible 开关按默认关处理，人工检查 '+safeEcho(vfile));
-    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./broker').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+safeEcho(vfile))}
+    }catch(e){ok('visibility 状态文件可解析',false,'损坏（'+require('./err-label').brokerErrLabel(e)+'），开关按默认关处理，人工检查 '+safeEcho(vfile))}
   }
-}catch(e){ok('visibility 状态文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 visibility 状态文件）')}
+}catch(e){ok('visibility 状态文件可解析',false,require('./err-label').brokerErrLabel(e)+'（人工检查 visibility 状态文件）')}
 try{
   if(!envBool(process.env,'MB_AUDIT',true))ok('audit disabled (MB_AUDIT=0)',true);
   else{
@@ -584,7 +584,7 @@ try{
         '损坏行 '+corrupt+'、时间戳无效 '+invalidTs+'，下次写入将被丢弃，人工检查 '+safeEcho(afile));
     }
   }
-}catch(e){ok('audit 文件可解析',false,require('./broker').brokerErrLabel(e)+'（人工检查 audit 文件）')}
+}catch(e){ok('audit 文件可解析',false,require('./err-label').brokerErrLabel(e)+'（人工检查 audit 文件）')}
 // --- daemon running? (warn only: one-shot send/listen still work) ---
 (async()=>{
   try{

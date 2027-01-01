@@ -639,7 +639,7 @@ function readSupervisorStateFile(statePath, where, log = console.error) {
     if (_supStateCorruptLogged.get(key) !== sig) {
       _supStateCorruptLogged.set(key, sig);
       log('警告：supervisor 状态文件损坏/不可读（' + where + '，' +
-        require('./broker').brokerErrLabel(e) + '）(' + statePath +
+        require('./err-label').brokerErrLabel(e) + '）(' + statePath +
         ')，按无状态/计数重置处理、不阻断运行，请人工检查；' +
         '日志不含文件内容');
     }
@@ -730,7 +730,7 @@ function pidIsDaemon(pid) {
 function warnLockUnlink(lockPath, err, label = 'supervisor') {
   if (err && err.code !== 'ENOENT')
     console.error('[' + label + '] 锁文件 unlink 失败 (' + lockPath +
-      ')：' + require('./broker').brokerErrLabel(err));
+      ')：' + require('./err-label').brokerErrLabel(err));
 }
 
 // Returns true if this process holds the supervisor lock. A lock left
@@ -787,14 +787,14 @@ function acquirePidLock(lockPath, isHolder, label) {
         // (<=30s) is held; older is crash residue and reclaimable, so
         // a persistent read error cannot wedge acquire forever.
         const cause = readErr
-          ? require('./broker').brokerErrLabel(readErr)
+          ? require('./err-label').brokerErrLabel(readErr)
           : 'holder 非整数';
         let ageMs;
         try { ageMs = Date.now() - fs.statSync(lockPath).mtimeMs; }
         catch (err) {
           if (err && err.code === 'ENOENT') continue;
           console.error('[' + label + '] 锁 stat 失败 (' + lockPath +
-            ')：' + require('./broker').brokerErrLabel(err) +
+            ')：' + require('./err-label').brokerErrLabel(err) +
             '，按有人持有不回收');
           return false;
         }
@@ -836,7 +836,7 @@ function releasePidLock(lockPath, label) {
     // whose origin acquire-side age reclaim cannot explain: warn.
     if (e && e.code !== 'ENOENT')
       console.error('[' + label + '] 释放锁时 holder 读取失败 (' + lockPath +
-        ')：' + require('./broker').brokerErrLabel(e) + '，锁可能残留');
+        ')：' + require('./err-label').brokerErrLabel(e) + '，锁可能残留');
     return;
   }
   if (!holderRec || holderRec.pid !== process.pid) return;
@@ -914,13 +914,13 @@ async function supervise(env = process.env) {
       try { fs.chmodSync(tmp, 0o600); }
       catch (e) {
         console.error('[supervisor] 状态文件 chmod 0600 失败 (' +
-          paths.state + ')：' + require('./broker').brokerErrLabel(e));
+          paths.state + ')：' + require('./err-label').brokerErrLabel(e));
       }
       fs.renameSync(tmp, paths.state);
     } catch (e) {
       if (tmp) { try { fs.unlinkSync(tmp); }
         catch (err) { warnUnlink(tmp, err, '[supervisor] 状态 tmp 文件'); } }
-      console.error('[supervisor] 状态落盘失败（' + require('./broker').brokerErrLabel(e) + '）');
+      console.error('[supervisor] 状态落盘失败（' + require('./err-label').brokerErrLabel(e) + '）');
     }
   };
   persist();
@@ -1041,7 +1041,7 @@ async function supervise(env = process.env) {
           }
           }).catch((e) => console.error(
             '[supervisor] 健康轮询失败（' +
-            require('./broker').brokerErrLabel(e) + '）'));
+            require('./err-label').brokerErrLabel(e) + '）'));
         }, cfg.healthPollMs);
         healthTimer.unref();
       }
@@ -1052,7 +1052,7 @@ async function supervise(env = process.env) {
           settled = true;
           resolve({ code, signal, error: error || null });
         };
-        child.on('error', (e) => done(null, null, require('./broker').brokerErrLabel(e)));
+        child.on('error', (e) => done(null, null, require('./err-label').brokerErrLabel(e)));
         child.on('exit', (code, signal) => done(code, signal));
       });
       if (healthTimer) clearInterval(healthTimer);
@@ -1251,7 +1251,7 @@ async function autostart(socketPath, env = process.env) {
   try { rotateLogFile(logPath, env); }
   catch (e) {
     console.error('警告：daemon.log 轮转失败 (' + logPath + ')：' +
-      require('./broker').brokerErrLabel(e));
+      require('./err-label').brokerErrLabel(e));
   }
   const log = fs.openSync(logPath, 'a', 0o600);
   const args = envBool(env, 'MB_SUPERVISOR', true)
@@ -1336,7 +1336,7 @@ function serve() {
     if (id === self) continue;
     try { keysByIdentity.set(id, loadKeysMulti(keysDir, id, peers)); }
     catch (e) { console.error('错误：无法加载身份 ' + id +
-      ' 的密钥：' + require('./broker').brokerErrLabel(e));
+      ' 的密钥：' + require('./err-label').brokerErrLabel(e));
       process.exit(1); }
   }
   // Owner public key (optional until ownerVisible is switched on;
@@ -1350,7 +1350,7 @@ function serve() {
   const audit = require('./audit').createAuditLog({});
   let queue = null;
   try { queue = openQueue(process.env, keysDir); }
-  catch (e) { console.error('警告：离线队列不可用（' + require('./broker').brokerErrLabel(e) + '）'); }
+  catch (e) { console.error('警告：离线队列不可用（' + require('./err-label').brokerErrLabel(e) + '）'); }
   const readEnabled = readReceiptsEnabled(process.env);
   const dedup = new Dedup(50000, !envBool(process.env, 'MB_DEDUP', true) ? {} :
     { file: process.env.MB_DEDUP_FILE ||
@@ -1365,7 +1365,7 @@ function serve() {
     inboundLimit.configFromEnv(process.env));
   const failLog = new FailureLogThrottle();
   const fail = (site, what, e) => {
-    const label = require('./broker').brokerErrLabel(e);
+    const label = require('./err-label').brokerErrLabel(e);
     failLog.report(site + '|' + what + '|' + label,
       what + '（' + label + '）');
   };
@@ -1732,7 +1732,7 @@ function serve() {
         pub.payload(), { qos: 1, retain: true },
         (e) => { if (!e) health.onPresencePublished(); }); }
       catch (e) { console.error(' [daemon] presence publish failed (' +
-        require('./broker').brokerErrLabel(e) + ')'); }
+        require('./err-label').brokerErrLabel(e) + ')'); }
     }
   }
   if (presenceCfg.enabled) {
@@ -1760,7 +1760,7 @@ function serve() {
         if (r.sent.length)
           console.error('[离线队列] 已重发并收到 ACK ' + r.sent.length +
             ' 条，剩余 ' + r.remaining + ' 条');
-      } catch (e) { console.error('警告：离线队列重发失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+      } catch (e) { console.error('警告：离线队列重发失败（' + require('./err-label').brokerErrLabel(e) + '）'); }
     });
   }
   if (queue && pollMs > 0) {
@@ -1805,7 +1805,7 @@ function serve() {
     try { opts = buildClientOpts(candidate.state); }
     catch (e) {
       console.error('警告：代理已变化但新 client 构建失败（' +
-        require('./broker').brokerErrLabel(e) +
+        require('./err-label').brokerErrLabel(e) +
         '），未变化，继续原重连阶梯 (proxy rebuild failed)');
       return false;
     }
@@ -1824,7 +1824,7 @@ function serve() {
       // the failed candidate hash so the same file is not retried
       // until it changes again. Value never logged.
       console.error('警告：代理重建 connect 失败（' +
-        require('./broker').brokerErrLabel(e) +
+        require('./err-label').brokerErrLabel(e) +
         '），保留旧 client 继续原重连阶梯 (proxy rebuild failed)');
       client = old;
       try { unbindClient = bindClient(old); } catch (e2) {
@@ -1864,7 +1864,7 @@ function serve() {
     catch (e) {
       proxyRefreshLog('read|' + health.disconnectedSince,
         '代理刷新读取失败（' +
-        require('./broker').brokerErrLabel(e) +
+        require('./err-label').brokerErrLabel(e) +
         '），未变化，继续原重连阶梯 (proxy unchanged)');
       return false;
     }
@@ -1952,7 +1952,7 @@ function serve() {
         const delayMs = keepalive.brokerReconnectDelayMs(
           subscribeAttempts, brokerCfg);
         const label = refused ? 'subscribe-refused'
-          : require('./broker').brokerErrLabel(err);
+          : require('./err-label').brokerErrLabel(err);
         console.error('错误：订阅失败（' + label + '）；' + delayMs +
           'ms 后重试订阅（health=not-subscribed）');
         health.lastError = label;
@@ -1996,8 +1996,8 @@ function serve() {
   }
   function onClientError(c, e) {
     if (c !== client) return; // stale client (proxy rebuild)
-    console.error('警告：broker 连接错误（' + require('./broker').brokerErrLabel(e) + '）');
-    health.lastError = require('./broker').brokerErrLabel(e);
+    console.error('警告：broker 连接错误（' + require('./err-label').brokerErrLabel(e) + '）');
+    health.lastError = require('./err-label').brokerErrLabel(e);
     if (!health.brokerConnected) scheduleBrokerReconnect();
   }
   // All client event handlers in one place: a proxy-refresh
@@ -2243,7 +2243,7 @@ function serve() {
           try { audit.record(entry); }
           catch (e) { console.error('警告：resync 审计记录失败 (audit, result=' +
             entry.result + ' room=' + (entry.room || '-') + ')（' +
-            require('./broker').brokerErrLabel(e) + '）'); }
+            require('./err-label').brokerErrLabel(e) + '）'); }
         },
       });
     }
@@ -2356,7 +2356,7 @@ function serve() {
     publishGroupControl(groupAckPayload(d, ctx));
     if (readEnabled)
       try { publishGroupControl(groupReadPayload(d, ctx)); }
-      catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+      catch (e) { console.error('警告：发送已读回执失败（' + require('./err-label').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-group|');
   }
 
@@ -2498,7 +2498,7 @@ function serve() {
         try { audit.record({ type: 'visibility-change', actor: d.from,
           scope: ev.scope, ownerVisible: ev.ownerVisible, mid: d.id }); }
         catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
-          d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
+          d.from + ' scope=' + ev.scope + ' mid=' + d.id + ')（' + require('./err-label').brokerErrLabel(e) + '）'); }
         dedup.check(d.id, { from: d.from,
           kind: 'visibility-change' });
         client.publish(topic, ackPayload(d, identity), { qos: 1 });
@@ -2565,7 +2565,7 @@ function serve() {
     client.publish(topic, ackPayload(d, identity), { qos: 1 });
     if (readEnabled)
       try { client.publish(topic, readPayload(d, identity), { qos: 1 }); }
-      catch (e) { console.error('警告：发送已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); }
+      catch (e) { console.error('警告：发送已读回执失败（' + require('./err-label').brokerErrLabel(e) + '）'); }
     failLog.reset('daemon-pairwise|');
   }
   unbindClient = bindClient(client);
@@ -2587,7 +2587,7 @@ function serve() {
         queued = true;
       } catch (e) {
         console.error('警告：入队失败，' + (connected && !batch ? '改为直接发送' : '未发送') +
-          '（' + require('./broker').brokerErrLabel(e) + '）');
+          '（' + require('./err-label').brokerErrLabel(e) + '）');
       }
     }
     let accepted = queued || connected;
@@ -2598,7 +2598,7 @@ function serve() {
         try { batch.commit(); }
         catch (e) {
           accepted = false;
-          console.error('保存群密钥状态失败，停止发布（' + require('./broker').brokerErrLabel(e) + '）');
+          console.error('保存群密钥状态失败，停止发布（' + require('./err-label').brokerErrLabel(e) + '）');
         }
       }
     }
@@ -2699,7 +2699,7 @@ function serve() {
       scope: 'project-private', ownerVisible: !!ownerVisible,
       peer: target }); }
     catch (e) { console.error('警告：visibility-change 审计记录失败 (audit, actor=' +
-      self + ' scope=project-private peer=' + target + ')（' + require('./broker').brokerErrLabel(e) + '）'); }
+      self + ' scope=project-private peer=' + target + ')（' + require('./err-label').brokerErrLabel(e) + '）'); }
     const mid = crypto.randomUUID();
     const text = visibility.encryptVisibilityChange({ peer: target,
       ownerVisible, keys, self,
@@ -2999,7 +2999,7 @@ function serve() {
           pub.offlinePayload(Date.now(), supOverride),
           { qos: 1, retain: true }, (e) => {
             if (e) console.error('警告：发送离线 presence 失败 (offline presence)（' +
-              require('./broker').brokerErrLabel(e) + '）');
+              require('./err-label').brokerErrLabel(e) + '）');
             if (--pending === 0) cb();
           });
       }
@@ -3010,7 +3010,7 @@ function serve() {
       finish();
     }, (e) => {
       console.error('警告：发送离线 presence 失败 (offline presence)（' +
-        require('./broker').brokerErrLabel(e) + '）');
+        require('./err-label').brokerErrLabel(e) + '）');
       finish();
     });
   }
@@ -3021,13 +3021,13 @@ function serve() {
   process.on('uncaughtException', (e) => {
     console.error('[daemon] 退出 reason=uncaughtException code=1 pid=' +
       process.pid + ' ' + new Date().toISOString() + '\n' +
-      require('./broker').stackLabel(e));
+      require('./err-label').stackLabel(e));
     process.exit(1);
   });
   process.on('unhandledRejection', (e) => {
     console.error('[daemon] 退出 reason=unhandledRejection code=1 pid=' +
       process.pid + ' ' + new Date().toISOString() + '\n' +
-      require('./broker').stackLabel(e));
+      require('./err-label').stackLabel(e));
     process.exit(1);
   });
 
@@ -3062,13 +3062,13 @@ function serve() {
       try { fs.chmodSync(socketPath, 0o600); }
       catch (e) {
         console.error('[daemon] 警告：socket chmod 0600 失败 (' +
-          socketPath + ')：' + require('./broker').brokerErrLabel(e));
+          socketPath + ')：' + require('./err-label').brokerErrLabel(e));
       }
       console.error('[daemon] 监听 ' + socketPath);
     });
   })().catch((e) => {
     console.error('错误：daemon socket 启动失败：' +
-      require('./broker').brokerErrLabel(e));
+      require('./err-label').brokerErrLabel(e));
     releaseDaemonLock(daemonLockPath);
     process.exit(1);
   });
@@ -3207,7 +3207,7 @@ async function cli() {
       console.log(JSON.stringify(r));
       process.exit(r && r.ok ? 0 : 1);
     } catch (e) {
-      console.error('daemon 未运行：' + require('./broker').brokerErrLabel(e)); process.exit(1);
+      console.error('daemon 未运行：' + require('./err-label').brokerErrLabel(e)); process.exit(1);
     }
   }
   if (cmd === 'send') {

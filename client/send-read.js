@@ -47,7 +47,7 @@ try {
     text = pairwiseReadText({ keys, self, peer, readId, id, ts });
   }
   var envelope = { from: self, id, ts, text };
-} catch (e) { console.error('错误：加密已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); process.exit(1); }
+} catch (e) { console.error('错误：加密已读回执失败（' + require('./err-label').brokerErrLabel(e) + '）'); process.exit(1); }
 
 const opts = { connectTimeout: 8000, reconnectPeriod: 0, keepalive: 30 };
 if (process.env.HTTPS_PROXY) {
@@ -64,13 +64,13 @@ client.once('connect', () => {
   client.publish(topic, JSON.stringify(envelope), { qos: 1 }, (e) => {
     clearTimeout(timer);
     try { client.end(true); } catch (err) {}
-    if (e) { console.error('错误：发布已读回执失败（' + require('./broker').brokerErrLabel(e) + '）'); process.exit(1); }
+    if (e) { console.error('错误：发布已读回执失败（' + require('./err-label').brokerErrLabel(e) + '）'); process.exit(1); }
     console.log('read-sent');
     process.exit(0);
   });
 });
 client.on('error', (e) => {
   clearTimeout(timer);
-  console.error('错误：连接 broker 失败（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）');
+  console.error('错误：连接 broker 失败（' + require('./err-label').brokerErrLabel(e) + '，检查 MB_BROKER/代理）');
   process.exit(1);
 });

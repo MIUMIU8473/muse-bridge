@@ -63,7 +63,7 @@ const input=(()=>{const chunks=[];let total=0;const buf=Buffer.alloc(65536);
 // distribution only for a rotate-only run with empty stdin).
 let items, batch, queue=null, queued=false, partial=false;
 try { queue=openQueue(process.env,keysDir); }
-catch(e){ console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'）'); }
+catch(e){ console.error('警告：离线队列不可用（'+require('./err-label').brokerErrLabel(e)+'）'); }
 try{
   if(group){
     batch=groupwire.stageGroupSend(group,queue,input);
@@ -83,7 +83,7 @@ try{
       text:visibility.encryptPrivateMessage({body:input,scope,peer,
         ownerVisible,keys,self,meta:{id:mid,ts:new Date().toISOString()}})}];
   }
-}catch(e){console.error('错误：加密/轮换失败（'+require('./broker').brokerErrLabel(e)+'，检查群密钥/轮换配置或运行 node client/doctor.js 自检）');process.exit(1)}
+}catch(e){console.error('错误：加密/轮换失败（'+require('./err-label').brokerErrLabel(e)+'，检查群密钥/轮换配置或运行 node client/doctor.js 自检）');process.exit(1)}
 // G49③: reserve encryption/base64 expansion — no envelope >=1MiB.
 for(const item of items)if(Buffer.byteLength(item.text)>=1024*1024){
   console.error('错误：消息太大（加密信封须 <1MiB）');process.exit(1)}
@@ -103,9 +103,9 @@ try{
   if(landed.length){
     queued=true;partial=landed.length!==items.length;
     console.error('警告：离线队列部分入队（'+landed.length+'/'+items.length+
-      ' 已落盘），不直发、只走队列重发（'+require('./broker').brokerErrLabel(e)+'）');
+      ' 已落盘），不直发、只走队列重发（'+require('./err-label').brokerErrLabel(e)+'）');
   }else{
-    console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'）');
+    console.error('警告：离线队列不可用（'+require('./err-label').brokerErrLabel(e)+'）');
     queue=null;queued=false;
   }
 }
@@ -115,7 +115,7 @@ if(batch){
     console.log(partial?'partial':'no-ack');process.exit(4);
   }
   try{batch.commit()}catch(e){
-    console.error('保存群密钥状态失败，停止发布（'+require('./broker').brokerErrLabel(e)+'）');
+    console.error('保存群密钥状态失败，停止发布（'+require('./err-label').brokerErrLabel(e)+'）');
     console.log(queued?'queued':'no-ack');process.exit(4);
   }
 }
@@ -151,7 +151,7 @@ function finish(acked,reason,fatal){
       const {stillQueued,deadLetter:dead}=queue.itemState(mainId);
       if(!stillQueued&&!dead&&!partial)unknown=true; // partial: main never landed, not vanished
       if(dead)queued=false;
-    }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告（'+require('./broker').brokerErrLabel(e)+'）')}
+    }catch(e){console.error('警告：核查离线队列状态失败 (queue check, mid='+mainId+')，按 queued 报告（'+require('./err-label').brokerErrLabel(e)+'）')}
   }
   try{client.end(true)}catch(e){}
   const status=acked?'acked':unknown?'unknown':queued?(partial?'partial':'queued'):'no-ack';
@@ -184,11 +184,11 @@ client.on('message',(t,m)=>{
   // read receipts are logged/counted, never ACKed, never resolve a send
 });
 client.on('error',e=>{lastError=e}); // reconnectPeriod retries; connect deadline decides
-const connectTimer=setTimeout(()=>finish(false,'连接 broker 超时'+(lastError?'（'+require('./broker').brokerErrLabel(lastError)+'）':''),true),connectTimeoutMs);
+const connectTimer=setTimeout(()=>finish(false,'连接 broker 超时'+(lastError?'（'+require('./err-label').brokerErrLabel(lastError)+'）':''),true),connectTimeoutMs);
 client.once('connect',()=>{
   clearTimeout(connectTimer);logT('连接 broker');
   client.subscribe(topic,{qos:1},async err=>{
-    if(err)return finish(false,'订阅失败（'+require('./broker').brokerErrLabel(err)+'）',true);
+    if(err)return finish(false,'订阅失败（'+require('./err-label').brokerErrLabel(err)+'）',true);
     logT('订阅完成');
     try{
       if(queue&&queued){
@@ -211,6 +211,6 @@ client.once('connect',()=>{
         else sentLog({mid:item.id,to:item.to,ackedBy:r.ackedBy,kind,status:'acked',ms:Date.now()-itemT0});
       }
       finish(acked);
-    }catch(e){finish(false,require('./broker').brokerErrLabel(e))}
+    }catch(e){finish(false,require('./err-label').brokerErrLabel(e))}
   });
 });

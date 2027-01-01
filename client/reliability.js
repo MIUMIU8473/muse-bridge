@@ -16,7 +16,7 @@ const {writeTmpExclusiveDurable}=require('./atomic');
 // kept local because outbox.js requires this module (circular).
 function makeSameErrorLogger(prefix,log){
   let last=null;
-  const report=(e)=>{const msg=require('./broker').brokerErrLabel(e);
+  const report=(e)=>{const msg=require('./err-label').brokerErrLabel(e);
     if(msg===last)return false;last=msg;log(prefix+msg);return true;};
   report.reset=()=>{last=null;};
   return report;
@@ -140,7 +140,7 @@ class Dedup{
       // Missing file is the normal first-run state; anything else
       // (corrupt JSON, wrong shape, unreadable) must be visible.
       if(errCode(e)==='ENOENT') this._loadErrorLog.reset();
-      else this._loadErrorLog(new Error(require('./broker').brokerErrLabel(e)));
+      else this._loadErrorLog(new Error(require('./err-label').brokerErrLabel(e)));
       /* keep in-memory state, do not block; code/name only, JSON
          parse errors can echo file fragments (ids) */
     }
@@ -168,7 +168,7 @@ class Dedup{
       if(tmp){try{fs.unlinkSync(tmp);this._unlinkWarnedCode=null;}
         // Label doubles as the warn-once dedup key: codeless errors
         // collapse to 'unknown' and warn once, by design.
-        catch(err){const code=require('./broker').brokerErrLabel(err);
+        catch(err){const code=require('./err-label').brokerErrLabel(err);
           if(err&&errCode(err)!=='ENOENT'&&code!==this._unlinkWarnedCode){
             this._unlinkWarnedCode=code;
             this._log('警告：Dedup tmp 文件 unlink 失败 ('+tmp+')：'+code);}}}

@@ -36,7 +36,8 @@ const os = require('os');
 const path = require('path');
 const nodeCrypto = require('crypto');
 const { topicError } = require('../client/topic');
-const { brokerError, brokerErrLabel } = require('../client/broker');
+const { brokerError } = require('../client/broker');
+const { brokerErrLabel } = require('../client/err-label');
 
 // ---------------------------------------------------------------- config ---
 
@@ -352,7 +353,7 @@ function keygen(keysDir, ownerName) {
       try { fs.unlinkSync(file); }
       catch (err) { if (err && err.code !== 'ENOENT')
         console.error('警告：owner partial 文件 unlink 失败 (' + file +
-          ')：' + require('../client/broker').brokerErrLabel(err)); }
+          ')：' + require('../client/err-label').brokerErrLabel(err)); }
     }
     throw e;
   }
@@ -564,7 +565,7 @@ function decryptForOwner(envelope, ctx, cryptoImpl) {
     const room = (cls.kind === 'group-key' || cls.kind === 'group-msg')
       ? cls.room : null;
     return { ...base, status: 'error', room,
-             error: require('../client/broker').brokerErrLabel(e) };
+             error: require('../client/err-label').brokerErrLabel(e) };
   }
 }
 

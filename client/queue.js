@@ -25,7 +25,7 @@ const dflt=(v,d)=>v===undefined?d:v;
 const warnLockUnlink=(log,lock,err)=>{ if(err&&errCode(err)!=='ENOENT')
   try{log('警告：离线队列锁文件 unlink 失败 ('+
     (typeof lock==='string'&&lock?lock:'<lock>')+')：'+
-    require('./broker').brokerErrLabel(err));}catch{} };
+    require('./err-label').brokerErrLabel(err));}catch{} };
 
 const DEFAULT_MAX_BYTES=64*1024*1024;
 const itemBytes=item=>Buffer.byteLength(JSON.stringify(item));
@@ -261,7 +261,7 @@ class OfflineQueue{
     // (queue payloads are ciphertext; blocking send is worse).
     try{ fs.chmodSync(tmp,0o600); }
     catch(e){ this.log('警告：离线队列文件 chmod 0600 失败 ('+this.file+
-      ')：'+require('./broker').brokerErrLabel(e)); }
+      ')：'+require('./err-label').brokerErrLabel(e)); }
     try{ fs.renameSync(tmp,this.file); }
     catch(e){ try{fs.unlinkSync(tmp);}
       catch(e2){warnUnlink(tmp,e2,'离线队列 tmp 文件',this.log);} throw e; }

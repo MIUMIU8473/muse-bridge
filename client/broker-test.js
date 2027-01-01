@@ -1,5 +1,8 @@
 const assert = require('assert');
-const { isPlaceholderBroker, brokerError, resolveBroker, DEFAULT_BROKER, brokerErrLabel, stackLabel } = require('./broker');
+const { isPlaceholderBroker, brokerError, resolveBroker, DEFAULT_BROKER } = require('./broker');
+const { brokerErrLabel, stackLabel } = require('./err-label');
+assert.strictEqual(require('./broker').brokerErrLabel, brokerErrLabel);
+assert.strictEqual(require('./broker').stackLabel, stackLabel);
 for (const [broker, placeholder] of require('./broker-vectors'))
   assert.strictEqual(isPlaceholderBroker(broker), placeholder, broker);
 assert.ok(brokerError('wss://broker.example.com/mqtt'));

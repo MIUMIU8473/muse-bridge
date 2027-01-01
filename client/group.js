@@ -551,7 +551,7 @@ class GroupKeyRing {
       try { fs.chmodSync(tmp, 0o600); }
       catch (e) {
         console.error('警告：group ring 文件 chmod 0600 失败 (' + file +
-          ')，含群密钥不降级落盘，旧 ring 不动：' + require('./broker').brokerErrLabel(e));
+          ')，含群密钥不降级落盘，旧 ring 不动：' + require('./err-label').brokerErrLabel(e));
         throw e;
       }
       fs.renameSync(tmp, file);
@@ -568,7 +568,7 @@ class GroupKeyRing {
       // Name the file and recovery path; never echo key material, and
       // never delete/overwrite/reset a corrupt ring automatically.
       throw new Error('cannot load group ring ' + file + ' (' +
-        require('./broker').brokerErrLabel(e) + ')' +
+        require('./err-label').brokerErrLabel(e) + ')' +
         ' (restore from backup or ask a peer to re-distribute; file left untouched)');
     }
   }

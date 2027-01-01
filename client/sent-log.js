@@ -70,7 +70,7 @@ function appendSentLog(file, entry, log = console.error) {
   } catch (e) {
     try {
       log('警告：sent.jsonl 写入失败 (sent-log, mid=' + mid + ')（' +
-        require('./broker').brokerErrLabel(e) + '）');
+        require('./err-label').brokerErrLabel(e) + '）');
     } catch { /* logging must not break sending */ }
     return false;
   }
@@ -85,7 +85,7 @@ function makeSentLogger(env, keysDir, log = console.error) {
   catch (e) {
     try {
       log('警告：sent.jsonl 配置不合法，本次不记发送日志（' +
-        require('./broker').brokerErrLabel(e) + '）');
+        require('./err-label').brokerErrLabel(e) + '）');
     } catch { /* ignore */ }
   }
   return (entry) => appendSentLog(file, entry, log);

@@ -49,7 +49,7 @@ const MAX_PEM_LEN = 4096; // SPKI PEMs are ~120 chars; generous cap
 function warnLockUnlink(lock, err) {
   if (err && err.code !== 'ENOENT')
     console.error('警告：join 锁文件 unlink 失败 (' + lock + ')：' +
-      require('./broker').brokerErrLabel(err));
+      require('./err-label').brokerErrLabel(err));
 }
 
 const FINGERPRINT_DOMAIN = 'muse-bridge-join-fingerprint-v1';
@@ -439,7 +439,7 @@ function createJoinStore(opts) {
     try { fs.chmodSync(tmp, 0o600); }
     catch (e) {
       console.error('警告：join 记录文件 chmod 0600 失败 (' + file +
-        ')：' + require('./broker').brokerErrLabel(e));
+        ')：' + require('./err-label').brokerErrLabel(e));
     }
     try { fs.renameSync(tmp, file); }
     catch (e) {
@@ -479,7 +479,7 @@ function createJoinStore(opts) {
         catch (err) { // ENOENT = lock just released, retry open;
           // anything else warn once and carry the cause to timeout.
           if (err && err.code !== 'ENOENT') {
-            statCause = require('./broker').brokerErrLabel(err);
+            statCause = require('./err-label').brokerErrLabel(err);
             if (!statWarned) { statWarned = true;
               console.error('警告：join 锁 stat 失败 (' + lock + ')：' +
                 statCause); }
