@@ -39,6 +39,14 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // MAX_EPOCH in ~19000 years; jumping straight to the newest epoch
 // stays legal (no +1 requirement).
 const MAX_EPOCH = 1000000;
+// Owner-auth chain (auth-chain slice 1, Bibby 2027-01-02): each
+// ring persists the most recent verified member-change statements
+// so a later slice can carry them in periodic/resync distributions
+// and a seat that missed a join/leave can prove the table jump
+// without Bibby re-signing. Member changes are rare; 16 entries
+// (~0.5KB each) bound storage and future wire size. Slice 1 only
+// stores: no distribution or acceptance behaviour changes.
+const MAX_AUTH_CHAIN = 16;
 // G57 producer clock guard: rotate/encrypt refuse a now/ts more
 // than 2 minutes in the future, before wrap/sign/install or
 // encrypt/counter, so a skewed producer never lands a local
@@ -243,6 +251,107 @@ function checkOwnerAuth(prev, next, ctx) {
     { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
       prevMembers: prev, members: next }, ctx.ownerEd);
 }
+// Snapshot-copy one ownerAuth statement field by field (each read
+// once, G42): returns a plain detached copy, or null when the
+// shape is not a well-formed member-change statement. Signature
+// validity is verifyMemberChange's job, not this copy's.
+function copyOwnerAuth(auth) {
+  if (!safeIsObj(auth)) return null;
+  const o = {};
+  for (const f of ['v', 'kind', 'room', 'epoch', 'reason',
+    'prevMembers', 'members', 'added', 'removed', 'fingerprints',
+    'sig_b64']) {
+    const r = safeRead(auth, f);
+    if (!r.ok) return null;
+    o[f] = r.value;
+  }
+  if (o.v !== 1 || o.kind !== 'member-change') return null;
+  try { checkRoom(o.room); } catch { return null; }
+  if (!Number.isSafeInteger(o.epoch) || o.epoch < 1 ||
+      o.epoch > MAX_EPOCH) return null;
+  if (!['init', 'join', 'leave'].includes(o.reason)) return null;
+  for (const f of ['prevMembers', 'members', 'added', 'removed']) {
+    const copy = copyMembersOrNull(o[f]);
+    if (!copy) return null;
+    try { copy.forEach(checkName); } catch { return null; }
+    if (new Set(copy).size !== copy.length) return null;
+    o[f] = copy;
+  }
+  if (!o.members.length) return null;
+  if (!safeIsObj(o.fingerprints)) return null;
+  let fpNames;
+  try { fpNames = Object.keys(o.fingerprints); } catch { return null; }
+  if (fpNames.length > MAX_MEMBERS) return null;
+  const fingerprints = {};
+  for (const n of fpNames) {
+    const r = safeRead(o.fingerprints, n);
+    if (!r.ok || typeof r.value !== 'string' || r.value.length > 128)
+      return null;
+    fingerprints[n] = r.value;
+  }
+  o.fingerprints = fingerprints;
+  try { strictB64(o.sig_b64, 'ownerAuth.sig_b64'); } catch { return null; }
+  if (Buffer.from(o.sig_b64, 'base64').length !== 64) return null;
+  return o;
+}
+// Sanitise a stored/in-memory auth chain into detached copies:
+// malformed entries are dropped by the caller-chosen policy --
+// `strict` (persistence load/save) throws on any malformed entry,
+// best-effort (capture during rotate/apply) keeps the valid rest
+// so storing can never break a rotation that used to succeed.
+// Dedupes by epoch (last wins), sorts ascending, keeps the newest
+// MAX_AUTH_CHAIN. Entries are shape-checked only; signature trust
+// is established at capture time and re-verified when a later
+// slice actually uses the chain.
+function sanitizeAuthChain(value, room, strict) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    if (strict) throw new Error('stored ring authChain must be an array');
+    return [];
+  }
+  let len;
+  try { len = value.length; } catch { len = -1; }
+  if (!Number.isSafeInteger(len) || len < 0 || len > 1024) {
+    if (strict) throw new Error('stored ring authChain must be an array');
+    return [];
+  }
+  const byEpoch = new Map();
+  for (let i = 0; i < len; i++) {
+    const r = safeRead(value, i);
+    const copy = r.ok ? copyOwnerAuth(r.value) : null;
+    if (!copy || copy.room !== room) {
+      if (strict) throw new Error('stored ring authChain entry invalid');
+      continue;
+    }
+    byEpoch.set(copy.epoch, copy);
+  }
+  return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch)
+    .slice(-MAX_AUTH_CHAIN);
+}
+// Capture a member-change ownerAuth into ring.authChain after a
+// successful rotate/apply. Only a statement that verifies against
+// the owner key AND connects this ring's previous table to the new
+// table at this epoch/reason is stored; anything else (absent,
+// unverifiable, same-table periodic, ownerless room without an
+// owner key to verify against) stores nothing and never throws --
+// slice 1 must not change rotation acceptance.
+function captureOwnerAuth(ring, snap, ctx) {
+  try {
+    if (!ctx.ownerAuth || !ctx.ownerEd) return;
+    if (sameSet(ctx.prevMembers, ctx.members)) return;
+    const copy = copyOwnerAuth(ctx.ownerAuth);
+    if (!copy) return;
+    verifyMemberChange(copy,
+      { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
+        prevMembers: ctx.prevMembers, members: ctx.members },
+      ctx.ownerEd);
+    const chain = sanitizeAuthChain(snap.authChain, ctx.room, false)
+      .filter((a) => a.epoch !== copy.epoch);
+    chain.push(copy);
+    chain.sort((a, b) => a.epoch - b.epoch);
+    ring.authChain = chain.slice(-MAX_AUTH_CHAIN);
+  } catch { /* storing is best-effort; acceptance already decided */ }
+}
 // Same-epoch rotation fork: two seats rotated from the same base
 // epoch and both minted epoch N with different random keys (and/or
 // member tables). Detection only -- the divergent distribution is
@@ -317,12 +426,24 @@ function installInto(ring, snap, epoch, key, members, now) {
     throw new TypeError('install ring.keys unreadable');
   }
   const storedMembers = [...names];
+  // tableEpoch: the epoch at which the current member table took
+  // effect. A table change moves it to this epoch; a same-table
+  // (periodic) install leaves it untouched, so it stays an anchor
+  // older than currentEpoch. A ring without one (pre-slice-1, in
+  // memory or migrated) anchors conservatively at its current
+  // epoch -- never lower, so replay protection cannot weaken.
+  const prevMembers = Array.isArray(snap.members) ? snap.members : [];
+  const prevTableEpoch = Number.isSafeInteger(snap.tableEpoch) &&
+    snap.tableEpoch > 0 && snap.tableEpoch <= snap.currentEpoch
+    ? snap.tableEpoch : snap.currentEpoch;
   // One-shot apply: nothing below validates or reads caller input.
   snap.keys.set(epoch, keyCopy);
   for (const e of prune) snap.keys.delete(e);
   if (isCurrent) {
     ring.currentEpoch = epoch;
     ring.members = storedMembers;
+    ring.tableEpoch = sameSet(prevMembers, storedMembers)
+      ? prevTableEpoch : epoch;
     ring.lastRotatedAt = now;
     ring.messagesSinceRotation = 0;
   }
@@ -347,6 +468,8 @@ class GroupKeyRing {
     this.keys = new Map();       // epoch (int) -> Buffer(32)
     this.currentEpoch = 0;       // 0 = no key yet
     this.members = [];           // member names of the current epoch
+    this.tableEpoch = 0;         // epoch the current member table took effect
+    this.authChain = [];         // verified ownerAuth statements, by epoch
     this.lastRotatedAt = 0;      // ms epoch of last rotation applied/created
     this.messagesSinceRotation = 0;
   }
@@ -366,7 +489,7 @@ class GroupKeyRing {
   }
   // Install a key for `epoch`, make it current, prune beyond the transition window.
   install(epoch, key, members, now = Date.now()) {
-    const snap = snapshotRing(this, 'install');
+    const snap = snapshotRing(this, 'install', ['tableEpoch']);
     installInto(this, snap, epoch, key, members, now);
   }
   // Periodic-rotation policy check (membership changes rotate immediately,
@@ -393,7 +516,8 @@ class GroupKeyRing {
   }
   toJSON() {
     const snap = snapshotRing(this, 'toJSON',
-      ['lastRotatedAt', 'messagesSinceRotation']);
+      ['lastRotatedAt', 'messagesSinceRotation',
+        'tableEpoch', 'authChain']);
     const keys = {};
     let entries;
     try { entries = [...snap.keys.entries()]; }
@@ -404,12 +528,24 @@ class GroupKeyRing {
       catch { throw new TypeError('toJSON ring.keys unreadable'); }
       keys[e] = b64;
     }
+    // tableEpoch/authChain: absent (pre-slice-1 in-memory ring)
+    // migrates conservatively -- anchor at currentEpoch, empty
+    // chain. A present-but-malformed value is corruption and
+    // throws, never silently downgrades the anchor.
+    let tableEpoch = snap.tableEpoch;
+    if (tableEpoch === undefined || tableEpoch === 0)
+      tableEpoch = snap.currentEpoch;
+    if (!Number.isSafeInteger(tableEpoch) || tableEpoch < 0 ||
+        tableEpoch > snap.currentEpoch)
+      throw new Error('toJSON ring.tableEpoch invalid');
+    const authChain = sanitizeAuthChain(snap.authChain, snap.room, true);
     return {
       v: 1, room: snap.room, keepEpochs: snap.keepEpochs,
       currentEpoch: snap.currentEpoch,
       // Copy, never an alias of the live member list (G42).
       members: Array.isArray(snap.members) ? [...snap.members]
         : snap.members,
+      tableEpoch, authChain,
       lastRotatedAt: snap.lastRotatedAt,
       messagesSinceRotation: snap.messagesSinceRotation, keys,
     };
@@ -423,7 +559,8 @@ class GroupKeyRing {
     if (!safeIsObj(obj)) throw new Error('unsupported group ring version');
     const o = snapshotFields(obj,
       ['v', 'room', 'keepEpochs', 'keys', 'currentEpoch', 'members',
-        'lastRotatedAt', 'messagesSinceRotation'], 'fromJSON');
+        'lastRotatedAt', 'messagesSinceRotation',
+        'tableEpoch', 'authChain'], 'fromJSON');
     if (o.v !== 1) throw new Error('unsupported group ring version');
     const ring = new GroupKeyRing(o.room, { keepEpochs: o.keepEpochs });
     if (!safeIsObj(o.keys))
@@ -499,10 +636,25 @@ class GroupKeyRing {
         throw new Error('stored ring has epoch outside current window');
     if (!o.currentEpoch && storedMembers.length)
       throw new Error('stored ring has members but no current epoch');
+    // tableEpoch/authChain (slice 1): absent in pre-slice-1 rings
+    // migrates conservatively -- anchor at currentEpoch (never
+    // lower, replay protection cannot weaken), empty chain.
+    // Present-but-malformed is corruption, not a downgrade.
+    let tableEpoch = o.tableEpoch;
+    if (tableEpoch === undefined || tableEpoch === 0)
+      tableEpoch = o.currentEpoch;
+    if (!Number.isSafeInteger(tableEpoch) || tableEpoch < 0 ||
+        tableEpoch > o.currentEpoch)
+      throw new Error('stored ring tableEpoch invalid');
+    const authChain = sanitizeAuthChain(o.authChain, ring.room, true);
+    if (authChain.some((a) => a.epoch > o.currentEpoch))
+      throw new Error('stored ring authChain epoch beyond current epoch');
     // All validation done; land the snapshot on the fresh ring.
     ring.keys = parsedKeys;
     ring.currentEpoch = o.currentEpoch;
     ring.members = storedMembers;
+    ring.tableEpoch = tableEpoch;
+    ring.authChain = authChain;
     ring.lastRotatedAt = counters.lastRotatedAt;
     ring.messagesSinceRotation = counters.messagesSinceRotation;
     return ring;
@@ -560,7 +712,8 @@ function rotateGroupKey(ring, params) {
   // validation completes before wrap/sign/install, so a throw
   // leaves the ring untouched and epoch/room/members/wraps all
   // come from the one snapshot.
-  const snap = snapshotRing(ring, 'rotateGroupKey');
+  const snap = snapshotRing(ring, 'rotateGroupKey',
+    ['tableEpoch', 'authChain']);
   const o = snapshotParams(params,
     ['from', 'selfEd', 'members', 'reason', 'id', 'now',
       'ownerAuth', 'ownerEd'],
@@ -612,6 +765,9 @@ function rotateGroupKey(ring, params) {
     ...(o.ownerAuth ? { ownerAuth: o.ownerAuth } : {}),
   }, selfEd);
   installInto(ring, snap, epoch, key, sorted, now);
+  captureOwnerAuth(ring, snap,
+    { room: snap.room, epoch, reason, prevMembers,
+      members: sorted, ownerAuth: o.ownerAuth, ownerEd: o.ownerEd });
   return payload;
 }
 
@@ -624,7 +780,8 @@ function applyGroupKey(ring, text, params) {
   // signed member list is validated from its snapshot copy, the
   // install lands from the ring snapshot, and the returned member
   // list is a copy, never an alias of ring.members.
-  const snap = snapshotRing(ring, 'applyGroupKey');
+  const snap = snapshotRing(ring, 'applyGroupKey',
+    ['tableEpoch', 'authChain']);
   const o = snapshotParams(params,
     ['selfName', 'selfX', 'senderEd', 'expectFrom', 'expectId',
       'requireBinding', 'maxAgeMs', 'now', 'ownerEd'], 'applyGroupKey');
@@ -704,6 +861,11 @@ function applyGroupKey(ring, text, params) {
     snap.keys.clear();
     ring.currentEpoch = p.epoch;
     ring.members = [...sorted];
+    ring.tableEpoch = p.epoch;
+    captureOwnerAuth(ring, snap,
+      { room: snap.room, epoch: p.epoch, reason: p.reason,
+        prevMembers: prev, members: sorted,
+        ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
     ring.lastRotatedAt = now;
     ring.messagesSinceRotation = 0;
     return { epoch: p.epoch, reason: p.reason, members: [...sorted],
@@ -749,6 +911,10 @@ function applyGroupKey(ring, text, params) {
   const key = unwrapKey(p.wraps[o.selfName], o.selfX);
   if (key.length !== 32) throw new Error('unwrapped group key is not 32 bytes');
   installInto(ring, snap, p.epoch, key, sorted, now);
+  captureOwnerAuth(ring, snap,
+    { room: snap.room, epoch: p.epoch, reason: p.reason,
+      prevMembers: Array.isArray(snap.members) ? snap.members : [],
+      members: sorted, ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
   return { epoch: p.epoch, reason: p.reason, members: [...sorted] };
 }
 
@@ -861,5 +1027,5 @@ module.exports = {
   verifyMemberChange,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
-  MAX_EPOCH, MAX_MEMBERS,
+  MAX_EPOCH, MAX_MEMBERS, MAX_AUTH_CHAIN,
 };

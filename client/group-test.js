@@ -1052,6 +1052,137 @@ test('member-table fork: owner removal vs retained member, both orders', () => {
   }
 });
 
+test('auth chain slice1: verified ownerAuth stored both sides, tableEpoch anchors table', () => {
+  const ra = new GroupKeyRing('room1'), rb = new GroupKeyRing('room1');
+  const applyO = (ring, wire, self) => applyGroupKey(ring, wire, {
+    selfName: self, selfX: members[self].xPriv,
+    senderEd: members.a.edPub, expectFrom: 'a',
+    ownerEd: members.owner.edPub });
+  const init = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'init' });
+  applyO(rb, init, 'b');
+  assert.equal(ra.tableEpoch, 1);
+  assert.equal(rb.tableEpoch, 1);
+  assert.deepEqual(ra.authChain, []); // no ownerAuth on init, nothing stored
+  // Same-table periodic: tableEpoch does not move.
+  const per = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'periodic', ownerEd: members.owner.edPub });
+  applyO(rb, per, 'b');
+  assert.equal(ra.currentEpoch, 2);
+  assert.equal(ra.tableEpoch, 1);
+  assert.equal(rb.tableEpoch, 1);
+  // Join d with owner signature: both sides store the statement,
+  // tableEpoch moves to the change epoch.
+  const auth = signMemberChange(memberChangeStatement({
+    room: 'room1', epoch: 3, reason: 'join',
+    prevMembers: ['a', 'b', 'owner'],
+    members: ['a', 'b', 'd', 'owner'],
+    fingerprints: { d: 'cd'.repeat(32) } }), members.owner.edPriv);
+  const join = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'join', ownerAuth: auth, ownerEd: members.owner.edPub });
+  applyO(rb, join, 'b');
+  for (const ring of [ra, rb]) {
+    assert.equal(ring.tableEpoch, 3);
+    assert.equal(ring.authChain.length, 1);
+    assert.equal(ring.authChain[0].epoch, 3);
+    assert.deepEqual(ring.authChain[0].prevMembers, ['a', 'b', 'owner']);
+    assert.deepEqual(ring.authChain[0].members, ['a', 'b', 'd', 'owner']);
+    assert.equal(ring.authChain[0].fingerprints.d, 'cd'.repeat(32));
+    assert.equal(ring.authChain[0].sig_b64, auth.sig_b64);
+  }
+  // Stored copy is detached from the caller's auth object.
+  auth.members.push('mallory');
+  assert.deepEqual(ra.authChain[0].members, ['a', 'b', 'd', 'owner']);
+  // Periodic after the change: anchor stays, chain unchanged.
+  const per2 = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'periodic', ownerEd: members.owner.edPub });
+  applyO(rb, per2, 'b');
+  assert.equal(ra.currentEpoch, 4);
+  assert.equal(ra.tableEpoch, 3);
+  assert.equal(rb.tableEpoch, 3);
+  assert.equal(ra.authChain.length, 1);
+  // Restart recovery: save/load round-trips chain + anchor.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-ring-'));
+  const file = path.join(dir, 'ring.json');
+  ra.save(file);
+  const restored = GroupKeyRing.load(file);
+  assert.equal(restored.currentEpoch, 4);
+  assert.equal(restored.tableEpoch, 3);
+  assert.deepEqual(restored.authChain, ra.authChain);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('auth chain slice1: old ring migrates, malformed stored chain/anchor rejected', () => {
+  const ra = new GroupKeyRing('room1');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'owner'), reason: 'init' });
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'owner'), reason: 'periodic' });
+  const legacy = ra.toJSON();
+  delete legacy.tableEpoch;
+  delete legacy.authChain;
+  const migrated = GroupKeyRing.fromJSON(
+    JSON.parse(JSON.stringify(legacy)));
+  assert.equal(migrated.currentEpoch, 2);
+  assert.equal(migrated.tableEpoch, 2); // conservative: currentEpoch
+  assert.deepEqual(migrated.authChain, []);
+  // Present-but-malformed is corruption, never a silent downgrade.
+  const badChain = ra.toJSON();
+  badChain.authChain = [{ epoch: 'x' }];
+  assert.throws(() => GroupKeyRing.fromJSON(badChain), /authChain/);
+  const badAnchor = ra.toJSON();
+  badAnchor.tableEpoch = 99;
+  assert.throws(() => GroupKeyRing.fromJSON(badAnchor), /tableEpoch/);
+  const nullChain = ra.toJSON();
+  nullChain.authChain = null;
+  assert.throws(() => GroupKeyRing.fromJSON(nullChain), /authChain/);
+});
+
+test('auth chain slice1: chain capped at 16, deduped by epoch, unverified never stored', () => {
+  const ra = new GroupKeyRing('room1');
+  rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+    members: xPubs('a', 'b', 'owner'), reason: 'init' });
+  // 17 signed table changes (d joins/leaves alternately), epochs 2..18.
+  let withD = false;
+  for (let epoch = 2; epoch <= 18; epoch++) {
+    withD = !withD;
+    const prev = withD ? ['a', 'b', 'owner'] : ['a', 'b', 'd', 'owner'];
+    const next = withD ? ['a', 'b', 'd', 'owner'] : ['a', 'b', 'owner'];
+    const auth = signMemberChange(memberChangeStatement({
+      room: 'room1', epoch, reason: withD ? 'join' : 'leave',
+      prevMembers: prev, members: next }), members.owner.edPriv);
+    rotateGroupKey(ra, { from: 'a', selfEd: members.a.edPriv,
+      members: xPubs(...next), reason: withD ? 'join' : 'leave',
+      ownerAuth: auth, ownerEd: members.owner.edPub });
+  }
+  assert.equal(ra.currentEpoch, 18);
+  assert.equal(ra.tableEpoch, 18);
+  assert.equal(ra.authChain.length, 16);
+  assert.equal(ra.authChain[0].epoch, 3); // oldest trimmed
+  assert.equal(ra.authChain[15].epoch, 18);
+  // Dedupe by epoch on load: duplicate entry collapses.
+  const dup = ra.toJSON();
+  dup.authChain.push(dup.authChain[15]);
+  const restored = GroupKeyRing.fromJSON(JSON.parse(JSON.stringify(dup)));
+  assert.equal(restored.authChain.length, 16);
+  // Forged auth on a table change: rotation refused, chain untouched.
+  const before = JSON.stringify(ra.toJSON());
+  const forged = signMemberChange(memberChangeStatement({
+    room: 'room1', epoch: 19, reason: 'leave',
+    prevMembers: ['a', 'b', 'd', 'owner'],
+    members: ['a', 'b', 'owner'] }), members.a.edPriv);
+  assert.throws(() => rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'leave', ownerAuth: forged,
+    ownerEd: members.owner.edPub }),
+    /member change requires valid owner signature/);
+  assert.equal(JSON.stringify(ra.toJSON()), before);
+});
+
 (async () => {
   let failed = 0;
   for (const [name, fn] of tests) {
