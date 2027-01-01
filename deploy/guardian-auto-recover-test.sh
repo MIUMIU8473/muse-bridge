@@ -220,6 +220,44 @@ out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
 ok "daemon down bypasses queue deferral" $?
 touch -d "@$((NOW-3600))" "$TMP/queue.json"
 
+# ① healthy resets the recovery count/cooldown anchor (Rust
+# three-state 定版 2027-01-02): preset count=3 with a fresh
+# last, observe healthy -> recoveries=0, state persisted
+# count=0/last=0, no restart.
+printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
+  > "$TMP/recover.state"
+write_state 10 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'recoveries=0$' \
+  && grep -q '^count=0$' "$TMP/recover.state" \
+  && grep -q '^last=0$' "$TMP/recover.state" \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "healthy resets recovery count and cooldown anchor" $?
+
+# Right after that reset, an over-threshold disconnect recovers
+# immediately (the cleared cooldown must not gate it).
+write_state 5 0 0 400
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out" | grep -q 'recoveries=1$' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "recovery right after healthy reset is not cooldown-gated" $?
+
+# Watching (alive-unhealthy under threshold) does not clear
+# the count: preset count=3, transient disconnect 30s.
+printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
+  > "$TMP/recover.state"
+write_state 5 0 0 30
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$' \
+  && grep -q '^count=3$' "$TMP/recover.state" \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "watching keeps recovery count, no reset" $?
+
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?
 
