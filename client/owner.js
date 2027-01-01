@@ -268,9 +268,9 @@ function publishMessage(envelope, opts = {}) {
     const client = mqtt.connect(require('./broker').resolveBrokerOrExit(process.env, opts.broker), connOpts);
     const timer = setTimeout(() => { client.end(true); reject(new Error('publish timed out')); }, 20000);
     client.on('connect', () => client.publish(topic, JSON.stringify(envelope), {qos: 1}, err => {
-      clearTimeout(timer); client.end(true); err ? reject(new Error('publish failed (' + require('./broker').brokerErrLabel(err) + ')')) : resolve(envelope);
+      clearTimeout(timer); client.end(true); err ? reject(new Error('publish failed (' + require('./err-label').brokerErrLabel(err) + ')')) : resolve(envelope);
     }));
-    client.on('error', e => { clearTimeout(timer); client.end(true); reject(new Error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）')); });
+    client.on('error', e => { clearTimeout(timer); client.end(true); reject(new Error('broker 连接错误（' + require('./err-label').brokerErrLabel(e) + '，检查 MB_BROKER/代理）')); });
   });
 }
 
@@ -287,7 +287,7 @@ function createSkipLogger(log = console.error) {
   if (typeof log !== 'function') log = console.error;
   let last = null, suppressed = 0;
   return (e) => {
-    const label = require('./broker').brokerErrLabel(e);
+    const label = require('./err-label').brokerErrLabel(e);
     if (label === last) { suppressed++; return false; }
     if (suppressed > 0)
       log(`[skip] ${last} (x${suppressed} suppressed)`);
@@ -344,7 +344,7 @@ function watch(opts = {}) {
     const v = gate.process(d);
     if (v) console.log('[' + v.from + '] ' + v.text);
   });
-  client.on('error', e => { console.error('broker 连接错误（' + require('./broker').brokerErrLabel(e) + '，检查 MB_BROKER/代理）'); process.exit(3); });
+  client.on('error', e => { console.error('broker 连接错误（' + require('./err-label').brokerErrLabel(e) + '，检查 MB_BROKER/代理）'); process.exit(3); });
   if (opts.seconds) setTimeout(() => { client.end(true); process.exit(0); }, opts.seconds * 1000);
   return client;
 }

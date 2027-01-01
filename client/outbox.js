@@ -979,7 +979,7 @@ function makePublish(client, topic, timeoutMs = 6000) {
     client.publish(topic, JSON.stringify(obj), { qos: 1 }, (e) => {
       clearTimeout(t);
       if (e) rej(new Error('publish failed (' +
-        require('./broker').brokerErrLabel(e) + ')')); else res();
+        require('./err-label').brokerErrLabel(e) + ')')); else res();
     });
   });
 }
@@ -995,7 +995,7 @@ function makeSameErrorLogger(prefix, log = console.error) {
   const report = (e) => {
     // Label only: caller errors can embed paths/payload fragments;
     // the throttle key is the label (prefix distinguishes the file).
-    const msg = require('./broker').brokerErrLabel(e);
+    const msg = require('./err-label').brokerErrLabel(e);
     if (msg === last) return false;
     last = msg;
     log(prefix + msg);

@@ -36,7 +36,7 @@ function warnUnlink(file, err, label = '文件', log = console.error) {
     try {
       log('警告：' + safe(label, '文件') + ' unlink 失败 (' +
         safe(file, '<path>') + ')：' +
-        require('./broker').brokerErrLabel(err));
+        require('./err-label').brokerErrLabel(err));
     } catch {}
   }
 }

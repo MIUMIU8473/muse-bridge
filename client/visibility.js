@@ -247,7 +247,7 @@ function loadVisibilityState(file, opts = {}) {
       if (_visCorruptLogged.get(file) !== sig) {
         _visCorruptLogged.set(file, sig);
         log('警告：visibility 状态文件损坏/不可读（' +
-          require('./broker').brokerErrLabel(e) + '），ownerVisible 开关按默认关处理 (' +
+          require('./err-label').brokerErrLabel(e) + '），ownerVisible 开关按默认关处理 (' +
           file + ')，请人工检查后修复或删除');
       }
     }
@@ -319,7 +319,7 @@ function saveVisibilityState(file, state) {
   try { fs.chmodSync(tmp, 0o600); }
   catch (e) {
     console.error('警告：visibility 文件 chmod 0600 失败 (' + file +
-      ')：' + require('./broker').brokerErrLabel(e));
+      ')：' + require('./err-label').brokerErrLabel(e));
   }
   try { fs.renameSync(tmp, file); }
   catch (e) {

@@ -15,7 +15,7 @@
 // mere process uptime (e.g. alive but broker-down) does not reset.
 
 const { envInt } = require('./env-int');
-const { brokerErrLabel } = require('./broker');
+const { brokerErrLabel } = require('./err-label');
 // G30: a hostile err getter must read as 'unknown', not throw
 // into the disconnect handler (broker.js itself is a later batch).
 function safeErrLabel(err) {

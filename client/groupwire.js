@@ -198,7 +198,7 @@ function loadPublicKeysSnap(snap, name) {
   const file = path.join(snap.keysDir, name + '-public-keys.json');
   let pub = null;
   try { pub = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-    if (name !== snap.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + require('./broker').brokerErrLabel(e) + '）');
+    if (name !== snap.self) throw new Error('无法读取成员 ' + name + ' 的公钥文件 ' + file + '（' + require('./err-label').brokerErrLabel(e) + '）');
   }
   // Parsed JSON is plain, but judge/use one snapshot of its fields.
   const pubSnap = safeIsObj(pub)
@@ -338,7 +338,7 @@ function logRingCorrupt(file, where, e) {
   if (_ringCorruptLogged.get(file) === sig) return;
   _ringCorruptLogged.set(file, sig);
   console.error('警告：group ring 文件损坏/不可读（' + where + '，' +
-    require('./broker').brokerErrLabel(e) + '）(' + file +
+    require('./err-label').brokerErrLabel(e) + '）(' + file +
     ')，请人工检查；日志不含密钥材料');
 }
 

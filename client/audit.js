@@ -274,7 +274,7 @@ function createAuditLog(opts = {}) {
     try { fs.chmodSync(tmp, 0o600); }
     catch (e) {
       console.error('警告：audit 文件 chmod 0600 失败 (' + file + ')：' +
-        require('./broker').brokerErrLabel(e));
+        require('./err-label').brokerErrLabel(e));
     }
     try { fs.renameSync(tmp, file); }
     catch (e) {

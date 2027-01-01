@@ -64,7 +64,7 @@ else try{keys=loadKeysMulti(keysDir,self,peers)}catch(e){console.error('错误�
 let queue=null;
 try{
   queue=openQueue(process.env,keysDir);
-}catch(e){console.error('警告：离线队列不可用（'+require('./broker').brokerErrLabel(e)+'），本次监听不重发队列消息');queue=null}
+}catch(e){console.error('警告：离线队列不可用（'+require('./err-label').brokerErrLabel(e)+'），本次监听不重发队列消息');queue=null}
 function ackPayload(d){const id=crypto.randomUUID(),ts=new Date().toISOString();
   const inner=JSON.stringify({from:self,type:'ack',ack_id:d.id,ts});
   return JSON.stringify({from:self,id,ts,text:encryptText(inner,keysForPeer(keys,d.from),self,d.from,{id,ts})})}
@@ -100,7 +100,7 @@ const dupGate=new DuplicateGate();
 const inboundLimit=require('./inbound-limit');
 const inboundLimiter=new inboundLimit.InboundLimiter(inboundLimit.configFromEnv(process.env));
 const failLog=new FailureLogThrottle();
-const fail=(site,what,e)=>{const label=require('./broker').brokerErrLabel(e);
+const fail=(site,what,e)=>{const label=require('./err-label').brokerErrLabel(e);
   failLog.report(site+'|'+what+'|'+label,what+'（'+label+'）')};
 const opts={connectTimeout:8000,reconnectPeriod:1000,keepalive:30};
 if(process.env.HTTPS_PROXY){const {HttpsProxyAgent}=require('https-proxy-agent');opts.wsOptions={agent:new HttpsProxyAgent(process.env.HTTPS_PROXY)}}
@@ -128,7 +128,7 @@ function scheduleFlush(){
   if(!queue||stopping||!subscribed)return;
   if(flushTimer)clearTimeout(flushTimer);
   let delay=null;
-  try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败（'+require('./broker').brokerErrLabel(e)+'）')}
+  try{delay=nextFlushDelayMs(queue)}catch(e){console.error('警告：读取离线队列失败（'+require('./err-label').brokerErrLabel(e)+'）')}
   if(delay===null)return;
   // A missing room context or failed ring save can leave a due head
   // unattempted. Avoid a zero-delay retry loop until it can recover.
@@ -150,7 +150,7 @@ function runFlush(){
         if(r.sent.length)console.error('[离线队列] 已重发并收到 ACK '+r.sent.length+' 条，剩余 '+r.remaining+' 条');
         if(r.dropped.length)console.error('[离线队列] '+r.dropped.length+' 条已进死信（重试耗尽或内容不合法），剩余 '+r.remaining+' 条');
       }while(flushAgain&&!stopping);
-    }catch(e){console.error('警告：离线队列重发失败（'+require('./broker').brokerErrLabel(e)+'）')}
+    }catch(e){console.error('警告：离线队列重发失败（'+require('./err-label').brokerErrLabel(e)+'）')}
     finally{flushing=null;scheduleFlush()}
   })();
   return flushing;
@@ -174,7 +174,7 @@ client.on('connect',()=>{
     client.subscribe(topic,{qos:1},err=>{
       if(err){
         if(++attempts<3){setTimeout(trySubscribe,1000).unref?.();return}
-        console.error('错误：订阅失败（'+require('./broker').brokerErrLabel(err)+'）');
+        console.error('错误：订阅失败（'+require('./err-label').brokerErrLabel(err)+'）');
         exitOnce(3);return;
       }
       subscribed=true;everSubscribed=true;
@@ -227,7 +227,7 @@ client.on('message',(t,m)=>{
         {type:'visibility-change',actor:d.from,scope:ev.scope,
          ownerVisible:ev.ownerVisible,mid:d.id})}
       catch(e){console.error('警告：visibility-change 审计记录失败 (audit, actor='+
-        d.from+' scope='+ev.scope+' mid='+d.id+')（'+require('./broker').brokerErrLabel(e)+'）')}
+        d.from+' scope='+ev.scope+' mid='+d.id+')（'+require('./err-label').brokerErrLabel(e)+'）')}
       dedup.check(d.id,{from:d.from,kind:'visibility-change'});client.publish(topic,ackPayload(d),{qos:1});
       return;
     }
@@ -285,8 +285,8 @@ function deliver(from,plain,makeAck,makeRead,onWritten,mid){
     writeExclusiveDurable(path.join(inbox,name),plain+'\n',0o600);
     inboxCache.noteWrite(Buffer.byteLength(plain)+1,stampBefore);
   }catch(e){
-    if(isInboxQuotaError(e)){console.error('inbox 配额已满，拒收不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(0)}
-    else{console.error('写 inbox 失败，不回 ACK（'+require('./broker').brokerErrLabel(e)+'）');exitOnce(1)}
+    if(isInboxQuotaError(e)){console.error('inbox 配额已满，拒收不回 ACK（'+require('./err-label').brokerErrLabel(e)+'）');exitOnce(0)}
+    else{console.error('写 inbox 失败，不回 ACK（'+require('./err-label').brokerErrLabel(e)+'）');exitOnce(1)}
     return;
   }
   if(onWritten)onWritten(name);
@@ -302,7 +302,7 @@ function deliver(from,plain,makeAck,makeRead,onWritten,mid){
   if(makeRead){
     // A receipt failure must not fail an already-delivered message.
     try{const rp=makeRead();if(rp)client.publish(topic,rp,{qos:1},proceed);else proceed()}
-    catch(e){console.error('警告：发送已读回执失败（'+require('./broker').brokerErrLabel(e)+'）');proceed()}
+    catch(e){console.error('警告：发送已读回执失败（'+require('./err-label').brokerErrLabel(e)+'）');proceed()}
   }
 }
 function replyGroupDuplicate(d,entry){
@@ -339,7 +339,7 @@ function handleGroup(d){
     try{require('./audit').createAuditLog({}).record(entry)}
     catch(e){console.error('警告：owner-resync 审计记录失败 (audit, result='+
       entry.result+' room='+(entry.room||'-')+')（'+
-      require('./broker').brokerErrLabel(e)+'）')}}})}
+      require('./err-label').brokerErrLabel(e)+'）')}}})}
   catch(e){fail('listen-group','群消息处理失败，不回 ACK',e);return}
   // Owner resync (§8.1): publish the signed current-epoch response
   // once and keep listening; another member's response is the
@@ -403,6 +403,6 @@ function handleGroup(d){
     (inboxName)=>{dedup.check(d.id,{from:d.from,kind:'msg',inboxName});dupGate.record(d.id,d.from,d.text,{acked:true,read:readEnabled});failLog.reset('listen-group|')},d.id);
 }
 client.on('error',e=>{
-  if(!everSubscribed){console.error('错误：连接 broker 失败（'+require('./broker').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
-  console.error('警告：broker 连接错误，等待重连后继续重发队列（'+require('./broker').brokerErrLabel(e)+'）');
+  if(!everSubscribed){console.error('错误：连接 broker 失败（'+require('./err-label').brokerErrLabel(e)+'，检查 MB_BROKER/代理，运行 node client/doctor.js 自检）');process.exit(3)}
+  console.error('警告：broker 连接错误，等待重连后继续重发队列（'+require('./err-label').brokerErrLabel(e)+'）');
 });

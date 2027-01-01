@@ -273,7 +273,7 @@ function writeFileAtomic(file, data, mode) {
       if (mode !== undefined) fs.chmodSync(tmp, mode);
     } catch (e) {
       console.error('警告：文件 chmod ' + mode.toString(8) + ' 失败 (' +
-        file + ')，不降级落盘，旧文件不动：' + require('../client/broker').brokerErrLabel(e));
+        file + ')，不降级落盘，旧文件不动：' + require('../client/err-label').brokerErrLabel(e));
       throw e;
     }
     fs.renameSync(tmp, file);
@@ -301,7 +301,7 @@ function readJsonFile(file, label) {
       fail(label + ' (' + file + ') is too large');
     raw = fs.readFileSync(file, 'utf8');
   }
-  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
+  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/err-label').brokerErrLabel(e)); }
   try { return JSON.parse(raw); }
   catch (e) { fail(label + ' (' + file + ') is not valid JSON'); }
 }
@@ -422,7 +422,7 @@ function cmdApprove(opts) {
   if (opts.request === '-') raw = fs.readFileSync(0, 'utf8');
   else {
     try { raw = fs.readFileSync(opts.request, 'utf8'); }
-    catch (e) { fail('cannot read join request: ' + require('../client/broker').brokerErrLabel(e)); }
+    catch (e) { fail('cannot read join request: ' + require('../client/err-label').brokerErrLabel(e)); }
   }
   let req;
   try { req = JSON.parse(raw); }
@@ -586,7 +586,7 @@ function readTextArg(file, label) {
       fail(label + ' (' + file + ') is too large');
     return fs.readFileSync(file, 'utf8');
   }
-  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/broker').brokerErrLabel(e)); }
+  catch (e) { fail('cannot read ' + label + ' (' + file + '): ' + require('../client/err-label').brokerErrLabel(e)); }
 }
 
 function ownKeys(opts, id) {
