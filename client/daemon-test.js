@@ -11,7 +11,7 @@ const { socketPathFromEnv, request, daemonRunning, autostart,
   modulesVersion,
   parseSendArgs, acquireSupervisorLock, IPC_MAX_BYTES,
   IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
-  createPresenceLedger, subackRefused, createSendChain,
+  createPresenceLedger, createMainSubackGuard, subackRefused, createSendChain,
   VISIBILITY_GATE_BYTES, createHealthPollGuard, publishWithTimeout,
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
   IPC_FIRST_LINE_TIMEOUT_MS, createIpcConnectionLimiter,
@@ -2337,6 +2337,88 @@ const run = (args, env, input) => new Promise((resolve) => {
     const [r3] = l3.removals(new Set(['t-want']));
     assert.strictEqual(r3.topic, 't-gone');
     assert.strictEqual(r3.wasPending, true);
+  });
+
+  check('main SUBACK guard: fake client never callbacks, 15s timeout retries', () => {
+    // Manual clock: capture armed timers, fire by deadline.
+    const timers = [];
+    const fakeSet = (fn, ms) => {
+      const t = { fn, ms, cleared: false, unref() {} };
+      timers.push(t); return t;
+    };
+    const fakeClear = (t) => { t.cleared = true; };
+    const fireDue = (ms) => {
+      const due = [];
+      for (let i = timers.length - 1; i >= 0; i--)
+        if (timers[i].ms <= ms) due.unshift(timers.splice(i, 1)[0]);
+      for (const t of due) if (!t.cleared) t.fn();
+    };
+    const g = createMainSubackGuard(
+      { setTimeout: fakeSet, clearTimeout: fakeClear });
+    assert.strictEqual(g.timeoutMs, 15000);
+    // Fake client: subscribe stores the callback, never calls it
+    // (SUBACK lost). Health must stay not-subscribed; the guard
+    // timeout is what drives the retry.
+    let wireCb = null, subscribed = false, retries = 0;
+    const fakeClient = { subscribe(topic, opts, cb) { wireCb = cb; } };
+    const attempt = () => {
+      const token = g.begin(() => { retries++; attempt(); });
+      if (token === null) return null;
+      fakeClient.subscribe('t-main', { qos: 1 }, (err) => {
+        if (!g.settle(token)) return; // late SUBACK ignored whole
+        if (!err) subscribed = true;
+      });
+      return token;
+    };
+    const tok1 = attempt();
+    assert.ok(tok1 !== null && g.pending);
+    assert.strictEqual(attempt(), null); // no double wire SUB
+    fireDue(14999);
+    assert.strictEqual(retries, 0);
+    assert.ok(g.pending);
+    fireDue(15000);
+    assert.strictEqual(retries, 1); // timeout -> retry attempt
+    assert.strictEqual(subscribed, false);
+    assert.ok(g.pending); // retry attempt now pending
+    // Late SUBACK for the expired attempt: ignored, does not
+    // claim subscribed nor settle the retry.
+    const lateCb = wireCb;
+    // wireCb is now the retry's callback; settle with old token
+    // directly proves token mismatch, then fire retry callback.
+    assert.strictEqual(g.settle(tok1), false);
+    assert.ok(g.pending);
+    lateCb(null, [{ qos: 1 }]);
+    assert.strictEqual(subscribed, true);
+    assert.strictEqual(g.pending, false);
+    // Settled attempt's timer is disarmed: firing is a no-op.
+    fireDue(15000);
+    assert.strictEqual(retries, 1);
+    // invalidate() (disconnect/rebuild) drops pending + timer;
+    // the in-flight callback then mismatches.
+    let cb2 = null;
+    const tok2 = g.begin(() => { retries++; });
+    fakeClient.subscribe('t-main', { qos: 1 }, (err) => {
+      if (g.settle(tok2) && !err) subscribed = 'again';
+    });
+    cb2 = wireCb;
+    g.invalidate();
+    assert.strictEqual(g.pending, false);
+    fireDue(15000);
+    assert.strictEqual(retries, 1); // no timeout after invalidate
+    cb2(null, [{ qos: 1 }]);
+    assert.strictEqual(subscribed, true); // not 'again'
+    // Direct-construction guards mirror the presence ledger.
+    for (const bad of [null, 'x', 42]) {
+      const gg = createMainSubackGuard(bad);
+      assert.strictEqual(gg.timeoutMs, 15000);
+    }
+    for (const bad of [NaN, Infinity, 0, -1, '1000']) {
+      const gg = createMainSubackGuard({ timeoutMs: bad });
+      assert.strictEqual(gg.timeoutMs, 15000, String(bad));
+    }
+    assert.strictEqual(
+      createMainSubackGuard({ timeoutMs: 10 ** 12 }).timeoutMs,
+      120000);
   });
 
   check('presence ledger: direct-construction guards (G10)', () => {

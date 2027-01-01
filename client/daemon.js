@@ -227,6 +227,58 @@ function createPresenceLedger(opts = {}) {
   };
 }
 
+// Main-topic SUBACK guard: same attempt-token discipline as the
+// presence ledger, for the single main subscription. A SUBACK
+// that never arrives must not strand the daemon connected-but-
+// unsubscribed forever: begin() arms a SUBACK_TIMEOUT_MS timer;
+// on expiry the pending token is invalidated first (a late SUBACK
+// then mismatches settle() and is ignored whole — it must neither
+// claim subscribed nor kill the retry attempt), then onTimeout
+// runs the caller's retry ladder. settle(token) is the wire
+// callback claiming the attempt; invalidate() (disconnect /
+// client rebuild / shutdown) drops the pending attempt and its
+// timer so reconnect re-subscribes from scratch. begin() while
+// an attempt is pending returns null: no double wire SUB.
+// Timers are injectable for tests (fake client, manual clock).
+function createMainSubackGuard(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const timeoutMs = (typeof o.timeoutMs === 'number' &&
+      Number.isFinite(o.timeoutMs) && o.timeoutMs > 0)
+    ? Math.min(o.timeoutMs, 120000) : SUBACK_TIMEOUT_MS;
+  const setT = typeof o.setTimeout === 'function'
+    ? o.setTimeout : setTimeout;
+  const clearT = typeof o.clearTimeout === 'function'
+    ? o.clearTimeout : clearTimeout;
+  let seq = 0, pendingToken = null, timer = null;
+  const disarm = () => {
+    if (timer !== null) { try { clearT(timer); } catch (e) {} }
+    timer = null;
+  };
+  return {
+    get pending() { return pendingToken !== null; },
+    get timeoutMs() { return timeoutMs; },
+    begin(onTimeout) {
+      if (pendingToken !== null) return null;
+      const token = ++seq;
+      pendingToken = token;
+      timer = setT(() => {
+        if (pendingToken !== token) return; // settled/invalidated
+        pendingToken = null; timer = null;
+        if (typeof onTimeout === 'function') onTimeout(token);
+      }, timeoutMs);
+      if (timer && timer.unref) timer.unref();
+      return token;
+    },
+    settle(token) {
+      if (pendingToken === null || pendingToken !== token)
+        return false;
+      pendingToken = null; disarm();
+      return true;
+    },
+    invalidate() { pendingToken = null; disarm(); seq++; },
+  };
+}
+
 function createSendGate(maxPending, maxBytes) {
   // Direct-construction guards (批G8): NaN/Infinity bounds would make
   // both comparisons forever false (unbounded gate), and a NaN/negative
@@ -1779,6 +1831,7 @@ function serve() {
   }
   let reconnectTimer = null, shuttingDown = false;
   let subscribeAttempts = 0, unbindClient = null;
+  const mainSubackGuard = createMainSubackGuard();
   let lastProxyRefreshLogKey = null;
   let lastFailedProxyHash = null;
   const proxyRefreshLog = (key, line) => {
@@ -1840,6 +1893,7 @@ function serve() {
     // HTTPS_PROXY so no stale lowercase copy shadows it.
     proxyRefresh.applyProxyStateToEnv(process.env, candidate.state);
     presenceLedger.clear(); // broker-side subs died with old client
+    mainSubackGuard.invalidate();
     subscribeAttempts = 0;
     console.error(new Date().toISOString() +
       ' [daemon] 代理已刷新，client 已重建 (proxy refresh rebuild)');
@@ -1935,7 +1989,40 @@ function serve() {
   function subscribeMain() {
     const c = client;
     if (!c) return;
-    c.subscribe(topic, { qos: 1 }, (err, granted) => {
+    // One failure path for err / refusal / SUBACK timeout: stamp
+    // the retry (health.lastSubscribeRetryAt), stay
+    // not-subscribed, retry on the reconnect ladder.
+    const failSubscribe = (label) => {
+      subscribeAttempts++;
+      health.onSubscribeRetry();
+      const delayMs = keepalive.brokerReconnectDelayMs(
+        subscribeAttempts, brokerCfg);
+      console.error('错误：订阅失败（' + label + '）；' + delayMs +
+        'ms 后重试订阅（health=not-subscribed）');
+      health.lastError = label;
+      const t = setTimeout(() => {
+        if (!shuttingDown && health.brokerConnected) subscribeMain();
+      }, delayMs);
+      t.unref && t.unref();
+    };
+    // Arm the 15s SUBACK timer before the wire SUB (presence
+    // ledger pattern): a SUBACK that never arrives expires the
+    // attempt token and retries on the ladder instead of
+    // stranding connected-but-unsubscribed until guardian's
+    // disconnectedSince threshold. begin() null = an attempt is
+    // already pending; never double-SUB.
+    const token = mainSubackGuard.begin(() => {
+      if (shuttingDown || c !== client || !health.brokerConnected)
+        return;
+      failSubscribe('suback-timeout');
+    });
+    if (token === null) return;
+    try {
+      c.subscribe(topic, { qos: 1 }, (err, granted) => {
+      // Token first: a late SUBACK after timeout/disconnect/
+      // rebuild mismatches and is ignored whole — it must
+      // neither claim subscribed nor settle the retry attempt.
+      if (!mainSubackGuard.settle(token)) return;
       // Stale SUBACK (disconnected/shutting down/client rebuilt
       // since the SUB): neither claim subscribed nor schedule a
       // retry against a dead connection — reconnect/rebuild
@@ -1947,19 +2034,8 @@ function serve() {
       // not-subscribed, never report subscribed.
       const refused = !err && subackRefused(granted);
       if (err || refused) {
-        subscribeAttempts++;
-        health.onSubscribeRetry();
-        const delayMs = keepalive.brokerReconnectDelayMs(
-          subscribeAttempts, brokerCfg);
-        const label = refused ? 'subscribe-refused'
-          : require('./err-label').brokerErrLabel(err);
-        console.error('错误：订阅失败（' + label + '）；' + delayMs +
-          'ms 后重试订阅（health=not-subscribed）');
-        health.lastError = label;
-        const t = setTimeout(() => {
-          if (!shuttingDown && health.brokerConnected) subscribeMain();
-        }, delayMs);
-        t.unref && t.unref();
+        failSubscribe(refused ? 'subscribe-refused'
+          : require('./err-label').brokerErrLabel(err));
         return;
       }
       subscribeAttempts = 0;
@@ -1973,7 +2049,15 @@ function serve() {
         publishPresence();
       }
       runFlush();
-    });
+      });
+    } catch (e) {
+      // Synchronous subscribe throw: settle the attempt (no
+      // callback will ever arrive) and take the failure ladder,
+      // same as presence subscribeDone(false) on throw.
+      if (mainSubackGuard.settle(token) &&
+          !shuttingDown && c === client && health.brokerConnected)
+        failSubscribe(require('./err-label').brokerErrLabel(e));
+    }
   }
   function onClientConnect(c) {
     if (c !== client || shuttingDown) return; // stale client
@@ -1987,6 +2071,7 @@ function serve() {
     // subscribe tokens and in-flight unsubscribe failures) so
     // reconnect re-subscribes the full desired roster set.
     presenceLedger.clear();
+    mainSubackGuard.invalidate();
     const was = health.brokerConnected || health.subscribed;
     health.onDisconnected(err); syncConnected();
     if (was) console.error(new Date().toISOString() +
@@ -2956,6 +3041,7 @@ function serve() {
     if (shutdownStarted) return;
     shutdownStarted = true;
     shuttingDown = true;
+    mainSubackGuard.invalidate();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     console.error('[daemon] 退出 reason=' + (reason || 'shutdown') +
       ' code=' + code + ' pid=' + process.pid + ' ' +
@@ -3262,7 +3348,7 @@ if (require.main === module) {
 }
 module.exports = { socketPathFromEnv, request, daemonRunning, autostart, rotateLogFile,
   IPC_MAX_BYTES, IPC_REQUEST_TIMEOUT_MAX_MS, createSendGate,
-  createPresenceLedger, SUBACK_TIMEOUT_MS,
+  createPresenceLedger, createMainSubackGuard, SUBACK_TIMEOUT_MS,
   subackRefused, createSendChain, VISIBILITY_GATE_BYTES,
   createHealthPollGuard, publishWithTimeout,
   SHUTDOWN_PUBLISH_TIMEOUT_MS, IPC_MAX_CONNECTIONS,
