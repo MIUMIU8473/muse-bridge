@@ -6,12 +6,13 @@ const fs = require('fs'), path = require('path');
 const assert = require('assert'), vm = require('vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const protocolJs = fs.readFileSync(path.join(__dirname, 'web', 'protocol.js'), 'utf8');
 const viewJs = fs.readFileSync(path.join(__dirname, 'web', 'view.js'), 'utf8');
 let passed = 0;
 const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n); };
 
 // MB-CRYPTO block (pure helpers, incl. resync retry policy).
-const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
+const m = protocolJs.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found');
 const sb = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console, URL };
 vm.createContext(sb);

@@ -29,6 +29,7 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
     JSON.stringify({ from: 'rust', x25519: 'xp', ed25519: 'ep' }));
   fs.writeFileSync(path.join(dir, 'style.css'), 'body{}');
   fs.writeFileSync(path.join(dir, 'view.js'), 'const MBView={};');
+  fs.writeFileSync(path.join(dir, 'protocol.js'), 'const MB={};');
   fs.writeFileSync(path.join(dir, 'gen-config.js'), 'secret-script');
   fs.writeFileSync(path.join(dir, 'notes.txt'), 'do not serve');
   const server = createServer(dir, { env: {}, cwd: dir, repoRoot: dir, home });
@@ -72,6 +73,9 @@ const check = async (n, fn) => { await fn(); passed++; console.log('ok - ' + n);
       const view = await fetch(base + '/view.js');
       assert.strictEqual(view.status, 200);
       assert.match(view.headers.get('content-type'), /text\/javascript/);
+      const protocol = await fetch(base + '/protocol.js');
+      assert.strictEqual(protocol.status, 200);
+      assert.match(protocol.headers.get('content-type'), /text\/javascript/);
     });
     await check('editing the one file takes effect without regeneration', async () => {
       const c = JSON.parse(fs.readFileSync(canonical, 'utf8'));
