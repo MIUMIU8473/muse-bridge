@@ -52,6 +52,8 @@ const ownerResync = require('./owner-resync');
 const memberResync = require('./member-resync');
 const { fingerprintOf } = require('./join');
 const { unwrapKey } = require('./crypto');
+const { isObj, safeRead, safeIsObj, readStrict,
+  snapshotFields } = require('./snapshot');
 
 const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 
@@ -68,26 +70,6 @@ const REASONS = ['init', 'join', 'leave', 'periodic', 'compromise'];
 // what is judged and used — file/ring/self/room never re-read
 // from the caller's ctx — while ring/_ringStamp write-backs still
 // land on the caller's ctx so daemon state stays live.
-const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const safeRead = (o, k) => {
-  try { return { ok: true, value: o[k] }; }
-  catch { return { ok: false, value: undefined }; }
-};
-// true/false, null = revoked proxy (shape itself unreadable).
-const shapeOf = (v) => {
-  try { return isObj(v); } catch { return null; }
-};
-const safeIsObj = (v) => shapeOf(v) === true;
-function readStrict(obj, field, label) {
-  const r = safeRead(obj, field);
-  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
-  return r.value;
-}
-function snapshotFields(obj, fields, label) {
-  const out = {};
-  for (const f of fields) out[f] = readStrict(obj, f, label);
-  return out;
-}
 function copyArrayStrict(v, label) {
   if (!Array.isArray(v)) return v;
   try { return [...v]; }

@@ -25,6 +25,8 @@ const c = require('crypto'), fs = require('fs'), path = require('path');
 const { wrapKey, unwrapKey, checkName, checkBinding, strictB64,
   MAX_WIRE, MAX_MEMBERS, UUID_RE, checkWireSize } = require('./crypto');
 const { writeTmpExclusiveDurable, warnUnlink } = require('./atomic');
+const { safeRead, safeIsObj, readStrict, snapshotFields,
+  snapshotParams } = require('./snapshot');
 
 const DEFAULT_KEEP_EPOCHS = 3;
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 3600 * 1000; // periodic rotation: weekly
@@ -67,35 +69,7 @@ function checkProducerTime(ms, label) {
 // as copies, never aliases of the caller's array; a present-but-
 // null members/keepEpochs/counter never downgrades to a default.
 // Wire format and epoch semantics are unchanged.
-const isOpts = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const nowOr = (v) => (Number.isFinite(v) ? v : Date.now());
-const safeRead = (o, k) => {
-  try { return { ok: true, value: o[k] }; }
-  catch { return { ok: false, value: undefined }; }
-};
-// true/false, null = revoked proxy (shape itself unreadable).
-const shapeOf = (v) => {
-  try { return isOpts(v); } catch { return null; }
-};
-const safeIsObj = (v) => shapeOf(v) === true;
-function readStrict(obj, field, label) {
-  const r = safeRead(obj, field);
-  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
-  return r.value;
-}
-function snapshotFields(obj, fields, label) {
-  const out = {};
-  for (const f of fields) out[f] = readStrict(obj, f, label);
-  return out;
-}
-// Snapshot opts/params: non-object (incl. explicit null/array) and
-// any unreadable field are a fixed TypeError, original error
-// never echoed. Returns a plain object of the named fields.
-function snapshotParams(params, fields, fn, kind = 'params') {
-  if (!safeIsObj(params))
-    throw new TypeError(fn + ': ' + kind + ' object required');
-  return snapshotFields(params, fields, fn + ' ' + kind);
-}
 // Copy a member-list array, each element read exactly once.
 // Returns null when the value is not an array or any element /
 // the length is unreadable; validation is checkMembers' job.

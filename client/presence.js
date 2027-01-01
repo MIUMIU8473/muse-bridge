@@ -34,6 +34,7 @@
 const c = require('crypto');
 const { checkName } = require('./crypto');
 const { envInt, envBool } = require('./env-int');
+const { isObj, shapeOf, snapshotFields } = require('./snapshot');
 
 // G38: exported constants are frozen — a caller mutating them
 // (push a bogus state, rewrite DEFAULTS) must not change what
@@ -66,7 +67,6 @@ function clampAgentTtlMs(v) {
 // the MB_TOPIC secret) and never String()-coerced into a silently
 // derived topic/payload. normalize* below keep their existing
 // strict口径 unchanged (batch G29 point 5).
-const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // G38 getter/snapshot guards: every judgment surface reads each
 // input field exactly once into a local (never a spread of the
 // caller's object, which would invoke every enumerable getter
@@ -79,19 +79,6 @@ const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // never-throw (Tracker.apply -> false, configFromEnv -> default
 // + warning, Tracker construction -> whole-group defaults) catch
 // the same unreadable read and degrade instead.
-const shapeOf = (v) => { // true/false, null = revoked proxy
-  try { return isObj(v); } catch (e) { return null; }
-};
-function readField(obj, field, label) {
-  try { return obj[field]; } catch (e) {
-    throw new TypeError(label + '.' + field + ' unreadable');
-  }
-}
-function snapshotFields(obj, fields, label) {
-  const out = {};
-  for (const f of fields) out[f] = readField(obj, f, label);
-  return out;
-}
 // G45: reason/signal strings are capped and stripped of C0/DEL so a
 // long or control-laden reason cannot bloat the signed heartbeat
 // past the parse cap or corrupt logs; booleans only accept real

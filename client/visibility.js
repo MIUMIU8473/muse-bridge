@@ -21,6 +21,9 @@ const { writeTmpExclusiveDurable, warnUnlink,
 const { envBool } = require('./env-int');
 const { encryptText, decryptText, encryptForRecipients,
   decryptAsRecipient, parsePayload, checkName } = require('./crypto');
+const { isObj, safeRead, shapeOf, safeIsObj, readStrict,
+  snapshotFields,
+  snapshotParams: snapshotParamsBase } = require('./snapshot');
 
 const SCOPES = Object.freeze(['group', 'project-private', 'personal-private']);
 const RESERVED_PEERS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -29,7 +32,6 @@ const RESERVED_PEERS = new Set(['__proto__', 'constructor', 'prototype']);
 // throwing; action surfaces throw a clear TypeError instead of a
 // deep property error. Arrays are not plain objects here — a peers
 // array would otherwise pass typeof checks and corrupt the switch.
-const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // G36: judgment surface reads each field once via safeRead; a
 // throwing getter reads as not-provided / fail-closed, original
 // error never echoed.
@@ -39,25 +41,6 @@ const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 // naming the field only — never the original error, and never
 // after a side effect. The validated snapshot is the value used,
 // so a flipping getter cannot redirect scope/peer/pub keys.
-const safeRead = (o, k) => {
-  try { return { ok: true, value: o[k] }; }
-  catch { return { ok: false, value: undefined }; }
-};
-// true/false, null = revoked proxy (shape itself unreadable).
-const shapeOf = (v) => {
-  try { return isObj(v); } catch { return null; }
-};
-const safeIsObj = (v) => shapeOf(v) === true;
-function readStrict(obj, field, label) {
-  const r = safeRead(obj, field);
-  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
-  return r.value;
-}
-function snapshotFields(obj, fields, label) {
-  const out = {};
-  for (const f of fields) out[f] = readStrict(obj, f, label);
-  return out;
-}
 function requireState(state, fn) {
   // Returns the peers object read exactly once; callers write into
   // that snapshot reference, never re-read state.peers.
@@ -72,9 +55,11 @@ function requireFile(file, fn) {
   if (typeof file !== 'string' || !file)
     throw new TypeError(fn + ' file 必须是非空字符串');
 }
+// Visibility's required-object wording differs from group's;
+// keep it explicit instead of silently unifying (see snapshot.js).
 function snapshotParams(params, fields, fn) {
-  if (!safeIsObj(params)) throw new TypeError(fn + ' 参数必须是对象');
-  return snapshotFields(params, fields, fn + ' params');
+  return snapshotParamsBase(params, fields, fn,
+    { message: fn + ' 参数必须是对象' });
 }
 // Snapshot the keys fields encrypt* actually use: peers (recipient
 // entries are read from this one reference) and selfEd (signing).
