@@ -7,7 +7,8 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const crypto = require('crypto'), assert = require('assert');
 const groupwire = require('./groupwire');
 const resync = require('./member-resync');
-const { GroupKeyRing } = require('./group');
+const { GroupKeyRing, memberChangeStatement, signMemberChange } =
+  require('./group');
 const { fingerprintOf } = require('./join');
 
 let passed = 0;
@@ -237,6 +238,68 @@ await check('response addressed to another member ignored', () => {
   const r = groupwire.handleGroupEnvelope(taotao,
     envOf('mua', muaResp.text), { audit });
   assert.strictEqual(r.kind, 'member-resync-resp-ignored');
+});
+
+
+await check('auth chain slice2: resync response carries chain, same-table backfill', () => {
+  const entry3 = signMemberChange(memberChangeStatement({
+    room: ROOM, epoch: 3, reason: 'join',
+    prevMembers: ['mua', 'owner', 'taotao'], members: MEMBERS }),
+    priv(dirs.owner, 'owner', 'ed25519'));
+  // Diverged table + carried chain: still refused, counted.
+  const ada2 = ctxFor('ada', 3, K3);
+  const reqD = groupwire.buildMemberResyncRequest(ada2);
+  const diverged = ['ada', 'mallory', 'mua', 'owner', 'taotao'];
+  const fpsD = {};
+  for (const m of diverged) fpsD[m] = fingerprintOf(pubs[m]);
+  const respD = resync.buildMemberResyncResponse({ room: ROOM,
+    epoch: 5, nonce_b64: reqD.nonce_b64, from: 'mua', to: 'ada',
+    selfEd: priv(dirs.mua, 'mua', 'ed25519'), currentKey: K5,
+    requesterX: pubs.ada.x25519, members: diverged,
+    fingerprints: fpsD, authChain: [entry3] });
+  const divBefore = groupwire.authChainStats(ROOM).divergedWithChain;
+  assert.strictEqual(reason(() => groupwire.handleGroupEnvelope(ada2,
+    envOf('mua', respD.wire), { audit })), 'member-table-diverged');
+  assert.strictEqual(groupwire.authChainStats(ROOM).divergedWithChain,
+    divBefore + 1);
+  assert.deepStrictEqual(ada2.ring.authChain, []);
+  // Same table: responder chain backfills requester (tableEpoch=3
+  // anchor, empty chain, epoch 3 -> installs epoch 5).
+  mua.ring.authChain = [entry3];
+  mua.ring.tableEpoch = 3;
+  mua.ring.save(mua.file);
+  const taotao = ctxFor('taotao', 3, K3);
+  assert.strictEqual(taotao.ring.tableEpoch, 3);
+  assert.deepStrictEqual(taotao.ring.authChain, []);
+  const req = groupwire.buildMemberResyncRequest(taotao);
+  const resp = groupwire.handleGroupEnvelope(mua,
+    envOf('taotao', req.text), { audit });
+  assert.strictEqual(resp.kind, 'member-resync-resp');
+  const payload = JSON.parse(resp.text.slice('payload='.length));
+  assert.strictEqual(payload.authChain.length, 1);
+  assert.strictEqual(payload.authChain[0].epoch, 3);
+  const r = groupwire.handleGroupEnvelope(taotao,
+    envOf('mua', resp.text), { audit });
+  assert.strictEqual(r.kind, 'member-resync-installed');
+  assert.strictEqual(taotao.ring.currentEpoch, 5);
+  assert.strictEqual(taotao.ring.authChain.length, 1);
+  assert.strictEqual(taotao.ring.authChain[0].epoch, 3);
+  const disk = GroupKeyRing.load(taotao.file);
+  assert.strictEqual(disk.authChain.length, 1);
+  // Wire cap: oversized carried chain trims oldest, never breaks
+  // MAX_WIRE.
+  const fps = {};
+  for (const m of MEMBERS) fps[m] = fingerprintOf(pubs[m]);
+  const big = Array.from({ length: 16 }, (_, i) => ({
+    epoch: i + 1, blob: 'x'.repeat(100 * 1024) }));
+  const respBig = resync.buildMemberResyncResponse({ room: ROOM,
+    epoch: 5, nonce_b64: req.nonce_b64, from: 'mua', to: 'taotao',
+    selfEd: priv(dirs.mua, 'mua', 'ed25519'), currentKey: K5,
+    requesterX: pubs.taotao.x25519, members: MEMBERS,
+    fingerprints: fps, authChain: big });
+  assert.ok(respBig.wire.length <= 1024 * 1024);
+  assert.ok(respBig.authChainTruncated > 0);
+  assert.ok(respBig.authChainCarried < 16);
 });
 
 await check('audit metadata only, no key material', () => {

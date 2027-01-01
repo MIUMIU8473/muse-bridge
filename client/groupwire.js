@@ -46,6 +46,8 @@ const { checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
 const {
   GroupKeyRing, rotateGroupKey, applyGroupKey, verifyMemberChange,
+  importAuthChain, carryAuthChain, authChainStats,
+  noteAuthChainDiverged, noteAuthChainTruncated,
   encryptGroupMessage, decryptGroupMessage, MAX_MEMBERS,
 } = require('./group');
 const ownerResync = require('./owner-resync');
@@ -1005,7 +1007,14 @@ function handleMemberResyncRequest(ctx, snap, env, peek, opts) {
       from: snap.self, to: req.from, selfEd: snap.selfEd,
       currentKey, requesterX: requesterPub.x25519,
       members, fingerprints: memberFingerprintsSnap(snap, members),
+      // Slice 2: carry verified chain entries for same-table
+      // backfill; unverifiable entries are never forwarded.
+      authChain: carryAuthChain(snap.ring,
+        { room: snap.room,
+          ownerEd: ownerEdSnap(snap, [members]),
+          currentEpoch: epoch }),
       now });
+    noteAuthChainTruncated(snap.room, resp.authChainTruncated || 0);
   } catch (e) {
     reject((e && e.resyncReason) || 'wrap-failed',
       { ...fields, epoch });
@@ -1101,8 +1110,11 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
     try { fps = memberFingerprintsSnap(snap, members); }
     catch { reject('missing-member-key', fields); }
     if (JSON.stringify(resp.members) !== JSON.stringify(members) ||
-        JSON.stringify(resp.fingerprints) !== JSON.stringify(fps))
+        JSON.stringify(resp.fingerprints) !== JSON.stringify(fps)) {
+      if (Array.isArray(resp.authChain) && resp.authChain.length)
+        noteAuthChainDiverged(snap.room);
       reject('member-table-diverged', fields);
+    }
     let key;
     try { key = unwrapKey(resp.wrappedKey, snap.selfX); }
     catch { reject('unwrap-failed', fields); }
@@ -1110,6 +1122,15 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
       reject('unwrap-failed', fields);
     if (!c.timingSafeEqual(key, localKey))
       reject('group-key-fork', fields);
+    if (resp.authChain !== undefined) {
+      const r = importAuthChain(snap.ring, resp.authChain,
+        { room: snap.room,
+          ownerEd: ownerEdSnap(snap, [members]),
+          members, currentEpoch: epoch,
+          tableEpoch: snap.ring.tableEpoch });
+      if (r.imported) saveSnap(ctx, snap, ringSaveFn(snap,
+        'handleMemberResyncResponse'));
+    }
     setSnap(ctx, snap, '_memberResyncPending', null);
     logAudit('already-current', fields);
     return { kind: 'member-resync-current', from: env.from,
@@ -1119,8 +1140,13 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
   try { localFps = memberFingerprintsSnap(snap, members); }
   catch { reject('missing-member-key', fields); }
   if (JSON.stringify(resp.members) !== JSON.stringify(members) ||
-      JSON.stringify(resp.fingerprints) !== JSON.stringify(localFps))
+      JSON.stringify(resp.fingerprints) !== JSON.stringify(localFps)) {
+    // Diverged table with a carried chain: still refused (chain
+    // catch-up is slice 3), only counted/logged.
+    if (Array.isArray(resp.authChain) && resp.authChain.length)
+      noteAuthChainDiverged(snap.room);
     reject('member-table-diverged', fields);
+  }
   let key;
   try { key = unwrapKey(resp.wrappedKey, snap.selfX); }
   catch { reject('unwrap-failed', fields); }
@@ -1128,6 +1154,11 @@ function handleMemberResyncResponse(ctx, snap, env, peek, opts) {
     reject('unwrap-failed', fields);
   const saveFn = ringSaveFn(snap, 'handleMemberResyncResponse');
   snap.ring.install(resp.epoch, key, members, now);
+  if (resp.authChain !== undefined)
+    importAuthChain(snap.ring, resp.authChain,
+      { room: snap.room, ownerEd: ownerEdSnap(snap, [members]),
+        members, currentEpoch: resp.epoch,
+        tableEpoch: snap.ring.tableEpoch });
   saveSnap(ctx, snap, saveFn);
   setSnap(ctx, snap, '_memberResyncPending', null);
   logAudit('installed', fields, snap.self);
@@ -1412,5 +1443,5 @@ module.exports = {
   groupReadText, groupReadId, groupControl, groupControlText,
   handleGroupEnvelope, handleOwnerResyncRequest,
   handleMemberResyncRequest, handleMemberResyncResponse,
-  buildMemberResyncRequest,
+  buildMemberResyncRequest, authChainStats,
 };
