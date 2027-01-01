@@ -8,6 +8,7 @@ const fs = require('fs');
 const { writeTmpExclusiveDurable, warnUnlink,
   MAX_STATE_FILE_BYTES } = require('./atomic');
 const { envBool } = require('./env-int');
+const { UNREADABLE, tryRead, readStrict } = require('./snapshot');
 const os = require('os');
 const path = require('path');
 
@@ -43,16 +44,6 @@ const TYPE_RE = /^[a-z][a-z-]{0,63}$/;
 // naming the field only, fallback fields read as not provided,
 // record's optional fields are dropped, and an unreadable/illegal
 // record type is the fixed 'audit event needs type'.
-const UNREADABLE = Symbol('audit-unreadable');
-function tryRead(obj, field) {
-  try { return obj[field]; } catch (e) { return UNREADABLE; }
-}
-function readStrict(obj, field, label) {
-  const v = tryRead(obj, field);
-  if (v === UNREADABLE)
-    throw new TypeError(label + '.' + field + ' unreadable');
-  return v;
-}
 // Validate a whitelist snapshot (plain local values only): the
 // value judged is the value stored.
 function sanitizeSnapshot(snap, ts) {

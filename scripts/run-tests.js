@@ -61,6 +61,7 @@ const SUITES = [
   { kind: 'node', file: 'client/proxy-probe-test.js' },
   { kind: 'node', file: 'client/rooms-test.js' },
   { kind: 'node', file: 'client/code-version-test.js' },
+  { kind: 'node', file: 'client/snapshot-test.js' },
 ];
 const root = path.join(__dirname, '..');
 const skipped = [];

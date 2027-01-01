@@ -26,6 +26,8 @@ const { decryptText, keysForPeer, checkName } = require('./crypto');
 const { parseReadInner } = require('./read');
 const { UUID_RE, validateEnvelope, maxAgeFromEnv, innerMaxAgeFromEnv,
   ackTsFresh, requireBindingFromEnv } = require('./envelope');
+const { safeRead, safeIsObj, readStrict,
+  snapshotFields } = require('./snapshot');
 
 // A peer can be offline for a long time; at the queue's 60 s backoff
 // cap, 100 failed rounds is roughly 100 minutes of outage before an
@@ -44,26 +46,6 @@ const DEFAULT_MAX_RETRIES = 100;
 // write. flushQueue dead-letters a poison head by its snapshot id;
 // a head whose id itself is unreadable cannot be dead-lettered
 // safely, so the whole round fails closed with fixed wording.
-const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const safeRead = (o, k) => {
-  try { return { ok: true, value: o[k] }; }
-  catch { return { ok: false, value: undefined }; }
-};
-// true/false, null = revoked proxy (shape itself unreadable).
-const shapeOf = (v) => {
-  try { return isObj(v); } catch { return null; }
-};
-const safeIsObj = (v) => shapeOf(v) === true;
-function readStrict(obj, field, label) {
-  const r = safeRead(obj, field);
-  if (!r.ok) throw new TypeError(label + '.' + field + ' unreadable');
-  return r.value;
-}
-function snapshotFields(obj, fields, label) {
-  const out = {};
-  for (const f of fields) out[f] = readStrict(obj, f, label);
-  return out;
-}
 // Copy an array's elements, each read once; null when the array or
 // any element is unreadable (judgment surfaces fail closed).
 function copyArrayOrNull(v) {
