@@ -11,9 +11,12 @@ const assert = require('assert'), vm = require('vm');
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(__dirname, 'web', 'style.css'), 'utf8');
 const viewJs = fs.readFileSync(path.join(__dirname, 'web', 'view.js'), 'utf8');
+const protocolJs = fs.readFileSync(path.join(__dirname, 'web', 'protocol.js'), 'utf8');
 const m = viewJs.match(/\/\* MB-VIEWMODEL-BEGIN \*\/([\s\S]*?)\/\* MB-VIEWMODEL-END \*\//);
 assert.ok(m, 'MB-VIEWMODEL block not found in owner/web/view.js');
 assert.ok(html.includes('<script src="./view.js"></script>'), 'index.html loads view.js');
+assert.ok(html.includes('<script src="./protocol.js"></script>'), 'index.html loads protocol.js');
+assert.ok(!html.includes('MB-CRYPTO-BEGIN'), 'protocol extracted from index.html');
 assert.ok(!html.includes('MB-VIEWMODEL-BEGIN'), 'view-model extracted from index.html');
 const sandbox = { console };
 vm.createContext(sandbox);
@@ -638,7 +641,7 @@ check('guardianSource presence -> owner page real value, missing unknown', () =>
   MBView.setPresence(v, 'taotao', 'ready',
     { lastSeen: T('10'), guardianSource: 'manual' });
   assert.match(MBView.guardianSourceOf(v.members[1]), /manual（无 OS 守护）/);
-  assert.ok(html.includes("invalid guardianSource")); // web verify rejects
+  assert.ok(protocolJs.includes("invalid guardianSource")); // web verify rejects
 });
 
 check('queuePending/blockedReason mirror: snapshot then update', () => {
@@ -657,7 +660,7 @@ check('queuePending/blockedReason mirror: snapshot then update', () => {
     ts: T('12'), epoch: 5 });
   assert.strictEqual(tr.evaluate('mua', Date.parse(T('12'))).queuePending,
     null);
-  assert.ok(html.includes("invalid queuePending")); // web verify rejects
+  assert.ok(protocolJs.includes("invalid queuePending")); // web verify rejects
 });
 
 check('view bounds: members/joinRequests refuse-new, audit trims oldest', () => {

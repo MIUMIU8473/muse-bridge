@@ -1,5 +1,5 @@
 // Shared placeholder-topic vectors: client/topic.js and the owner web
-// mirror (MB.isPlaceholderTopic in owner/web/index.html) must agree on
+// mirror (MB.isPlaceholderTopic in owner/web/protocol.js) must agree on
 // every entry, so a denylist edit in one place fails the other's test.
 module.exports = [
   ['replace-with-shared-secret-topic', true],

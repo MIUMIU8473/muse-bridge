@@ -4,7 +4,8 @@
 const fs = require('fs'), path = require('path');
 const crypto = require('crypto'), assert = require('assert'), vm = require('vm');
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
-const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
+const protocolJs = fs.readFileSync(path.join(__dirname, 'web', 'protocol.js'), 'utf8');
+const m = protocolJs.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found');
 const sandbox = { crypto: crypto.webcrypto, TextEncoder, TextDecoder, atob, console, URL };
 vm.createContext(sandbox);

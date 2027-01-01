@@ -6,8 +6,9 @@ const fs = require('fs'), path = require('path');
 const assert = require('assert'), vm = require('vm');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
-const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
-assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
+const protocolJs = fs.readFileSync(path.join(__dirname, 'web', 'protocol.js'), 'utf8');
+const m = protocolJs.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
+assert.ok(m, 'MB-CRYPTO block not found in owner/web/protocol.js');
 const sandbox = { crypto: globalThis.crypto, TextEncoder, TextDecoder, atob, console, URL };
 vm.createContext(sandbox);
 vm.runInContext(m[1] + '\n;globalThis.__MB = MB;', sandbox);

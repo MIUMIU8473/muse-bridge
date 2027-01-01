@@ -30,6 +30,7 @@ const ALLOWLIST = new Map([
   ['/index.html', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/style.css', { file: 'style.css', type: 'text/css; charset=utf-8' }],
   ['/view.js', { file: 'view.js', type: 'text/javascript; charset=utf-8' }],
+  ['/protocol.js', { file: 'protocol.js', type: 'text/javascript; charset=utf-8' }],
 ]);
 
 function parseArgs(argv) {

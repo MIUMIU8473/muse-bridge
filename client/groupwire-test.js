@@ -536,7 +536,7 @@ test('ack_id UUID only: forged ack not recognised, decodeInner nulls it', () => 
     { type: 'ack', ack_id: id })).ackId, id);
   // Guard: both decodeInner copies + all ack sites use UUID check.
   const web = fs.readFileSync(
-    path.join(__dirname, '..', 'owner', 'web', 'index.html'), 'utf8');
+    path.join(__dirname, '..', 'owner', 'web', 'protocol.js'), 'utf8');
   assert.ok(web.includes('ackId: uuidOrNull(d.ack_id)'));
   assert.ok(web.includes('readId: uuidOrNull(d.read_id)'));
   for (const f of ['groupwire.js', 'outbox.js']) {

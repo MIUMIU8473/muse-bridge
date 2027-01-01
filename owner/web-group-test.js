@@ -1,14 +1,15 @@
 // Owner web viewer groupwire decryption: extract the inline MB crypto
-// block from owner/web/index.html and run it against real groupwire
+// block from owner/web/protocol.js and run it against real groupwire
 // envelopes. Node 18 exposes WebCrypto via crypto.webcrypto.
 const fs = require('fs'), os = require('os'), path = require('path');
 const crypto = require('crypto'), assert = require('assert'), vm = require('vm');
 const groupwire = require('../client/groupwire');
 
 const html = fs.readFileSync(path.join(__dirname, 'web', 'index.html'), 'utf8');
+const protocolJs = fs.readFileSync(path.join(__dirname, 'web', 'protocol.js'), 'utf8');
 const css = fs.readFileSync(path.join(__dirname, 'web', 'style.css'), 'utf8');
-const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
-assert.ok(m, 'MB-CRYPTO block not found in owner/web/index.html');
+const m = protocolJs.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
+assert.ok(m, 'MB-CRYPTO block not found in owner/web/protocol.js');
 const sandbox = { crypto: crypto.webcrypto, TextEncoder, TextDecoder, atob, console, URL };
 vm.createContext(sandbox);
 vm.runInContext(m[1] + '\n;globalThis.__MB = MB;', sandbox);

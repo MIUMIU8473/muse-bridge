@@ -229,7 +229,7 @@ await check('audit entries metadata only, no key material', () => {
 
 // --- owner web side: build request, first valid response wins ---
 const html = fs.readFileSync(
-  path.join(__dirname, '..', 'owner', 'web', 'index.html'), 'utf8');
+  path.join(__dirname, '..', 'owner', 'web', 'protocol.js'), 'utf8');
 const m = html.match(/\/\* MB-CRYPTO-BEGIN \*\/([\s\S]*?)\/\* MB-CRYPTO-END \*\//);
 assert.ok(m, 'MB-CRYPTO block not found');
 const sandbox = { crypto: crypto.webcrypto, TextEncoder, TextDecoder,
