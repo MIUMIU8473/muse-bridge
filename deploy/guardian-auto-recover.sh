@@ -61,22 +61,43 @@
 # Anti-loop: single-instance flock (a concurrent wake verdicts
 # locked and does nothing) plus a persisted cooldown, mapped to
 # the three daemon states (Rust 定版 2027-01-02):
-#   ① healthy (process alive, conn/sub=true): clear the
+#   ① healthy (process alive, conn/sub=true): clears the
 #      recovery count and cooldown anchor (count=0, last=0,
-#      persisted; written only when non-zero so a healthy wake
-#      every ~30s does not rewrite the state file), no restart.
-#      This includes healthy with a failed proxy probe (exit 3).
+#      persisted) only after healthy has been sustained for
+#      MB_HEALTHY_CLEAR_S (120, guardian slice B, Rust 定版
+#      2027-01-02) -- a single healthy wake right after a
+#      restart must not erase the anti-loop history before the
+#      daemon proves it can stay up. Sustained means observed
+#      healthy wakes spanning >=120s on a monotonic clock
+#      (/proc/uptime; wall-clock jumps neither grant nor revoke
+#      the span) under one unchanged connectedSince and one
+#      unchanged child pid (a process restart or a reconnect
+#      restarts the span). While the supervisor lock holder is
+#      not live (none/unreadable/stale/reused -- same
+#      discrimination as guardian-check.sh), or the child pid /
+#      monotonic clock is unreadable, the open segment is
+#      discarded and timing pauses: that span is not counted.
+#      A missing connectedSince never clears and resets the
+#      timer. Watching, cooldown, deferred-queue and any
+#      recovery attempt reset the timer; the recovered verdict
+#      itself does not start it (the next healthy wake does).
+#      Timer state persists in the recover state file across
+#      wakes; once the count is clear, healthy wakes write
+#      nothing. This includes healthy with a failed proxy
+#      probe (exit 3): probe failure does not break the span.
 #   ② alive-unhealthy (process alive, conn/sub=false, over
 #      threshold): the next recovery waits MB_COOLDOWN_S (300)
 #      doubling per consecutive recovery, capped at 3600; once
-#      health is observed again ① clears the count (a quiet
+#      health is sustained again ① clears the count (a quiet
 #      hour also resets it at the next recovery). Watching
-#      (alive-unhealthy under threshold) does not clear it.
+#      (alive-unhealthy under threshold) does not clear it and
+#      resets the sustained-healthy timer.
 #   ③ dead (process gone): bypasses the cooldown and restarts
 #      immediately (daemon-down bypass above).
 # The recovered verdict itself does not decay the count -- it
-# keeps recoveries=<n> as evidence of the restart; the next
-# wake that observes healthy clears it via ①.
+# keeps recoveries=<n> as evidence of the restart and does
+# not start the sustained-healthy timer; healthy wakes after
+# it clear the count via ① once the span reaches the mark.
 # Every path prints exactly one verdict line carrying
 # conn/sub/queue/recoveries so a hook log line is the read-back.
 #
@@ -91,7 +112,9 @@
 # MB_DISCONNECTED_MAX_S, MB_QUEUE_ACTIVE_S, MB_COOLDOWN_S,
 # MB_VERIFY_TIMEOUT_S, MB_VERIFY_POLL_S, MB_NOW_MS (test clock
 # for the recovered-proof comparison; defaults to MB_NOW_S*1000
-# when the second clock is pinned).
+# when the second clock is pinned), MB_HEALTHY_CLEAR_S,
+# MB_MONO_MS (test monotonic clock; default /proc/uptime),
+# MB_SUPERVISOR_LOCK.
 set -u
 if [ "$#" -gt 0 ]; then
   echo "错误：guardian-auto-recover.sh 不接受参数（配置走 MB_* 环境变量）" >&2
@@ -109,7 +132,9 @@ QUEUE_ACTIVE="${MB_QUEUE_ACTIVE_S:-90}"
 COOLDOWN="${MB_COOLDOWN_S:-300}"
 VERIFY_TIMEOUT="${MB_VERIFY_TIMEOUT_S:-20}"
 VERIFY_POLL="${MB_VERIFY_POLL_S:-2}"
-for v in "$HB_MAX" "$DISC_MAX" "$QUEUE_ACTIVE" "$COOLDOWN" "$VERIFY_TIMEOUT" "$VERIFY_POLL"; do
+HEALTHY_CLEAR="${MB_HEALTHY_CLEAR_S:-120}"
+SUP_LOCK="${MB_SUPERVISOR_LOCK:-$HOME/.muse-bridge/daemon-supervisor.lock}"
+for v in "$HB_MAX" "$DISC_MAX" "$QUEUE_ACTIVE" "$COOLDOWN" "$VERIFY_TIMEOUT" "$VERIFY_POLL" "$HEALTHY_CLEAR"; do
   case "$v" in ''|*[!0-9]*)
     echo "错误：阈值配置须为非负整数" >&2; exit 2 ;;
   esac
@@ -129,6 +154,16 @@ now_ms() {
 case "$(now_ms)" in ''|*[!0-9]*)
   echo "错误：MB_NOW_MS 须为 epoch 毫秒整数" >&2; exit 2 ;;
 esac
+# Monotonic milliseconds for the sustained-healthy span (slice
+# B): /proc/uptime, immune to wall-clock jumps. -1 when
+# unreadable (timing pauses, never clears on a guessed clock).
+now_mono_ms() {
+  if [ -n "${MB_MONO_MS:-}" ]; then printf '%s' "$MB_MONO_MS"; return; fi
+  awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || printf '%s' -1
+}
+case "$(now_mono_ms)" in ''|*[!0-9-]*|-|*-*)
+  echo "错误：MB_MONO_MS 须为单调毫秒整数" >&2; exit 2 ;;
+esac
 
 mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$RECOVER_STATE")" 2>/dev/null
 exec 9>"$LOCK_FILE" || { echo "错误：无法打开锁文件" >&2; exit 2; }
@@ -139,20 +174,67 @@ fi
 
 # Recovery history: last=<epoch> count=<n>, digits only trusted.
 last=0; count=0; unknown_since=0
+healthy_accum_ms=0; healthy_anchor_mono_ms=0
+healthy_conn_since_ms=0; healthy_child_pid=0
 if [ -f "$RECOVER_STATE" ]; then
   while IFS='=' read -r k v; do
     case "$v" in ''|*[!0-9]*) continue ;; esac
     case "$k" in
       last) last="$v" ;; count) count="$v" ;;
       unknown_since) unknown_since="$v" ;;
+      healthy_accum_ms) healthy_accum_ms="$v" ;;
+      healthy_anchor_mono_ms) healthy_anchor_mono_ms="$v" ;;
+      healthy_conn_since_ms) healthy_conn_since_ms="$v" ;;
+      healthy_child_pid) healthy_child_pid="$v" ;;
     esac
   done < "$RECOVER_STATE"
 fi
 write_recover_state() {
   tmp="$(mktemp "$(dirname "$RECOVER_STATE")/.auto-recover.XXXXXX")" \
-    && printf 'last=%s\ncount=%s\nunknown_since=%s\n' \
-      "$last" "$count" "$unknown_since" > "$tmp" \
+    && printf 'last=%s\ncount=%s\nunknown_since=%s\nhealthy_accum_ms=%s\nhealthy_anchor_mono_ms=%s\nhealthy_conn_since_ms=%s\nhealthy_child_pid=%s\n' \
+      "$last" "$count" "$unknown_since" "$healthy_accum_ms" \
+      "$healthy_anchor_mono_ms" "$healthy_conn_since_ms" \
+      "$healthy_child_pid" > "$tmp" \
     && chmod 600 "$tmp" && mv -f "$tmp" "$RECOVER_STATE"
+}
+
+# Sustained-healthy timer (slice B) helpers. Reset drops the
+# whole span; pause keeps the accumulated span but discards
+# the open segment (lock not live / identity unreadable).
+healthy_timer_reset() {
+  healthy_accum_ms=0; healthy_anchor_mono_ms=0
+  healthy_conn_since_ms=0; healthy_child_pid=0
+}
+healthy_timer_active() {
+  [ "$healthy_conn_since_ms" != 0 ] || [ "$healthy_accum_ms" != 0 ] \
+    || [ "$healthy_anchor_mono_ms" != 0 ]
+}
+
+# Supervisor lock holder, same discrimination as
+# guardian-check.sh: none|live|stale|reused|unreadable.
+lock_holder() {
+  [ -f "$SUP_LOCK" ] || { echo none; return; }
+  holder="$(cat "$SUP_LOCK" 2>/dev/null || true)"
+  case "$holder" in
+    ''|*[!0-9:]*|:*|*:*:*|*:) echo unreadable; return ;;
+  esac
+  pid="${holder%%:*}"; ticks=""
+  case "$holder" in *:*) ticks="${holder#*:}" ;; esac
+  case "$pid" in *[!0]*) ;; *) echo unreadable; return ;; esac
+  if ! kill -0 "$pid" 2>/dev/null; then echo stale; return; fi
+  if [ -r "/proc/$pid/cmdline" ] \
+     && ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null \
+          | grep -q 'daemon.js supervise'; then
+    echo stale; return
+  fi
+  if [ -n "$ticks" ] && [ -r "/proc/$pid/stat" ]; then
+    now_ticks="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null \
+      | awk '{print $20}')"
+    if [ -n "$now_ticks" ] && [ "$now_ticks" != "$ticks" ]; then
+      echo reused; return
+    fi
+  fi
+  echo live
 }
 
 queue_len() {
@@ -239,7 +321,7 @@ refresh_proxy() {
 
 set -- $(read_health)
 conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
-ack_age="${5:--1}"
+ack_age="${5:--1}"; cs_ms="${7:--1}"; child_pid="${9:--1}"
 now="$(now_s)"
 
 down=0; daemon_down && down=1
@@ -269,17 +351,66 @@ fi
 
 if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
   refresh_proxy
+  lock_state=-; sustained_ms=0
   if [ "$healthy" = 1 ]; then
     verdict=healthy
-    # ① healthy clears the recovery count/cooldown anchor before
-    # the verdict (so recoveries=0), including the proxy-probe-
-    # failed exit-3 path below. Write only when non-zero.
-    # Watching (alive-unhealthy under threshold) never clears.
-    if [ "$count" != 0 ] || [ "$last" != 0 ]; then
-      count=0; last=0; write_recover_state
+    # ① sustained healthy (slice B): clear count/cooldown only
+    # after >=HEALTHY_CLEAR s of observed healthy under the
+    # same connectedSince + child pid on the monotonic clock,
+    # lock holder live. Includes the proxy-probe-failed exit-3
+    # path below. Watching resets the timer, never clears.
+    lock_state="$(lock_holder)"
+    mono_ms="$(now_mono_ms)"
+    if [ "$count" = 0 ] && [ "$last" = 0 ]; then
+      if healthy_timer_active; then
+        healthy_timer_reset; write_recover_state
+      fi
+    elif [ "$cs_ms" -le 0 ]; then
+      # No connectedSince: never clears, timer resets.
+      if healthy_timer_active; then
+        healthy_timer_reset; write_recover_state
+      fi
+    elif [ "$lock_state" != live ] || [ "$child_pid" -le 0 ] \
+         || [ "$mono_ms" -lt 0 ]; then
+      # Not counted: pause, discarding the open segment. A
+      # changed connection/process identity voids the span.
+      if healthy_timer_active && { [ "$healthy_conn_since_ms" != "$cs_ms" ] \
+           || { [ "$child_pid" -gt 0 ] \
+                && [ "$healthy_child_pid" != "$child_pid" ]; }; }; then
+        healthy_timer_reset; write_recover_state
+      elif [ "$healthy_anchor_mono_ms" != 0 ]; then
+        healthy_anchor_mono_ms=0; write_recover_state
+      fi
+      sustained_ms="$healthy_accum_ms"
+    elif [ "$healthy_conn_since_ms" != "$cs_ms" ] \
+         || [ "$healthy_child_pid" != "$child_pid" ] \
+         || { [ "$healthy_anchor_mono_ms" != 0 ] \
+              && [ "$mono_ms" -lt "$healthy_anchor_mono_ms" ]; }; then
+      # First observed healthy wake for this connection/process
+      # (or monotonic clock went backwards: host restarted):
+      # the span starts now, nothing clears yet.
+      healthy_accum_ms=0; healthy_anchor_mono_ms="$mono_ms"
+      healthy_conn_since_ms="$cs_ms"; healthy_child_pid="$child_pid"
+      write_recover_state
+    else
+      if [ "$healthy_anchor_mono_ms" != 0 ]; then
+        healthy_accum_ms=$((healthy_accum_ms \
+          + mono_ms - healthy_anchor_mono_ms))
+      fi
+      healthy_anchor_mono_ms="$mono_ms"
+      sustained_ms="$healthy_accum_ms"
+      if [ "$healthy_accum_ms" -ge $((HEALTHY_CLEAR * 1000)) ]; then
+        count=0; last=0; healthy_timer_reset
+      fi
+      write_recover_state
     fi
-  else verdict=watching; fi
-  echo "verdict=$verdict proxy=$proxy conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
+  else
+    verdict=watching
+    if healthy_timer_active; then
+      healthy_timer_reset; write_recover_state
+    fi
+  fi
+  echo "verdict=$verdict proxy=$proxy conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc lock_holder=$lock_state healthy_sustained_s=$((sustained_ms / 1000)) recoveries=$count"
   if [ "$healthy" = 1 ] && [ "$refresh_code" = 3 ]; then exit 3; fi
   exit 0
 fi
@@ -300,6 +431,9 @@ if [ "$down" = 0 ]; then
   case "$qlen" in ''|*[!0-9]*) qlen=0 ;; esac
   if [ "$qlen" -gt 0 ] && [ "$flush_active" = 1 ] \
      && ! { [ "$disc" -ge 0 ] && [ "$disc" -gt $((DISC_MAX * 2)) ]; }; then
+    if healthy_timer_active; then
+      healthy_timer_reset; write_recover_state
+    fi
     refresh_proxy
     echo "verdict=deferred-queue proxy=$proxy conn=$conn sub=$sub queue=$qlen queue_age_s=$qage ack_age_s=$ack_age heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
     exit 0
@@ -314,6 +448,9 @@ while [ "$i" -lt "$count" ] && [ "$required" -lt 3600 ]; do
 done
 [ "$required" -gt 3600 ] && required=3600
 if [ "$down" = 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt "$required" ]; then
+  if healthy_timer_active; then
+    healthy_timer_reset; write_recover_state
+  fi
   echo "verdict=cooldown remaining_s=$((required - (now - last))) conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc recoveries=$count"
   exit 0
 fi
@@ -351,7 +488,10 @@ if [ "$last" -gt 0 ] && [ $((now - last)) -gt 3600 ]; then
 else
   count=$((count + 1))
 fi
-last="$now"; write_recover_state
+last="$now"
+# A recovery attempt resets the sustained-healthy timer; the
+# recovered verdict does not start it (slice B).
+healthy_timer_reset; write_recover_state
 
 # Read-back poll with recovered proof (guardian slice A, Rust
 # 定版 2027-01-02): conn/sub true with a fresh heartbeat is NOT
