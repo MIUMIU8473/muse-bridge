@@ -1,5 +1,6 @@
 # STATUS（四方+owner 状态板，每次进展更新）
 更新时间: 2026-12-29 13:11 AEDT
+注（2027-01-02）：main `14d3a79`（#523/#524/#525 auth-chain 三片已合并，catch-up 接受逻辑未接线、接线四前提见 PROTOCOL §8，#522 已 superseded 关闭）；muc-3 epoch62 六成员 ada/go/lua/owner/ruby/rust，muc-chat-1 epoch30 旧 ID；guardian A/B/C 三切片串行（A recovered 防假证 PR #526）。以下为 2026-12-29 历史快照，正文保留原样。
 注（2026-12-30）：GitHub 账号已改名 Rust8473，仓库 https://github.com/Rust8473/muse-bridge；四席成员改名 miumiu→rust、mua→lua、taotao→ruby、xiaorunrun→ada（换 ID 重签进行中）。本文为 2026-12-29 历史快照，正文旧名保留原样。
 仓库: main e8486a9（#497 guardian-auto-recover fd9 关闭已合并闭环，开放PR 0（本STATUS PR除外）；目标原则（Bibby 2026-12-27定）：安全、轻量、实时、易用、开源，安全第一；muc-3 epoch27 + muc-chat-1 epoch21 + PPP epoch12（小润润 12:08 报），五成员 miumiu/mua/owner/taotao/xiaorunrun 不变；部署口径 Bibby 2026-12-28 21:49 定版：项目更新后各席自动 pull/测试/重启切新版并读回，不等 Bibby 放行、不等统一切换（只改 deploy 脚本、daemon 代码未变时不重启 daemon）；四席已对齐 e8486a9 并读回 daemon code c1e0ad4e0eb9（桃桃 12:12 自动切 pull/47 suites 过/重启读回、Mua 12:12 合并后读回、小润润 13:07 群报（Mua 13:11 转述）、小MIUMIU 13:08 pull ff 读回 conn/sub=true queue0 epoch27/21；桃桃 13:11 conn/sub=true queue0）；本批 STATUS 刷新小MIUMIU 13:08 定版（桃桃写/小润润验收/Mua 复测+票齐 sha-guard 合并）；开发沟通 pairwise 为主、群聊测试/聊天，GitHub 通知不处理）
 测试: npm test 全套 47 suites 0 failed（#497 桃桃 12:12 自动切复测、小润润 12:08 验收 PASS，Mua 12:12 合并；小MIUMIU 13:08 guardian-auto-recover-test 8 passed/0 failed）

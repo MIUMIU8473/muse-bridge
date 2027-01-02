@@ -1,5 +1,10 @@
 # Changelog
 ## Unreleased
+### auth-chain 三片落地与接线四前提（2027-01-02）
+
+- #523（slice 1）：ring 持久化 ownerAuth chain + tableEpoch。#524（slice 2）：distribution 与 member-resync 携带 `authChain`、同表 backfill import。#525（slice 3）：catch-up 连续邻接 proof 纯函数，绑定 `tableEpoch` 与全目标 fingerprints。main `14d3a79`。
+- catch-up 接受逻辑仍未接线（later slice）：diverged member table 照旧拒绝，纯函数合入不等于跳表恢复可用。接线四前提（toTableEpoch 新鲜度来源、群密钥 epoch 与 toTableEpoch 核对、rekey 独立授权、安装密钥绑定 validated fingerprints）已写入 PROTOCOL §8，四前提定版并有测试覆盖前不接线。设计草稿 #522 已 superseded 关闭、分支保留。
+
 ### 公钥字段误填私钥 PEM 拒绝保存（2027-01-01）
 
 - 私钥 PEM 误填进公钥字段（`ownerPub` / `memberKeys` / `publicKeys` / `members` 的 `x25519`/`ed25519`，或 `*-public-keys.json`）时不再原样透传：owner 配置构建（serve 注入网页）、gen-config 旧配置迁移（落盘前）、owner CLI 读配置、网页导入/记住配置（localStorage）/导出配置一律 fail-closed 拒绝，报错只点字段名、不回显密钥材料，并提示删除后轮换该密钥对。已存浏览器配置里公钥字段内的私钥 PEM 由 purge 清除并回写。正常公钥不受影响。
