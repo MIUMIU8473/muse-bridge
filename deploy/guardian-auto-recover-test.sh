@@ -61,9 +61,10 @@ EOF
 run() {
   MB_SUPERVISOR_STATE="$TMP/state.json" MB_QUEUE_FILE="$TMP/queue.json" \
   MB_RECOVER_STATE="$TMP/recover.state" MB_RECOVER_LOCK="$TMP/recover.lock" \
-  MB_PROXY_REFRESH_CMD="bash $TMP/refresh-stub.sh" \
+  MB_PROXY_REFRESH_CMD="${REFRESH_OVERRIDE:-bash $TMP/refresh-stub.sh}" \
   MB_RESTART_CMD="bash $TMP/restart-stub.sh" \
   MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
+  MB_SUPERVISOR_LOCK="$TMP/sup.lock" MB_MONO_MS="${MONO:-1000000}" \
   bash deploy/guardian-auto-recover.sh
 }
 count_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
@@ -231,21 +232,48 @@ out="$(MB_DAEMON_ALIVE_CMD="test -f $TMP/alive" run)"; code=$?
 ok "daemon down bypasses queue deferral" $?
 touch -d "@$((NOW-3600))" "$TMP/queue.json"
 
-# ① healthy resets the recovery count/cooldown anchor (Rust
-# three-state 定版 2027-01-02): preset count=3 with a fresh
-# last, observe healthy -> recoveries=0, state persisted
-# count=0/last=0, no restart.
+# ① sustained healthy resets the recovery count/cooldown
+# anchor (slice B, Rust 定版 2027-01-02): healthy must hold
+# >=120s on the monotonic clock under one connectedSince +
+# child pid with a live supervisor lock before clearing.
+# write_healthy_abs <connected_since_epoch_s> <child_pid>
+write_healthy_abs() {
+  MB_TMP="$TMP" MB_NOW_S="$NOW" CS="$1" CHILD="$2" node -e '
+    const fs=require("fs");
+    const now=Number(process.env.MB_NOW_S)*1000;
+    const iso=ms=>new Date(ms).toISOString();
+    const cs=iso(Number(process.env.CS)*1000);
+    fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+      {health:{brokerConnected:true,subscribed:true,
+      updatedAt:iso(now-10000),connectedSince:cs,
+      disconnectedSince:null},updatedAt:iso(now-10000),
+      supervisorPid:111,childPid:Number(process.env.CHILD)}));'
+}
+# Fake live supervisor for the lock-holder check.
+bash -c 'exec -a "node daemon.js supervise" sleep 300' &
+SUP_PID=$!
+printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
+CS0=$((NOW-600))
 printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
   > "$TMP/recover.state"
-write_state 10 1 1 -1
+write_healthy_abs "$CS0" 222
 before="$(count_of "$TMP/restart.count")"
-out="$(run)"; code=$?
+MONO=1000000; out="$(run)"; code=$?
+MONO=1119000; out2="$(run)"
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$' \
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=119 ' \
+  && printf '%s' "$out2" | grep -q 'recoveries=3$' \
+  && grep -q '^count=3$' "$TMP/recover.state"
+ok "healthy under 120s does not clear recovery count" $?
+MONO=1120000; out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q 'healthy_sustained_s=120 ' \
   && printf '%s' "$out" | grep -q 'recoveries=0$' \
   && grep -q '^count=0$' "$TMP/recover.state" \
   && grep -q '^last=0$' "$TMP/recover.state" \
   && [ "$(count_of "$TMP/restart.count")" = "$before" ]
-ok "healthy resets recovery count and cooldown anchor" $?
+ok "healthy sustained 120s resets count and cooldown anchor" $?
 
 # Right after that reset, an over-threshold disconnect recovers
 # immediately (the cleared cooldown must not gate it).
@@ -400,6 +428,154 @@ rm -f "$TMP/recover.state"; write_state 5 0 0 400
 out="$(run_with_restart "$TMP/restart-samechild.sh")"; code=$?
 [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=same-process'
 ok "same child under new supervisor is not recovered proof" $?
+
+# --- Sustained-healthy negatives (slice B, go review) ---
+preset_count() {
+  printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
+    > "$TMP/recover.state"
+}
+# Watching resets the timer: 100s banked, watching, then
+# healthy again starts from 0 and needs a fresh 120s.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=2000000; run >/dev/null
+MONO=2100000; run >/dev/null
+write_state 5 0 0 30
+MONO=2105000; out_w="$(run)"
+write_healthy_abs "$CS0" 222
+MONO=2110000; out="$(run)"
+MONO=2229000; out2="$(run)"
+printf '%s' "$out_w" | grep -q '^verdict=watching ' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=119 ' \
+  && printf '%s' "$out2" | grep -q 'recoveries=3$'
+ok "watching resets sustained-healthy timer" $?
+
+# Lock none resets (no splicing): 60s banked, lock vanishes
+# for 600 monotonic seconds -> span back to 0; live lock then
+# needs a fresh full 120s to clear.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=3000000; run >/dev/null
+MONO=3060000; run >/dev/null
+rm -f "$TMP/sup.lock"
+MONO=3660000; out="$(run)"
+printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
+MONO=3660000; run >/dev/null
+MONO=3719000; out2="$(run)"
+MONO=3779000; out3="$(run)"
+MONO=3780000; out4="$(run)"
+printf '%s' "$out" | grep -q 'lock_holder=none' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$' \
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=59 ' \
+  && printf '%s' "$out3" | grep -q 'healthy_sustained_s=119 ' \
+  && printf '%s' "$out3" | grep -q 'recoveries=3$' \
+  && printf '%s' "$out4" | grep -q 'recoveries=0$'
+ok "lock none resets sustained-healthy span (no splicing)" $?
+
+# Lock unreadable resets the same way, banked span included.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=4000000; run >/dev/null
+MONO=4060000; run >/dev/null
+printf 'garbage\n' > "$TMP/sup.lock"
+MONO=4600000; out="$(run)"
+printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
+printf '%s' "$out" | grep -q 'lock_holder=unreadable' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$'
+ok "lock unreadable resets sustained-healthy span" $?
+
+# Monotonic clock unreadable (-1) is a value, not a usage
+# error: healthy verdict still prints, span resets, count
+# kept; and dead-daemon recovery still runs without it.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=4500000; run >/dev/null
+MONO=4560000; run >/dev/null
+MONO=-1; out="$(run)"; code=$?
+[ "$code" = 0 ] \
+  && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$'
+ok "monotonic clock unreadable resets span, no exit 2" $?
+
+# connectedSince missing never clears, however long healthy.
+preset_count; write_state 10 1 1 -1
+MONO=5000000; run >/dev/null
+MONO=5600000; out="$(run)"
+printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$' \
+  && grep -q '^count=3$' "$TMP/recover.state"
+ok "missing connectedSince never clears recovery count" $?
+
+# Process restart (child pid change) resets the span; a
+# reconnect (connectedSince change) does too.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=6000000; run >/dev/null
+MONO=6100000; run >/dev/null
+write_healthy_abs "$CS0" 999
+MONO=6105000; out="$(run)"
+write_healthy_abs "$((CS0+60))" 999
+MONO=6205000; out2="$(run)"
+printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$' \
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out2" | grep -q 'recoveries=3$'
+ok "process restart and reconnect reset sustained timer" $?
+
+# Wall-clock jump grants nothing: wall +100000s, monotonic
+# only +10s -> sustained 10, no clear. (Absolute
+# connectedSince keeps the connection identity unchanged.)
+preset_count; write_healthy_abs "$CS0" 222
+MONO=7000000; run >/dev/null
+NOW_SAVE="$NOW"; NOW=$((NOW+100000))
+write_healthy_abs "$CS0" 222
+MONO=7010000; out="$(run)"
+NOW="$NOW_SAVE"
+printf '%s' "$out" | grep -q 'healthy_sustained_s=10 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$'
+ok "wall-clock jump does not grant sustained healthy" $?
+
+# Monotonic clock going backwards (host restart) resets.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=8000000; run >/dev/null
+MONO=8100000; run >/dev/null
+MONO=5000; out="$(run)"
+printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$'
+ok "monotonic clock backwards resets sustained timer" $?
+
+# Recovery attempt resets the timer and the recovered verdict
+# does not start it: 100s banked, attempt recovers, next
+# healthy wake starts at 0 with the count still standing.
+printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10000))" \
+  > "$TMP/recover.state"
+write_healthy_abs "$CS0" 222
+MONO=9000000; run >/dev/null
+MONO=9100000; run >/dev/null
+write_state 5 0 0 400
+MONO=9105000; out="$(run)"; code=$?
+write_healthy_abs "$CS0" 444
+MONO=9205000; out2="$(run)"
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=0 ' \
+  && ! printf '%s' "$out2" | grep -q 'recoveries=0$'
+ok "attempt resets timer, recovered does not start it" $?
+
+# Healthy with a failed proxy probe still sustains and clears
+# (exit 3 preserved).
+cat > "$TMP/refresh-probefail.sh" <<'EOS'
+#!/usr/bin/env bash
+echo "verdict=probe-failed"; exit 3
+EOS
+preset_count; write_healthy_abs "$CS0" 222
+MONO=10000000; run >/dev/null
+MONO=10120000
+out="$(REFRESH_OVERRIDE="bash $TMP/refresh-probefail.sh" run)"
+code=$?
+[ "$code" = 3 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'recoveries=0$'
+ok "probe-failed healthy still clears after 120s, exit 3" $?
+
+kill "$SUP_PID" 2>/dev/null
 
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?
