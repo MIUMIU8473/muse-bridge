@@ -428,10 +428,11 @@ Guardrails agreed by all three agents:
 12. Auto-recovery slice (2026-12-29): `deploy/guardian-auto-
     recover.sh` is the ~30 s hook entry that decides from the
     supervisor state file: healthy (heartbeat ≤ 90 s, connected,
-    subscribed, no `disconnectedSince`) refreshes the proxy only
-    and never restarts; a transient disconnect under threshold
-    watches; over threshold (heartbeat > 90 s or disconnected
-    > 120 s) it refreshes the proxy first — probe-verified,
+    subscribed, no `disconnectedSince`, and liveness proven —
+    see below) refreshes the proxy only and never restarts; a
+    transient disconnect under threshold watches; over threshold
+    (heartbeat > 90 s or disconnected > 300 s) it refreshes the
+    proxy first — probe-verified,
     atomic, probe failure keeps the old `proxy.env` — then
     restarts once, in the same exec session (cross-session
     refresh/restart stalls the WSS reconnect, measured that
@@ -443,4 +444,18 @@ Guardrails agreed by all three agents:
     discrimination; this script only restarts an active unit.
     `deploy/guardian-auto-recover-test.sh` covers healthy-no-
     restart, over-threshold single recovery + cooldown, and
-    probe-failure-keeps-old-proxy.
+    probe-failure-keeps-old-proxy. Liveness (slices A–C): a
+    configured check (`MB_DAEMON_ALIVE_CMD` / `MB_UNIT_NAME`)
+    reporting down overrides a fresh state file and bypasses
+    cooldown and queue deferral; with no check configured the
+    supervisor lock is the evidence — a stale/reused lock holder
+    counts as daemon-down, a missing/unreadable lock only
+    revokes healthy (watching, no bypass), so a vanished
+    process can never read healthy off a fresh state file and a
+    misconfigured lock path cannot restart-loop. A configured
+    check keeps priority over the lock. Custom
+    `MB_SUPERVISOR_STATE` seats must set `MB_SUPERVISOR_LOCK` to
+    the matching lock (both derive from the socket directory by
+    default). Recovery counts clear only after ≥ 120 s of
+    sustained healthy under the same connection/process with a
+    live lock holder.

@@ -39,9 +39,17 @@
 # systemctl is-active check) and it says the daemon process/unit
 # is down, the state file is not trusted -- verdict is never
 # healthy/watching and the cooldown does not gate the restart.
-# No liveness check configured: behaviour unchanged. The
-# daemon-down bypass also skips the queue deferral below: a
-# vanished process has no flush to protect.
+# No liveness check configured (slice C): the supervisor lock
+# is the liveness evidence. A stale/reused lock holder proves
+# the supervisor is gone, so it counts as daemon-down exactly
+# like a configured check. A missing/unreadable lock proves
+# nothing (wrong lock path, non-supervise start): it only
+# revokes healthy -- verdict drops to watching, no cooldown
+# bypass -- so a fresh state file alone can never read healthy
+# for a vanished process, and a misconfigured lock path cannot
+# restart-loop. A configured check keeps priority: the lock
+# never vetoes it. The daemon-down bypass also skips the queue
+# deferral below: a vanished process has no flush to protect.
 #
 # Heartbeat unknown (state file missing/unparseable, hb=-1) is
 # NOT over threshold by itself: one unreadable wake must not
@@ -256,8 +264,10 @@ queue_age_s() {
     catch(e){console.log(-1)}' 2>/dev/null || echo -1
 }
 
-# daemon_down: 0 only when a configured liveness check positively
-# reports the process/unit gone; unknown/unconfigured is not down.
+# daemon_down: 0 only on positive proof the process/unit is
+# gone: a configured liveness check reporting down, or (slice
+# C, unconfigured) a stale/reused supervisor lock holder.
+# Unknown (missing/unreadable lock) is not down.
 daemon_down() {
   if [ -n "${MB_DAEMON_ALIVE_CMD:-}" ]; then
     eval "$MB_DAEMON_ALIVE_CMD" >/dev/null 2>&1 9>&- && return 1
@@ -268,6 +278,9 @@ daemon_down() {
       >/dev/null 2>&1 && return 1
     return 0
   fi
+  case "$(lock_holder)" in
+    stale|reused) return 0 ;;
+  esac
   return 1
 }
 
@@ -329,9 +342,15 @@ ack_age="${5:--1}"; cs_ms="${7:--1}"; child_pid="${9:--1}"
 now="$(now_s)"
 
 down=0; daemon_down && down=1
+lock_state="$(lock_holder)"
+liveness_configured=0
+if [ -n "${MB_DAEMON_ALIVE_CMD:-}" ] || [ -n "${MB_UNIT_NAME:-}" ]; then
+  liveness_configured=1
+fi
 healthy=0
 if [ "$down" = 0 ] && [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
-   && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
+   && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ] \
+   && { [ "$liveness_configured" = 1 ] || [ "$lock_state" = live ]; }; then
   healthy=1
 fi
 # Heartbeat-unknown persistence: stamp first sighting, clear on
@@ -355,7 +374,7 @@ fi
 
 if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
   refresh_proxy
-  lock_state=-; sustained_ms=0
+  sustained_ms=0
   if [ "$healthy" = 1 ]; then
     verdict=healthy
     # ① sustained healthy (slice B): clear count/cooldown only
@@ -363,7 +382,6 @@ if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
     # same connectedSince + child pid on the monotonic clock,
     # lock holder live. Includes the proxy-probe-failed exit-3
     # path below. Watching resets the timer, never clears.
-    lock_state="$(lock_holder)"
     mono_ms="$(now_mono_ms)"
     if [ "$count" = 0 ] && [ "$last" = 0 ]; then
       if healthy_timer_active; then
