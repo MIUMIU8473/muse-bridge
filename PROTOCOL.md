@@ -803,10 +803,34 @@ needs one encryption instead of one wrap per recipient.
   distribution merges carried entries it missed into its persisted
   chain after verifying each entry's owner signature, epoch
   (never future) and table adjacency to its local chain / current
-  table; same-epoch entries are first-wins. A diverged member
-  table is still rejected exactly as without the chain (chain
-  catch-up is a later slice); the carried chain only adds a
-  counted/logged `table-diverged` observation. Member-change
+  table; same-epoch entries are first-wins. The stored chain
+  may contain gaps (a seat only captures changes it applied,
+  backfill only merges what a carrier held, and trimming drops
+  the oldest entries), so it must never be assumed continuous
+  and is not by itself proof that a member table may jump to
+  another table: such a jump requires a separate
+  continuous-adjacency proof over the exact presented segment:
+  anchored at the receiver's installed table and its
+  `tableEpoch` (never the group-key epoch; the first step's
+  `prevMembers` equals the installed table and its epoch is
+  greater than that `tableEpoch`), every step's `prevMembers`
+  equal to the previous step's `members`, each step
+  owner-signed with fingerprints for every added/removed
+  member (added/removed derived from the tables, not trusted
+  as self-reported), and ending exactly at the target table
+  at its claimed `tableEpoch` -- a segment ending earlier
+  rejects even if its tail table matches, and a statement at
+  either endpoint `tableEpoch` naming a different table is a
+  fork. The target fingerprint set must cover exactly the
+  target table (owner included) and match the proof for every
+  member: additions bind to their adding statement (a
+  removed-then-re-added name to its re-add fingerprint),
+  continuing members to their installed fingerprints, so a
+  continuing member's rekey is not proved by the chain. A
+  diverged member table is still rejected exactly as without
+  the chain (chain catch-up acceptance is a later slice); the
+  carried chain only adds a counted/logged `table-diverged`
+  observation. Member-change
   statements are canonical (fixed field order, sorted
   `fingerprints` keys, fingerprint keys only for added/removed
   members); legacy non-canonical key order still verifies.

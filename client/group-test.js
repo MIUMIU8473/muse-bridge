@@ -5,7 +5,8 @@ const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   encryptGroupMessage, decryptGroupMessage,
   memberChangeStatement, formatMemberChangeRequest, signMemberChange,
-  verifyMemberChange, importAuthChain, authChainStats,
+  verifyMemberChange, importAuthChain, verifyAuthChainCatchup,
+  authChainStats,
   trimAuthChainForWire,
 } = require('./group');
 
@@ -1457,6 +1458,307 @@ test('auth chain slice2: diverged table with chain still rejected + counted', ()
   assert.deepEqual(rb.members, ['a', 'b', 'owner']);
   assert.deepEqual(rb.authChain, []);
   assert.equal(authChainStats(room).divergedWithChain, before + 1);
+});
+
+test('auth chain slice3: catch-up proof single/multi step, gaps reject', () => {
+  const room = 'catchup-room';
+  const t0 = ['a', 'b', 'owner'], t1 = ['a', 'b', 'd', 'owner'];
+  const t2 = ['a', 'b', 'd', 'owner', 'x9'];
+  const t3 = ['b', 'd', 'owner', 'x9'];
+  const fpA = '11'.repeat(32), fpB = '22'.repeat(32);
+  const fpO = '33'.repeat(32);
+  const fpD = 'ab'.repeat(32), fpX = 'cd'.repeat(32);
+  const fromFps = { a: fpA, b: fpB, owner: fpO };
+  const knownT1 = { ...fromFps, d: fpD };
+  const knownT2 = { ...knownT1, x9: fpX };
+  const knownT3 = { b: fpB, d: fpD, owner: fpO, x9: fpX };
+  const e6 = signedAuth(room, 6, 'join', t0, t1, { d: fpD });
+  const e8 = signedAuth(room, 8, 'join', t1, t2, { x9: fpX });
+  const e9 = signedAuth(room, 9, 'leave', t2, t3, { a: fpA });
+  const base = { room, ownerEd: members.owner.edPub,
+    fromMembers: t0, fromTableEpoch: 5, fromFingerprints: fromFps };
+  // Single step: installed table t0 at tableEpoch 5, target t1
+  // at tableEpoch 6. Returned fingerprints cover the whole
+  // target table, owner and continuing members included.
+  const one = verifyAuthChainCatchup({ ...base, toMembers: t1,
+    toTableEpoch: 6, knownFingerprints: knownT1, entries: [e6] });
+  assert.equal(one.ok, true);
+  assert.deepEqual(one.entries.map((e) => e.epoch), [6]);
+  assert.deepEqual(one.fingerprints, knownT1);
+  // Returned entries/fingerprints are detached copies.
+  one.entries[0].members.push('zzz');
+  one.fingerprints.d = 'ef'.repeat(32);
+  assert.deepEqual(e6.members, t1);
+  assert.equal(knownT1.d, fpD);
+  // Multi-step with periodic epoch-number gaps (6, 8, 9): table
+  // adjacency is continuous and the last step is exactly the
+  // claimed toTableEpoch, so the proof holds.
+  const multi = verifyAuthChainCatchup({ ...base, toMembers: t3,
+    toTableEpoch: 9, knownFingerprints: knownT3,
+    entries: [e6, e8, e9] });
+  assert.equal(multi.ok, true);
+  assert.deepEqual(multi.entries.map((e) => e.epoch), [6, 8, 9]);
+  assert.deepEqual(multi.fingerprints, knownT3);
+  // Epoch inflation / replay: the same segment ending at the
+  // right table but before the claimed toTableEpoch rejects --
+  // a periodic epoch after the last change does not extend the
+  // proof to a newer tableEpoch.
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t3,
+    toTableEpoch: 10, knownFingerprints: knownT3,
+    entries: [e6, e8, e9] }).reason, 'tail');
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t1,
+    toTableEpoch: 10, knownFingerprints: knownT1,
+    entries: [e6] }).reason, 'tail');
+  // A claimed toTableEpoch before the last step also rejects
+  // (the step lies past the claimed target tableEpoch).
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t3,
+    toTableEpoch: 7, knownFingerprints: knownT3,
+    entries: [e6, e8, e9] }).reason, 'epoch-order');
+  // Gap chain: the t1 -> t2 step is missing, so e9 does not
+  // adjoin e6 even though anchor and tail both match. A stored
+  // chain with this gap must never prove the jump.
+  const gap = verifyAuthChainCatchup({ ...base, toMembers: t3,
+    toTableEpoch: 9, knownFingerprints: knownT3,
+    entries: [e6, e9] });
+  assert.deepEqual([gap.ok, gap.reason, gap.index],
+    [false, 'adjacency', 1]);
+  // Tail mismatch: segment ends at t1, target claims t2 at 8.
+  const tail = verifyAuthChainCatchup({ ...base, toMembers: t2,
+    toTableEpoch: 8, knownFingerprints: knownT2, entries: [e6] });
+  assert.deepEqual([tail.ok, tail.reason], [false, 'tail']);
+  // Anchor failure: first step starts from t1, installed is t0.
+  const anchor = verifyAuthChainCatchup({ ...base, toMembers: t2,
+    toTableEpoch: 8, knownFingerprints: knownT2, entries: [e8] });
+  assert.deepEqual([anchor.ok, anchor.reason], [false, 'anchor']);
+  // Signature tamper: flip one signature character (still
+  // well-formed base64 of the right length).
+  const tampered = { ...e6, sig_b64:
+    (e6.sig_b64[0] === 'A' ? 'B' : 'A') + e6.sig_b64.slice(1) };
+  const sig = verifyAuthChainCatchup({ ...base, toMembers: t1,
+    toTableEpoch: 6, knownFingerprints: knownT1,
+    entries: [tampered] });
+  assert.deepEqual([sig.ok, sig.reason], [false, 'signature']);
+  // Signed by a member instead of the owner: same rejection.
+  const forged = signMemberChange(memberChangeStatement({
+    room, epoch: 6, reason: 'join', prevMembers: t0, members: t1,
+    fingerprints: { d: fpD } }), members.a.edPriv);
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t1,
+    toTableEpoch: 6, knownFingerprints: knownT1,
+    entries: [forged] }).reason, 'signature');
+  // Epochs not strictly ascending as presented: never sorted
+  // into compliance. A stale step at/below the installed
+  // tableEpoch and a non-advancing target also reject.
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t2,
+    toTableEpoch: 8, knownFingerprints: knownT2,
+    entries: [e8, e6] }).reason, 'epoch-order');
+  const stale = signedAuth(room, 4, 'join', t0, t1, { d: fpD });
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t1,
+    toTableEpoch: 6, knownFingerprints: knownT1,
+    entries: [stale] }).reason, 'epoch-order');
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t0,
+    toTableEpoch: 5, knownFingerprints: fromFps,
+    entries: [e6] }).reason, 'epoch-order');
+});
+
+test('auth chain slice3: catch-up fingerprints cover whole target', () => {
+  const room = 'catchup-room2';
+  const t0 = ['a', 'b', 'owner'], t1 = ['a', 'b', 'd', 'owner'];
+  const fpA = '11'.repeat(32), fpB = '22'.repeat(32);
+  const fpO = '33'.repeat(32), fpD = 'ab'.repeat(32);
+  const fpD2 = 'ef'.repeat(32);
+  const fromFps = { a: fpA, b: fpB, owner: fpO };
+  const knownT1 = { ...fromFps, d: fpD };
+  const e6 = signedAuth(room, 6, 'join', t0, t1, { d: fpD });
+  const base = { room, ownerEd: members.owner.edPub,
+    fromMembers: t0, fromTableEpoch: 5, fromFingerprints: fromFps,
+    toMembers: t1, toTableEpoch: 6, knownFingerprints: knownT1 };
+  // Legacy statement without fingerprints: an added member
+  // without a fingerprint cannot prove a jump, and neither can
+  // a removal without the removed member's fingerprint.
+  const noFp = signedAuth(room, 6, 'join', t0, t1);
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: [noFp] }).reason, 'fingerprint');
+  const leaveNoFp = signedAuth(room, 7, 'leave', t1, t0);
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    fromMembers: t1, fromTableEpoch: 6,
+    fromFingerprints: knownT1, toMembers: t0, toTableEpoch: 7,
+    knownFingerprints: fromFps, entries: [leaveNoFp] }).reason,
+    'fingerprint');
+  const leave = signedAuth(room, 7, 'leave', t1, t0, { d: fpD });
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    fromMembers: t1, fromTableEpoch: 6,
+    fromFingerprints: knownT1, toMembers: t0, toTableEpoch: 7,
+    knownFingerprints: fromFps, entries: [leave] }).ok, true);
+  // Added under-reported: the signed statement claims added=[]
+  // while members gains d. Added is derived from the tables,
+  // so the self-report mismatch rejects before any trust.
+  const under = signMemberChange({ ...memberChangeStatement({
+    room, epoch: 6, reason: 'join', prevMembers: t0, members: t1,
+    fingerprints: { d: fpD } }), added: [] },
+    members.owner.edPriv);
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: [under] }).reason, 'shape');
+  // Fingerprint sets must cover exactly their tables: missing
+  // owner, missing added, extra name, malformed value, and an
+  // installed set missing a continuing member all reject.
+  const { owner: _o, ...knownNoOwner } = knownT1;
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: knownNoOwner, entries: [e6] }).reason,
+    'fingerprint');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: fromFps, entries: [e6] }).reason,
+    'fingerprint');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: { ...knownT1, x9: fpD },
+    entries: [e6] }).reason, 'fingerprint');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: { ...knownT1, b: 'not-hex' },
+    entries: [e6] }).reason, 'fingerprint');
+  const { b: _b, ...fromNoB } = fromFps;
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    fromFingerprints: fromNoB, entries: [e6] }).reason,
+    'fingerprint');
+  // Whole-target consistency, not only additions: a continuing
+  // member (b) or the owner presenting a different fingerprint
+  // is a rekey the chain does not prove, and an added member
+  // whose presented fingerprint differs from its statement
+  // rejects too.
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: { ...knownT1, b: fpD },
+    entries: [e6] }).reason, 'fingerprint');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: { ...knownT1, owner: fpD },
+    entries: [e6] }).reason, 'fingerprint');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    knownFingerprints: { ...knownT1, d: fpD2 },
+    entries: [e6] }).reason, 'fingerprint');
+  // Removed fingerprint must match the fingerprint held in the
+  // table being left.
+  const leaveWrongFp = signedAuth(room, 7, 'leave', t1, t0,
+    { d: fpD2 });
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    fromMembers: t1, fromTableEpoch: 6,
+    fromFingerprints: knownT1, toMembers: t0, toTableEpoch: 7,
+    knownFingerprints: fromFps,
+    entries: [leaveWrongFp] }).reason, 'fingerprint');
+  // Removed then re-added under the same name with a different
+  // fingerprint: the re-add statement binds the new fingerprint
+  // (proof holds with the new one, rejects if the caller still
+  // presents the old incarnation's fingerprint, and rejects
+  // when the re-add carries no fingerprint).
+  const rejoin = signedAuth(room, 8, 'join', t0, t1, { d: fpD2 });
+  const readd = { ...base, fromMembers: t1, fromTableEpoch: 6,
+    fromFingerprints: knownT1, toTableEpoch: 8,
+    entries: [leave, rejoin] };
+  const readded = verifyAuthChainCatchup({ ...readd,
+    knownFingerprints: { ...fromFps, d: fpD2 } });
+  assert.equal(readded.ok, true);
+  assert.equal(readded.fingerprints.d, fpD2);
+  assert.equal(verifyAuthChainCatchup({ ...readd,
+    knownFingerprints: knownT1 }).reason, 'fingerprint');
+  const rejoinNoFp = signedAuth(room, 8, 'join', t0, t1);
+  assert.equal(verifyAuthChainCatchup({ ...readd,
+    entries: [leave, rejoinNoFp],
+    knownFingerprints: { ...fromFps, d: fpD2 } }).reason,
+    'fingerprint');
+});
+
+test('auth chain slice3: catch-up fork vs duplicate, purity', () => {
+  const room = 'catchup-room3';
+  const t0 = ['a', 'b', 'owner'], t1 = ['a', 'b', 'd', 'owner'];
+  const t2 = ['a', 'b', 'd', 'owner', 'x9'];
+  const tx = ['a', 'b', 'owner', 'x9'];
+  const fpA = '11'.repeat(32), fpB = '22'.repeat(32);
+  const fpO = '33'.repeat(32);
+  const fpD = 'ab'.repeat(32), fpX = 'cd'.repeat(32);
+  const fromFps = { a: fpA, b: fpB, owner: fpO };
+  const knownT1 = { ...fromFps, d: fpD };
+  const knownT2 = { ...knownT1, x9: fpX };
+  const knownTx = { ...fromFps, x9: fpX };
+  const e6 = signedAuth(room, 6, 'join', t0, t1, { d: fpD });
+  const base = { room, ownerEd: members.owner.edPub,
+    fromMembers: t0, fromTableEpoch: 5, fromFingerprints: fromFps,
+    toMembers: t1, toTableEpoch: 6, knownFingerprints: knownT1 };
+  // Fork anchor: installed table is t0 at tableEpoch 6, but the
+  // epoch-6 statement names t1 -- same epoch, different table.
+  const forkAnchor = verifyAuthChainCatchup({ ...base,
+    fromTableEpoch: 6, toTableEpoch: 7, entries: [e6] });
+  assert.deepEqual([forkAnchor.ok, forkAnchor.reason,
+    forkAnchor.index], [false, 'fork', 0]);
+  // Anchor replay: installed table is already t1 at tableEpoch
+  // 6; presenting the statement that installed it is a
+  // duplicate, not a catch-up step.
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    fromMembers: t1, fromTableEpoch: 6,
+    fromFingerprints: knownT1, toMembers: t2, toTableEpoch: 8,
+    knownFingerprints: knownT2, entries: [e6] }).reason,
+    'duplicate');
+  // Endpoint fork: target claims the installed tableEpoch with
+  // a different table.
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    toTableEpoch: 5, entries: [e6] }).reason, 'fork');
+  // Target-epoch fork: the entry at toTableEpoch names a
+  // different table than the claimed target.
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: tx,
+    knownFingerprints: knownTx, entries: [e6] }).reason, 'fork');
+  // Exact duplicate entry vs same-epoch conflict: a repeat is
+  // 'duplicate'; a different statement at the same epoch (other
+  // table, or same table with another fingerprint) is 'fork'.
+  const dup = verifyAuthChainCatchup({ ...base,
+    entries: [e6, e6] });
+  assert.deepEqual([dup.ok, dup.reason, dup.index],
+    [false, 'duplicate', 1]);
+  const e6Fork = signedAuth(room, 6, 'join', t0, tx, { x9: fpX });
+  const conflict = verifyAuthChainCatchup({ ...base,
+    entries: [e6, e6Fork] });
+  assert.deepEqual([conflict.ok, conflict.reason, conflict.index],
+    [false, 'fork', 1]);
+  const e6AltFp = signedAuth(room, 6, 'join', t0, t1,
+    { d: 'ef'.repeat(32) });
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: [e6, e6AltFp] }).reason, 'fork');
+  // Wrong room statement, ownerless step, empty/oversized
+  // segment, and a same-table "change" all reject.
+  const wrongRoom = signedAuth('other-room', 6, 'join', t0, t1,
+    { d: fpD });
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: [wrongRoom] }).reason, 'room-mismatch');
+  const ownerless = signedAuth(room, 6, 'leave', t0,
+    ['a', 'b', 'd'], { d: fpD, owner: fpO });
+  const back = signedAuth(room, 7, 'join', ['a', 'b', 'd'], t1,
+    { owner: fpO });
+  assert.equal(verifyAuthChainCatchup({ ...base, toTableEpoch: 7,
+    entries: [ownerless, back] }).reason, 'owner-missing');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: [] }).reason, 'empty-chain');
+  assert.equal(verifyAuthChainCatchup({ ...base,
+    entries: Array(17).fill(e6) }).reason, 'chain-too-long');
+  const noChange = signedAuth(room, 6, 'join', t0, t0);
+  assert.equal(verifyAuthChainCatchup({ ...base, toMembers: t0,
+    knownFingerprints: fromFps,
+    entries: [noChange] }).reason, 'no-change');
+  assert.equal(verifyAuthChainCatchup({ ...base, ownerEd: null,
+    entries: [e6] }).reason, 'owner-key-missing');
+  assert.equal(verifyAuthChainCatchup(null).reason, 'shape');
+  // The old group-key-epoch interface is gone: fromEpoch/toEpoch
+  // are unknown fields, and toTableEpoch/knownFingerprints are
+  // required, so binding to currentEpoch cannot sneak back in.
+  assert.equal(verifyAuthChainCatchup({ ...base, fromEpoch: 5,
+    entries: [e6] }).reason, 'unknown-field');
+  const { toTableEpoch: _t, ...noToTableEpoch } = base;
+  assert.equal(verifyAuthChainCatchup({ ...noToTableEpoch,
+    entries: [e6] }).reason, 'shape');
+  const { knownFingerprints: _k, ...noKnown } = base;
+  assert.equal(verifyAuthChainCatchup({ ...noKnown,
+    entries: [e6] }).reason, 'shape');
+  // Purity: params/entries byte-identical after the call and no
+  // auth-chain stats are noted (zero side effects).
+  const params = { ...base, entries: [e6] };
+  const beforeParams = JSON.stringify(params);
+  const beforeStats = JSON.stringify(authChainStats(room));
+  assert.equal(verifyAuthChainCatchup(params).ok, true);
+  assert.equal(JSON.stringify(params), beforeParams);
+  assert.equal(JSON.stringify(authChainStats(room)), beforeStats);
 });
 
 test('auth chain slice2: wire trim drops oldest, stats reason codes only', () => {

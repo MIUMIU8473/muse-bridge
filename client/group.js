@@ -540,8 +540,19 @@ function captureOwnerAuth(ring, snap, ctx) {
 }
 // Import carried chain entries into ring.authChain (slice 2
 // same-table backfill; table-diverged catch-up is slice 3 and is
-// NOT enabled here). ctx: {room, ownerEd, members (installed
-// table), currentEpoch, tableEpoch}. Rules, all fail-closed per
+// NOT enabled here). WARNING (go slice-3 prerequisite): the
+// stored chain may contain gaps -- captures only happen for
+// changes a seat actually applied, import only backfills what a
+// carrier happened to hold, and trimming drops the oldest
+// entries -- so a stored/carried chain must never be assumed
+// continuous, and its entries (even individually verified and
+// pairwise adjacent where present) are not by themselves proof
+// that a member table may jump from one table to another. A
+// table jump needs the separate continuous-adjacency proof in
+// verifyAuthChainCatchup below, anchored at the local table and
+// ending exactly at the target table. ctx: {room, ownerEd,
+// members (installed table), currentEpoch, tableEpoch}. Rules,
+// all fail-closed per
 // entry with reason-code counting, never throws:
 // - every entry is shape-checked and really signature-verified
 //   against the owner key before it can enter the chain;
@@ -698,6 +709,284 @@ function importAuthChain(ring, incoming, ctx) {
   } catch {
     reject(0, 'shape');
     return { imported: 0, rejected };
+  }
+}
+// Continuous-adjacency catch-up proof (auth-chain slice 3, first
+// cut: pure function only, NOT wired into distribution/resync
+// acceptance -- that wiring is the next cut and must not be
+// inferred from this function existing). Proves that a presented
+// sequence of owner-signed member-change statements connects the
+// installed table to a target table with no missing step, so a
+// later slice can let a seat that missed join/leave rotations
+// jump tables on owner authority alone. The stored/carried chain
+// may have gaps (see importAuthChain), so this proof re-checks
+// the exact presented segment end to end; it never trusts that
+// the segment came from a stored chain.
+//
+// params: {room, fromMembers, fromTableEpoch, fromFingerprints,
+//   toMembers, toTableEpoch, knownFingerprints, entries, ownerEd}
+// All fields are required and unknown fields reject: there is no
+// group-key epoch input on purpose, so a caller cannot bind this
+// proof to currentEpoch by mistake.
+// - fromMembers/fromTableEpoch: the installed authorisation
+//   table and the tableEpoch at which it took effect (the pair
+//   must come from the same installed table). The first entry's
+//   prevMembers must equal fromMembers exactly and its epoch
+//   must be > fromTableEpoch; an entry at fromTableEpoch naming
+//   a different table is a fork, and one naming the installed
+//   table is a replay of the anchor, not a catch-up step.
+// - toMembers/toTableEpoch: the target table and the tableEpoch
+//   at which it took effect. Binding is exact: the last entry's
+//   epoch must equal toTableEpoch and its members must equal
+//   toMembers. A segment ending before toTableEpoch rejects
+//   even when its tail table matches (epoch inflation / replay
+//   of an older segment under a newer claimed tableEpoch), and
+//   an entry at toTableEpoch naming a different table is a fork.
+//   Epoch-number gaps between entries are fine (periodic
+//   rotations); table-adjacency gaps are not. Freshness of
+//   toTableEpoch itself (that the caller obtained it from the
+//   presenting distribution/resync, not from the segment) is
+//   the wiring cut's job, as is checking the distribution's
+//   group-key epoch against toTableEpoch.
+// - fromFingerprints: {name: joinFingerprint} for exactly the
+//   installed table (keys == fromMembers, owner included).
+// - knownFingerprints: {name: joinFingerprint} for exactly the
+//   target table (keys == toMembers, owner included) -- the
+//   fingerprint set the caller intends to install/keep for the
+//   target, assembled from presented keys. Consistency is
+//   checked for the whole target table, not only additions:
+//   a member added by the segment (including a name removed
+//   and later re-added, whose fingerprint may legitimately
+//   differ from its earlier incarnation) must match the latest
+//   adding statement's fingerprint, while a continuing member
+//   (owner included) must match fromFingerprints exactly. A
+//   continuing member with a different fingerprint is a rekey,
+//   which a member-change chain does not prove: it rejects
+//   here and needs separate owner authorisation in the wiring
+//   cut, never silent acceptance under name continuity.
+// - entries: the presented statements, in order. Order is part
+//   of the proof: epochs must be strictly ascending as
+//   presented (never sorted into compliance here). An exact
+//   repeat of an earlier entry rejects as 'duplicate'; a
+//   different statement at an already-seen epoch rejects as
+//   'fork' (same epoch, different table/statement). Added and
+//   removed are derived from prevMembers -> members and must
+//   match the statement's self-reported lists exactly (an
+//   under-reported added list rejects); fingerprints are
+//   mandatory for every derived added and removed name, so a
+//   legacy statement signed without fingerprints cannot prove
+//   a table jump, and a removed name's fingerprint must match
+//   the fingerprint it held in the table it leaves.
+// - ownerEd: owner Ed25519 public key (PEM), as elsewhere.
+//
+// Checks, first failure wins, all fail-closed: params shape and
+// exact field set, owner present in both endpoint tables,
+// tableEpoch binding (including same-epoch fork at either
+// endpoint), exact fingerprint sets, non-empty segment of at
+// most MAX_AUTH_CHAIN entries, then per entry: exact statement
+// shape with derived added/removed, room match, duplicate/fork
+// and strictly ascending epoch within (fromTableEpoch,
+// toTableEpoch], owner in prevMembers and members, an actual
+// table change, real owner signature over the statement,
+// mandatory changed-name fingerprints; then the chain
+// relations: first prevMembers == fromMembers (anchor), each
+// prevMembers == previous members (adjacency -- a missing
+// intermediate step rejects here), last entry exactly at
+// toTableEpoch with members == toMembers (tail); finally the
+// whole-target fingerprint walk described above. Statement
+// reason vs added/removed direction is not cross-checked (the
+// owner signature is the authority; same as verifyMemberChange).
+//
+// Pure: no mutation of params/entries, no stats, no logging, no
+// I/O; malformed input returns a reason instead of throwing.
+// Returns {ok: true, entries: [canonical detached copies],
+// fingerprints: {name: fp}} where fingerprints is the full
+// validated target-table fingerprint set (every toMembers name,
+// owner included) for the caller to bind installed keys
+// against, or {ok: false, reason, index?, epoch?} with reason
+// one of: shape / unknown-field / unsupported-reason / epoch
+// (from statement shape checks), owner-key-missing,
+// room-mismatch, empty-chain, chain-too-long, epoch-order,
+// duplicate, fork, owner-missing, no-change, signature,
+// fingerprint, anchor, adjacency, tail. A same-table target
+// needs no proof and is not proved here: an empty segment
+// always rejects, even if the tables match.
+function verifyAuthChainCatchup(params) {
+  const fail = (reason, index, epoch) => ({ ok: false, reason,
+    ...(index !== undefined ? { index } : {}),
+    ...(epoch !== undefined ? { epoch } : {}) });
+  // Snapshot a fingerprint set that must cover exactly `members`:
+  // missing, extra or malformed entries return null rather than
+  // silently weakening the whole-table consistency check.
+  const exactFingerprints = (value, members) => {
+    if (!safeIsObj(value)) return null;
+    let names;
+    try { names = Object.keys(value); } catch { return null; }
+    if (!sameSet(names, members)) return null;
+    const out = {};
+    for (const n of names) {
+      const r = safeRead(value, n);
+      if (!r.ok || typeof r.value !== 'string' ||
+          !FINGERPRINT_RE.test(r.value))
+        return null;
+      out[n] = r.value;
+    }
+    return out;
+  };
+  try {
+    if (!safeIsObj(params)) return fail('shape');
+    const FIELDS = ['room', 'fromMembers', 'fromTableEpoch',
+      'fromFingerprints', 'toMembers', 'toTableEpoch',
+      'knownFingerprints', 'entries', 'ownerEd'];
+    let keys;
+    try { keys = Object.keys(params); } catch { return fail('shape'); }
+    for (const k of keys)
+      if (!FIELDS.includes(k)) return fail('unknown-field');
+    const p = {};
+    for (const f of FIELDS) {
+      const r = safeRead(params, f);
+      if (!r.ok) return fail('shape');
+      p[f] = r.value;
+    }
+    try { checkRoom(p.room); } catch { return fail('shape'); }
+    if (!p.ownerEd) return fail('owner-key-missing');
+    let fromMembers, toMembers;
+    try {
+      fromMembers = checkMembers(p.fromMembers);
+      toMembers = checkMembers(p.toMembers);
+    } catch { return fail('shape'); }
+    if (!fromMembers.includes(OWNER_NAME) ||
+        !toMembers.includes(OWNER_NAME))
+      return fail('owner-missing');
+    if (p.fromTableEpoch === undefined ||
+        p.toTableEpoch === undefined)
+      return fail('shape');
+    if (!Number.isSafeInteger(p.fromTableEpoch) ||
+        p.fromTableEpoch < 1 || p.fromTableEpoch > MAX_EPOCH ||
+        !Number.isSafeInteger(p.toTableEpoch) ||
+        p.toTableEpoch < 1 || p.toTableEpoch > MAX_EPOCH)
+      return fail('epoch-order');
+    // Same tableEpoch, different table: a fork at the endpoints,
+    // never a catch-up. Equal epoch and table is no jump at all.
+    if (p.toTableEpoch === p.fromTableEpoch &&
+        !sameSet(fromMembers, toMembers))
+      return fail('fork', undefined, p.toTableEpoch);
+    if (p.toTableEpoch <= p.fromTableEpoch)
+      return fail('epoch-order');
+    if (p.fromFingerprints === undefined ||
+        p.knownFingerprints === undefined)
+      return fail('shape');
+    const fromFps = exactFingerprints(p.fromFingerprints,
+      fromMembers);
+    if (!fromFps) return fail('fingerprint');
+    const knownFps = exactFingerprints(p.knownFingerprints,
+      toMembers);
+    if (!knownFps) return fail('fingerprint');
+    if (!Array.isArray(p.entries)) return fail('shape');
+    let len;
+    try { len = p.entries.length; } catch { return fail('shape'); }
+    if (!Number.isSafeInteger(len) || len < 0) return fail('shape');
+    if (len === 0) return fail('empty-chain');
+    if (len > MAX_AUTH_CHAIN) return fail('chain-too-long');
+    const copies = [];
+    const byEpoch = new Map(); // epoch -> canonical copy JSON
+    let prevEpoch = p.fromTableEpoch;
+    for (let i = 0; i < len; i++) {
+      const r = safeRead(p.entries, i);
+      if (!r.ok) return fail('shape', i);
+      const detailed = copyOwnerAuthDetailed(r.value);
+      if (!detailed.copy) return fail(detailed.reason, i);
+      const copy = detailed.copy;
+      if (copy.room !== p.room)
+        return fail('room-mismatch', i, copy.epoch);
+      // Duplicate vs fork: an exact repeat is a duplicate; any
+      // other statement at an already-seen epoch conflicts with
+      // the first statement at that epoch.
+      const seen = byEpoch.get(copy.epoch);
+      if (seen !== undefined)
+        return fail(seen === JSON.stringify(copy) ?
+          'duplicate' : 'fork', i, copy.epoch);
+      // Anchor-epoch binding: a statement at the installed
+      // tableEpoch either names a different table (fork) or
+      // replays the statement that installed the local table
+      // (duplicate); a catch-up step must postdate it.
+      if (copy.epoch === p.fromTableEpoch)
+        return fail(sameSet(copy.members, fromMembers) ?
+          'duplicate' : 'fork', i, copy.epoch);
+      // Target-epoch binding: a statement at toTableEpoch naming
+      // a different table than the claimed target is a fork.
+      if (copy.epoch === p.toTableEpoch &&
+          !sameSet(copy.members, toMembers))
+        return fail('fork', i, copy.epoch);
+      if (copy.epoch <= prevEpoch || copy.epoch > p.toTableEpoch)
+        return fail('epoch-order', i, copy.epoch);
+      prevEpoch = copy.epoch;
+      byEpoch.set(copy.epoch, JSON.stringify(copy));
+      if (!copy.prevMembers.includes(OWNER_NAME) ||
+          !copy.members.includes(OWNER_NAME))
+        return fail('owner-missing', i, copy.epoch);
+      if (sameSet(copy.prevMembers, copy.members))
+        return fail('no-change', i, copy.epoch);
+      // Added/removed are derived, never trusted as self-reported
+      // (copyOwnerAuthDetailed already enforces this; re-derive
+      // here so the fingerprint coverage below keys off the
+      // tables themselves).
+      const derivedAdded = copy.members.filter(
+        (n) => !copy.prevMembers.includes(n));
+      const derivedRemoved = copy.prevMembers.filter(
+        (n) => !copy.members.includes(n));
+      if (JSON.stringify(derivedAdded) !==
+            JSON.stringify(copy.added) ||
+          JSON.stringify(derivedRemoved) !==
+            JSON.stringify(copy.removed))
+        return fail('shape', i, copy.epoch);
+      if (!verifyChainEntry(copy, p.ownerEd))
+        return fail('signature', i, copy.epoch);
+      for (const n of [...derivedAdded, ...derivedRemoved])
+        if (!copy.fingerprints[n])
+          return fail('fingerprint', i, copy.epoch);
+      copies.push(copy);
+    }
+    if (!sameSet(copies[0].prevMembers, fromMembers))
+      return fail('anchor', 0, copies[0].epoch);
+    for (let i = 1; i < copies.length; i++)
+      if (!sameSet(copies[i].prevMembers, copies[i - 1].members))
+        return fail('adjacency', i, copies[i].epoch);
+    const last = copies[copies.length - 1];
+    // Exact tail binding: ending at the right table before
+    // toTableEpoch is not proof for toTableEpoch (inflation /
+    // replay), and ending at a different table is not the target.
+    if (last.epoch !== p.toTableEpoch ||
+        !sameSet(last.members, toMembers))
+      return fail('tail', copies.length - 1, last.epoch);
+    // Whole-target fingerprint walk: start from the installed
+    // table's fingerprints, apply each step's removals (the
+    // removed fingerprint must match the one held) and
+    // additions (latest addition wins, so a removed-then-
+    // re-added name binds to its re-add fingerprint), leaving
+    // continuing members -- owner included -- bound to their
+    // installed fingerprints. The result must equal
+    // knownFingerprints for every target member.
+    const currentFps = new Map(Object.entries(fromFps));
+    for (let i = 0; i < copies.length; i++) {
+      const copy = copies[i];
+      for (const n of copy.removed) {
+        if (currentFps.get(n) !== copy.fingerprints[n])
+          return fail('fingerprint', i, copy.epoch);
+        currentFps.delete(n);
+      }
+      for (const n of copy.added)
+        currentFps.set(n, copy.fingerprints[n]);
+    }
+    const fingerprints = {};
+    for (const n of [...toMembers].sort()) {
+      if (currentFps.get(n) !== knownFps[n])
+        return fail('fingerprint', copies.length - 1, last.epoch);
+      fingerprints[n] = knownFps[n];
+    }
+    return { ok: true, entries: copies, fingerprints };
+  } catch {
+    return fail('shape');
   }
 }
 // Entries safe to carry on the wire: local chain copies that
@@ -1503,7 +1792,8 @@ module.exports = {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   memberChangeStatement, formatMemberChangeRequest, signMemberChange,
   verifyMemberChange,
-  importAuthChain, carryAuthChain, trimAuthChainForWire,
+  importAuthChain, verifyAuthChainCatchup,
+  carryAuthChain, trimAuthChainForWire,
   authChainStats, noteAuthChainDiverged, noteAuthChainTruncated,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
