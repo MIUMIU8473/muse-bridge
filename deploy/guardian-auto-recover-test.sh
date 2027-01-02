@@ -34,6 +34,11 @@ write_state() {
 echo '{"items":[1,2]}' > "$TMP/queue.json"
 # Queue file stale by default: flush not active, no deferral.
 touch -d "@$((NOW-3600))" "$TMP/queue.json"
+# Fake live supervisor for the lock-holder check (slice C: the
+# lock is liveness evidence from the first wake on).
+bash -c 'exec -a "node daemon.js supervise" sleep 600' >/dev/null 2>&1 &
+SUP_PID=$!; export SUP_PID
+printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
 cat > "$TMP/refresh-stub.sh" <<EOF
 #!/usr/bin/env bash
 echo x >> "$TMP/refresh.count"
@@ -45,6 +50,7 @@ echo x >> "$TMP/restart.count"
 if [ -e /proc/self/fd/9 ]; then echo open >> "$TMP/restart-fd9.count";
 else echo closed >> "$TMP/restart-fd9.count"; fi
 touch "$TMP/alive"
+printf '%s\n' "\${SUP_PID:-}" > "$TMP/sup.lock"
 # Simulate the daemon coming back healthy after the restart:
 # connectedSince at the restart instant, updatedAt strictly
 # after it (recovered proof, slice A).
@@ -65,6 +71,7 @@ run() {
   MB_RESTART_CMD="bash $TMP/restart-stub.sh" \
   MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
   MB_SUPERVISOR_LOCK="$TMP/sup.lock" MB_MONO_MS="${MONO:-1000000}" \
+  MB_DAEMON_ALIVE_CMD="${ALIVE_OVERRIDE:-${MB_DAEMON_ALIVE_CMD:-}}" \
   bash deploy/guardian-auto-recover.sh
 }
 count_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
@@ -138,9 +145,10 @@ ok "probe failure keeps old proxy.env, value never printed" $?
 write_state 10 1 1 -1
 before="$(count_of "$TMP/refresh.count")"
 ( flock -x "$TMP/recover.lock" sleep 3 ) &
+FLOCK_PID=$!
 sleep 1
 out="$(run)"; code=$?
-wait
+wait "$FLOCK_PID"
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=locked ' \
   && [ "$(count_of "$TMP/refresh.count")" = "$before" ]
 ok "concurrent wake is locked out" $?
@@ -249,9 +257,6 @@ write_healthy_abs() {
       disconnectedSince:null},updatedAt:iso(now-10000),
       supervisorPid:111,childPid:Number(process.env.CHILD)}));'
 }
-# Fake live supervisor for the lock-holder check.
-bash -c 'exec -a "node daemon.js supervise" sleep 300' &
-SUP_PID=$!
 printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
 CS0=$((NOW-600))
 printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
@@ -304,6 +309,7 @@ run_with_restart() {
   MB_PROXY_REFRESH_CMD="bash $TMP/refresh-stub.sh" \
   MB_RESTART_CMD="bash $1" \
   MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
+  MB_SUPERVISOR_LOCK="$TMP/sup.lock" \
   bash deploy/guardian-auto-recover.sh
 }
 # Restart command fails but leaves a fresh healthy-looking state:
@@ -574,6 +580,102 @@ code=$?
 [ "$code" = 3 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
   && printf '%s' "$out" | grep -q 'recoveries=0$'
 ok "probe-failed healthy still clears after 120s, exit 3" $?
+
+# --- Lock liveness negatives (slice C) ---
+# Unconfigured liveness + missing lock: fresh state alone is
+# never healthy; watching, no restart, no cooldown bypass.
+rm -f "$TMP/recover.state" "$TMP/sup.lock"; write_state 10 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && printf '%s' "$out" | grep -q 'lock_holder=none' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "unconfigured liveness + lock none is not healthy" $?
+
+# Unreadable lock (garbage and pid 0): same watching.
+printf 'garbage\n' > "$TMP/sup.lock"; write_state 10 1 1 -1
+out="$(run)"; code=$?
+printf '0\n' > "$TMP/sup.lock"; write_state 10 1 1 -1
+out2="$(run)"; code2=$?
+[ "$code" = 0 ] && [ "$code2" = 0 ] \
+  && printf '%s' "$out" | grep -q '^verdict=watching ' \
+  && printf '%s' "$out" | grep -q 'lock_holder=unreadable' \
+  && printf '%s' "$out2" | grep -q '^verdict=watching ' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "unconfigured liveness + lock unreadable is not healthy" $?
+
+# Stale lock (dead holder) proves supervisor gone: daemon-down
+# recovery despite fresh healthy-looking state, exactly once.
+rm -f "$TMP/recover.state"; printf '999999\n' > "$TMP/sup.lock"
+write_state 10 1 1 -1
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out" | grep -q 'daemon_down=1' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "unconfigured liveness + stale lock recovers" $?
+
+# Stale lock bypasses cooldown and queue deferral like a
+# configured daemon-down.
+printf 'last=%s\ncount=3\nunknown_since=0\n' "$((NOW-10))" \
+  > "$TMP/recover.state"
+printf '999999\n' > "$TMP/sup.lock"; write_state 10 1 1 -1
+touch -d "@$NOW" "$TMP/queue.json"
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+touch -d "@$((NOW-3600))" "$TMP/queue.json"
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "stale lock bypasses cooldown and queue deferral" $?
+
+# Reused lock (live pid, wrong start ticks) is daemon-down too.
+rm -f "$TMP/recover.state"; printf '%s:1\n' "$SUP_PID" > "$TMP/sup.lock"
+write_state 10 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && printf '%s' "$out" | grep -q 'daemon_down=1' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "reused lock is daemon down" $?
+
+# Lock none does not block the over-threshold path: stale
+# heartbeat still recovers (cooldown-gated as usual).
+rm -f "$TMP/recover.state" "$TMP/sup.lock"; write_state 600 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
+  && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
+ok "lock none + heartbeat over threshold still recovers" $?
+
+# Configured alive check keeps priority: stale lock does not
+# veto a configured check that says alive.
+rm -f "$TMP/recover.state"; printf '999999\n' > "$TMP/sup.lock"
+write_state 10 1 1 -1
+before="$(count_of "$TMP/restart.count")"
+out="$(ALIVE_OVERRIDE=true run)"; code=$?
+[ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && [ "$(count_of "$TMP/restart.count")" = "$before" ]
+ok "configured alive check wins over stale lock" $?
+
+# Restart that leaves a stale lock is not recovered proof.
+cat > "$TMP/restart-stale-lock.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t,
+    supervisorPid:333,childPid:444}));'
+EOF
+rm -f "$TMP/recover.state"; printf '999999\n' > "$TMP/sup.lock"
+write_state 10 1 1 -1
+out="$(run_with_restart "$TMP/restart-stale-lock.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q '^verdict=recovery-failed ' \
+  && printf '%s' "$out" | grep -q 'reason=daemon-down'
+ok "restart leaving stale lock is not recovered proof" $?
+
+printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
 
 kill "$SUP_PID" 2>/dev/null
 
