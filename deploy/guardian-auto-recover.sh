@@ -187,7 +187,8 @@ daemon_down() {
 
 # One parse of the supervisor state:
 # "conn sub hb_age_s disc_age_s ack_age_s updated_at_ms
-# connected_since_ms" with -1 for unknown. Heartbeat age is
+# connected_since_ms supervisor_pid child_pid" with -1 for
+# unknown. Heartbeat age is
 # health.updatedAt, falling back to the state file mtime; the
 # two *_ms fields are the parsed health timestamps themselves
 # (no mtime fallback -- the recovered proof below must not be
@@ -197,7 +198,7 @@ daemon_down() {
 read_health() {
   MB_STATE_FILE="$STATE_FILE" MB_NOW_S="$(now_s)" node -e '
     const fs=require("fs");
-    let conn=0,sub=0,hb=-1,disc=-1,ack=-1,upd=-1,cs=-1;
+    let conn=0,sub=0,hb=-1,disc=-1,ack=-1,upd=-1,cs=-1,sup=-1,child=-1;
     try{
       const raw=fs.readFileSync(process.env.MB_STATE_FILE,"utf8");
       const d=JSON.parse(raw), h=d.health||{};
@@ -208,6 +209,10 @@ read_health() {
       if(Number.isFinite(t)) upd=t;
       const cst=Date.parse(h.connectedSince||"");
       if(Number.isFinite(cst)) cs=cst;
+      if(Number.isInteger(d.supervisorPid)&&d.supervisorPid>0)
+        sup=d.supervisorPid;
+      if(Number.isInteger(d.childPid)&&d.childPid>0)
+        child=d.childPid;
       if(!Number.isFinite(t))
         t=fs.statSync(process.env.MB_STATE_FILE).mtimeMs;
       hb=Math.max(0,Math.round((now-t)/1000));
@@ -218,8 +223,8 @@ read_health() {
         disc=Number.isFinite(dt)?Math.max(0,Math.round((now-dt)/1000)):-2;
       }
     }catch(e){}
-    console.log([conn,sub,hb,disc,ack,upd,cs].join(" "));' 2>/dev/null \
-    || echo "0 0 -1 -1 -1 -1 -1"
+    console.log([conn,sub,hb,disc,ack,upd,cs,sup,child].join(" "));' 2>/dev/null \
+    || echo "0 0 -1 -1 -1 -1 -1 -1 -1"
 }
 
 refresh_code=0; proxy=error
@@ -319,6 +324,11 @@ fi
 # missing/inactive-unit discrimination (never fight it here).
 refresh_proxy
 restart_start_ms="$(now_ms)"
+# Process identity before the restart, for the proof below: a
+# restart that failed while the old daemon reconnected on its
+# own produces post-restart timestamps from the same process.
+set -- $(read_health)
+pre_sup="${8:--1}"; pre_child="${9:--1}"
 if [ -n "${MB_RESTART_CMD:-}" ]; then
   # Close the flock fd (9) for the restart command: a daemon it
   # spawns must not inherit the lock, or every later wake would
@@ -352,7 +362,13 @@ last="$now"; write_recover_state
 # health.connectedSince at/after the restart start (the broker
 # connection postdates the restart, so it is the new daemon's),
 # the configured liveness check no longer reporting down, and
-# the conn/sub/disc/hb health shape. Anything else after the
+# the conn/sub/disc/hb health shape. Timestamps must also not
+# lie in the future beyond a 5s skew allowance (a future
+# updatedAt otherwise clamps heartbeat age to 0=fresh), and
+# when the pre-restart process identity was readable the
+# post-restart state must name a different supervisor or
+# child pid (same pids = the old process reconnected, not a
+# restart). Anything else after the
 # bounded wait is recovery-failed with a reason token (the
 # attempt still consumed cooldown above, so refusing fake
 # proof cannot open a restart loop).
@@ -361,12 +377,21 @@ while :; do
   set -- $(read_health)
   conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
   upd_ms="${6:--1}"; cs_ms="${7:--1}"
+  sup_pid="${8:--1}"; child_pid="${9:--1}"
+  verify_now_ms="$(now_ms)"
   down_now=0; daemon_down && down_now=1
   if [ "$restart_code" != 0 ]; then reason=restart-code
   elif [ "$down_now" = 1 ]; then reason=daemon-down
   elif [ "$upd_ms" -le "$restart_start_ms" ]; then reason=stale-state
   elif [ "$cs_ms" -lt "$restart_start_ms" ]; then
     reason=connected-before-restart
+  elif [ "$upd_ms" -gt $((verify_now_ms + 5000)) ] \
+     || [ "$cs_ms" -gt $((verify_now_ms + 5000)) ]; then
+    reason=future-timestamp
+  elif [ "$pre_child" -gt 0 ] && { [ "$child_pid" -le 0 ] \
+     || { [ "$child_pid" = "$pre_child" ] \
+          && [ "$sup_pid" = "$pre_sup" ]; }; }; then
+    reason=same-process
   elif [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
      && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
     echo "verdict=recovered proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb daemon_down=$down recoveries=$count"

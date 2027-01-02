@@ -28,7 +28,8 @@ write_state() {
       disconnectedSince:Number(process.env.DISC)>=0
         ?iso(now-Number(process.env.DISC)*1000):null};
     fs.writeFileSync(process.env.MB_TMP+"/state.json",
-      JSON.stringify({health:h,updatedAt:h.updatedAt}));'
+      JSON.stringify({health:h,updatedAt:h.updatedAt,
+      supervisorPid:111,childPid:222}));'
 }
 echo '{"items":[1,2]}' > "$TMP/queue.json"
 # Queue file stale by default: flush not active, no deferral.
@@ -54,7 +55,8 @@ MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
   fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
     {health:{brokerConnected:true,subscribed:true,updatedAt:t,
     connectedSince:cs,subscribedSince:cs,
-    disconnectedSince:null},updatedAt:t}));'
+    disconnectedSince:null},updatedAt:t,
+    supervisorPid:333,childPid:444}));'
 EOF
 run() {
   MB_SUPERVISOR_STATE="$TMP/state.json" MB_QUEUE_FILE="$TMP/queue.json" \
@@ -343,6 +345,43 @@ rm -f "$TMP/recover.state" "$TMP/alive"; write_state 10 1 1 -1
 out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
 [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=daemon-down'
 ok "still-down at verify is not recovered" $?
+
+# Future timestamps: updatedAt far past now+skew must not clamp
+# to fresh; reason=future-timestamp.
+cat > "$TMP/restart-future.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+3600000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t,
+    supervisorPid:333,childPid:444}));'
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-future.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=future-timestamp'
+ok "future updatedAt is not recovered proof" $?
+
+# Same process reconnected on its own after a failed restart:
+# post-restart timestamps but identical supervisor/child pids;
+# reason=same-process.
+cat > "$TMP/restart-sameproc.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t,
+    supervisorPid:111,childPid:222}));'
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-sameproc.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=same-process'
+ok "same process reconnect is not recovered proof" $?
 
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?
