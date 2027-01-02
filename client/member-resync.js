@@ -20,6 +20,13 @@
 //            is the current epoch key wrapped to the requester's
 //            X25519 public key (same §4.3 wrap as ring wraps).
 //
+// Auth-chain slice 2: the response may carry the responder's
+// verified ownerAuth chain (authChain, at most 16 entries) so a
+// same-table requester can backfill entries it missed; entries
+// are owner-signature-verified by the requester before import
+// (client/group.js importAuthChain), never trusted from the wire
+// shape alone. A diverged table is still refused as before.
+//
 // Guards: ts ±120s; responders verify env.from == from, from is in
 // their ring member table (a removed member is never answered),
 // signature under the locally stored public key of `from`, and
@@ -34,7 +41,7 @@
 // goes through owner-signed rotation. Audit: metadata only.
 // Shared validation/signing/gate/audit live in resync-core.js;
 // this module keeps only member kinds, fields and table rules.
-const { wrapKey, checkName } = require('./crypto');
+const { wrapKey, checkName, MAX_WIRE } = require('./crypto');
 const core = require('./resync-core');
 const {
   fail, checkRoom, checkEpoch, checkTs, checkNonce, nonceB64Of,
@@ -130,17 +137,36 @@ function buildMemberResyncResponse(params = {}) {
   const fingerprints = checkFingerprints(params.fingerprints, members);
   const ts = Math.floor(nowOr(params.now));
   const wrappedKey = wrapKey(params.currentKey, params.requesterX);
-  const wire = signPayload({
+  let authChain = [];
+  if (params.authChain !== undefined) {
+    if (!Array.isArray(params.authChain))
+      fail('invalid-auth-chain', 'member-resync authChain invalid');
+    authChain = params.authChain.slice(-16);
+  }
+  const base = {
     v: 1, kind: RESP_KIND, room, epoch, nonce_b64: params.nonce_b64,
     wrappedKey, members, fingerprints, from, to, ts,
+  };
+  // Carried chain must never push the wire past MAX_WIRE: trim
+  // oldest entries first, omit entirely if it still does not fit.
+  let truncated = 0;
+  const fits = (ch) => ('payload=' + JSON.stringify(
+    { ...base, ...(ch.length ? { authChain: ch } : {}),
+      sig_b64: 'A'.repeat(88) })).length <= MAX_WIRE;
+  while (authChain.length && !fits(authChain)) {
+    authChain.shift(); truncated++;
+  }
+  const wire = signPayload({
+    ...base, ...(authChain.length ? { authChain } : {}),
   }, params.selfEd);
-  return { wire, room, epoch, nonce_b64: params.nonce_b64, from, to, ts };
+  return { wire, room, epoch, nonce_b64: params.nonce_b64, from, to, ts,
+    authChainCarried: authChain.length, authChainTruncated: truncated };
 }
 
 function parseMemberResyncResponse(text, params = {}) {
   const now = nowOr(params.now);
   const p = parseSignedExact(text, RESP_KIND, RESP_FIELDS,
-    params.senderEd);
+    params.senderEd, ['authChain']);
   checkRoom(p.room);
   checkEpoch(p.epoch);
   checkNonce(p.nonce_b64);
@@ -150,6 +176,11 @@ function parseMemberResyncResponse(text, params = {}) {
   p.fingerprints = checkFingerprints(p.fingerprints, p.members);
   checkWrappedKey(p.wrappedKey);
   checkTs(p.ts, now);
+  if (p.authChain !== undefined &&
+      (!Array.isArray(p.authChain) || p.authChain.length > 64 ||
+       p.authChain.some((e) => !e || typeof e !== 'object' ||
+         Array.isArray(e))))
+    fail('invalid-auth-chain', 'member-resync authChain invalid');
   return p;
 }
 

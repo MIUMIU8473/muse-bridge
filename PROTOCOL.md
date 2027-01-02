@@ -796,6 +796,20 @@ needs one encryption instead of one wrap per recipient.
 
   `reason` is one of `init`, `join`, `leave`, `periodic`,
   `compromise`. The `wraps` keys must exactly match `members`.
+  A distribution may also carry `authChain`: the sender's most
+  recent verified owner-signed member-change statements (at most
+  16, trimmed oldest-first to fit the wire bound; older receivers
+  ignore the field). A receiver whose member table matches the
+  distribution merges carried entries it missed into its persisted
+  chain after verifying each entry's owner signature, epoch
+  (never future) and table adjacency to its local chain / current
+  table; same-epoch entries are first-wins. A diverged member
+  table is still rejected exactly as without the chain (chain
+  catch-up is a later slice); the carried chain only adds a
+  counted/logged `table-diverged` observation. Member-change
+  statements are canonical (fixed field order, sorted
+  `fingerprints` keys, fingerprint keys only for added/removed
+  members); legacy non-canonical key order still verifies.
   Any current member may rotate; a receiver accepts a distribution
   only under an approved member's signing key (supplied by the caller,
   as in §4), only for its own room, and only if it is in the new
@@ -1033,6 +1047,10 @@ payload={"v":1,"kind":"member-resync-resp","room":"<room>",
   (`member-table-diverged`) — resync is never a
   membership-change channel (S1); that case goes through
   owner-signed rotation.
+- The response may carry `authChain` (same entries and import
+  rules as distributions above) so a same-table requester can
+  backfill missed member-change statements; a diverged table is
+  still refused `member-table-diverged`, chain or not.
 - Audit entries are metadata only (room/epoch/nonce prefix/
   from/result), never key material.
 

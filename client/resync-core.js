@@ -86,7 +86,10 @@ function createResyncCore(label) {
   // Parse + exact-field + signature check shared by req/resp. The
   // signature covers every field (JSON.stringify of the unsigned
   // object), so tampering with room/epoch/ts/nonce invalidates it.
-  function parseSignedExact(text, kind, fields, signerEdPubPem) {
+  // optionalFields: signed fields a newer peer may add (auth-chain
+  // slice 2 member-resync authChain); anything else still rejects.
+  function parseSignedExact(text, kind, fields, signerEdPubPem,
+      optionalFields = []) {
     if (typeof text !== 'string' || text.length > MAX_WIRE)
       bad('invalid-payload', 'payload too large');
     const i = text.indexOf('payload=');
@@ -98,9 +101,10 @@ function createResyncCore(label) {
     if (!p || typeof p !== 'object' || Array.isArray(p) || p.v !== 1 ||
         p.kind !== kind)
       bad('invalid-payload', 'payload kind/version invalid');
-    const keys = Object.keys(p).sort();
-    const want = [...fields, 'sig_b64'].sort();
-    if (JSON.stringify(keys) !== JSON.stringify(want))
+    const keys = Object.keys(p);
+    const allowed = new Set([...fields, ...optionalFields, 'sig_b64']);
+    if (![...fields, 'sig_b64'].every((f) => keys.includes(f)) ||
+        !keys.every((k) => allowed.has(k)))
       bad('invalid-payload', 'payload fields invalid');
     try { strictB64(p.sig_b64, 'sig_b64'); }
     catch { bad('invalid-signature', 'signature invalid'); }

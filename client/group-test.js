@@ -5,6 +5,8 @@ const {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   encryptGroupMessage, decryptGroupMessage,
   memberChangeStatement, formatMemberChangeRequest, signMemberChange,
+  verifyMemberChange, importAuthChain, authChainStats,
+  trimAuthChainForWire,
 } = require('./group');
 
 const members = {}; // name -> {xPub, edPub, xPriv, edPriv}
@@ -1181,6 +1183,295 @@ test('auth chain slice1: chain capped at 16, deduped by epoch, unverified never 
     ownerEd: members.owner.edPub }),
     /member change requires valid owner signature/);
   assert.equal(JSON.stringify(ra.toJSON()), before);
+});
+
+// --- auth-chain slice 2: carry + same-table backfill import ---
+const applyO2 = (ring, wire, self, sender = 'a') =>
+  applyGroupKey(ring, wire, { selfName: self,
+    selfX: members[self].xPriv, senderEd: members[sender].edPub,
+    expectFrom: sender, ownerEd: members.owner.edPub });
+const signedAuth = (room, epoch, reason, prev, next, fps) =>
+  signMemberChange(memberChangeStatement({ room, epoch, reason,
+    prevMembers: prev, members: next, fingerprints: fps }),
+    members.owner.edPriv);
+const payloadOf = (wire) =>
+  JSON.parse(wire.slice(wire.indexOf('payload=') + 8));
+
+test('auth chain slice2: Lua empty-chain backfill via periodic carry (epoch62)', () => {
+  // Lua seat: empty authChain, conservative tableEpoch=62 anchor,
+  // six-member table at epoch 62. A periodic distribution carrying
+  // the epoch62 entry (five -> six) must backfill her chain.
+  const room = 'lua62';
+  // Table names use the real test agents; the shape (empty chain,
+  // tableEpoch == entry epoch == current epoch) is Lua's.
+  const prev5 = ['a', 'b', 'd', 'owner'];
+  const next6 = ['a', 'b', 'd', 'owner'];
+  const entry62 = signedAuth(room, 62, 'join',
+    ['a', 'b', 'owner'], prev5, { d: 'ab'.repeat(32) });
+  const sender = new GroupKeyRing(room);
+  sender.install(62, Buffer.alloc(32, 7), prev5);
+  sender.tableEpoch = 62;
+  sender.authChain = [entry62];
+  const lua = new GroupKeyRing(room);
+  lua.install(62, Buffer.alloc(32, 7), prev5);
+  lua.tableEpoch = 62; // conservative anchor, empty chain
+  assert.deepEqual(lua.authChain, []);
+  const per = rotateGroupKey(sender, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs(...next6),
+    reason: 'periodic', ownerEd: members.owner.edPub });
+  assert.equal(payloadOf(per).authChain.length, 1);
+  assert.equal(payloadOf(per).authChain[0].epoch, 62);
+  applyO2(lua, per, 'b');
+  assert.equal(lua.currentEpoch, 63);
+  assert.equal(lua.tableEpoch, 62);
+  assert.equal(lua.authChain.length, 1);
+  assert.equal(lua.authChain[0].epoch, 62);
+  assert.deepEqual(lua.authChain[0].members, prev5);
+  // Direct import form of the same scenario (empty chain, anchor).
+  const lua2 = new GroupKeyRing(room);
+  lua2.install(62, Buffer.alloc(32, 7), prev5);
+  lua2.tableEpoch = 62;
+  const r = importAuthChain(lua2, [entry62],
+    { room, ownerEd: members.owner.edPub, members: prev5,
+      currentEpoch: 62, tableEpoch: 62 });
+  assert.equal(r.imported, 1);
+  assert.equal(lua2.authChain[0].epoch, 62);
+});
+
+test('auth chain slice2: historical gap fill by adjacency, bad entries reject', () => {
+  const room = 'gapfill';
+  const t0 = ['a', 'b', 'owner'], t1 = ['a', 'b', 'd', 'owner'];
+  const e10 = signedAuth(room, 10, 'join', t0, t1);
+  const e20 = signedAuth(room, 20, 'leave', t1, t0);
+  const e30 = signedAuth(room, 30, 'join', t0, t1);
+  const ring = new GroupKeyRing(room);
+  ring.install(30, Buffer.alloc(32, 1), t1);
+  ring.tableEpoch = 30;
+  ring.authChain = [e10, e30]; // gap at 20
+  const ctx = { room, ownerEd: members.owner.edPub, members: t1,
+    currentEpoch: 30, tableEpoch: 30 };
+  const r = importAuthChain(ring, [e20], ctx);
+  assert.equal(r.imported, 1);
+  assert.deepEqual(ring.authChain.map((e) => e.epoch), [10, 20, 30]);
+  // Forged signature (shape valid): never enters the chain.
+  const forged = signMemberChange(memberChangeStatement({
+    room, epoch: 25, reason: 'leave', prevMembers: t1,
+    members: t0 }), members.a.edPriv);
+  const r2 = importAuthChain(ring, [forged], ctx);
+  assert.equal(r2.imported, 0);
+  assert.equal(r2.rejected[0].reason, 'signature');
+  assert.deepEqual(ring.authChain.map((e) => e.epoch), [10, 20, 30]);
+  // Unknown field and bad fingerprint reject with reason codes.
+  const unknown = { ...e20, epoch: 26, extra: 1 };
+  assert.equal(importAuthChain(ring, [unknown], ctx)
+    .rejected[0].reason, 'unknown-field');
+  const badFp = signedAuth(room, 27, 'join', t0, t1,
+    { a: 'ab'.repeat(32) }); // a is not added/removed
+  assert.equal(importAuthChain(ring, [badFp], ctx)
+    .rejected[0].reason, 'fingerprint');
+  const badFp2 = signedAuth(room, 28, 'join', t0, t1, { d: 'xyz' });
+  assert.equal(importAuthChain(ring, [badFp2], ctx)
+    .rejected[0].reason, 'fingerprint');
+});
+
+test('auth chain slice2: same-epoch fork import first-wins, future/replay reject', () => {
+  const room = 'forkimport';
+  const t0 = ['a', 'b', 'owner'], t1 = ['a', 'b', 'd', 'owner'];
+  const held = signedAuth(room, 62, 'join', t0, t1);
+  const ring = new GroupKeyRing(room);
+  ring.install(62, Buffer.alloc(32, 2), t1);
+  ring.tableEpoch = 62;
+  ring.authChain = [held];
+  const ctx = { room, ownerEd: members.owner.edPub, members: t1,
+    currentEpoch: 62, tableEpoch: 62 };
+  const forkBefore = authChainStats(room).fork;
+  // Different signed content at the held epoch: no overwrite.
+  const rival = signedAuth(room, 62, 'leave',
+    ['a', 'b', 'd', 'owner', 'x9'].sort(), t1);
+  const r = importAuthChain(ring, [rival], ctx);
+  assert.equal(r.imported, 0);
+  assert.equal(r.rejected[0].reason, 'same-epoch-fork');
+  assert.deepEqual(ring.authChain, [held]);
+  assert.equal(authChainStats(room).fork, forkBefore + 1);
+  // Identical duplicate: ignored, no fork.
+  assert.equal(importAuthChain(ring, [held], ctx).imported, 0);
+  assert.equal(authChainStats(room).fork, forkBefore + 1);
+  // Future epoch entry rejects.
+  const future = signedAuth(room, 63, 'leave', t1, t0);
+  assert.equal(importAuthChain(ring, [future], ctx)
+    .rejected[0].reason, 'epoch-future');
+  // Fresh/empty chain replaying an old statement rejects: single
+  // entry, members == current table but epoch != tableEpoch.
+  const fresh = new GroupKeyRing(room);
+  fresh.install(62, Buffer.alloc(32, 2), t1);
+  fresh.tableEpoch = 62;
+  const old = signedAuth(room, 57, 'join', t0, t1);
+  const rr = importAuthChain(fresh, [old], ctx);
+  assert.equal(rr.imported, 0);
+  assert.equal(rr.rejected[0].reason, 'adjacency');
+  assert.deepEqual(fresh.authChain, []);
+  // Old statement ending at a different table also rejects.
+  const old2 = signedAuth(room, 40, 'leave', t1, t0);
+  assert.equal(importAuthChain(fresh, [old2], ctx).imported, 0);
+  assert.deepEqual(fresh.authChain, []);
+});
+
+test('auth chain slice2: swap fingerprints canonical, legacy order dual-verifies and captures', () => {
+  const room = 'swaproom';
+  // Swap added=zzz removed=aaa: canonical fingerprints key order
+  // is sorted (aaa before zzz) on both signer implementations.
+  const stmt = memberChangeStatement({ room, epoch: 2,
+    reason: 'leave', prevMembers: ['aaa', 'b', 'owner'],
+    members: ['b', 'owner', 'zzz'],
+    fingerprints: { zzz: 'cd'.repeat(32), aaa: 'ab'.repeat(32) } });
+  assert.deepEqual(Object.keys(stmt.fingerprints), ['aaa', 'zzz']);
+  assert.deepEqual(stmt.added, ['zzz']);
+  assert.deepEqual(stmt.removed, ['aaa']);
+  const canonicalAuth = signMemberChange(stmt, members.owner.edPriv);
+  verifyMemberChange(canonicalAuth,
+    { room, epoch: 2, reason: 'leave',
+      prevMembers: ['aaa', 'b', 'owner'],
+      members: ['b', 'owner', 'zzz'] }, members.owner.edPub);
+  // Legacy signed bytes: fingerprints inserted added-then-removed
+  // ({zzz,aaa}). Dual verify accepts, capture stores canonical
+  // form, and the stored copy still verifies afterwards.
+  const legacyStmt = { ...stmt,
+    fingerprints: { zzz: 'cd'.repeat(32), aaa: 'ab'.repeat(32) } };
+  const legacyAuth = { ...legacyStmt,
+    sig_b64: c.sign(null, Buffer.from(JSON.stringify(legacyStmt)),
+      members.owner.edPriv).toString('base64') };
+  verifyMemberChange(legacyAuth,
+    { room, epoch: 2, reason: 'leave',
+      prevMembers: ['aaa', 'b', 'owner'],
+      members: ['b', 'owner', 'zzz'] }, members.owner.edPub);
+  // Unknown field on a statement rejects verification outright.
+  assert.throws(() => verifyMemberChange(
+    { ...canonicalAuth, smuggled: true },
+    { room, epoch: 2, reason: 'leave',
+      prevMembers: ['aaa', 'b', 'owner'],
+      members: ['b', 'owner', 'zzz'] }, members.owner.edPub),
+    /member change requires valid owner signature/);
+  // Capture through a real rotation: aaa/b/owner -> b/d/owner is
+  // the same shape with real keys (added d, removed aaa needs aaa
+  // key; use prev a/b/owner -> b/d/owner, added d removed a).
+  const ra = new GroupKeyRing(room), rb = new GroupKeyRing(room);
+  const init = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'init' });
+  applyO2(rb, init, 'b');
+  const swapStmt = memberChangeStatement({ room, epoch: 2,
+    reason: 'leave', prevMembers: ['a', 'b', 'owner'],
+    members: ['b', 'd', 'owner'],
+    fingerprints: { d: 'cd'.repeat(32), a: 'ab'.repeat(32) } });
+  const legacySwap = { ...swapStmt,
+    fingerprints: { d: 'cd'.repeat(32), a: 'ab'.repeat(32) } };
+  const legacySwapAuth = { ...legacySwap,
+    sig_b64: c.sign(null, Buffer.from(JSON.stringify(legacySwap)),
+      members.owner.edPriv).toString('base64') };
+  const dist = rotateGroupKey(ra, { from: 'b',
+    selfEd: members.b.edPriv, members: xPubs('b', 'd', 'owner'),
+    reason: 'leave', ownerAuth: legacySwapAuth,
+    ownerEd: members.owner.edPub });
+  applyO2(rb, dist, 'b', 'b');
+  for (const ring of [ra, rb]) {
+    assert.equal(ring.authChain.length, 1);
+    assert.deepEqual(Object.keys(ring.authChain[0].fingerprints),
+      ['a', 'd']); // stored canonical
+  }
+  // Carried on the distribution and re-importable elsewhere.
+  assert.equal(payloadOf(dist).authChain.length, 1);
+  const rc = new GroupKeyRing(room);
+  rc.install(2, Buffer.alloc(32, 3), ['b', 'd', 'owner']);
+  rc.tableEpoch = 2;
+  const r = importAuthChain(rc, payloadOf(dist).authChain,
+    { room, ownerEd: members.owner.edPub,
+      members: ['b', 'd', 'owner'], currentEpoch: 2, tableEpoch: 2 });
+  assert.equal(r.imported, 1);
+});
+
+test('auth chain slice2: compromise table change captures, fresh-ring bound', () => {
+  const room = 'compromise-room';
+  const ra = new GroupKeyRing(room), rb = new GroupKeyRing(room);
+  const init = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'init' });
+  applyO2(rb, init, 'b');
+  // Compromise rotation removing d, statement reason=compromise.
+  const auth = signedAuth(room, 2, 'compromise',
+    ['a', 'b', 'd', 'owner'], ['a', 'b', 'owner']);
+  const dist = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'compromise', ownerAuth: auth,
+    ownerEd: members.owner.edPub });
+  applyO2(rb, dist, 'b');
+  for (const ring of [ra, rb]) {
+    assert.equal(ring.authChain.length, 1);
+    assert.equal(ring.authChain[0].reason, 'compromise');
+  }
+  // Fresh ring (prev empty) applying a join distribution stores
+  // the statement via its own prevMembers, bounded to the
+  // installed table/epoch.
+  const room2 = 'fresh-room';
+  const rs = new GroupKeyRing(room2);
+  rs.install(5, Buffer.alloc(32, 4), ['a', 'b', 'owner']);
+  rs.tableEpoch = 5;
+  const joinAuth = signedAuth(room2, 6, 'join',
+    ['a', 'b', 'owner'], ['a', 'b', 'd', 'owner']);
+  const joinDist = rotateGroupKey(rs, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'join', ownerAuth: joinAuth,
+    ownerEd: members.owner.edPub });
+  const fresh = new GroupKeyRing(room2); // prev table empty
+  applyO2(fresh, joinDist, 'b');
+  assert.equal(fresh.currentEpoch, 6);
+  assert.equal(fresh.authChain.length, 1);
+  assert.equal(fresh.authChain[0].epoch, 6);
+  assert.deepEqual(fresh.authChain[0].prevMembers,
+    ['a', 'b', 'owner']);
+});
+
+test('auth chain slice2: diverged table with chain still rejected + counted', () => {
+  const room = 'diverged-room';
+  const ra = new GroupKeyRing(room), rb = new GroupKeyRing(room);
+  const init = rotateGroupKey(ra, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'owner'),
+    reason: 'init' });
+  applyO2(rb, init, 'b');
+  // Sender chain has the join entry; receiver table is the old
+  // table and the periodic distribution (new table, no ownerAuth
+  // for the change) must still reject -- no chain catch-up yet.
+  const joinAuth = signedAuth(room, 2, 'join',
+    ['a', 'b', 'owner'], ['a', 'b', 'd', 'owner']);
+  const sender = new GroupKeyRing(room);
+  sender.install(2, Buffer.alloc(32, 5), ['a', 'b', 'd', 'owner']);
+  sender.tableEpoch = 2;
+  sender.authChain = [joinAuth];
+  const per = rotateGroupKey(sender, { from: 'a',
+    selfEd: members.a.edPriv, members: xPubs('a', 'b', 'd', 'owner'),
+    reason: 'periodic', ownerEd: members.owner.edPub });
+  assert.equal(payloadOf(per).authChain.length, 1);
+  const before = authChainStats(room).divergedWithChain;
+  assert.throws(() => applyO2(rb, per, 'b'),
+    /member change requires valid owner signature/);
+  assert.equal(rb.currentEpoch, 1);
+  assert.deepEqual(rb.members, ['a', 'b', 'owner']);
+  assert.deepEqual(rb.authChain, []);
+  assert.equal(authChainStats(room).divergedWithChain, before + 1);
+});
+
+test('auth chain slice2: wire trim drops oldest, stats reason codes only', () => {
+  const room = 'wire-room';
+  const big = Array.from({ length: 16 }, (_, i) => ({
+    epoch: i + 1, blob: 'x'.repeat(100 * 1024) }));
+  const trimmed = trimAuthChainForWire(
+    { v: 1, kind: 'group-key', room }, big, room);
+  assert.ok(trimmed.length < 16);
+  assert.ok(trimmed[0].epoch > 1); // oldest dropped first
+  const wireLen = ('payload=' + JSON.stringify(
+    { v: 1, kind: 'group-key', room, authChain: trimmed,
+      sig_b64: 'A'.repeat(88) })).length;
+  assert.ok(wireLen <= 1024 * 1024);
+  assert.ok(authChainStats(room).truncated > 0);
 });
 
 (async () => {

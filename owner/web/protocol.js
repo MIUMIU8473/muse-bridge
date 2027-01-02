@@ -294,12 +294,18 @@ const MB = (() => {
   // no manual run. Private keys stay in page memory only.
   function memberChangeStatement(o) {
     const prev = [...o.prevMembers].sort(), next = [...o.members].sort();
+    // Canonical form (auth-chain slice 2, mirrors client/group.js):
+    // fixed field order, fingerprints keys sorted, so a swap
+    // (added=zzz, removed=aaa) signs the same bytes everywhere.
+    const fingerprints = {};
+    const fps = o.fingerprints || {};
+    for (const k of Object.keys(fps).sort()) fingerprints[k] = fps[k];
     return {
       v: 1, kind: 'member-change', room: o.room, epoch: o.epoch,
       reason: o.reason, prevMembers: prev, members: next,
       added: next.filter((n) => !prev.includes(n)),
       removed: prev.filter((n) => !next.includes(n)),
-      fingerprints: o.fingerprints || {},
+      fingerprints,
     };
   }
   // Human-readable plaintext the owner reads before signing; mirrors

@@ -47,6 +47,51 @@ const MAX_EPOCH = 1000000;
 // (~0.5KB each) bound storage and future wire size. Slice 1 only
 // stores: no distribution or acceptance behaviour changes.
 const MAX_AUTH_CHAIN = 16;
+// Auth-chain observability (slice 2): capture/import failures are
+// counted per room with a reason code only (signature / adjacency /
+// epoch-future / fork / shape / fingerprint / unknown-field /
+// owner-key-missing / room-mismatch / unsupported-reason), never
+// topic/key/signature material. Logs are rate-limited per
+// room+event+reason; daemon status exposes authChainStats().
+const authChainStatsByRoom = new Map();
+const authChainLogAt = new Map();
+function authChainStats(room) {
+  const one = (r) => JSON.parse(JSON.stringify(
+    authChainStatsByRoom.get(r) || {
+      captureOk: 0, captureFailed: {}, importOk: 0,
+      importRejected: {}, fork: 0, truncated: 0,
+      divergedWithChain: 0, carryOmitted: {},
+      lastReason: null, lastAt: 0 }));
+  if (room !== undefined) return one(room);
+  const out = {};
+  for (const r of authChainStatsByRoom.keys()) out[r] = one(r);
+  return out;
+}
+function noteAuthChain(room, event, reason, n = 1) {
+  if (typeof room !== 'string' || !room) return;
+  let st = authChainStatsByRoom.get(room);
+  if (!st) { st = authChainStats(room); authChainStatsByRoom.set(room, st); }
+  let count;
+  if (typeof st[event] === 'number') { st[event] += n; count = st[event]; }
+  else {
+    st[event][reason] = (st[event][reason] || 0) + n;
+    count = st[event][reason];
+  }
+  if (reason) { st.lastReason = reason; st.lastAt = Date.now(); }
+  if (!reason || event === 'captureOk' || event === 'importOk') return;
+  const key = room + '\0' + event + '\0' + reason;
+  const now = Date.now();
+  if (now - (authChainLogAt.get(key) || 0) < 60000) return;
+  authChainLogAt.set(key, now);
+  console.error('[auth-chain] room=' + room + ' event=' + event +
+    ' reason=' + reason + ' count=' + count);
+}
+function noteAuthChainDiverged(room) {
+  noteAuthChain(room, 'divergedWithChain', 'table-diverged');
+}
+function noteAuthChainTruncated(room, n) {
+  if (n > 0) noteAuthChain(room, 'truncated', 'wire-size', n);
+}
 // G57 producer clock guard: rotate/encrypt refuse a now/ts more
 // than 2 minutes in the future, before wrap/sign/install or
 // encrypt/counter, so a skewed producer never lands a local
@@ -183,6 +228,22 @@ function aad(room, epoch, from) {
 const OWNER_NAME = 'owner';
 const sameSet = (a, b) => a.length === b.length &&
   [...a].sort().join(',') === [...b].sort().join(',');
+const AUTH_FIELDS = ['v', 'kind', 'room', 'epoch', 'reason',
+  'prevMembers', 'members', 'added', 'removed', 'fingerprints'];
+const AUTH_REASONS = ['init', 'join', 'leave', 'compromise'];
+const FINGERPRINT_RE = /^[0-9a-f]{64}$/;
+// Canonical statement form (slice 2): fixed field order and
+// fingerprints keys sorted, so signer and verifier serialise the
+// same bytes regardless of insertion order (swap added=zzz /
+// removed=aaa used to sign fingerprints as {zzz,aaa}).
+function canonicalFingerprints(fps, order) {
+  const out = {};
+  if (!fps || typeof fps !== 'object' || Array.isArray(fps)) return out;
+  const keys = order || Object.keys(fps).sort();
+  for (const k of keys)
+    if (Object.prototype.hasOwnProperty.call(fps, k)) out[k] = fps[k];
+  return out;
+}
 function memberChangeStatement(o) {
   const prev = [...o.prevMembers].sort(), next = [...o.members].sort();
   return {
@@ -190,7 +251,7 @@ function memberChangeStatement(o) {
     reason: o.reason, prevMembers: prev, members: next,
     added: next.filter((n) => !prev.includes(n)),
     removed: prev.filter((n) => !next.includes(n)),
-    fingerprints: o.fingerprints || {},
+    fingerprints: canonicalFingerprints(o.fingerprints),
   };
 }
 // Human-readable plaintext the owner reads before signing.
@@ -220,6 +281,13 @@ function verifyMemberChange(auth, expected, ownerEdPubPem) {
     'member change requires valid owner signature'); };
   if (!auth || typeof auth !== 'object' || Array.isArray(auth)) fail();
   if (!ownerEdPubPem) fail();
+  // Unknown/missing fields reject: a signed statement is exactly
+  // the canonical field set plus sig_b64, nothing smuggled along.
+  let keys;
+  try { keys = Object.keys(auth); } catch { fail(); }
+  if (keys.length !== AUTH_FIELDS.length + 1 ||
+      !AUTH_FIELDS.every((f) => keys.includes(f)) ||
+      !keys.includes('sig_b64')) fail();
   const stmt = memberChangeStatement(expected);
   const { sig_b64, ...unsigned } = auth;
   // Exact statement match: room/epoch/reason/tables/added/removed.
@@ -227,14 +295,50 @@ function verifyMemberChange(auth, expected, ownerEdPubPem) {
     if (unsigned[k] !== stmt[k]) fail();
   for (const k of ['prevMembers', 'members', 'added', 'removed'])
     if (JSON.stringify(unsigned[k]) !== JSON.stringify(stmt[k])) fail();
+  // Fingerprints may only name added/removed members, values are
+  // join fingerprints (64 lowercase hex). When the caller pins the
+  // expected fingerprints they must match exactly (order aside).
+  const fps = unsigned.fingerprints;
+  if (!fps || typeof fps !== 'object' || Array.isArray(fps)) fail();
+  const fpKeys = Object.keys(fps);
+  const allowed = new Set([...stmt.added, ...stmt.removed]);
+  for (const k of fpKeys)
+    if (!allowed.has(k) || typeof fps[k] !== 'string' ||
+        !FINGERPRINT_RE.test(fps[k])) fail();
+  if (expected.fingerprints !== undefined &&
+      JSON.stringify(canonicalFingerprints(fps)) !==
+        JSON.stringify(canonicalFingerprints(expected.fingerprints)))
+    fail();
   try { strictB64(sig_b64, 'ownerAuth.sig_b64'); } catch { fail(); }
   if (Buffer.from(sig_b64, 'base64').length !== 64) fail();
-  let ok = false;
-  try {
-    ok = c.verify(null, Buffer.from(JSON.stringify(unsigned)),
-      ownerEdPubPem, Buffer.from(sig_b64, 'base64'));
-  } catch { ok = false; }
-  if (!ok) fail();
+  // Dual verify: canonical bytes first, then the statement exactly
+  // as received (legacy non-canonical fingerprints key order, e.g.
+  // owner-web added-then-removed), then the two legacy insertion
+  // orders -- the last two let a canonicalised stored copy of a
+  // legacy-signed statement still verify after capture/import.
+  // Every candidate carries fields already proven equal to the
+  // expected statement above; only key order differs.
+  const candidates = [];
+  const addCandidate = (obj) => {
+    const text = JSON.stringify(obj);
+    if (!candidates.includes(text)) candidates.push(text);
+  };
+  addCandidate({ ...stmt, fingerprints: canonicalFingerprints(fps) });
+  addCandidate(unsigned);
+  for (const order of [[...stmt.added, ...stmt.removed],
+                       [...stmt.removed, ...stmt.added],
+                       [...fpKeys].sort().reverse()])
+    addCandidate({ ...stmt,
+      fingerprints: canonicalFingerprints(fps, order) });
+  const sig = Buffer.from(sig_b64, 'base64');
+  for (const text of candidates) {
+    let ok = false;
+    try {
+      ok = c.verify(null, Buffer.from(text), ownerEdPubPem, sig);
+    } catch { ok = false; }
+    if (ok) return;
+  }
+  fail();
 }
 // Returns true when this rotation changes the member table of an
 // owner room and therefore needs owner authorization.
@@ -252,54 +356,85 @@ function checkOwnerAuth(prev, next, ctx) {
       prevMembers: prev, members: next }, ctx.ownerEd);
 }
 // Snapshot-copy one ownerAuth statement field by field (each read
-// once, G42): returns a plain detached copy, or null when the
-// shape is not a well-formed member-change statement. Signature
-// validity is verifyMemberChange's job, not this copy's.
-function copyOwnerAuth(auth) {
-  if (!safeIsObj(auth)) return null;
+// once, G42) into canonical form (fixed field order, sorted
+// member lists, sorted fingerprints keys): returns {copy} or
+// {reason} with a reason code only. Shape rules mirror
+// verifyMemberChange: exact field set (unknown fields reject),
+// added/removed derived from prev->members, fingerprints keys a
+// subset of added+removed with 64-hex values. Reasons join/leave/
+// init and compromise: a compromise rotation that also changes
+// the table is owner-signed with reason 'compromise' and its
+// statement belongs in the chain like any other table change
+// (slice 2 decision); a same-table compromise needs no statement
+// and captures nothing. Signature validity is verifyMemberChange's
+// job, not this copy's -- callers must verify before trusting.
+function copyOwnerAuthDetailed(auth) {
+  if (!safeIsObj(auth)) return { reason: 'shape' };
+  let keys;
+  try { keys = Object.keys(auth); } catch { return { reason: 'shape' }; }
+  for (const k of keys)
+    if (k !== 'sig_b64' && !AUTH_FIELDS.includes(k))
+      return { reason: 'unknown-field' };
   const o = {};
-  for (const f of ['v', 'kind', 'room', 'epoch', 'reason',
-    'prevMembers', 'members', 'added', 'removed', 'fingerprints',
-    'sig_b64']) {
+  for (const f of [...AUTH_FIELDS, 'sig_b64']) {
     const r = safeRead(auth, f);
-    if (!r.ok) return null;
+    if (!r.ok || r.value === undefined) return { reason: 'shape' };
     o[f] = r.value;
   }
-  if (o.v !== 1 || o.kind !== 'member-change') return null;
-  try { checkRoom(o.room); } catch { return null; }
+  if (o.v !== 1 || o.kind !== 'member-change') return { reason: 'shape' };
+  try { checkRoom(o.room); } catch { return { reason: 'shape' }; }
   if (!Number.isSafeInteger(o.epoch) || o.epoch < 1 ||
-      o.epoch > MAX_EPOCH) return null;
-  if (!['init', 'join', 'leave'].includes(o.reason)) return null;
+      o.epoch > MAX_EPOCH) return { reason: 'epoch' };
+  if (!AUTH_REASONS.includes(o.reason))
+    return { reason: 'unsupported-reason' };
   for (const f of ['prevMembers', 'members', 'added', 'removed']) {
     const copy = copyMembersOrNull(o[f]);
-    if (!copy) return null;
-    try { copy.forEach(checkName); } catch { return null; }
-    if (new Set(copy).size !== copy.length) return null;
+    if (!copy) return { reason: 'shape' };
+    try { copy.forEach(checkName); } catch { return { reason: 'shape' }; }
+    if (new Set(copy).size !== copy.length) return { reason: 'shape' };
+    if (JSON.stringify(copy) !== JSON.stringify([...copy].sort()))
+      return { reason: 'shape' };
     o[f] = copy;
   }
-  if (!o.members.length) return null;
-  if (!safeIsObj(o.fingerprints)) return null;
+  if (!o.members.length) return { reason: 'shape' };
+  const derived = memberChangeStatement({ room: o.room,
+    epoch: o.epoch, reason: o.reason, prevMembers: o.prevMembers,
+    members: o.members });
+  if (JSON.stringify(o.added) !== JSON.stringify(derived.added) ||
+      JSON.stringify(o.removed) !== JSON.stringify(derived.removed))
+    return { reason: 'shape' };
+  if (!safeIsObj(o.fingerprints)) return { reason: 'fingerprint' };
   let fpNames;
-  try { fpNames = Object.keys(o.fingerprints); } catch { return null; }
-  if (fpNames.length > MAX_MEMBERS) return null;
+  try { fpNames = Object.keys(o.fingerprints); }
+  catch { return { reason: 'fingerprint' }; }
+  const allowed = new Set([...o.added, ...o.removed]);
   const fingerprints = {};
-  for (const n of fpNames) {
+  for (const n of [...fpNames].sort()) {
+    if (!allowed.has(n)) return { reason: 'fingerprint' };
     const r = safeRead(o.fingerprints, n);
-    if (!r.ok || typeof r.value !== 'string' || r.value.length > 128)
-      return null;
+    if (!r.ok || typeof r.value !== 'string' ||
+        !FINGERPRINT_RE.test(r.value))
+      return { reason: 'fingerprint' };
     fingerprints[n] = r.value;
   }
   o.fingerprints = fingerprints;
-  try { strictB64(o.sig_b64, 'ownerAuth.sig_b64'); } catch { return null; }
-  if (Buffer.from(o.sig_b64, 'base64').length !== 64) return null;
-  return o;
+  try { strictB64(o.sig_b64, 'ownerAuth.sig_b64'); }
+  catch { return { reason: 'signature' }; }
+  if (Buffer.from(o.sig_b64, 'base64').length !== 64)
+    return { reason: 'signature' };
+  return { copy: o };
+}
+function copyOwnerAuth(auth) {
+  const r = copyOwnerAuthDetailed(auth);
+  return r.copy || null;
 }
 // Sanitise a stored/in-memory auth chain into detached copies:
 // malformed entries are dropped by the caller-chosen policy --
 // `strict` (persistence load/save) throws on any malformed entry,
 // best-effort (capture during rotate/apply) keeps the valid rest
 // so storing can never break a rotation that used to succeed.
-// Dedupes by epoch (last wins), sorts ascending, keeps the newest
+// Dedupes by epoch (first wins: a later same-epoch entry never
+// overwrites an earlier one), sorts ascending, keeps the newest
 // MAX_AUTH_CHAIN. Entries are shape-checked only; signature trust
 // is established at capture time and re-verified when a later
 // slice actually uses the chain.
@@ -323,34 +458,291 @@ function sanitizeAuthChain(value, room, strict) {
       if (strict) throw new Error('stored ring authChain entry invalid');
       continue;
     }
-    byEpoch.set(copy.epoch, copy);
+    if (!byEpoch.has(copy.epoch)) byEpoch.set(copy.epoch, copy);
   }
   return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch)
     .slice(-MAX_AUTH_CHAIN);
 }
+// Verify one chain entry against its own statement fields (the
+// statement is self-describing: prevMembers->members at its
+// epoch/reason). Returns true only on a real owner signature --
+// shape-valid but unverifiable entries never enter or leave a
+// chain (Ada slice-2 observation).
+function verifyChainEntry(copy, ownerEd) {
+  try {
+    verifyMemberChange(copy,
+      { room: copy.room, epoch: copy.epoch, reason: copy.reason,
+        prevMembers: copy.prevMembers, members: copy.members,
+        fingerprints: copy.fingerprints }, ownerEd);
+    return true;
+  } catch { return false; }
+}
 // Capture a member-change ownerAuth into ring.authChain after a
 // successful rotate/apply. Only a statement that verifies against
 // the owner key AND connects this ring's previous table to the new
-// table at this epoch/reason is stored; anything else (absent,
-// unverifiable, same-table periodic, ownerless room without an
-// owner key to verify against) stores nothing and never throws --
-// slice 1 must not change rotation acceptance.
+// table at this epoch/reason is stored; anything else stores
+// nothing, counts a capture failure with a reason code, and never
+// throws -- storing must not change rotation acceptance. Fresh
+// ring (previous table empty, e.g. a seat installed straight onto
+// the current table): the statement's own prevMembers is the
+// verification anchor, bounded to members == installed table and
+// epoch == installed epoch, so an old statement cannot be
+// replayed into a fresh ring. Same-epoch capture is first-wins.
 function captureOwnerAuth(ring, snap, ctx) {
   try {
-    if (!ctx.ownerAuth || !ctx.ownerEd) return;
+    if (!ctx.ownerAuth) return;
     if (sameSet(ctx.prevMembers, ctx.members)) return;
-    const copy = copyOwnerAuth(ctx.ownerAuth);
-    if (!copy) return;
-    verifyMemberChange(copy,
-      { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
-        prevMembers: ctx.prevMembers, members: ctx.members },
-      ctx.ownerEd);
-    const chain = sanitizeAuthChain(snap.authChain, ctx.room, false)
-      .filter((a) => a.epoch !== copy.epoch);
+    if (!ctx.ownerEd) {
+      noteAuthChain(ctx.room, 'captureFailed', 'owner-key-missing');
+      return;
+    }
+    const detailed = copyOwnerAuthDetailed(ctx.ownerAuth);
+    if (!detailed.copy) {
+      noteAuthChain(ctx.room, 'captureFailed', detailed.reason);
+      return;
+    }
+    const copy = detailed.copy;
+    let prevForVerify = ctx.prevMembers;
+    if (!ctx.prevMembers.length) {
+      if (copy.epoch !== ctx.epoch) {
+        noteAuthChain(ctx.room, 'captureFailed', 'epoch');
+        return;
+      }
+      if (!sameSet(copy.members, ctx.members)) {
+        noteAuthChain(ctx.room, 'captureFailed', 'adjacency');
+        return;
+      }
+      prevForVerify = copy.prevMembers;
+    }
+    try {
+      verifyMemberChange(copy,
+        { room: ctx.room, epoch: ctx.epoch, reason: ctx.reason,
+          prevMembers: prevForVerify, members: ctx.members },
+        ctx.ownerEd);
+    } catch {
+      noteAuthChain(ctx.room, 'captureFailed', 'signature');
+      return;
+    }
+    const chain = sanitizeAuthChain(snap.authChain, ctx.room, false);
+    const existing = chain.find((a) => a.epoch === copy.epoch);
+    if (existing) {
+      if (JSON.stringify(existing) !== JSON.stringify(copy))
+        noteAuthChain(ctx.room, 'fork', 'same-epoch-fork');
+      return;
+    }
     chain.push(copy);
     chain.sort((a, b) => a.epoch - b.epoch);
     ring.authChain = chain.slice(-MAX_AUTH_CHAIN);
-  } catch { /* storing is best-effort; acceptance already decided */ }
+    noteAuthChain(ctx.room, 'captureOk');
+  } catch {
+    noteAuthChain(ctx.room, 'captureFailed', 'shape');
+  }
+}
+// Import carried chain entries into ring.authChain (slice 2
+// same-table backfill; table-diverged catch-up is slice 3 and is
+// NOT enabled here). ctx: {room, ownerEd, members (installed
+// table), currentEpoch, tableEpoch}. Rules, all fail-closed per
+// entry with reason-code counting, never throws:
+// - every entry is shape-checked and really signature-verified
+//   against the owner key before it can enter the chain;
+// - only epoch <= currentEpoch (future entries reject);
+// - same-epoch is first-wins: identical duplicates are ignored,
+//   different content at a held epoch rejects as fork and never
+//   overwrites (local entries included -- a local entry that no
+//   longer verifies is dropped, freeing its epoch);
+// - adjacency anchoring: an entry is accepted only if it connects
+//   by table adjacency (prevMembers == neighbour.members or
+//   members == neighbour.prevMembers) to the local chain, to an
+//   anchored entry (members == installed table and
+//   epoch == tableEpoch -- the empty-chain backfill case), or to
+//   a self-consistent carried segment ending at the installed
+//   table; an isolated entry with no neighbour is accepted only
+//   under that same anchored bound, so replaying an old statement
+//   into a fresh/empty chain rejects;
+// - an entry that would break existing adjacency between its
+//   nearest accepted neighbours, or a table-change tail past the
+//   installed table, rejects as adjacency.
+// Returns {imported, rejected:[{epoch,reason}]} (epoch 0 when the
+// entry had no readable epoch). Mutates only ring.authChain.
+function importAuthChain(ring, incoming, ctx) {
+  const rejected = [];
+  const reject = (epoch, reason) => {
+    rejected.push({ epoch: epoch || 0, reason });
+    noteAuthChain(ctx.room, 'importRejected', reason);
+  };
+  try {
+    if (incoming === undefined) return { imported: 0, rejected };
+    if (!Array.isArray(incoming)) { reject(0, 'shape'); return { imported: 0, rejected }; }
+    if (!incoming.length) return { imported: 0, rejected };
+    if (!ctx.ownerEd) {
+      for (let i = 0; i < incoming.length; i++)
+        reject(0, 'owner-key-missing');
+      return { imported: 0, rejected };
+    }
+    let entries = incoming;
+    if (entries.length > MAX_AUTH_CHAIN) {
+      noteAuthChainTruncated(ctx.room, entries.length - MAX_AUTH_CHAIN);
+      entries = entries.slice(-MAX_AUTH_CHAIN);
+    }
+    // Local entries are re-verified before they can anchor an
+    // import; unverifiable local entries are dropped.
+    const accepted = new Map(); // epoch -> {copy, local}
+    const localRaw = sanitizeAuthChain(ring.authChain, ctx.room, false);
+    for (const copy of localRaw) {
+      if (copy.epoch > ctx.currentEpoch) {
+        reject(copy.epoch, 'epoch-future'); continue;
+      }
+      if (!verifyChainEntry(copy, ctx.ownerEd)) {
+        reject(copy.epoch, 'signature'); continue;
+      }
+      accepted.set(copy.epoch, { copy, local: true });
+    }
+    const tentative = new Map();
+    for (const raw of entries) {
+      const detailed = copyOwnerAuthDetailed(raw);
+      if (!detailed.copy) { reject(0, detailed.reason); continue; }
+      const copy = detailed.copy;
+      if (copy.room !== ctx.room) {
+        reject(copy.epoch, 'room-mismatch'); continue;
+      }
+      if (copy.epoch > ctx.currentEpoch) {
+        reject(copy.epoch, 'epoch-future'); continue;
+      }
+      if (!verifyChainEntry(copy, ctx.ownerEd)) {
+        reject(copy.epoch, 'signature'); continue;
+      }
+      const held = accepted.get(copy.epoch) || tentative.get(copy.epoch);
+      if (held) {
+        if (JSON.stringify(held.copy) !== JSON.stringify(copy)) {
+          rejected.push({ epoch: copy.epoch, reason: 'same-epoch-fork' });
+          noteAuthChain(ctx.room, 'fork', 'same-epoch-fork');
+        }
+        continue;
+      }
+      tentative.set(copy.epoch, { copy, local: false });
+    }
+    const adjacent = (a, b) => sameSet(a.members, b.prevMembers);
+    const acceptOne = (entry) => {
+      accepted.set(entry.copy.epoch, entry);
+      tentative.delete(entry.copy.epoch);
+    };
+    // Seeds: anchored single entry (empty-chain backfill), and the
+    // tail of a self-consistent carried segment ending at the
+    // installed table (segment = consecutive adjacency in epoch
+    // order among tentative entries).
+    for (const entry of [...tentative.values()])
+      if (entry.copy.epoch === ctx.tableEpoch &&
+          sameSet(entry.copy.members, ctx.members))
+        acceptOne(entry);
+    {
+      const sorted = [...tentative.values()]
+        .sort((a, b) => a.copy.epoch - b.copy.epoch);
+      let segment = [];
+      const flush = () => {
+        if (segment.length > 1 &&
+            sameSet(segment[segment.length - 1].copy.members,
+              ctx.members))
+          acceptOne(segment[segment.length - 1]);
+        segment = [];
+      };
+      for (const entry of sorted) {
+        if (segment.length &&
+            !adjacent(segment[segment.length - 1].copy, entry.copy))
+          flush();
+        segment.push(entry);
+      }
+      flush();
+    }
+    // Grow from accepted entries by adjacency until no progress.
+    let progress = true;
+    while (progress && tentative.size) {
+      progress = false;
+      const acceptedSorted = [...accepted.values()]
+        .sort((a, b) => a.copy.epoch - b.copy.epoch);
+      for (const entry of [...tentative.values()]
+          .sort((a, b) => a.copy.epoch - b.copy.epoch)) {
+        const copy = entry.copy;
+        let pred = null, succ = null;
+        for (const a of acceptedSorted) {
+          if (a.copy.epoch < copy.epoch) pred = a;
+          else if (a.copy.epoch > copy.epoch && !succ) succ = a;
+        }
+        const fitsPred = pred && adjacent(pred.copy, copy);
+        const fitsSucc = succ && adjacent(copy, succ.copy);
+        if (!fitsPred && !fitsSucc) continue;
+        // Would break existing adjacency between nearest neighbours.
+        if (pred && succ && adjacent(pred.copy, succ.copy) &&
+            !(fitsPred && fitsSucc)) continue;
+        // Table-change tail past the installed table: a later
+        // change away from the current table is not backfill.
+        if (copy.epoch > ctx.tableEpoch &&
+            !sameSet(copy.members, ctx.members) &&
+            acceptedSorted.some((a) => a.copy.epoch < copy.epoch &&
+              sameSet(a.copy.members, ctx.members))) continue;
+        acceptOne(entry);
+        progress = true;
+        break;
+      }
+    }
+    for (const entry of tentative.values())
+      reject(entry.copy.epoch, 'adjacency');
+    const merged = [...accepted.values()]
+      .sort((a, b) => a.copy.epoch - b.copy.epoch);
+    const kept = merged.slice(-MAX_AUTH_CHAIN);
+    if (merged.length > kept.length)
+      noteAuthChainTruncated(ctx.room, merged.length - kept.length);
+    ring.authChain = kept.map((e) => e.copy);
+    const imported = kept.filter((e) => !e.local).length;
+    if (imported) noteAuthChain(ctx.room, 'importOk', null, imported);
+    return { imported, rejected };
+  } catch {
+    reject(0, 'shape');
+    return { imported: 0, rejected };
+  }
+}
+// Entries safe to carry on the wire: local chain copies that
+// really verify against the owner key at epoch <= currentEpoch,
+// capped at MAX_AUTH_CHAIN. Without an owner key nothing is
+// carried (unverifiable entries are never forwarded).
+function carryAuthChain(ring, ctx) {
+  try {
+    const raw = sanitizeAuthChain(ring && ring.authChain, ctx.room,
+      false);
+    if (!raw.length) return [];
+    if (!ctx.ownerEd) {
+      noteAuthChain(ctx.room, 'carryOmitted', 'owner-key-missing');
+      return [];
+    }
+    const out = [];
+    for (const copy of raw) {
+      if (copy.epoch > ctx.currentEpoch) {
+        noteAuthChain(ctx.room, 'carryOmitted', 'epoch-future');
+        continue;
+      }
+      if (!verifyChainEntry(copy, ctx.ownerEd)) {
+        noteAuthChain(ctx.room, 'carryOmitted', 'signature');
+        continue;
+      }
+      out.push(copy);
+    }
+    return out.slice(-MAX_AUTH_CHAIN);
+  } catch {
+    noteAuthChain(ctx.room, 'carryOmitted', 'shape');
+    return [];
+  }
+}
+// Trim a carried chain (oldest first) so the signed payload stays
+// within MAX_WIRE; returns the chain to attach (possibly empty).
+// baseObj is the payload without authChain/sig_b64.
+function trimAuthChainForWire(baseObj, chain, room) {
+  let out = [...chain];
+  const size = (ch) => Buffer.byteLength('payload=' + JSON.stringify(
+    { ...baseObj, ...(ch.length ? { authChain: ch } : {}),
+      sig_b64: 'A'.repeat(88) }), 'utf8');
+  let dropped = 0;
+  while (out.length && size(out) > MAX_WIRE) { out.shift(); dropped++; }
+  if (dropped) noteAuthChainTruncated(room, dropped);
+  return out;
 }
 // Same-epoch rotation fork: two seats rotated from the same base
 // epoch and both minted epoch N with different random keys (and/or
@@ -759,10 +1151,49 @@ function rotateGroupKey(ring, params) {
   const key = c.randomBytes(32);
   const wraps = {};
   for (const name of names) wraps[name] = wrapKey(key, memberKeys.get(name));
-  const payload = sign({
+  // Slice 2: carry the verified auth chain on every distribution
+  // (periodic included) so a same-table seat can backfill entries
+  // it missed; a table change also carries its own statement.
+  // Old seats ignore the unknown field. Entries are verified
+  // before carrying and trimmed oldest-first to fit MAX_WIRE.
+  let carry = carryAuthChain({ authChain: snap.authChain },
+    { room: snap.room, ownerEd: o.ownerEd, currentEpoch: epoch });
+  if (o.ownerAuth && o.ownerEd && !sameSet(prevMembers, sorted)) {
+    const detailed = copyOwnerAuthDetailed(o.ownerAuth);
+    const prevForVerify = prevMembers.length
+      ? prevMembers : (detailed.copy && detailed.copy.prevMembers);
+    let candidateOk = false;
+    if (detailed.copy && prevForVerify &&
+        (prevMembers.length ||
+         (detailed.copy.epoch === epoch &&
+          sameSet(detailed.copy.members, sorted)))) {
+      try {
+        verifyMemberChange(detailed.copy,
+          { room: snap.room, epoch, reason,
+            prevMembers: prevForVerify, members: sorted }, o.ownerEd);
+        candidateOk = true;
+      } catch { candidateOk = false; }
+    }
+    if (candidateOk) {
+      const held = carry.find((a) => a.epoch === detailed.copy.epoch);
+      if (!held) {
+        carry.push(detailed.copy);
+        carry.sort((a, b) => a.epoch - b.epoch);
+        carry = carry.slice(-MAX_AUTH_CHAIN);
+      } else if (JSON.stringify(held) !==
+          JSON.stringify(detailed.copy))
+        noteAuthChain(snap.room, 'fork', 'same-epoch-fork');
+    }
+  }
+  const basePayload = {
     v: 1, kind: 'group-key', room: snap.room, epoch, from, ...(id ? { mid: id } : {}),
     members: [...sorted], reason, ts: new Date(now).toISOString(), wraps,
     ...(o.ownerAuth ? { ownerAuth: o.ownerAuth } : {}),
+  };
+  carry = trimAuthChainForWire(basePayload, carry, snap.room);
+  const payload = sign({
+    ...basePayload,
+    ...(carry.length ? { authChain: carry } : {}),
   }, selfEd);
   installInto(ring, snap, epoch, key, sorted, now);
   captureOwnerAuth(ring, snap,
@@ -845,6 +1276,10 @@ function applyGroupKey(ring, text, params) {
       verifyMemberChange(auth,
         { room: snap.room, epoch: p.epoch, reason: p.reason,
           prevMembers: auth.prevMembers, members: sorted }, o.ownerEd);
+      if (p.authChain !== undefined)
+        importAuthChain(ring, p.authChain,
+          { room: snap.room, ownerEd: o.ownerEd, members: sorted,
+            currentEpoch: p.epoch, tableEpoch: ring.tableEpoch });
       return { epoch: p.epoch, reason: p.reason, members: [...sorted],
         removed: true, closed: sameSet(sorted, [OWNER_NAME]),
         duplicate: true };
@@ -852,8 +1287,14 @@ function applyGroupKey(ring, text, params) {
     if (p.from !== OWNER_NAME || p.reason !== 'leave' ||
         p.epoch <= snap.currentEpoch ||
         !prev.includes(o.selfName) || !prev.includes(OWNER_NAME) ||
-        !sorted.includes(OWNER_NAME))
+        !sorted.includes(OWNER_NAME)) {
+      // Table-diverged with a carried chain: still rejected as
+      // before (chain catch-up is slice 3), only counted/logged.
+      if (Array.isArray(p.authChain) && p.authChain.length &&
+          !sameSet(prev, sorted))
+        noteAuthChainDiverged(snap.room);
       throw new Error('not a member of this epoch (removed, or distribution not for this member)');
+    }
     verifyMemberChange(p.ownerAuth,
       { room: snap.room, epoch: p.epoch, reason: p.reason,
         prevMembers: prev, members: sorted }, o.ownerEd);
@@ -866,6 +1307,10 @@ function applyGroupKey(ring, text, params) {
       { room: snap.room, epoch: p.epoch, reason: p.reason,
         prevMembers: prev, members: sorted,
         ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
+    if (p.authChain !== undefined)
+      importAuthChain(ring, p.authChain,
+        { room: snap.room, ownerEd: o.ownerEd, members: sorted,
+          currentEpoch: p.epoch, tableEpoch: ring.tableEpoch });
     ring.lastRotatedAt = now;
     ring.messagesSinceRotation = 0;
     return { epoch: p.epoch, reason: p.reason, members: [...sorted],
@@ -888,7 +1333,11 @@ function applyGroupKey(ring, text, params) {
   // keeps the historical stale answer.
   if (p.epoch === snap.currentEpoch && snap.currentEpoch > 0) {
     const prev = Array.isArray(snap.members) ? snap.members : [];
-    if (!sameSet(prev, sorted)) throw groupKeyForkError(p.epoch);
+    if (!sameSet(prev, sorted)) {
+      if (Array.isArray(p.authChain) && p.authChain.length)
+        noteAuthChainDiverged(snap.room);
+      throw groupKeyForkError(p.epoch);
+    }
     let localKey = null;
     try {
       const k = snap.keys.get(p.epoch);
@@ -903,11 +1352,33 @@ function applyGroupKey(ring, text, params) {
   }
   // S1: reject member-table changes without a valid owner
   // signature (fixed wording, no secret echo), before unwrap/install.
-  checkOwnerAuth(Array.isArray(snap.members) ? snap.members : [],
-    sorted, { room: snap.room, epoch: p.epoch, reason: p.reason,
-      ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
-  if (p.epoch <= snap.currentEpoch)
+  // A carried chain does not change this in slice 2: a diverged
+  // table is still rejected, only counted/logged.
+  try {
+    checkOwnerAuth(Array.isArray(snap.members) ? snap.members : [],
+      sorted, { room: snap.room, epoch: p.epoch, reason: p.reason,
+        ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
+  } catch (e) {
+    if (Array.isArray(p.authChain) && p.authChain.length &&
+        !sameSet(Array.isArray(snap.members) ? snap.members : [],
+          sorted))
+      noteAuthChainDiverged(snap.room);
+    throw e;
+  }
+  if (p.epoch <= snap.currentEpoch) {
+    // Duplicate/stale same-table distribution: the epoch key is
+    // already held, but its carried chain can still backfill
+    // entries this seat missed (chain-only mutation, verified
+    // entry by entry; the stale rejection itself is unchanged).
+    if (p.authChain !== undefined &&
+        sameSet(Array.isArray(snap.members) ? snap.members : [],
+          sorted))
+      importAuthChain(ring, p.authChain,
+        { room: snap.room, ownerEd: o.ownerEd, members: sorted,
+          currentEpoch: snap.currentEpoch,
+          tableEpoch: ring.tableEpoch });
     throw new Error('stale group-key epoch ' + p.epoch + ' (current ' + snap.currentEpoch + ')');
+  }
   const key = unwrapKey(p.wraps[o.selfName], o.selfX);
   if (key.length !== 32) throw new Error('unwrapped group key is not 32 bytes');
   installInto(ring, snap, p.epoch, key, sorted, now);
@@ -915,6 +1386,13 @@ function applyGroupKey(ring, text, params) {
     { room: snap.room, epoch: p.epoch, reason: p.reason,
       prevMembers: Array.isArray(snap.members) ? snap.members : [],
       members: sorted, ownerAuth: p.ownerAuth, ownerEd: o.ownerEd });
+  // Same-table (or just-authorized) install: merge carried chain
+  // entries this seat missed. Import failures count/log only and
+  // never undo the install.
+  if (p.authChain !== undefined)
+    importAuthChain(ring, p.authChain,
+      { room: snap.room, ownerEd: o.ownerEd, members: sorted,
+        currentEpoch: p.epoch, tableEpoch: ring.tableEpoch });
   return { epoch: p.epoch, reason: p.reason, members: [...sorted] };
 }
 
@@ -1025,6 +1503,8 @@ module.exports = {
   GroupKeyRing, rotateGroupKey, applyGroupKey,
   memberChangeStatement, formatMemberChangeRequest, signMemberChange,
   verifyMemberChange,
+  importAuthChain, carryAuthChain, trimAuthChainForWire,
+  authChainStats, noteAuthChainDiverged, noteAuthChainTruncated,
   encryptGroupMessage, decryptGroupMessage,
   DEFAULT_KEEP_EPOCHS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_MESSAGES,
   MAX_EPOCH, MAX_MEMBERS, MAX_AUTH_CHAIN,

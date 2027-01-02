@@ -2921,6 +2921,9 @@ function serve() {
           group: group ? { room: group.room,
             epoch: (groupwire.refresh(group), group.ring.currentEpoch),
             members: group.ring.members,
+            authChain: { length: (group.ring.authChain || []).length,
+              tableEpoch: group.ring.tableEpoch || 0,
+              stats: groupwire.authChainStats(group.room) },
             approved: groupwire.approvedMembers(group) } : null,
           roomsSource: openedRooms.source,
           identities,
@@ -2930,6 +2933,9 @@ function serve() {
             room: g.room, identity: g.self,
             epoch: (groupwire.refresh(g), g.ring.currentEpoch),
             members: g.ring.members,
+            authChain: { length: (g.ring.authChain || []).length,
+              tableEpoch: g.ring.tableEpoch || 0,
+              stats: groupwire.authChainStats(g.room) },
             approved: groupwire.approvedMembers(g) })) });
         }
         if (req.cmd === 'stop') {
