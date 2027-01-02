@@ -830,7 +830,25 @@ needs one encryption instead of one wrap per recipient.
   diverged member table is still rejected exactly as without
   the chain (chain catch-up acceptance is a later slice); the
   carried chain only adds a counted/logged `table-diverged`
-  observation. Member-change
+  observation. Before that later slice may wire the proof into
+  acceptance, four prerequisites must be specified and covered
+  by tests (agreed by all seats, 2027-01-02; until then the
+  pure proof function must not be used to jump tables):
+  (1) `toTableEpoch` freshness: who claims the target
+  `tableEpoch` and why that claim is fresh enough -- ending
+  exactly at the claimed epoch prevents truncation, not a
+  stale-but-newer-than-local segment replayed as current;
+  (2) the check relating the distribution's group-key epoch
+  to the proof's target `tableEpoch` (the two epochs are
+  distinct; the required relation at wiring time is not yet
+  specified); (3) independent authorization for a continuing
+  member's rekey, which the chain does not prove: its form,
+  its signer, and fail-closed behaviour without it;
+  (4) installed-key binding: the keys actually installed must
+  each be checked against the proof-validated fingerprint
+  set before installation, not merely the presented
+  fingerprint set matched against the proof while
+  caller-supplied keys are installed unchecked. Member-change
   statements are canonical (fixed field order, sorted
   `fingerprints` keys, fingerprint keys only for added/removed
   members); legacy non-canonical key order still verifies.
