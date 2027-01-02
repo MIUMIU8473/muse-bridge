@@ -43,11 +43,17 @@ cat > "$TMP/restart-stub.sh" <<EOF
 echo x >> "$TMP/restart.count"
 if [ -e /proc/self/fd/9 ]; then echo open >> "$TMP/restart-fd9.count";
 else echo closed >> "$TMP/restart-fd9.count"; fi
-# Simulate the daemon coming back healthy on the same clock.
+touch "$TMP/alive"
+# Simulate the daemon coming back healthy after the restart:
+# connectedSince at the restart instant, updatedAt strictly
+# after it (recovered proof, slice A).
 MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
-  const t=new Date(Number(process.env.MB_NOW_S)*1000).toISOString();
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+1000).toISOString();
   fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
     {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,subscribedSince:cs,
     disconnectedSince:null},updatedAt:t}));'
 EOF
 run() {
@@ -140,7 +146,8 @@ ok "concurrent wake is locked out" $?
 # recover, never healthy (Mua 2026-12-30 06:03).
 rm -f "$TMP/recover.state"
 write_state 10 1 1 -1
-out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+rm -f "$TMP/alive"
+out="$(MB_DAEMON_ALIVE_CMD="test -f $TMP/alive" run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && printf '%s' "$out" | grep -q 'daemon_down=1' \
   && [ "$(count_of "$TMP/restart.count")" = 4 ]
@@ -148,7 +155,8 @@ ok "daemon down overrides fresh healthy state" $?
 
 # Daemon down also bypasses cooldown: immediate re-wake recovers.
 write_state 5 0 0 400
-out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+rm -f "$TMP/alive"
+out="$(MB_DAEMON_ALIVE_CMD="test -f $TMP/alive" run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && [ "$(count_of "$TMP/restart.count")" = 5 ]
 ok "daemon down bypasses cooldown" $?
@@ -214,7 +222,8 @@ ok "disconnect over 2x threshold overrides queue deferral" $?
 rm -f "$TMP/recover.state"
 write_state 10 1 1 -1
 before="$(count_of "$TMP/restart.count")"
-out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+rm -f "$TMP/alive"
+out="$(MB_DAEMON_ALIVE_CMD="test -f $TMP/alive" run)"; code=$?
 [ "$code" = 0 ] && printf '%s' "$out" | grep -q '^verdict=recovered ' \
   && [ "$(count_of "$TMP/restart.count")" = $((before+1)) ]
 ok "daemon down bypasses queue deferral" $?
@@ -257,6 +266,83 @@ out="$(run)"; code=$?
   && grep -q '^count=3$' "$TMP/recover.state" \
   && [ "$(count_of "$TMP/restart.count")" = "$before" ]
 ok "watching keeps recovery count, no reset" $?
+
+# --- Recovered proof negatives (slice A, Rust 定版 2027-01-02) ---
+run_with_restart() {
+  MB_SUPERVISOR_STATE="$TMP/state.json" MB_QUEUE_FILE="$TMP/queue.json" \
+  MB_RECOVER_STATE="$TMP/recover.state" MB_RECOVER_LOCK="$TMP/recover.lock" \
+  MB_PROXY_REFRESH_CMD="bash $TMP/refresh-stub.sh" \
+  MB_RESTART_CMD="bash $1" \
+  MB_NOW_S="$NOW" MB_VERIFY_TIMEOUT_S=0 MB_VERIFY_POLL_S=1 \
+  bash deploy/guardian-auto-recover.sh
+}
+# Restart command fails but leaves a fresh healthy-looking state:
+# never recovered, reason=restart-code, attempt consumes cooldown.
+cat > "$TMP/restart-fail.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t}));'
+exit 1
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-fail.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q '^verdict=recovery-failed ' \
+  && printf '%s' "$out" | grep -q 'reason=restart-code' \
+  && grep -q '^count=1$' "$TMP/recover.state"
+ok "failed restart with fresh state is not recovered" $?
+
+# Restart does nothing; old state still fresh/healthy-looking but
+# written before the restart: reason=stale-state.
+cat > "$TMP/restart-noop.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+rm -f "$TMP/recover.state"; write_state 10 1 1 400
+out="$(run_with_restart "$TMP/restart-noop.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=stale-state'
+ok "noop restart with pre-restart state is not recovered" $?
+
+# State rewritten after restart but the broker connection predates
+# it (old daemon still holding the connection):
+# reason=connected-before-restart.
+cat > "$TMP/restart-oldconn.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now-100000).toISOString();
+  const t=new Date(now+1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t}));'
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-oldconn.sh")"; code=$?
+[ "$code" = 20 ] \
+  && printf '%s' "$out" | grep -q 'reason=connected-before-restart'
+ok "pre-restart connection is not recovered proof" $?
+
+# No updatedAt/connectedSince at all, only a fresh file mtime:
+# mtime never satisfies the proof.
+cat > "$TMP/restart-mtime.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s' '{"health":{"brokerConnected":true,"subscribed":true,"disconnectedSince":null}}' > "$TMP/state.json"
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-mtime.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=stale-state'
+ok "fresh mtime without timestamps is not recovered proof" $?
+
+# Liveness check still reports down at verify time, even with a
+# fresh post-restart state: reason=daemon-down.
+rm -f "$TMP/recover.state" "$TMP/alive"; write_state 10 1 1 -1
+out="$(MB_DAEMON_ALIVE_CMD=false run)"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=daemon-down'
+ok "still-down at verify is not recovered" $?
 
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?

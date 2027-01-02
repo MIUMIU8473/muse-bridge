@@ -89,8 +89,9 @@
 # MB_RECOVER_STATE, MB_RECOVER_LOCK, MB_NOW_S, MB_HEARTBEAT_MAX_S,
 # MB_DAEMON_ALIVE_CMD (exit 0 = daemon process alive),
 # MB_DISCONNECTED_MAX_S, MB_QUEUE_ACTIVE_S, MB_COOLDOWN_S,
-# MB_VERIFY_TIMEOUT_S,
-# MB_VERIFY_POLL_S.
+# MB_VERIFY_TIMEOUT_S, MB_VERIFY_POLL_S, MB_NOW_MS (test clock
+# for the recovered-proof comparison; defaults to MB_NOW_S*1000
+# when the second clock is pinned).
 set -u
 if [ "$#" -gt 0 ]; then
   echo "错误：guardian-auto-recover.sh 不接受参数（配置走 MB_* 环境变量）" >&2
@@ -119,6 +120,14 @@ now_s() {
 }
 case "$(now_s)" in ''|*[!0-9]*)
   echo "错误：MB_NOW_S 须为 epoch 秒整数" >&2; exit 2 ;;
+esac
+now_ms() {
+  if [ -n "${MB_NOW_MS:-}" ]; then printf '%s' "$MB_NOW_MS";
+  elif [ -n "${MB_NOW_S:-}" ]; then printf '%s' "$((MB_NOW_S * 1000))";
+  else date +%s%3N; fi
+}
+case "$(now_ms)" in ''|*[!0-9]*)
+  echo "错误：MB_NOW_MS 须为 epoch 毫秒整数" >&2; exit 2 ;;
 esac
 
 mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$RECOVER_STATE")" 2>/dev/null
@@ -177,14 +186,18 @@ daemon_down() {
 }
 
 # One parse of the supervisor state:
-# "conn sub hb_age_s disc_age_s ack_age_s" with -1 for unknown
-# ages. Heartbeat is health.updatedAt, falling back to the state
-# file mtime; a missing/unparseable state is heartbeat-unknown
-# (watch first, recover only if it persists -- see header).
+# "conn sub hb_age_s disc_age_s ack_age_s updated_at_ms
+# connected_since_ms" with -1 for unknown. Heartbeat age is
+# health.updatedAt, falling back to the state file mtime; the
+# two *_ms fields are the parsed health timestamps themselves
+# (no mtime fallback -- the recovered proof below must not be
+# satisfiable by a merely fresh file). A missing/unparseable
+# state is heartbeat-unknown (watch first, recover only if it
+# persists -- see header).
 read_health() {
   MB_STATE_FILE="$STATE_FILE" MB_NOW_S="$(now_s)" node -e '
     const fs=require("fs");
-    let conn=0,sub=0,hb=-1,disc=-1,ack=-1;
+    let conn=0,sub=0,hb=-1,disc=-1,ack=-1,upd=-1,cs=-1;
     try{
       const raw=fs.readFileSync(process.env.MB_STATE_FILE,"utf8");
       const d=JSON.parse(raw), h=d.health||{};
@@ -192,6 +205,9 @@ read_health() {
       sub=h.subscribed===true?1:0;
       const now=Number(process.env.MB_NOW_S)*1000;
       let t=Date.parse(h.updatedAt||d.updatedAt||"");
+      if(Number.isFinite(t)) upd=t;
+      const cst=Date.parse(h.connectedSince||"");
+      if(Number.isFinite(cst)) cs=cst;
       if(!Number.isFinite(t))
         t=fs.statSync(process.env.MB_STATE_FILE).mtimeMs;
       hb=Math.max(0,Math.round((now-t)/1000));
@@ -202,8 +218,8 @@ read_health() {
         disc=Number.isFinite(dt)?Math.max(0,Math.round((now-dt)/1000)):-2;
       }
     }catch(e){}
-    console.log([conn,sub,hb,disc,ack].join(" "));' 2>/dev/null \
-    || echo "0 0 -1 -1 -1"
+    console.log([conn,sub,hb,disc,ack,upd,cs].join(" "));' 2>/dev/null \
+    || echo "0 0 -1 -1 -1 -1 -1"
 }
 
 refresh_code=0; proxy=error
@@ -302,6 +318,7 @@ fi
 # when it is active; otherwise guardian-reinstall owns the
 # missing/inactive-unit discrimination (never fight it here).
 refresh_proxy
+restart_start_ms="$(now_ms)"
 if [ -n "${MB_RESTART_CMD:-}" ]; then
   # Close the flock fd (9) for the restart command: a daemon it
   # spawns must not inherit the lock, or every later wake would
@@ -326,20 +343,37 @@ else
 fi
 last="$now"; write_recover_state
 
-# Read-back poll: conn/sub true with a fresh heartbeat is proof;
-# anything else after the bounded wait is recovery-failed (the
-# next wake is cooldown-gated, a human sees exit 20 in the log).
-waited=0
+# Read-back poll with recovered proof (guardian slice A, Rust
+# 定版 2027-01-02): conn/sub true with a fresh heartbeat is NOT
+# proof by itself -- a restart command that failed, or did
+# nothing while the old state file stayed fresh, must not
+# verdict recovered. Recovered requires all of: restart_code=0,
+# health.updatedAt strictly after the restart start (ms),
+# health.connectedSince at/after the restart start (the broker
+# connection postdates the restart, so it is the new daemon's),
+# the configured liveness check no longer reporting down, and
+# the conn/sub/disc/hb health shape. Anything else after the
+# bounded wait is recovery-failed with a reason token (the
+# attempt still consumed cooldown above, so refusing fake
+# proof cannot open a restart loop).
+waited=0; reason=unhealthy
 while :; do
   set -- $(read_health)
   conn="${1:-0}"; sub="${2:-0}"; hb="${3:--1}"; disc="${4:--1}"
-  if [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
+  upd_ms="${6:--1}"; cs_ms="${7:--1}"
+  down_now=0; daemon_down && down_now=1
+  if [ "$restart_code" != 0 ]; then reason=restart-code
+  elif [ "$down_now" = 1 ]; then reason=daemon-down
+  elif [ "$upd_ms" -le "$restart_start_ms" ]; then reason=stale-state
+  elif [ "$cs_ms" -lt "$restart_start_ms" ]; then
+    reason=connected-before-restart
+  elif [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
      && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then
     echo "verdict=recovered proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb daemon_down=$down recoveries=$count"
     exit 0
-  fi
+  else reason=unhealthy; fi
   [ "$waited" -ge "$VERIFY_TIMEOUT" ] && break
   sleep "$VERIFY_POLL"; waited=$((waited + VERIFY_POLL))
 done
-echo "verdict=recovery-failed proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc daemon_down=$down recoveries=$count"
+echo "verdict=recovery-failed reason=$reason proxy=$proxy restart_code=$restart_code conn=$conn sub=$sub queue=$(queue_len) heartbeat_age_s=$hb disconnected_age_s=$disc daemon_down=$down recoveries=$count"
 exit 20
