@@ -366,9 +366,8 @@ last="$now"; write_recover_state
 # lie in the future beyond a 5s skew allowance (a future
 # updatedAt otherwise clamps heartbeat age to 0=fresh), and
 # when the pre-restart process identity was readable the
-# post-restart state must name a different supervisor or
-# child pid (same pids = the old process reconnected, not a
-# restart). Anything else after the
+# post-restart state must name a different child pid (same
+# child = the old daemon reconnected, not a restart). Anything else after the
 # bounded wait is recovery-failed with a reason token (the
 # attempt still consumed cooldown above, so refusing fake
 # proof cannot open a restart loop).
@@ -389,8 +388,10 @@ while :; do
      || [ "$cs_ms" -gt $((verify_now_ms + 5000)) ]; then
     reason=future-timestamp
   elif [ "$pre_child" -gt 0 ] && { [ "$child_pid" -le 0 ] \
-     || { [ "$child_pid" = "$pre_child" ] \
-          && [ "$sup_pid" = "$pre_sup" ]; }; }; then
+     || [ "$child_pid" = "$pre_child" ]; }; then
+    # The child is the daemon holding the broker connection;
+    # same child pid is the same process whatever the
+    # supervisor pid says (go review 2027-01-02).
     reason=same-process
   elif [ "$conn" = 1 ] && [ "$sub" = 1 ] && [ "$disc" = -1 ] \
      && [ "$hb" -ge 0 ] && [ "$hb" -le "$HB_MAX" ]; then

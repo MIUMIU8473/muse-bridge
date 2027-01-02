@@ -383,6 +383,24 @@ out="$(run_with_restart "$TMP/restart-sameproc.sh")"; code=$?
 [ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=same-process'
 ok "same process reconnect is not recovered proof" $?
 
+# Same child pid under a changed supervisor pid is still the
+# same daemon process: reason=same-process.
+cat > "$TMP/restart-samechild.sh" <<EOF
+#!/usr/bin/env bash
+MB_TMP="$TMP" MB_NOW_S="$NOW" node -e 'const fs=require("fs");
+  const now=Number(process.env.MB_NOW_S)*1000;
+  const cs=new Date(now).toISOString();
+  const t=new Date(now+1000).toISOString();
+  fs.writeFileSync(process.env.MB_TMP+"/state.json",JSON.stringify(
+    {health:{brokerConnected:true,subscribed:true,updatedAt:t,
+    connectedSince:cs,disconnectedSince:null},updatedAt:t,
+    supervisorPid:999,childPid:222}));'
+EOF
+rm -f "$TMP/recover.state"; write_state 5 0 0 400
+out="$(run_with_restart "$TMP/restart-samechild.sh")"; code=$?
+[ "$code" = 20 ] && printf '%s' "$out" | grep -q 'reason=same-process'
+ok "same child under new supervisor is not recovered proof" $?
+
 bash deploy/guardian-auto-recover.sh extra 2>/dev/null
 [ "$?" = 2 ]; ok "args refused" $?
 
