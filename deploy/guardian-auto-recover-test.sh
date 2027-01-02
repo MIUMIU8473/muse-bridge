@@ -450,9 +450,9 @@ printf '%s' "$out_w" | grep -q '^verdict=watching ' \
   && printf '%s' "$out2" | grep -q 'recoveries=3$'
 ok "watching resets sustained-healthy timer" $?
 
-# Lock none pauses (segment discarded, span kept): 60s banked,
-# lock vanishes for 600 monotonic seconds -> still 60, then
-# live lock resumes and 60 more seconds clear.
+# Lock none resets (no splicing): 60s banked, lock vanishes
+# for 600 monotonic seconds -> span back to 0; live lock then
+# needs a fresh full 120s to clear.
 preset_count; write_healthy_abs "$CS0" 222
 MONO=3000000; run >/dev/null
 MONO=3060000; run >/dev/null
@@ -461,24 +461,41 @@ MONO=3660000; out="$(run)"
 printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
 MONO=3660000; run >/dev/null
 MONO=3719000; out2="$(run)"
-MONO=3720000; out3="$(run)"
+MONO=3779000; out3="$(run)"
+MONO=3780000; out4="$(run)"
 printf '%s' "$out" | grep -q 'lock_holder=none' \
-  && printf '%s' "$out" | grep -q 'healthy_sustained_s=60 ' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
   && printf '%s' "$out" | grep -q 'recoveries=3$' \
-  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=119 ' \
-  && printf '%s' "$out3" | grep -q 'recoveries=0$'
-ok "lock none does not count toward sustained healthy" $?
+  && printf '%s' "$out2" | grep -q 'healthy_sustained_s=59 ' \
+  && printf '%s' "$out3" | grep -q 'healthy_sustained_s=119 ' \
+  && printf '%s' "$out3" | grep -q 'recoveries=3$' \
+  && printf '%s' "$out4" | grep -q 'recoveries=0$'
+ok "lock none resets sustained-healthy span (no splicing)" $?
 
-# Lock unreadable pauses the same way.
+# Lock unreadable resets the same way, banked span included.
 preset_count; write_healthy_abs "$CS0" 222
 MONO=4000000; run >/dev/null
+MONO=4060000; run >/dev/null
 printf 'garbage\n' > "$TMP/sup.lock"
 MONO=4600000; out="$(run)"
 printf '%s\n' "$SUP_PID" > "$TMP/sup.lock"
 printf '%s' "$out" | grep -q 'lock_holder=unreadable' \
   && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
   && printf '%s' "$out" | grep -q 'recoveries=3$'
-ok "lock unreadable does not count toward sustained healthy" $?
+ok "lock unreadable resets sustained-healthy span" $?
+
+# Monotonic clock unreadable (-1) is a value, not a usage
+# error: healthy verdict still prints, span resets, count
+# kept; and dead-daemon recovery still runs without it.
+preset_count; write_healthy_abs "$CS0" 222
+MONO=4500000; run >/dev/null
+MONO=4560000; run >/dev/null
+MONO=-1; out="$(run)"; code=$?
+[ "$code" = 0 ] \
+  && printf '%s' "$out" | grep -q '^verdict=healthy ' \
+  && printf '%s' "$out" | grep -q 'healthy_sustained_s=0 ' \
+  && printf '%s' "$out" | grep -q 'recoveries=3$'
+ok "monotonic clock unreadable resets span, no exit 2" $?
 
 # connectedSince missing never clears, however long healthy.
 preset_count; write_state 10 1 1 -1

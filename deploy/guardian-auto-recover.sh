@@ -75,8 +75,9 @@
 #      restarts the span). While the supervisor lock holder is
 #      not live (none/unreadable/stale/reused -- same
 #      discrimination as guardian-check.sh), or the child pid /
-#      monotonic clock is unreadable, the open segment is
-#      discarded and timing pauses: that span is not counted.
+#      monotonic clock is unreadable, the whole span resets:
+#      banked seconds never splice across an unproven gap
+#      (go review 2027-01-02: sustained means continuous).
 #      A missing connectedSince never clears and resets the
 #      timer. Watching, cooldown, deferred-queue and any
 #      recovery attempt reset the timer; the recovered verdict
@@ -156,12 +157,15 @@ case "$(now_ms)" in ''|*[!0-9]*)
 esac
 # Monotonic milliseconds for the sustained-healthy span (slice
 # B): /proc/uptime, immune to wall-clock jumps. -1 when
-# unreadable (timing pauses, never clears on a guessed clock).
+# unreadable (span resets, never clears on a guessed clock;
+# -1 is a value, not a usage error -- the guardian must still
+# run its dead-daemon recovery without a monotonic clock).
 now_mono_ms() {
   if [ -n "${MB_MONO_MS:-}" ]; then printf '%s' "$MB_MONO_MS"; return; fi
   awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || printf '%s' -1
 }
-case "$(now_mono_ms)" in ''|*[!0-9-]*|-|*-*)
+case "$(now_mono_ms)" in -1) ;;
+  ''|*[!0-9]*)
   echo "错误：MB_MONO_MS 须为单调毫秒整数" >&2; exit 2 ;;
 esac
 
@@ -199,8 +203,8 @@ write_recover_state() {
 }
 
 # Sustained-healthy timer (slice B) helpers. Reset drops the
-# whole span; pause keeps the accumulated span but discards
-# the open segment (lock not live / identity unreadable).
+# whole span, banked seconds included (lock not live /
+# identity unreadable resets too -- no splicing).
 healthy_timer_reset() {
   healthy_accum_ms=0; healthy_anchor_mono_ms=0
   healthy_conn_since_ms=0; healthy_child_pid=0
@@ -372,16 +376,12 @@ if [ "$healthy" = 1 ] || [ "$over" = 0 ]; then
       fi
     elif [ "$lock_state" != live ] || [ "$child_pid" -le 0 ] \
          || [ "$mono_ms" -lt 0 ]; then
-      # Not counted: pause, discarding the open segment. A
-      # changed connection/process identity voids the span.
-      if healthy_timer_active && { [ "$healthy_conn_since_ms" != "$cs_ms" ] \
-           || { [ "$child_pid" -gt 0 ] \
-                && [ "$healthy_child_pid" != "$child_pid" ]; }; }; then
+      # Unproven span: reset outright. Banked seconds must
+      # not splice across a lock/identity/clock gap.
+      if healthy_timer_active; then
         healthy_timer_reset; write_recover_state
-      elif [ "$healthy_anchor_mono_ms" != 0 ]; then
-        healthy_anchor_mono_ms=0; write_recover_state
       fi
-      sustained_ms="$healthy_accum_ms"
+      sustained_ms=0
     elif [ "$healthy_conn_since_ms" != "$cs_ms" ] \
          || [ "$healthy_child_pid" != "$child_pid" ] \
          || { [ "$healthy_anchor_mono_ms" != 0 ] \
