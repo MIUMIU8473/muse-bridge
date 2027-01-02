@@ -809,10 +809,24 @@ needs one encryption instead of one wrap per recipient.
   the oldest entries), so it must never be assumed continuous
   and is not by itself proof that a member table may jump to
   another table: such a jump requires a separate
-  continuous-adjacency proof over the exact presented segment
-  (anchored at the receiver's table, every step's
-  `prevMembers` equal to the previous step's `members`, ending
-  exactly at the target table, each step owner-signed). A
+  continuous-adjacency proof over the exact presented segment:
+  anchored at the receiver's installed table and its
+  `tableEpoch` (never the group-key epoch; the first step's
+  `prevMembers` equals the installed table and its epoch is
+  greater than that `tableEpoch`), every step's `prevMembers`
+  equal to the previous step's `members`, each step
+  owner-signed with fingerprints for every added/removed
+  member (added/removed derived from the tables, not trusted
+  as self-reported), and ending exactly at the target table
+  at its claimed `tableEpoch` -- a segment ending earlier
+  rejects even if its tail table matches, and a statement at
+  either endpoint `tableEpoch` naming a different table is a
+  fork. The target fingerprint set must cover exactly the
+  target table (owner included) and match the proof for every
+  member: additions bind to their adding statement (a
+  removed-then-re-added name to its re-add fingerprint),
+  continuing members to their installed fingerprints, so a
+  continuing member's rekey is not proved by the chain. A
   diverged member table is still rejected exactly as without
   the chain (chain catch-up acceptance is a later slice); the
   carried chain only adds a counted/logged `table-diverged`
